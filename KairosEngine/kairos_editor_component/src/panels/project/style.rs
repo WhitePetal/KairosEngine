@@ -51,6 +51,11 @@ pub struct ProjectStyle {
     /// The 1 px rule above a system directory (Library) and under the toolbar.
     pub separator: Color,
     pub separator_width: f32,
+
+    pub min_tree_width: f32,
+    pub min_content_width: f32,
+    pub button_padding: f32,
+
     /// Drag drop-target wash under the row the pointer would drop onto (M3).
     ///
     /// Translucent, so the row's own hover/selection fill still reads under it;
@@ -233,6 +238,11 @@ impl Style for ProjectStyle {
             expander: Color::from_srgb8([0xA8, 0xA8, 0xA8, 255]),
             separator: Color::from_srgb8([0x2B, 0x2B, 0x2B, 255]),
             separator_width: 1.0,
+
+            min_tree_width: 120.0,
+            min_content_width: 160.0,
+            button_padding: 6.0,
+
             // The menu highlight blue, washed over the row; the widget's own
             // default is the same pair (M3 drag).
             drop_fill: Color::from_srgb8([0x2C, 0x5D, 0x87, 0x80]),

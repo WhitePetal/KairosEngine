@@ -166,6 +166,11 @@ mod tests {
     use crate::project::RelPath;
     use crate::{Action, EditorState};
 
+    /// A canonical test path; `parse` is the only public constructor.
+    fn rel(path: impl AsRef<str>) -> RelPath {
+        RelPath::parse(path.as_ref()).expect("test path is canonical")
+    }
+
     fn detected() -> DetectedApp {
         DetectedApp {
             id: "cursor",
@@ -256,7 +261,7 @@ mod tests {
         state.project.root = std::path::PathBuf::from("/tmp/project");
         state.external_launchers.pending_ask = Some(PendingAsk {
             key: LauncherKey::Unknown,
-            path: RelPath::new("notes.xyz"),
+            path: rel("notes.xyz"),
         });
         let effects = apply(
             &mut state,
@@ -268,7 +273,7 @@ mod tests {
             effects,
             vec![Effect::Project(ProjectEffect::Open {
                 root: std::path::PathBuf::from("/tmp/project"),
-                path: RelPath::new("notes.xyz"),
+                path: rel("notes.xyz"),
                 target: ResolvedTarget::SystemDefault,
             })]
         );
@@ -290,7 +295,7 @@ mod tests {
         let mut state = EditorState::new();
         state.external_launchers.pending_ask = Some(PendingAsk {
             key: LauncherKey::Unknown,
-            path: RelPath::new("notes.xyz"),
+            path: rel("notes.xyz"),
         });
         let effects = apply(&mut state, ExternalLaunchersAction::AskCancelled);
         assert!(effects.is_empty());

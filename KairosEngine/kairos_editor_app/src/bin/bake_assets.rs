@@ -136,7 +136,8 @@ fn excluded_directories(root: &Path, rules: &IgnoreRules) -> Vec<PathBuf> {
             } else {
                 format!("{relative}/{name}")
             };
-            if rules.is_ignored(&RelPath::new(child.clone()), &name) {
+            let path = RelPath::parse(&child).expect("the walk builds canonical paths");
+            if rules.is_ignored(&path, &name) {
                 excluded.push(PathBuf::from(&child));
             } else {
                 stack.push(child);

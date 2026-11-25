@@ -46,14 +46,76 @@ impl NodeId {
 ///
 /// This is the tree's identity: the same file gets the same `RelPath` before and
 /// after a rescan, so selection/expansion survive a rebuild without a GUID.
-/// The app converts OS paths to it at the IO boundary (`to_string_lossy`, `/`
-/// separators); core never sees a `std::path::Path`.
+/// The app converts OS paths to it at the IO boundary (joining `components()`
+/// with `/`); core never sees a `std::path::Path`.
+///
+/// The canonical form is the type's one invariant, and the constructors are the
+/// only way in: no leading `/`, no `.` or `..` segment, no empty segment (so no
+/// `//` and no trailing `/`). [`RelPath::parse`] takes a string, [`RelPath::child`]
+/// appends one checked name, and [`RelPath::join`] appends an already-canonical
+/// path, so a path is either parsed once or built from parts that are known
+/// good — a `String` from anywhere else is not a `RelPath`.
+///
+/// `\` is an ordinary character: a Unix name may contain one, and this grammar
+/// has exactly one separator.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelPath(String);
 
+/// Why a string is not a canonical [`RelPath`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelPathError {
+    /// A leading `/`: a project path is always relative to the project root.
+    Absolute,
+    /// A `.` or `..` segment: the path is not lexical, so it may name something
+    /// outside the root.
+    DotSegment,
+    /// An empty segment: `//`, a trailing `/`, or a path made only of `/`.
+    EmptySegment,
+    /// More than one name where [`RelPath::child`] takes one.
+    Separator,
+}
+
+impl RelPathError {
+    /// The one-line message, for a status bar or a log line.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Absolute => "a project path is always relative to the project root",
+            Self::DotSegment => "a project path cannot contain . or .. segments",
+            Self::EmptySegment => "a project path cannot contain an empty segment",
+            Self::Separator => "a name cannot contain /",
+        }
+    }
+}
+
+impl fmt::Display for RelPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for RelPathError {}
+
 impl RelPath {
-    pub fn new(path: impl Into<String>) -> Self {
-        Self(path.into())
+    /// Parse a canonical project-relative path; the empty string is the root.
+    ///
+    /// Structural only: a path that parses can still name an entry the project
+    /// does not have. Proof of existence is the tree's job, not the grammar's.
+    pub fn parse(path: &str) -> Result<Self, RelPathError> {
+        if path.starts_with('/') {
+            return Err(RelPathError::Absolute);
+        }
+        if path.is_empty() {
+            return Ok(Self::default());
+        }
+        for segment in path.split('/') {
+            if segment.is_empty() {
+                return Err(RelPathError::EmptySegment);
+            }
+            if segment == "." || segment == ".." {
+                return Err(RelPathError::DotSegment);
+            }
+        }
+        Ok(Self(path.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -85,13 +147,53 @@ impl RelPath {
         }
     }
 
-    /// This path with one more segment below it.
-    pub fn child(&self, name: &str) -> RelPath {
-        if self.is_root() {
+    /// This path with one more *name* below it.
+    ///
+    /// A name, not a path: empty, `.`, `..` and `/` are refused, so the result is
+    /// canonical and exactly one level deeper. Use [`RelPath::join`] for a path.
+    pub fn child(&self, name: &str) -> Result<RelPath, RelPathError> {
+        if name.is_empty() {
+            return Err(RelPathError::EmptySegment);
+        }
+        if name == "." || name == ".." {
+            return Err(RelPathError::DotSegment);
+        }
+        if name.contains('/') {
+            return Err(RelPathError::Separator);
+        }
+        Ok(if self.is_root() {
             RelPath(name.to_owned())
         } else {
             RelPath(format!("{}/{name}", self.0))
+        })
+    }
+
+    /// This path with an already-canonical path below it.
+    pub fn join(&self, suffix: &RelPath) -> RelPath {
+        if suffix.is_root() {
+            self.clone()
+        } else if self.is_root() {
+            suffix.clone()
+        } else {
+            RelPath(format!("{}/{}", self.0, suffix.0))
         }
+    }
+
+    /// The part below `ancestor`, or `None` when this path is not under it.
+    ///
+    /// Unlike [`RelPath::is_under`], the root strips from everything: it is the
+    /// empty prefix, and "what is below the root" has an answer.
+    pub fn strip_prefix(&self, ancestor: &RelPath) -> Option<RelPath> {
+        if ancestor.is_root() {
+            return Some(self.clone());
+        }
+        if self == ancestor {
+            return Some(RelPath::default());
+        }
+        if !self.is_under(ancestor) {
+            return None;
+        }
+        Some(RelPath(self.0[ancestor.0.len() + 1..].to_owned()))
     }
 
     /// Whether this path is `ancestor` itself or one of its descendants.
@@ -115,15 +217,11 @@ impl fmt::Display for RelPath {
     }
 }
 
-impl From<&str> for RelPath {
-    fn from(path: &str) -> Self {
-        Self::new(path)
-    }
-}
+impl std::str::FromStr for RelPath {
+    type Err = RelPathError;
 
-impl From<String> for RelPath {
-    fn from(path: String) -> Self {
-        Self(path)
+    fn from_str(path: &str) -> Result<Self, Self::Err> {
+        Self::parse(path)
     }
 }
 
@@ -480,4 +578,92 @@ fn row_id(path: &RelPath) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel(path: &str) -> RelPath {
+        RelPath::parse(path).expect("canonical test path")
+    }
+
+    #[test]
+    fn canonical_paths_are_accepted_verbatim() {
+        for path in [
+            "",
+            "a",
+            "a/b",
+            ".gitignore",
+            ".git/config",
+            "res/a b.png",
+            "a\\b",
+            "...",
+            "a/.../b",
+        ] {
+            assert_eq!(rel(path).as_str(), path);
+            assert_eq!(path.parse::<RelPath>().expect("FromStr"), rel(path));
+        }
+    }
+
+    #[test]
+    fn dot_segments_are_refused() {
+        for path in [".", "..", "./a", "a/.", "a/./b", "a/..", "a/../b"] {
+            assert_eq!(
+                RelPath::parse(path),
+                Err(RelPathError::DotSegment),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_segments_are_refused() {
+        for path in ["a/", "a//b", "a//"] {
+            assert_eq!(
+                RelPath::parse(path),
+                Err(RelPathError::EmptySegment),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_leading_slash_is_absolute() {
+        for path in ["/", "/a", "//a"] {
+            assert_eq!(RelPath::parse(path), Err(RelPathError::Absolute), "{path}");
+        }
+    }
+
+    #[test]
+    fn child_takes_one_name() {
+        let root = RelPath::default();
+        assert_eq!(root.child("a").expect("one name").as_str(), "a");
+        assert_eq!(
+            root.child("a")
+                .expect("one name")
+                .child("b")
+                .expect("one name")
+                .as_str(),
+            "a/b"
+        );
+        assert_eq!(root.child(""), Err(RelPathError::EmptySegment));
+        assert_eq!(root.child("."), Err(RelPathError::DotSegment));
+        assert_eq!(root.child(".."), Err(RelPathError::DotSegment));
+        assert_eq!(root.child("a/b"), Err(RelPathError::Separator));
+    }
+
+    #[test]
+    fn join_and_strip_prefix_are_inverse() {
+        let base = rel("res/models");
+        assert_eq!(base.join(&RelPath::default()), base);
+        assert_eq!(RelPath::default().join(&base), base);
+        assert_eq!(base.join(&rel("a/b")).as_str(), "res/models/a/b");
+        assert_eq!(base.strip_prefix(&rel("res")), Some(rel("models")));
+        assert_eq!(base.strip_prefix(&base), Some(RelPath::default()));
+        assert_eq!(base.strip_prefix(&rel("other")), None);
+        // The root is the empty prefix, unlike `is_under`, which answers the
+        // narrower "is this a row below the root's contents" question.
+        assert_eq!(base.strip_prefix(&RelPath::default()), Some(base.clone()));
+    }
 }

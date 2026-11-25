@@ -36,7 +36,7 @@ use egui::{
 };
 use kairos_editor_core::project::{
     CreateEntry, CreateKind, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath,
-    ScanReason, SelectMode, validate_name,
+    ScanReason, SelectMode, name_collides, validate_name,
 };
 use kairos_editor_core::{Action, ProjectAction};
 use kairos_editor_widgets::button::{Button, ButtonAlign, ButtonStyle};
@@ -53,23 +53,6 @@ use self::rows::{Icons, ProjectRows};
 use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
 use style::ProjectStyle;
-
-/// Narrowest the folder tree may become, in points. The splitter clamps to this
-/// as well, so a narrow panel degrades instead of overflowing.
-const MIN_TREE_WIDTH: f32 = 120.0;
-/// Narrowest the content pane may become.
-const MIN_CONTENT_WIDTH: f32 = 160.0;
-/// Toolbar button padding either side of the label.
-const BUTTON_PADDING: f32 = 6.0;
-/// The delete dialog's buttons. The safe choice is first because Enter presses
-/// the first non-danger button: a destructive action is only ever a click.
-const DELETE_BUTTONS: [ModalButton<'static>; 2] = [
-    ModalButton::new("Cancel", ModalRole::Default),
-    ModalButton::new("Delete", ModalRole::Danger),
-];
-/// How long the panel waits for a created row before giving up on starting its
-/// inline rename. A create that failed never produces a row.
-const PENDING_CREATE_FRAMES: u32 = 180;
 
 /// The row context menu: the row it targets, where it opened, and whether it is
 /// still up.
@@ -127,12 +110,17 @@ struct MoveBlockedDialog {
 
 /// A create whose result should start renaming as soon as its row appears (T8).
 ///
-/// The wait is bounded: a create that failed (name taken, folder gone) never
-/// produces a row, and a pending rename that outlived the attempt would fire
-/// against some future file that happens to have the same path.
+/// The wait is bounded by the protocol, not by a clock: a create that failed
+/// (folder gone, the OS refused) never produces a row, but its completion asks
+/// for the same rescan a successful one does, so the walk that lands without the
+/// row is what ends the wait. Nothing is counted per frame, which is what keeps
+/// the gesture independent of the display's refresh rate.
 struct PendingCreate {
     path: RelPath,
-    waited: u32,
+    /// The scan request in flight when the create was asked for. Only a request
+    /// made after this one can carry the created row: a walk that was already
+    /// running may have read the directory before the entry existed.
+    generation: u64,
 }
 
 /// Panel view state. Everything here is disposable: closing the tab drops it and
@@ -343,8 +331,10 @@ impl Panel for ProjectPanel {
         let total = content_rect.width();
         let mut left_width = split.unwrap_or(project.view.tree_split) * total;
         left_width = left_width.clamp(0.0, total);
-        if total >= MIN_TREE_WIDTH + MIN_CONTENT_WIDTH {
-            left_width = left_width.clamp(MIN_TREE_WIDTH, total - MIN_CONTENT_WIDTH);
+        let min_tree_width = style.min_tree_width.max(0.0);
+        let min_content_width = style.min_content_width.max(0.0);
+        if total >= min_tree_width + min_content_width {
+            left_width = left_width.clamp(min_tree_width, total - min_content_width);
         }
         let boundary = content_rect.left() + left_width;
         let tree_rect = Rect::from_min_max(content_rect.min, pos2(boundary, content_rect.max.y));
@@ -416,7 +406,7 @@ impl Panel for ProjectPanel {
         let response = Splitter::vertical()
             .line(style.splitter_width)
             .grab(2.0 * grab)
-            .limits(MIN_TREE_WIDTH, MIN_CONTENT_WIDTH)
+            .limits(min_tree_width, min_content_width)
             .reset_to(default_split * total)
             .colors(
                 style.splitter_idle.to_egui(),
@@ -501,13 +491,13 @@ fn toolbar_button_style(style: &ProjectStyle) -> ButtonStyle {
     )
     .corner_radius(CornerRadius::ZERO)
     .height(style.toolbar_height)
-    .padding(vec2(BUTTON_PADDING, 0.0))
+    .padding(vec2(style.button_padding.max(0.0), 0.0))
 }
 
 /// Width a toolbar button needs for its label, measured once per pass.
 fn label_width(ui: &Ui, style: &ProjectStyle, label: &str) -> f32 {
     let text = TextStyle::sized(style.toolbar_text.to_egui(), style.row_text_size);
-    text.layout(ui, label).size().x + 2.0 * BUTTON_PADDING
+    text.layout(ui, label).size().x + 2.0 * style.button_padding.max(0.0)
 }
 
 /// The toolbar: collapse all, refresh and the hidden-files toggle.
@@ -855,10 +845,21 @@ fn apply_menu_command(
 ) {
     match command {
         MenuCommand::Create { parent, name, kind } => {
-            *pending_create = Some(PendingCreate {
-                path: created_path(&parent, name, kind),
-                waited: 0,
-            });
+            // Arm the auto-rename only for a create that can produce a row. A
+            // refused one (the parent is gone, a sister owns the name) never
+            // produces a row and asks for no rescan, so the wait would never
+            // end — and the path it watches is the very sister that made the
+            // name unavailable.
+            if let Some(path) = created_path(&parent, name, kind) {
+                if create_can_produce_row(project, &parent, &path) {
+                    *pending_create = Some(PendingCreate {
+                        path,
+                        generation: project.scan.generation,
+                    });
+                }
+            }
+            // The request goes out either way: a refused name is the reducer's
+            // message to show in the status bar.
             out.push(Action::Project(ProjectAction::CreateRequested {
                 parent,
                 name: name.to_owned(),
@@ -897,18 +898,56 @@ fn delete_targets(project: &ProjectState, path: &RelPath) -> Vec<RelPath> {
 
 /// The path a create of this name will produce: the reducer appends the
 /// template's extension exactly when it is missing.
-fn created_path(parent: &RelPath, name: &str, kind: CreateKind) -> RelPath {
-    parent.child(&match kind {
-        CreateKind::Folder => name.to_owned(),
-        CreateKind::File { extension, .. } => format!("{name}.{extension}"),
-    })
+fn created_path(parent: &RelPath, name: &str, kind: CreateKind) -> Option<RelPath> {
+    parent
+        .child(&match kind {
+            CreateKind::Folder => name.to_owned(),
+            CreateKind::File { extension, .. } => format!("{name}.{extension}"),
+        })
+        .ok()
+}
+
+/// Whether a create of `path` under `parent` can produce a row at all.
+///
+/// The reducer refuses a create whose parent is gone, whose name a sister
+/// already uses, or whose name the naming rules reject, and a refused create
+/// asks for no host work: no row and no rescan. Arming the pending wait for one
+/// would leave it watching a row that cannot appear, and the sister that owns
+/// the name is exactly the row the rename must not steal. The reducer repeats
+/// these checks — this one is what keeps the wait honest (the split T7 uses for
+/// a move).
+fn create_can_produce_row(project: &ProjectState, parent: &RelPath, path: &RelPath) -> bool {
+    let Some(parent_id) = project.tree.find(parent) else {
+        return false;
+    };
+    if !project.tree.node(parent_id).is_some_and(Node::is_folder) {
+        return false;
+    }
+    if validate_name(path.name()).is_err() {
+        return false;
+    }
+    let sisters = project
+        .tree
+        .children(parent_id)
+        .iter()
+        .filter_map(|id| project.tree.node(*id))
+        .map(Node::name);
+    !name_collides(path.name(), sisters, None)
 }
 
 /// Start the inline rename of a freshly created row once it exists.
 ///
-/// The reducer's completion rescans; this waits for that scan to put the row in
+/// The reducer's completion rescans; this waits for that walk to put the row in
 /// the tree and then hands the name to the row editor. A failed create never
-/// produces the row, so the wait is bounded (PENDING_CREATE_FRAMES).
+/// produces the row, but its completion asks for the same rescan (`fs_completed`
+/// does it on both outcomes), so the walk that lands instead of the row is the
+/// end of the wait.
+///
+/// The wait is expressed in scan requests rather than in passes, which is what
+/// makes it independent of the display's refresh rate and of how long a walk
+/// takes on this project; a walk that was already in flight when the create was
+/// asked for cannot end it, because it may have read the directory before the
+/// entry existed.
 fn pending_create_ready(
     project: &ProjectState,
     pending: &mut Option<PendingCreate>,
@@ -926,8 +965,10 @@ fn pending_create_ready(
         *pending = None;
         return;
     }
-    create.waited = create.waited.saturating_add(1);
-    if create.waited > PENDING_CREATE_FRAMES {
+    // No row yet. `running` is cleared only by an accepted completion, so a
+    // newer request whose walk has landed means the rescan this create asked
+    // for is in the tree — and the row is not: the create failed.
+    if project.scan.generation > create.generation && !project.scan.running {
         *pending = None;
     }
 }
@@ -1029,7 +1070,7 @@ fn delete_dialog(
     // The dialog is a window: its title strip drags it, and the panel owns the
     // remembered offset so reopening it starts centred again.
     let choice = Modal::new("project-delete", "Delete", &body)
-        .buttons(&DELETE_BUTTONS)
+        .buttons(&[ModalButton::new("Cancel", ModalRole::Default), ModalButton::new("Delete", ModalRole::Danger)])
         .show_draggable(ui, &style, &mut dialog.offset);
     match choice {
         Some(ModalChoice::Button(1)) => {
@@ -1586,6 +1627,11 @@ mod tests {
     use kairos_editor_widgets::modal::ModalStyle;
     use kairos_editor_widgets::style::Style;
 
+    /// A canonical test path; `parse` is the only public constructor.
+    fn rel(path: impl AsRef<str>) -> RelPath {
+        RelPath::parse(path.as_ref()).expect("test path is canonical")
+    }
+
     /// The panel never reads the host in M2; an empty host keeps the harness
     /// honest about it.
     struct EmptyHost;
@@ -1632,7 +1678,7 @@ mod tests {
 
     fn entry(path: &str, is_dir: bool) -> ScanEntry {
         ScanEntry {
-            path: RelPath::new(path),
+            path: rel(path),
             is_dir,
         }
     }
@@ -1668,7 +1714,7 @@ mod tests {
                 false,
             );
             for path in expanded {
-                state.project.view.expanded.insert(RelPath::new(*path));
+                state.project.view.expanded.insert(rel(*path));
             }
             let mut harness = Self {
                 ctx: egui::Context::default(),
@@ -1922,17 +1968,12 @@ mod tests {
         assert!(has(
             &actions,
             &ProjectAction::Select {
-                paths: vec![RelPath::new("res")],
+                paths: vec![rel("res")],
                 mode: SelectMode::Replace,
             }
         ));
         assert!(
-            !has(
-                &actions,
-                &ProjectAction::Navigate {
-                    path: RelPath::new("res")
-                }
-            ),
+            !has(&actions, &ProjectAction::Navigate { path: rel("res") }),
             "a single click must not navigate"
         );
     }
@@ -1941,12 +1982,7 @@ mod tests {
     fn a_double_click_opens_a_folder_and_a_file_differs() {
         let mut harness = ProjectHarness::new(&[]);
         let actions = harness.double_click(row_center(0));
-        assert!(has(
-            &actions,
-            &ProjectAction::Navigate {
-                path: RelPath::new("res")
-            }
-        ));
+        assert!(has(&actions, &ProjectAction::Navigate { path: rel("res") }));
 
         // With res expanded, row 2 is the file res/readme.md.
         let mut harness = ProjectHarness::new(&["res"]);
@@ -1954,14 +1990,14 @@ mod tests {
         assert!(has(
             &actions,
             &ProjectAction::OpenRequested {
-                path: RelPath::new("res/readme.md")
+                path: rel("res/readme.md")
             }
         ));
         assert!(
             !has(
                 &actions,
                 &ProjectAction::Navigate {
-                    path: RelPath::new("res/readme.md")
+                    path: rel("res/readme.md")
                 }
             ),
             "a file opens, it does not navigate"
@@ -1974,9 +2010,7 @@ mod tests {
         let actions = harness.click(chevron(0));
         assert!(has(
             &actions,
-            &ProjectAction::ToggleFolder {
-                path: RelPath::new("res")
-            }
+            &ProjectAction::ToggleFolder { path: rel("res") }
         ));
         assert!(
             !actions
@@ -2049,12 +2083,7 @@ mod tests {
     fn the_selected_row_is_filled_with_the_selection_colour() {
         let style = ProjectStyle::dark();
         let mut harness = ProjectHarness::new(&[]);
-        harness
-            .state
-            .project
-            .view
-            .selection
-            .insert(RelPath::new("res"));
+        harness.state.project.view.selection.insert(rel("res"));
         let painted = harness.painted(Vec::new());
         assert!(
             painted
@@ -2080,7 +2109,7 @@ mod tests {
 
         // res/models holds one file, so the count follows the active directory
         // rather than the root's two children.
-        harness.state.project.view.active = Some(RelPath::new("res/models"));
+        harness.state.project.view.active = Some(rel("res/models"));
         let texts = harness.painted_text(Vec::new());
         assert!(
             texts.iter().any(|text| text == "1 items"),
@@ -2091,7 +2120,7 @@ mod tests {
     #[test]
     fn the_breadcrumb_root_navigates() {
         let mut harness = ProjectHarness::new(&[]);
-        harness.state.project.view.active = Some(RelPath::new("res"));
+        harness.state.project.view.active = Some(rel("res"));
         // The right pane starts at the split fraction; its first crumb is the
         // project root, so clicking just inside the pane navigates to the root.
         let boundary = harness.state.project.view.tree_split * CANVAS.x;
@@ -2116,7 +2145,7 @@ mod tests {
             has(
                 &actions,
                 &ProjectAction::Select {
-                    paths: vec![RelPath::new("Library")],
+                    paths: vec![rel("Library")],
                     mode: SelectMode::Replace,
                 }
             ),
@@ -2132,14 +2161,14 @@ mod tests {
             .project
             .view
             .selection
-            .insert(RelPath::new("res/readme.md"));
+            .insert(rel("res/readme.md"));
         // Focus the tree first.
         let _ = harness.click(row_center(0));
         let actions = harness.actions(key(egui::Key::Enter));
         assert!(has(
             &actions,
             &ProjectAction::OpenRequested {
-                path: RelPath::new("res/readme.md")
+                path: rel("res/readme.md")
             }
         ));
     }
@@ -2301,7 +2330,7 @@ mod tests {
             entries.push(entry(&format!("res/item_{index:02}.png"), false));
         }
         state.project.tree.assemble(&entries, &[], false);
-        state.project.view.expanded.insert(RelPath::new("res"));
+        state.project.view.expanded.insert(rel("res"));
         state
     }
 
@@ -2316,7 +2345,7 @@ mod tests {
             .project
             .view
             .selection
-            .insert(RelPath::new("res/item_75.png"));
+            .insert(rel("res/item_75.png"));
         // A reopened tab is a fresh panel instance with no scroll position.
         harness.panel = ProjectPanel::default();
 
@@ -2347,7 +2376,7 @@ mod tests {
         assert!(has(
             &actions,
             &ProjectAction::Select {
-                paths: vec![RelPath::new("Library")],
+                paths: vec![rel("Library")],
                 mode: SelectMode::Replace,
             }
         ));
@@ -2394,7 +2423,7 @@ mod tests {
             has(
                 &actions,
                 &ProjectAction::CreateRequested {
-                    parent: RelPath::new("res"),
+                    parent: rel("res"),
                     name: String::from("New Document"),
                     kind: CreateKind::File {
                         extension: "md",
@@ -2420,7 +2449,7 @@ mod tests {
         let _ = harness.click(rename.center());
 
         let edit = harness.panel.rename.as_ref().expect("the editor is open");
-        assert_eq!(edit.path, RelPath::new("res"));
+        assert_eq!(edit.path, rel("res"));
         assert_eq!(edit.buffer, "res");
 
         // The first editor frame requests focus and selects the name; the next
@@ -2433,7 +2462,7 @@ mod tests {
             has(
                 &actions,
                 &ProjectAction::RenameRequested {
-                    path: RelPath::new("res"),
+                    path: rel("res"),
                     name: String::from("x"),
                 }
             ),
@@ -2480,7 +2509,7 @@ mod tests {
         let _ = harness.click(rename.center());
 
         let edit = harness.panel.rename.as_ref().expect("the editor is open");
-        assert_eq!(edit.path, RelPath::new("res/readme.md"));
+        assert_eq!(edit.path, rel("res/readme.md"));
         assert_eq!(
             edit.buffer, "readme",
             "the editor must not include the extension"
@@ -2494,7 +2523,7 @@ mod tests {
             has(
                 &actions,
                 &ProjectAction::RenameRequested {
-                    path: RelPath::new("res/readme.md"),
+                    path: rel("res/readme.md"),
                     name: String::from("notes.md"),
                 }
             ),
@@ -2508,7 +2537,7 @@ mod tests {
     fn an_invalid_rename_stays_open_with_its_message() {
         let harness = ProjectHarness::new(&[]);
         let mut rename = Some(RenameEdit {
-            path: RelPath::new("res"),
+            path: rel("res"),
             buffer: String::from("bad/name"),
             error: None,
         });
@@ -2533,7 +2562,7 @@ mod tests {
     fn escape_cancels_the_inline_rename() {
         let harness = ProjectHarness::new(&[]);
         let mut rename = Some(RenameEdit {
-            path: RelPath::new("res"),
+            path: rel("res"),
             buffer: String::from("typed"),
             error: None,
         });
@@ -2549,14 +2578,14 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    /// A create starts its inline rename only once the row exists, and a create
-    /// that never produces one stops waiting.
+    /// A create starts its inline rename only once the scan puts its row in the
+    /// tree.
     #[test]
     fn a_pending_create_starts_renaming_when_its_row_appears() {
         let mut harness = ProjectHarness::new(&[]);
         let mut pending = Some(PendingCreate {
-            path: RelPath::new("res/New Folder"),
-            waited: 0,
+            path: rel("res/New Folder"),
+            generation: 7,
         });
         let mut rename = None;
 
@@ -2580,8 +2609,47 @@ mod tests {
         let edit = rename
             .as_ref()
             .expect("the created row starts in rename mode");
-        assert_eq!(edit.path, RelPath::new("res/New Folder"));
+        assert_eq!(edit.path, rel("res/New Folder"));
         assert_eq!(edit.buffer, "New Folder");
+    }
+
+    /// The wait ends at the walk the create's completion asked for, and only at
+    /// that one: a scan that was already running when the user clicked may have
+    /// read the directory before the entry existed, so it cannot end the wait.
+    #[test]
+    fn a_pending_create_ends_at_the_scan_its_completion_asked_for() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state.project.scan.generation = 7;
+        harness.state.project.scan.running = true;
+        let mut pending = Some(PendingCreate {
+            path: rel("res/New Folder"),
+            generation: 7,
+        });
+        let mut rename = None;
+
+        // The walk that was already in flight lands. It knows nothing about the
+        // create, and no newer request exists yet.
+        harness.state.project.scan.running = false;
+        pending_create_ready(&harness.state.project, &mut pending, &mut rename);
+        assert!(
+            pending.is_some(),
+            "a scan requested before the create cannot end its wait"
+        );
+
+        // The rescan the create's completion asked for is in flight; the row may
+        // still arrive with it.
+        harness.state.project.scan.generation = 8;
+        harness.state.project.scan.running = true;
+        pending_create_ready(&harness.state.project, &mut pending, &mut rename);
+        assert!(pending.is_some(), "the row can still arrive");
+
+        // It landed without the row: a failed create produces no row, and this
+        // is the event that proves it.
+        harness.state.project.scan.running = false;
+        pending_create_ready(&harness.state.project, &mut pending, &mut rename);
+
+        assert!(pending.is_none());
+        assert!(rename.is_none());
     }
 
     /// Delete asks first (D5): the menu opens the dialog, and only its danger
@@ -2604,7 +2672,7 @@ mod tests {
                 .delete_confirm
                 .as_ref()
                 .map(|dialog| dialog.paths.clone()),
-            Some(vec![RelPath::new("Library")])
+            Some(vec![rel("Library")])
         );
         harness.time += 2.0;
         let _ = harness.actions(Vec::new());
@@ -2622,7 +2690,7 @@ mod tests {
             has(
                 &actions,
                 &ProjectAction::DeleteRequested {
-                    paths: vec![RelPath::new("Library")],
+                    paths: vec![rel("Library")],
                 }
             ),
             "confirming must ask the reducer to trash the row: {actions:?}"
@@ -2635,7 +2703,7 @@ mod tests {
     fn enter_cancels_the_delete_dialog() {
         let mut harness = ProjectHarness::new(&[]);
         harness.panel.delete_confirm = Some(DeleteDialog {
-            paths: vec![RelPath::new("res")],
+            paths: vec![rel("res")],
             offset: egui::Vec2::ZERO,
         });
         harness.time += 2.0;
@@ -2644,7 +2712,7 @@ mod tests {
         assert!(!has(
             &actions,
             &ProjectAction::DeleteRequested {
-                paths: vec![RelPath::new("res")],
+                paths: vec![rel("res")],
             }
         ));
         assert!(harness.panel.delete_confirm.is_none());
@@ -2665,7 +2733,7 @@ mod tests {
                 ui,
                 project,
                 MenuCommand::CopyPath {
-                    path: RelPath::new("res/readme.md"),
+                    path: rel("res/readme.md"),
                 },
                 &mut rename,
                 &mut pending,
@@ -2689,10 +2757,12 @@ mod tests {
     }
 
     /// A menu command carries its data: Create asks the reducer with the
-    /// table's default stem and kind, and records the row to start renaming.
+    /// table's default stem and kind, and records the row to start renaming
+    /// along with the scan request it must not end on.
     #[test]
     fn a_create_command_carries_the_table_defaults() {
-        let harness = ProjectHarness::new(&[]);
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state.project.scan.generation = 3;
         let mut out = UiOut::new();
         let mut rename = None;
         let mut pending = None;
@@ -2703,7 +2773,7 @@ mod tests {
                 ui,
                 project,
                 MenuCommand::Create {
-                    parent: RelPath::new("res"),
+                    parent: rel("res"),
                     name: "New Folder",
                     kind: CreateKind::Folder,
                 },
@@ -2717,14 +2787,62 @@ mod tests {
         assert!(has(
             out.as_slice(),
             &ProjectAction::CreateRequested {
-                parent: RelPath::new("res"),
+                parent: rel("res"),
                 name: String::from("New Folder"),
                 kind: CreateKind::Folder,
             }
         ));
         assert_eq!(
-            pending.as_ref().map(|create| create.path.clone()),
-            Some(RelPath::new("res/New Folder"))
+            pending
+                .as_ref()
+                .map(|create| (create.path.clone(), create.generation)),
+            Some((rel("res/New Folder"), 3))
+        );
+    }
+
+    /// A create the reducer refuses produces neither a row nor a rescan, so the
+    /// panel must not arm the wait for it — the path it would watch belongs to
+    /// the sister that made the name unavailable, and a rename opened there
+    /// would edit an entry the user did not create. The request still goes out:
+    /// the refusal is the reducer's message for the status bar.
+    #[test]
+    fn a_create_that_cannot_produce_a_row_does_not_arm_the_wait() {
+        let harness = ProjectHarness::new(&[]);
+        let mut out = UiOut::new();
+        let mut rename = None;
+        let mut pending = None;
+        let mut confirm = None;
+        let project = &harness.state.project;
+        let _ = harness.ctx.run_ui(RawInput::default(), |ui| {
+            apply_menu_command(
+                ui,
+                project,
+                MenuCommand::Create {
+                    parent: rel("res"),
+                    name: "models",
+                    kind: CreateKind::Folder,
+                },
+                &mut rename,
+                &mut pending,
+                &mut confirm,
+                &mut out,
+            );
+        });
+
+        assert!(
+            pending.is_none(),
+            "res/models already exists; the create cannot produce a row"
+        );
+        assert!(
+            has(
+                out.as_slice(),
+                &ProjectAction::CreateRequested {
+                    parent: rel("res"),
+                    name: String::from("models"),
+                    kind: CreateKind::Folder,
+                }
+            ),
+            "the reducer still owns the \"already exists\" message"
         );
     }
 
@@ -2732,19 +2850,14 @@ mod tests {
     #[test]
     fn ctrl_click_toggles_the_selection() {
         let mut harness = ProjectHarness::new(&[]);
-        harness
-            .state
-            .project
-            .view
-            .selection
-            .insert(RelPath::new("res"));
+        harness.state.project.view.selection.insert(rel("res"));
         let actions = harness.click_with(row_center(1), Modifiers::CTRL);
 
         assert!(
             has(
                 &actions,
                 &ProjectAction::Select {
-                    paths: vec![RelPath::new("Library")],
+                    paths: vec![rel("Library")],
                     mode: SelectMode::Toggle,
                 }
             ),
@@ -2756,20 +2869,15 @@ mod tests {
     #[test]
     fn shift_click_selects_the_visible_range() {
         let mut harness = ProjectHarness::new(&[]);
-        harness
-            .state
-            .project
-            .view
-            .selection
-            .insert(RelPath::new("res"));
-        harness.state.project.view.anchor = Some(RelPath::new("res"));
+        harness.state.project.view.selection.insert(rel("res"));
+        harness.state.project.view.anchor = Some(rel("res"));
         let actions = harness.click_with(row_center(1), Modifiers::SHIFT);
 
         assert!(
             has(
                 &actions,
                 &ProjectAction::Select {
-                    paths: vec![RelPath::new("res"), RelPath::new("Library")],
+                    paths: vec![rel("res"), rel("Library")],
                     mode: SelectMode::Range,
                 }
             ),
@@ -2781,18 +2889,13 @@ mod tests {
     #[test]
     fn f2_renames_the_selected_entry() {
         let mut harness = ProjectHarness::new(&[]);
-        harness
-            .state
-            .project
-            .view
-            .selection
-            .insert(RelPath::new("res"));
+        harness.state.project.view.selection.insert(rel("res"));
         let _ = harness.click(row_center(0));
         let actions = harness.key_with(egui::Key::F2, Modifiers::NONE);
 
         assert!(actions.is_empty(), "F2 only opens the editor: {actions:?}");
         let edit = harness.panel.rename.as_ref().expect("the editor is open");
-        assert_eq!(edit.path, RelPath::new("res"));
+        assert_eq!(edit.path, rel("res"));
         assert_eq!(edit.buffer, "res");
     }
 
@@ -2801,18 +2904,8 @@ mod tests {
     #[test]
     fn delete_opens_the_confirmation_for_the_selection() {
         let mut harness = ProjectHarness::new(&[]);
-        harness
-            .state
-            .project
-            .view
-            .selection
-            .insert(RelPath::new("res"));
-        harness
-            .state
-            .project
-            .view
-            .selection
-            .insert(RelPath::new("Library"));
+        harness.state.project.view.selection.insert(rel("res"));
+        harness.state.project.view.selection.insert(rel("Library"));
         let _ = harness.click(row_center(0));
         let actions = harness.key_with(egui::Key::Delete, Modifiers::NONE);
 
@@ -2843,10 +2936,10 @@ mod tests {
                 &actions,
                 &ProjectAction::Select {
                     paths: vec![
-                        RelPath::new("res"),
-                        RelPath::new("res/models"),
-                        RelPath::new("res/readme.md"),
-                        RelPath::new("Library"),
+                        rel("res"),
+                        rel("res/models"),
+                        rel("res/readme.md"),
+                        rel("Library"),
                     ],
                     mode: SelectMode::Replace,
                 }
@@ -2860,12 +2953,7 @@ mod tests {
     #[test]
     fn escape_clears_the_selection() {
         let mut harness = ProjectHarness::new(&[]);
-        harness
-            .state
-            .project
-            .view
-            .selection
-            .insert(RelPath::new("res"));
+        harness.state.project.view.selection.insert(rel("res"));
         let _ = harness.click(row_center(0));
         let actions = harness.key_with(egui::Key::Escape, Modifiers::NONE);
 
@@ -2889,8 +2977,8 @@ mod tests {
             has(
                 &actions,
                 &ProjectAction::MoveRequested {
-                    paths: vec![RelPath::new("res")],
-                    target: RelPath::new("Library"),
+                    paths: vec![rel("res")],
+                    target: rel("Library"),
                 }
             ),
             "the drop must become one move action: {actions:?}"
@@ -2912,13 +3000,13 @@ mod tests {
             .project
             .view
             .selection
-            .insert(RelPath::new("res/models"));
+            .insert(rel("res/models"));
         harness
             .state
             .project
             .view
             .selection
-            .insert(RelPath::new("res/readme.md"));
+            .insert(rel("res/readme.md"));
         let _ = harness.actions(press(row_center(1)));
         let _ = harness.actions(vec![Event::PointerMoved(row_center(3))]);
 
@@ -2959,12 +3047,7 @@ mod tests {
             &[String::from("Library")],
             false,
         );
-        harness
-            .state
-            .project
-            .view
-            .expanded
-            .insert(RelPath::new("res"));
+        harness.state.project.view.expanded.insert(rel("res"));
         // The rebuilt tree changes the row ids, and egui hit-tests against the
         // previous pass's rects: one layout frame before the first pointer event.
         let _ = harness.frame_output(Vec::new());
@@ -2984,8 +3067,8 @@ mod tests {
             .move_blocked
             .as_ref()
             .unwrap_or_else(|| panic!("the blocking dialog is open; actions {actions:?}"));
-        assert_eq!(dialog.path, RelPath::new("res/readme.md"));
-        assert_eq!(dialog.target, RelPath::new("Library"));
+        assert_eq!(dialog.path, rel("res/readme.md"));
+        assert_eq!(dialog.target, rel("Library"));
 
         // Escape dismisses it; the tree is untouched.
         let _ = harness.key_with(egui::Key::Escape, Modifiers::NONE);
@@ -3000,20 +3083,15 @@ mod tests {
         // Rows: res, models, readme.md, Library. The click's action is applied
         // by the app before the next panel pass; the harness applies it here.
         let _ = harness.click(row_center(0));
-        harness
-            .state
-            .project
-            .view
-            .selection
-            .insert(RelPath::new("res"));
-        harness.state.project.view.anchor = Some(RelPath::new("res"));
+        harness.state.project.view.selection.insert(rel("res"));
+        harness.state.project.view.anchor = Some(rel("res"));
         let actions = harness.key_with(egui::Key::ArrowDown, Modifiers::SHIFT);
 
         assert!(
             has(
                 &actions,
                 &ProjectAction::Select {
-                    paths: vec![RelPath::new("res"), RelPath::new("res/models")],
+                    paths: vec![rel("res"), rel("res/models")],
                     mode: SelectMode::Range,
                 }
             ),
@@ -3035,8 +3113,8 @@ mod tests {
             has(
                 &actions,
                 &ProjectAction::MoveRequested {
-                    paths: vec![RelPath::new("Library")],
-                    target: RelPath::new("res"),
+                    paths: vec![rel("Library")],
+                    target: rel("res"),
                 }
             ),
             "the folder owning the hovered row is the drop target: {actions:?}"
@@ -3078,12 +3156,7 @@ mod tests {
     #[test]
     fn clicking_outside_the_delete_dialog_does_not_dismiss_it() {
         let mut harness = ProjectHarness::new(&[]);
-        harness
-            .state
-            .project
-            .view
-            .selection
-            .insert(RelPath::new("res"));
+        harness.state.project.view.selection.insert(rel("res"));
         let _ = harness.click(row_center(0));
         let _ = harness.key_with(egui::Key::Delete, Modifiers::NONE);
         assert!(harness.panel.delete_confirm.is_some());

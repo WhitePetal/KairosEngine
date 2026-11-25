@@ -22,14 +22,37 @@ pub(crate) mod scanner;
 pub(crate) mod thumbnail;
 pub(crate) mod watcher;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
-use kairos_editor_core::project::{FsOp, FsOpId, FsOpKind, FsOutcome, ScanPolicy, ScanReason};
+use kairos_editor_core::project::{
+    FsOp, FsOpId, FsOpKind, FsOutcome, RelPath, ScanPolicy, ScanReason,
+};
 use kairos_editor_core::{Action, ProjectAction, ProjectEffect};
+
+/// The project-relative form of an OS path below the root.
+///
+/// Components are joined with `/` rather than translating separators: a Unix
+/// name may contain `\`, so `replace('\\', "/")` would split `a\b` into two
+/// segments. `None` when the path is not below the root, is not UTF-8, or is not
+/// lexical (`.`/`..`/a prefix) — the walk could not have produced it.
+pub(crate) fn to_rel_path(relative: &Path) -> Option<RelPath> {
+    let mut path = String::new();
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return None;
+        };
+        let segment = segment.to_str()?;
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(segment);
+    }
+    RelPath::parse(&path).ok()
+}
 
 /// How a scan request is answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

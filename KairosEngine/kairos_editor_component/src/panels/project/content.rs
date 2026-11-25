@@ -76,13 +76,12 @@ fn breadcrumb(ui: &mut Ui, frame: &Frame, style: &ProjectStyle, out: &mut UiOut,
     // (label, path) pairs, root first.
     let mut segments: Vec<(String, RelPath)> = vec![(project.name.clone(), RelPath::default())];
     if let Some(active) = &project.view.active {
-        let mut prefix = String::new();
+        let mut prefix = RelPath::default();
         for segment in active.as_str().split('/').filter(|part| !part.is_empty()) {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(segment);
-            segments.push((segment.to_owned(), RelPath::new(prefix.clone())));
+            prefix = prefix
+                .child(segment)
+                .expect("a segment of a canonical path is a name");
+            segments.push((segment.to_owned(), prefix.clone()));
         }
     }
 

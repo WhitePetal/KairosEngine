@@ -221,6 +221,11 @@ mod tests {
     use super::*;
     use kairos_editor_core::project::{FileTypeRegistry, ProjectState, ScanEntry};
 
+    /// A canonical test path; `parse` is the only public constructor.
+    fn rel(path: impl AsRef<str>) -> RelPath {
+        RelPath::parse(path.as_ref()).expect("test path is canonical")
+    }
+
     const ROOT: &str = "D:/project";
 
     const ICONS: Icons<'static> = Icons {
@@ -240,7 +245,7 @@ mod tests {
 
     fn entry(path: &str, is_dir: bool) -> ScanEntry {
         ScanEntry {
-            path: RelPath::new(path),
+            path: rel(path),
             is_dir,
         }
     }
@@ -292,8 +297,8 @@ mod tests {
         );
 
         let mut view = project.view.clone();
-        view.expanded.insert(RelPath::new("res"));
-        view.expanded.insert(RelPath::new("res/models"));
+        view.expanded.insert(rel("res"));
+        view.expanded.insert(rel("res/models"));
         let expanded = cache
             .update(&project.tree, &view, &project.file_types)
             .len();
@@ -330,10 +335,10 @@ mod tests {
     fn folders_use_the_open_icon_when_expanded() {
         let project = project();
         let mut view = project.view.clone();
-        view.expanded.insert(RelPath::new("res"));
+        view.expanded.insert(rel("res"));
         let id = project
             .tree
-            .find(&RelPath::new("res"))
+            .find(&rel("res"))
             .expect("res is in the snapshot");
         let collapsed = row(
             &project.tree,
@@ -357,7 +362,7 @@ mod tests {
         let project = project();
         let id = project
             .tree
-            .find(&RelPath::new("res/readme.md"))
+            .find(&rel("res/readme.md"))
             .expect("readme is in the snapshot");
         let file = row(
             &project.tree,
@@ -398,11 +403,11 @@ mod tests {
         let project = project();
         let library = project
             .tree
-            .find(&RelPath::new("Library"))
+            .find(&rel("Library"))
             .expect("Library is in the snapshot");
         let res = project
             .tree
-            .find(&RelPath::new("res"))
+            .find(&rel("res"))
             .expect("res is in the snapshot");
         assert!(
             row(
@@ -432,20 +437,17 @@ mod tests {
 
     #[test]
     fn depth_counts_separators() {
-        assert_eq!(depth(&RelPath::new("res")), 0);
-        assert_eq!(depth(&RelPath::new("res/models")), 1);
-        assert_eq!(depth(&RelPath::new("res/models/Suzanne.png")), 2);
+        assert_eq!(depth(&rel("res")), 0);
+        assert_eq!(depth(&rel("res/models")), 1);
+        assert_eq!(depth(&rel("res/models/Suzanne.png")), 2);
     }
 
     #[test]
     fn selected_rows_are_flagged() {
         let project = project();
         let mut view = project.view.clone();
-        view.selection.insert(RelPath::new("res/readme.md"));
-        let id = project
-            .tree
-            .find(&RelPath::new("res/readme.md"))
-            .expect("readme");
+        view.selection.insert(rel("res/readme.md"));
+        let id = project.tree.find(&rel("res/readme.md")).expect("readme");
         assert!(
             row(&project.tree, &view, &project.file_types, ROOT, ICONS, id)
                 .expect("row")
@@ -458,10 +460,7 @@ mod tests {
         // Ids are table indices, so a valid id from another tree is an id the
         // empty tree does not have — exactly the stale-id case.
         let project = project();
-        let stale = project
-            .tree
-            .find(&RelPath::new("res/readme.md"))
-            .expect("readme");
+        let stale = project.tree.find(&rel("res/readme.md")).expect("readme");
         let empty = ProjectTree::default();
         assert!(
             row(
@@ -483,7 +482,7 @@ mod tests {
         let project = project();
         let image = project
             .tree
-            .find(&RelPath::new("res/models/Suzanne.png"))
+            .find(&rel("res/models/Suzanne.png"))
             .expect("Suzanne");
         let textured = row(
             &project.tree,
@@ -496,10 +495,7 @@ mod tests {
         .expect("row");
         assert_eq!(textured.icon, Some("types/texture.png"));
 
-        let readme = project
-            .tree
-            .find(&RelPath::new("res/readme.md"))
-            .expect("readme");
+        let readme = project.tree.find(&rel("res/readme.md")).expect("readme");
         let document = row(
             &project.tree,
             &project.view,
@@ -524,7 +520,7 @@ mod tests {
         let project = project();
         let image = project
             .tree
-            .find(&RelPath::new("res/models/Suzanne.png"))
+            .find(&rel("res/models/Suzanne.png"))
             .expect("Suzanne");
         let texture = egui::TextureId::Managed(7);
         let ready = |root: &str, relative: &str| {

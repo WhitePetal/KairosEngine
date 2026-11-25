@@ -22,16 +22,21 @@ use kairos_editor_core::{
     reduce,
 };
 
+/// A canonical test path; `parse` is the only public constructor.
+fn rel(path: impl AsRef<str>) -> RelPath {
+    RelPath::parse(path.as_ref()).expect("test path is canonical")
+}
+
 fn dir(path: &str) -> ScanEntry {
     ScanEntry {
-        path: RelPath::new(path),
+        path: rel(path),
         is_dir: true,
     }
 }
 
 fn file(path: &str) -> ScanEntry {
     ScanEntry {
-        path: RelPath::new(path),
+        path: rel(path),
         is_dir: false,
     }
 }
@@ -201,14 +206,11 @@ fn a_request_keeps_the_path_to_reveal_when_the_result_lands() {
         &mut state,
         Action::Project(ProjectAction::ScanRequested {
             reason: ScanReason::Manual,
-            focus: Some(RelPath::new("res/models")),
+            focus: Some(rel("res/models")),
         }),
     );
 
-    assert_eq!(
-        state.project.scan.focus_after_scan,
-        Some(RelPath::new("res/models"))
-    );
+    assert_eq!(state.project.scan.focus_after_scan, Some(rel("res/models")));
 }
 
 /// A watcher rescan arriving while a rename's reveal is still pending must not
@@ -221,7 +223,7 @@ fn a_request_without_a_focus_keeps_a_pending_reveal() {
         &mut state,
         Action::Project(ProjectAction::ScanRequested {
             reason: ScanReason::Manual,
-            focus: Some(RelPath::new("res/models")),
+            focus: Some(rel("res/models")),
         }),
     );
 
@@ -233,10 +235,7 @@ fn a_request_without_a_focus_keeps_a_pending_reveal() {
         }),
     );
 
-    assert_eq!(
-        state.project.scan.focus_after_scan,
-        Some(RelPath::new("res/models"))
-    );
+    assert_eq!(state.project.scan.focus_after_scan, Some(rel("res/models")));
 }
 
 /// A slow scan finishing after a newer request must not overwrite the tree the
@@ -295,7 +294,7 @@ fn a_completion_for_an_idle_scan_is_discarded() {
         revision,
         "a second completion for the same generation is ignored"
     );
-    assert!(state.project.tree.find(&RelPath::new("other")).is_none());
+    assert!(state.project.tree.find(&rel("other")).is_none());
 }
 
 #[test]
@@ -317,13 +316,7 @@ fn the_current_completion_assembles_the_tree_and_stops_the_scan() {
     assert_eq!(state.project.scan.last_ms, 7);
     assert_eq!(state.project.tree.revision(), 1);
     assert_eq!(state.project.tree.len(), 5, "root plus four entries");
-    assert!(
-        state
-            .project
-            .tree
-            .find(&RelPath::new("res/a.png"))
-            .is_some()
-    );
+    assert!(state.project.tree.find(&rel("res/a.png")).is_some());
     assert_eq!(state.project.tree.system_nodes(), 1);
     assert_eq!(state.project.error, None);
 }
@@ -333,19 +326,15 @@ fn the_current_completion_assembles_the_tree_and_stops_the_scan() {
 #[test]
 fn a_completion_prunes_intent_for_paths_that_vanished() {
     let mut state = EditorState::new();
-    state.project.view.expanded.insert(RelPath::new("old"));
-    state.project.view.expanded.insert(RelPath::new("res"));
-    state
-        .project
-        .view
-        .selection
-        .insert(RelPath::new("res/gone.png"));
+    state.project.view.expanded.insert(rel("old"));
+    state.project.view.expanded.insert(rel("res"));
+    state.project.view.selection.insert(rel("res/gone.png"));
 
     scan_with(&mut state, vec![dir("res"), file("res/a.png")]);
 
     assert_eq!(
         state.project.view.expanded,
-        [RelPath::new("res")].into_iter().collect()
+        [rel("res")].into_iter().collect()
     );
     assert!(state.project.view.selection.is_empty());
 }
@@ -355,17 +344,17 @@ fn a_completion_prunes_intent_for_paths_that_vanished() {
 #[test]
 fn the_active_directory_falls_back_to_its_nearest_surviving_ancestor() {
     let mut state = EditorState::new();
-    state.project.view.active = Some(RelPath::new("res/models"));
+    state.project.view.active = Some(rel("res/models"));
 
     scan_with(&mut state, vec![dir("res")]);
 
-    assert_eq!(state.project.view.active, Some(RelPath::new("res")));
+    assert_eq!(state.project.view.active, Some(rel("res")));
 }
 
 #[test]
 fn the_active_directory_falls_back_to_the_root_when_nothing_survives() {
     let mut state = EditorState::new();
-    state.project.view.active = Some(RelPath::new("gone/deep"));
+    state.project.view.active = Some(rel("gone/deep"));
 
     scan_with(&mut state, vec![dir("res")]);
 
@@ -382,7 +371,7 @@ fn a_completion_reveals_the_pending_path_and_expands_its_ancestors() {
         &mut state,
         Action::Project(ProjectAction::ScanRequested {
             reason: ScanReason::Manual,
-            focus: Some(RelPath::new("res/models/new.png")),
+            focus: Some(rel("res/models/new.png")),
         }),
     );
     let generation = state.project.scan.generation;
@@ -399,15 +388,13 @@ fn a_completion_reveals_the_pending_path_and_expands_its_ancestors() {
 
     assert_eq!(
         state.project.view.expanded,
-        [RelPath::new("res"), RelPath::new("res/models")]
-            .into_iter()
-            .collect()
+        [rel("res"), rel("res/models")].into_iter().collect()
     );
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/models/new.png")].into_iter().collect()
+        [rel("res/models/new.png")].into_iter().collect()
     );
-    assert_eq!(state.project.view.active, Some(RelPath::new("res/models")));
+    assert_eq!(state.project.view.active, Some(rel("res/models")));
     assert_eq!(
         state.project.scan.focus_after_scan, None,
         "a reveal fires once"
@@ -489,16 +476,12 @@ fn truncation_is_recorded_on_the_state() {
 #[test]
 fn selecting_a_row_replaces_the_selection() {
     let mut state = scanned_state();
-    state
-        .project
-        .view
-        .selection
-        .insert(RelPath::new("res/a.png"));
+    state.project.view.selection.insert(rel("res/a.png"));
 
     let effects = view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models/a.png")],
+            paths: vec![rel("res/models/a.png")],
             mode: SelectMode::Replace,
         },
     );
@@ -506,11 +489,11 @@ fn selecting_a_row_replaces_the_selection() {
     assert!(effects.is_empty(), "a selection is pure state");
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/models/a.png")].into_iter().collect()
+        [rel("res/models/a.png")].into_iter().collect()
     );
     assert_eq!(
         state.project.view.active,
-        Some(RelPath::new("res/models")),
+        Some(rel("res/models")),
         "a click moves the content pane to the picked item's directory"
     );
 }
@@ -524,15 +507,15 @@ fn selecting_a_folder_activates_it() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models")],
+            paths: vec![rel("res/models")],
             mode: SelectMode::Replace,
         },
     );
 
-    assert_eq!(state.project.view.active, Some(RelPath::new("res/models")));
+    assert_eq!(state.project.view.active, Some(rel("res/models")));
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/models")].into_iter().collect()
+        [rel("res/models")].into_iter().collect()
     );
 }
 
@@ -545,15 +528,15 @@ fn selecting_a_file_activates_its_parent() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/a.png")],
+            paths: vec![rel("res/a.png")],
             mode: SelectMode::Replace,
         },
     );
 
-    assert_eq!(state.project.view.active, Some(RelPath::new("res")));
+    assert_eq!(state.project.view.active, Some(rel("res")));
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/a.png")].into_iter().collect()
+        [rel("res/a.png")].into_iter().collect()
     );
 }
 
@@ -562,18 +545,18 @@ fn selecting_a_file_activates_its_parent() {
 #[test]
 fn selecting_a_missing_path_keeps_the_active_directory() {
     let mut state = scanned_state();
-    state.project.view.active = Some(RelPath::new("res/models"));
+    state.project.view.active = Some(rel("res/models"));
 
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/gone.png")],
+            paths: vec![rel("res/gone.png")],
             mode: SelectMode::Replace,
         },
     );
 
     assert!(state.project.view.selection.is_empty());
-    assert_eq!(state.project.view.active, Some(RelPath::new("res/models")));
+    assert_eq!(state.project.view.active, Some(rel("res/models")));
 }
 
 /// The reducer's `Select` rule is `ProjectTree::content_dir`: a folder maps to
@@ -584,18 +567,15 @@ fn content_dir_maps_a_path_to_the_folder_the_panel_shows() {
     let tree = &state.project.tree;
 
     assert_eq!(
-        tree.content_dir(&RelPath::new("res/models")),
-        Some(RelPath::new("res/models"))
+        tree.content_dir(&rel("res/models")),
+        Some(rel("res/models"))
     );
     assert_eq!(
-        tree.content_dir(&RelPath::new("res/models/a.png")),
-        Some(RelPath::new("res/models"))
+        tree.content_dir(&rel("res/models/a.png")),
+        Some(rel("res/models"))
     );
-    assert_eq!(
-        tree.content_dir(&RelPath::new("res/a.png")),
-        Some(RelPath::new("res"))
-    );
-    assert_eq!(tree.content_dir(&RelPath::new("res/gone.png")), None);
+    assert_eq!(tree.content_dir(&rel("res/a.png")), Some(rel("res")));
+    assert_eq!(tree.content_dir(&rel("res/gone.png")), None);
 }
 
 /// A path the tree does not have cannot be selected: a stale click clears the
@@ -603,16 +583,12 @@ fn content_dir_maps_a_path_to_the_folder_the_panel_shows() {
 #[test]
 fn selecting_a_missing_path_leaves_the_selection_empty() {
     let mut state = scanned_state();
-    state
-        .project
-        .view
-        .selection
-        .insert(RelPath::new("res/a.png"));
+    state.project.view.selection.insert(rel("res/a.png"));
 
     let effects = view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/gone.png")],
+            paths: vec![rel("res/gone.png")],
             mode: SelectMode::Replace,
         },
     );
@@ -624,12 +600,8 @@ fn selecting_a_missing_path_leaves_the_selection_empty() {
 #[test]
 fn select_none_clears_the_selection() {
     let mut state = scanned_state();
-    state
-        .project
-        .view
-        .selection
-        .insert(RelPath::new("res/a.png"));
-    state.project.view.active = Some(RelPath::new("res"));
+    state.project.view.selection.insert(rel("res/a.png"));
+    state.project.view.active = Some(rel("res"));
 
     let effects = view_action(
         &mut state,
@@ -643,7 +615,7 @@ fn select_none_clears_the_selection() {
     assert!(state.project.view.selection.is_empty());
     assert_eq!(
         state.project.view.active,
-        Some(RelPath::new("res")),
+        Some(rel("res")),
         "clearing the selection leaves the content pane where it is"
     );
 }
@@ -652,24 +624,14 @@ fn select_none_clears_the_selection() {
 fn toggle_folder_expands_and_collapses_a_folder() {
     let mut state = scanned_state();
 
-    let effects = view_action(
-        &mut state,
-        ProjectAction::ToggleFolder {
-            path: RelPath::new("res"),
-        },
-    );
+    let effects = view_action(&mut state, ProjectAction::ToggleFolder { path: rel("res") });
     assert!(effects.is_empty());
     assert_eq!(
         state.project.view.expanded,
-        [RelPath::new("res")].into_iter().collect()
+        [rel("res")].into_iter().collect()
     );
 
-    let effects = view_action(
-        &mut state,
-        ProjectAction::ToggleFolder {
-            path: RelPath::new("res"),
-        },
-    );
+    let effects = view_action(&mut state, ProjectAction::ToggleFolder { path: rel("res") });
     assert!(effects.is_empty());
     assert!(state.project.view.expanded.is_empty());
 }
@@ -682,7 +644,7 @@ fn toggle_folder_ignores_a_file() {
     let effects = view_action(
         &mut state,
         ProjectAction::ToggleFolder {
-            path: RelPath::new("res/a.png"),
+            path: rel("res/a.png"),
         },
     );
 
@@ -696,9 +658,7 @@ fn toggle_folder_ignores_a_missing_path() {
 
     let effects = view_action(
         &mut state,
-        ProjectAction::ToggleFolder {
-            path: RelPath::new("gone"),
-        },
+        ProjectAction::ToggleFolder { path: rel("gone") },
     );
 
     assert!(effects.is_empty());
@@ -710,30 +670,26 @@ fn toggle_folder_ignores_a_missing_path() {
 #[test]
 fn navigate_sets_active_selection_and_expands_ancestors() {
     let mut state = scanned_state();
-    state.project.view.expanded.insert(RelPath::new("Library"));
+    state.project.view.expanded.insert(rel("Library"));
 
     let effects = view_action(
         &mut state,
         ProjectAction::Navigate {
-            path: RelPath::new("res/models"),
+            path: rel("res/models"),
         },
     );
 
     assert!(effects.is_empty());
-    assert_eq!(state.project.view.active, Some(RelPath::new("res/models")));
+    assert_eq!(state.project.view.active, Some(rel("res/models")));
     assert_eq!(
         state.project.view.expanded,
-        [
-            RelPath::new("res"),
-            RelPath::new("res/models"),
-            RelPath::new("Library"),
-        ]
-        .into_iter()
-        .collect()
+        [rel("res"), rel("res/models"), rel("Library"),]
+            .into_iter()
+            .collect()
     );
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/models")].into_iter().collect()
+        [rel("res/models")].into_iter().collect()
     );
 }
 
@@ -744,7 +700,7 @@ fn navigate_ignores_a_file() {
     let effects = view_action(
         &mut state,
         ProjectAction::Navigate {
-            path: RelPath::new("res/a.png"),
+            path: rel("res/a.png"),
         },
     );
 
@@ -761,7 +717,7 @@ fn navigate_ignores_a_missing_path() {
     let effects = view_action(
         &mut state,
         ProjectAction::Navigate {
-            path: RelPath::new("res/gone"),
+            path: rel("res/gone"),
         },
     );
 
@@ -799,7 +755,7 @@ fn a_missing_user_program_falls_back_and_warns_on_the_status_bar() {
     let effects = view_action(
         &mut state,
         ProjectAction::OpenRequested {
-            path: RelPath::new("res/a.rs"),
+            path: rel("res/a.rs"),
         },
     );
 
@@ -812,7 +768,7 @@ fn a_missing_user_program_falls_back_and_warns_on_the_status_bar() {
             .external_launchers
             .pending_ask
             .as_ref()
-            .is_some_and(|pending| pending.path == RelPath::new("res/a.rs")),
+            .is_some_and(|pending| pending.path == rel("res/a.rs")),
         "no sniffed app: the script family's fallback is the chooser"
     );
     assert!(
@@ -838,7 +794,7 @@ fn open_requested_asks_the_host_to_open_the_path() {
     let effects = view_action(
         &mut state,
         ProjectAction::OpenRequested {
-            path: RelPath::new("res/a.png"),
+            path: rel("res/a.png"),
         },
     );
 
@@ -846,7 +802,7 @@ fn open_requested_asks_the_host_to_open_the_path() {
         effects,
         vec![Effect::Project(ProjectEffect::Open {
             root: PathBuf::from("res/project"),
-            path: RelPath::new("res/a.png"),
+            path: rel("res/a.png"),
             // .png is a texture: the type table's default is the OS association.
             target: ResolvedTarget::SystemDefault,
         })]
@@ -861,7 +817,7 @@ fn open_requested_ignores_a_missing_path() {
     let effects = view_action(
         &mut state,
         ProjectAction::OpenRequested {
-            path: RelPath::new("res/gone.png"),
+            path: rel("res/gone.png"),
         },
     );
 
@@ -885,27 +841,19 @@ fn set_show_hidden_writes_the_view() {
 #[test]
 fn collapse_all_keeps_active_and_selection() {
     let mut state = scanned_state();
-    state.project.view.expanded.insert(RelPath::new("res"));
-    state
-        .project
-        .view
-        .expanded
-        .insert(RelPath::new("res/models"));
-    state.project.view.active = Some(RelPath::new("res/models"));
-    state
-        .project
-        .view
-        .selection
-        .insert(RelPath::new("res/models/a.png"));
+    state.project.view.expanded.insert(rel("res"));
+    state.project.view.expanded.insert(rel("res/models"));
+    state.project.view.active = Some(rel("res/models"));
+    state.project.view.selection.insert(rel("res/models/a.png"));
 
     let effects = view_action(&mut state, ProjectAction::CollapseAll);
 
     assert!(effects.is_empty());
     assert!(state.project.view.expanded.is_empty());
-    assert_eq!(state.project.view.active, Some(RelPath::new("res/models")));
+    assert_eq!(state.project.view.active, Some(rel("res/models")));
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/models/a.png")].into_iter().collect()
+        [rel("res/models/a.png")].into_iter().collect()
     );
 }
 
@@ -988,44 +936,44 @@ fn fs_completed(state: &mut EditorState, result: Result<FsOutcome, String>) -> V
 #[test]
 fn toggling_a_row_adds_and_removes_it_without_moving_the_content_pane() {
     let mut state = scanned_state();
-    state.project.view.active = Some(RelPath::new("res"));
+    state.project.view.active = Some(rel("res"));
 
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/a.png")],
+            paths: vec![rel("res/a.png")],
             mode: SelectMode::Toggle,
         },
     );
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models/a.png")],
+            paths: vec![rel("res/models/a.png")],
             mode: SelectMode::Toggle,
         },
     );
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/a.png"), RelPath::new("res/models/a.png")]
+        [rel("res/a.png"), rel("res/models/a.png")]
             .into_iter()
             .collect()
     );
     assert_eq!(
         state.project.view.active,
-        Some(RelPath::new("res")),
+        Some(rel("res")),
         "extending a selection is not navigating"
     );
 
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/a.png")],
+            paths: vec![rel("res/a.png")],
             mode: SelectMode::Toggle,
         },
     );
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/models/a.png")].into_iter().collect()
+        [rel("res/models/a.png")].into_iter().collect()
     );
 }
 
@@ -1034,15 +982,11 @@ fn toggling_a_row_adds_and_removes_it_without_moving_the_content_pane() {
 #[test]
 fn replace_with_several_paths_leaves_the_content_pane_alone() {
     let mut state = scanned_state();
-    state.project.view.active = Some(RelPath::new("res/models"));
+    state.project.view.active = Some(rel("res/models"));
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![
-                RelPath::new("res"),
-                RelPath::new("res/a.png"),
-                RelPath::new("Library"),
-            ],
+            paths: vec![rel("res"), rel("res/a.png"), rel("Library")],
             mode: SelectMode::Replace,
         },
     );
@@ -1050,7 +994,7 @@ fn replace_with_several_paths_leaves_the_content_pane_alone() {
     assert_eq!(state.project.view.selection.len(), 3);
     assert_eq!(
         state.project.view.active,
-        Some(RelPath::new("res/models")),
+        Some(rel("res/models")),
         "selecting everything must not navigate the content pane"
     );
 }
@@ -1059,35 +1003,27 @@ fn replace_with_several_paths_leaves_the_content_pane_alone() {
 #[test]
 fn a_range_selects_the_visible_rows_between_anchor_and_focus() {
     let mut state = scanned_state();
-    state.project.view.expanded.insert(RelPath::new("res"));
-    state
-        .project
-        .view
-        .expanded
-        .insert(RelPath::new("res/models"));
+    state.project.view.expanded.insert(rel("res"));
+    state.project.view.expanded.insert(rel("res/models"));
 
     // Visible order: res, res/models, res/models/a.png, res/a.png, Library.
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models"), RelPath::new("res/a.png")],
+            paths: vec![rel("res/models"), rel("res/a.png")],
             mode: SelectMode::Range,
         },
     );
 
     assert_eq!(
         state.project.view.selection,
-        [
-            RelPath::new("res/models"),
-            RelPath::new("res/models/a.png"),
-            RelPath::new("res/a.png")
-        ]
-        .into_iter()
-        .collect()
+        [rel("res/models"), rel("res/models/a.png"), rel("res/a.png")]
+            .into_iter()
+            .collect()
     );
     assert_eq!(
         state.project.view.active,
-        Some(RelPath::new("res")),
+        Some(rel("res")),
         "the content pane follows the focus end of the range"
     );
 }
@@ -1102,24 +1038,21 @@ fn clicking_anchors_the_row_and_toggling_reanchors_on_the_kept_row() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/a.png")],
+            paths: vec![rel("res/a.png")],
             mode: SelectMode::Replace,
         },
     );
-    assert_eq!(state.project.view.anchor, Some(RelPath::new("res/a.png")));
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
 
     // Ctrl+click keeps the clicked row, so the next Shift+click extends from it.
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models/a.png")],
+            paths: vec![rel("res/models/a.png")],
             mode: SelectMode::Toggle,
         },
     );
-    assert_eq!(
-        state.project.view.anchor,
-        Some(RelPath::new("res/models/a.png"))
-    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/models/a.png")));
 
     // Toggling the anchor off falls back to a row that is still selected: an
     // anchor outside the selection would make the next Shift+click start at a
@@ -1127,11 +1060,11 @@ fn clicking_anchors_the_row_and_toggling_reanchors_on_the_kept_row() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models/a.png")],
+            paths: vec![rel("res/models/a.png")],
             mode: SelectMode::Toggle,
         },
     );
-    assert_eq!(state.project.view.anchor, Some(RelPath::new("res/a.png")));
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
 }
 
 /// Escape clears the selection and with it the anchor: there is no row left for
@@ -1142,11 +1075,11 @@ fn clearing_the_selection_clears_the_anchor() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res")],
+            paths: vec![rel("res")],
             mode: SelectMode::Replace,
         },
     );
-    assert_eq!(state.project.view.anchor, Some(RelPath::new("res")));
+    assert_eq!(state.project.view.anchor, Some(rel("res")));
 
     view_action(
         &mut state,
@@ -1164,22 +1097,22 @@ fn clearing_the_selection_clears_the_anchor() {
 #[test]
 fn a_range_keeps_its_anchor_across_successive_shift_clicks() {
     let mut state = scanned_state();
-    state.project.view.expanded.insert(RelPath::new("res"));
+    state.project.view.expanded.insert(rel("res"));
 
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models")],
+            paths: vec![rel("res/models")],
             mode: SelectMode::Replace,
         },
     );
     let anchor = state.project.view.anchor.clone();
-    assert_eq!(anchor, Some(RelPath::new("res/models")));
+    assert_eq!(anchor, Some(rel("res/models")));
 
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models"), RelPath::new("res/a.png")],
+            paths: vec![rel("res/models"), rel("res/a.png")],
             mode: SelectMode::Range,
         },
     );
@@ -1193,7 +1126,7 @@ fn a_range_keeps_its_anchor_across_successive_shift_clicks() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models"), RelPath::new("Library")],
+            paths: vec![rel("res/models"), rel("Library")],
             mode: SelectMode::Range,
         },
     );
@@ -1211,43 +1144,35 @@ fn a_range_keeps_its_anchor_across_successive_shift_clicks() {
 #[test]
 fn a_range_from_a_hidden_anchor_selects_the_focus_and_reanchors() {
     let mut state = scanned_state();
-    state.project.view.expanded.insert(RelPath::new("res"));
-    state
-        .project
-        .view
-        .expanded
-        .insert(RelPath::new("res/models"));
+    state.project.view.expanded.insert(rel("res"));
+    state.project.view.expanded.insert(rel("res/models"));
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models/a.png")],
+            paths: vec![rel("res/models/a.png")],
             mode: SelectMode::Replace,
         },
     );
     // Collapse the folder that held the anchor: its row is gone from the
     // visible rows, but the path is still in the tree and in no selection once
     // the range runs.
-    state
-        .project
-        .view
-        .expanded
-        .remove(&RelPath::new("res/models"));
+    state.project.view.expanded.remove(&rel("res/models"));
 
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/models/a.png"), RelPath::new("res/a.png")],
+            paths: vec![rel("res/models/a.png"), rel("res/a.png")],
             mode: SelectMode::Range,
         },
     );
 
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/a.png")].into_iter().collect()
+        [rel("res/a.png")].into_iter().collect()
     );
     assert_eq!(
         state.project.view.anchor,
-        Some(RelPath::new("res/a.png")),
+        Some(rel("res/a.png")),
         "the gesture re-anchors on the row it could actually select"
     );
 }
@@ -1260,15 +1185,12 @@ fn a_create_reveal_moves_the_selection_and_the_anchor_to_the_new_row() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res")],
+            paths: vec![rel("res")],
             mode: SelectMode::Replace,
         },
     );
 
-    let effects = fs_completed(
-        &mut state,
-        Ok(FsOutcome::created(RelPath::new("res/New Folder"))),
-    );
+    let effects = fs_completed(&mut state, Ok(FsOutcome::created(rel("res/New Folder"))));
     assert!(asks_for_a_scan(&effects));
     let generation = state.project.scan.generation;
     reduce(
@@ -1290,12 +1212,9 @@ fn a_create_reveal_moves_the_selection_and_the_anchor_to_the_new_row() {
 
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/New Folder")].into_iter().collect()
+        [rel("res/New Folder")].into_iter().collect()
     );
-    assert_eq!(
-        state.project.view.anchor,
-        Some(RelPath::new("res/New Folder"))
-    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/New Folder")));
 }
 
 /// The reported bug: create `A`, then create `B` inside it, then Shift+click
@@ -1311,16 +1230,13 @@ fn shift_clicking_after_creating_a_nested_folder_selects_the_two_folders() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("parent/A")],
+            paths: vec![rel("parent/A")],
             mode: SelectMode::Replace,
         },
     );
 
     // Create `parent/A/B`; the create's reveal selects and anchors it.
-    fs_completed(
-        &mut state,
-        Ok(FsOutcome::created(RelPath::new("parent/A/B"))),
-    );
+    fs_completed(&mut state, Ok(FsOutcome::created(rel("parent/A/B"))));
     let generation = state.project.scan.generation;
     reduce(
         &mut state,
@@ -1338,7 +1254,7 @@ fn shift_clicking_after_creating_a_nested_folder_selects_the_two_folders() {
     );
     assert_eq!(
         state.project.view.anchor,
-        Some(RelPath::new("parent/A/B")),
+        Some(rel("parent/A/B")),
         "the created row is where the next Shift+click extends from"
     );
 
@@ -1346,15 +1262,13 @@ fn shift_clicking_after_creating_a_nested_folder_selects_the_two_folders() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("parent/A/B"), RelPath::new("parent/A")],
+            paths: vec![rel("parent/A/B"), rel("parent/A")],
             mode: SelectMode::Range,
         },
     );
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("parent/A"), RelPath::new("parent/A/B")]
-            .into_iter()
-            .collect()
+        [rel("parent/A"), rel("parent/A/B")].into_iter().collect()
     );
 }
 
@@ -1375,7 +1289,7 @@ fn a_move_of_a_multi_selection_keeps_every_entry_selected() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/a.png"), RelPath::new("res/b.png")],
+            paths: vec![rel("res/a.png"), rel("res/b.png")],
             mode: SelectMode::Replace,
         },
     );
@@ -1384,8 +1298,8 @@ fn a_move_of_a_multi_selection_keeps_every_entry_selected() {
     let effects = fs_completed(
         &mut state,
         Ok(FsOutcome::moved(vec![
-            (RelPath::new("res/a.png"), RelPath::new("Library/a.png")),
-            (RelPath::new("res/b.png"), RelPath::new("Library/b.png")),
+            (rel("res/a.png"), rel("Library/a.png")),
+            (rel("res/b.png"), rel("Library/b.png")),
         ])),
     );
     assert!(asks_for_a_scan(&effects));
@@ -1407,17 +1321,17 @@ fn a_move_of_a_multi_selection_keeps_every_entry_selected() {
 
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("Library/a.png"), RelPath::new("Library/b.png")]
+        [rel("Library/a.png"), rel("Library/b.png")]
             .into_iter()
             .collect(),
         "a multi-entry move stays multi-selected after the rescan"
     );
     assert_eq!(
         state.project.view.anchor,
-        Some(RelPath::new("Library/b.png")),
+        Some(rel("Library/b.png")),
         "the focus of the reveal is the last moved row, not an unrelated one"
     );
-    assert_eq!(state.project.view.active, Some(RelPath::new("Library")));
+    assert_eq!(state.project.view.active, Some(rel("Library")));
 }
 
 /// A trashed anchor cannot stay in the view: the scan prunes it together with
@@ -1428,23 +1342,20 @@ fn a_trashed_anchor_falls_back_to_the_surviving_selection() {
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("Library")],
+            paths: vec![rel("Library")],
             mode: SelectMode::Replace,
         },
     );
     view_action(
         &mut state,
         ProjectAction::Select {
-            paths: vec![RelPath::new("res/a.png")],
+            paths: vec![rel("res/a.png")],
             mode: SelectMode::Toggle,
         },
     );
-    assert_eq!(state.project.view.anchor, Some(RelPath::new("res/a.png")));
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
 
-    fs_completed(
-        &mut state,
-        Ok(FsOutcome::trashed(vec![RelPath::new("res/a.png")])),
-    );
+    fs_completed(&mut state, Ok(FsOutcome::trashed(vec![rel("res/a.png")])));
     let generation = state.project.scan.generation;
     reduce(
         &mut state,
@@ -1463,11 +1374,11 @@ fn a_trashed_anchor_falls_back_to_the_surviving_selection() {
 
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("Library")].into_iter().collect()
+        [rel("Library")].into_iter().collect()
     );
     assert_eq!(
         state.project.view.anchor,
-        Some(RelPath::new("Library")),
+        Some(rel("Library")),
         "the anchor falls back to a row that is still there"
     );
 }
@@ -1481,7 +1392,7 @@ fn a_create_asks_for_host_work_with_the_template_extension() {
     let effects = view_action(
         &mut state,
         ProjectAction::CreateRequested {
-            parent: RelPath::new("res"),
+            parent: rel("res"),
             name: String::from("New Document"),
             kind: CreateKind::File {
                 extension: "md",
@@ -1493,7 +1404,7 @@ fn a_create_asks_for_host_work_with_the_template_extension() {
     assert_eq!(
         fs_kind(&effects),
         Some(&FsOpKind::Create {
-            parent: RelPath::new("res"),
+            parent: rel("res"),
             name: String::from("New Document.md"),
             kind: CreateKind::File {
                 extension: "md",
@@ -1515,7 +1426,7 @@ fn a_create_without_a_template_makes_a_folder() {
     let effects = view_action(
         &mut state,
         ProjectAction::CreateRequested {
-            parent: RelPath::new("res"),
+            parent: rel("res"),
             name: String::from("New Folder"),
             kind: CreateKind::Folder,
         },
@@ -1523,7 +1434,7 @@ fn a_create_without_a_template_makes_a_folder() {
     assert_eq!(
         fs_kind(&effects),
         Some(&FsOpKind::Create {
-            parent: RelPath::new("res"),
+            parent: rel("res"),
             name: String::from("New Folder"),
             kind: CreateKind::Folder
         })
@@ -1537,7 +1448,7 @@ fn an_invalid_create_name_is_a_visible_error_and_no_host_work() {
     let effects = view_action(
         &mut state,
         ProjectAction::CreateRequested {
-            parent: RelPath::new("res"),
+            parent: rel("res"),
             name: String::from("bad/name"),
             kind: CreateKind::Folder,
         },
@@ -1562,7 +1473,7 @@ fn a_taken_create_name_is_rejected() {
     let effects = view_action(
         &mut state,
         ProjectAction::CreateRequested {
-            parent: RelPath::new("res"),
+            parent: rel("res"),
             name: String::from("A.PNG"),
             kind: CreateKind::File {
                 extension: "png",
@@ -1589,7 +1500,7 @@ fn renaming_a_missing_path_does_nothing() {
     let effects = view_action(
         &mut state,
         ProjectAction::RenameRequested {
-            path: RelPath::new("res/gone.png"),
+            path: rel("res/gone.png"),
             name: String::from("x.png"),
         },
     );
@@ -1605,7 +1516,7 @@ fn renaming_to_the_same_name_is_a_no_op() {
     let effects = view_action(
         &mut state,
         ProjectAction::RenameRequested {
-            path: RelPath::new("res/a.png"),
+            path: rel("res/a.png"),
             name: String::from("a.png"),
         },
     );
@@ -1621,15 +1532,15 @@ fn a_case_only_rename_asks_for_host_work() {
     let effects = view_action(
         &mut state,
         ProjectAction::RenameRequested {
-            path: RelPath::new("res/a.png"),
+            path: rel("res/a.png"),
             name: String::from("A.PNG"),
         },
     );
     assert_eq!(
         fs_kind(&effects),
         Some(&FsOpKind::Rename {
-            from: RelPath::new("res/a.png"),
-            to: RelPath::new("res/A.PNG"),
+            from: rel("res/a.png"),
+            to: rel("res/A.PNG"),
         })
     );
 }
@@ -1641,7 +1552,7 @@ fn renaming_onto_a_sister_is_rejected() {
     let effects = view_action(
         &mut state,
         ProjectAction::RenameRequested {
-            path: RelPath::new("res/a.png"),
+            path: rel("res/a.png"),
             name: String::from("models"),
         },
     );
@@ -1662,8 +1573,8 @@ fn moving_a_folder_into_itself_is_rejected() {
     let effects = view_action(
         &mut state,
         ProjectAction::MoveRequested {
-            paths: vec![RelPath::new("res")],
-            target: RelPath::new("res/models"),
+            paths: vec![rel("res")],
+            target: rel("res/models"),
         },
     );
     assert!(effects.is_empty());
@@ -1683,19 +1594,15 @@ fn a_move_of_a_folder_and_its_child_moves_only_the_folder() {
     let effects = view_action(
         &mut state,
         ProjectAction::MoveRequested {
-            paths: vec![
-                RelPath::new("res/a.png"),
-                RelPath::new("res/models"),
-                RelPath::new("res/models/a.png"),
-            ],
-            target: RelPath::new("Library"),
+            paths: vec![rel("res/a.png"), rel("res/models"), rel("res/models/a.png")],
+            target: rel("Library"),
         },
     );
     assert_eq!(
         fs_kind(&effects),
         Some(&FsOpKind::Move {
-            from: vec![RelPath::new("res/a.png"), RelPath::new("res/models")],
-            to: RelPath::new("Library"),
+            from: vec![rel("res/a.png"), rel("res/models")],
+            to: rel("Library"),
         })
     );
 }
@@ -1707,8 +1614,8 @@ fn moving_entries_to_their_own_parent_is_a_no_op() {
     let effects = view_action(
         &mut state,
         ProjectAction::MoveRequested {
-            paths: vec![RelPath::new("res/a.png")],
-            target: RelPath::new("res"),
+            paths: vec![rel("res/a.png")],
+            target: rel("res"),
         },
     );
     assert!(effects.is_empty());
@@ -1724,17 +1631,17 @@ fn a_delete_asks_for_host_work_over_the_top_level_entries() {
         &mut state,
         ProjectAction::DeleteRequested {
             paths: vec![
-                RelPath::new("res/models"),
-                RelPath::new("res/models/a.png"),
-                RelPath::new("res/a.png"),
-                RelPath::new("res/gone.png"),
+                rel("res/models"),
+                rel("res/models/a.png"),
+                rel("res/a.png"),
+                rel("res/gone.png"),
             ],
         },
     );
     assert_eq!(
         fs_kind(&effects),
         Some(&FsOpKind::Trash {
-            paths: vec![RelPath::new("res/models"), RelPath::new("res/a.png")],
+            paths: vec![rel("res/models"), rel("res/a.png")],
         })
     );
 }
@@ -1771,17 +1678,10 @@ fn deleting_the_project_root_is_stale_input() {
 #[test]
 fn a_successful_delete_rescans_without_revealing_anything() {
     let mut state = scanned_state();
-    state
-        .project
-        .view
-        .selection
-        .insert(RelPath::new("res/a.png"));
-    state.project.view.active = Some(RelPath::new("res"));
+    state.project.view.selection.insert(rel("res/a.png"));
+    state.project.view.active = Some(rel("res"));
 
-    let effects = fs_completed(
-        &mut state,
-        Ok(FsOutcome::trashed(vec![RelPath::new("res/a.png")])),
-    );
+    let effects = fs_completed(&mut state, Ok(FsOutcome::trashed(vec![rel("res/a.png")])));
 
     assert!(asks_for_a_scan(&effects));
     assert_eq!(
@@ -1806,7 +1706,7 @@ fn a_successful_delete_rescans_without_revealing_anything() {
     );
     assert_eq!(
         state.project.view.active,
-        Some(RelPath::new("res")),
+        Some(rel("res")),
         "the content pane stays where the deleted file lived"
     );
 }
@@ -1816,22 +1716,11 @@ fn a_successful_delete_rescans_without_revealing_anything() {
 #[test]
 fn deleting_the_active_directory_falls_back_to_its_parent() {
     let mut state = scanned_state();
-    state
-        .project
-        .view
-        .expanded
-        .insert(RelPath::new("res/models"));
-    state.project.view.active = Some(RelPath::new("res/models"));
-    state
-        .project
-        .view
-        .selection
-        .insert(RelPath::new("res/models"));
+    state.project.view.expanded.insert(rel("res/models"));
+    state.project.view.active = Some(rel("res/models"));
+    state.project.view.selection.insert(rel("res/models"));
 
-    fs_completed(
-        &mut state,
-        Ok(FsOutcome::trashed(vec![RelPath::new("res/models")])),
-    );
+    fs_completed(&mut state, Ok(FsOutcome::trashed(vec![rel("res/models")])));
     let generation = state.project.scan.generation;
     reduce(
         &mut state,
@@ -1843,7 +1732,7 @@ fn deleting_the_active_directory_falls_back_to_its_parent() {
         ),
     );
 
-    assert_eq!(state.project.view.active, Some(RelPath::new("res")));
+    assert_eq!(state.project.view.active, Some(rel("res")));
     assert!(state.project.view.selection.is_empty());
     assert!(state.project.view.expanded.is_empty());
 }
@@ -1854,39 +1743,28 @@ fn deleting_the_active_directory_falls_back_to_its_parent() {
 #[test]
 fn a_successful_rename_rewrites_the_view_and_asks_for_a_scan() {
     let mut state = scanned_state();
-    state
-        .project
-        .view
-        .expanded
-        .insert(RelPath::new("res/models"));
-    state
-        .project
-        .view
-        .selection
-        .insert(RelPath::new("res/models/a.png"));
-    state.project.view.active = Some(RelPath::new("res/models"));
+    state.project.view.expanded.insert(rel("res/models"));
+    state.project.view.selection.insert(rel("res/models/a.png"));
+    state.project.view.active = Some(rel("res/models"));
 
     let effects = fs_completed(
         &mut state,
-        Ok(FsOutcome::renamed(
-            RelPath::new("res/models"),
-            RelPath::new("res/renamed"),
-        )),
+        Ok(FsOutcome::renamed(rel("res/models"), rel("res/renamed"))),
     );
 
     assert!(asks_for_a_scan(&effects));
     assert_eq!(
         state.project.view.expanded,
-        [RelPath::new("res/renamed")].into_iter().collect()
+        [rel("res/renamed")].into_iter().collect()
     );
     assert_eq!(
         state.project.view.selection,
-        [RelPath::new("res/renamed/a.png")].into_iter().collect()
+        [rel("res/renamed/a.png")].into_iter().collect()
     );
-    assert_eq!(state.project.view.active, Some(RelPath::new("res/renamed")));
+    assert_eq!(state.project.view.active, Some(rel("res/renamed")));
     assert_eq!(
         state.project.scan.focus_after_scan,
-        Some(RelPath::new("res/renamed")),
+        Some(rel("res/renamed")),
         "the completion asks the scan to reveal what it produced"
     );
 }
@@ -1936,10 +1814,7 @@ fn a_host_error_survives_the_clean_scan_that_follows_it() {
 fn a_successful_operation_clears_the_host_error() {
     let mut state = scanned_state();
     fs_completed(&mut state, Err(String::from("access denied")));
-    fs_completed(
-        &mut state,
-        Ok(FsOutcome::created(RelPath::new("res/b.png"))),
-    );
+    fs_completed(&mut state, Ok(FsOutcome::created(rel("res/b.png"))));
     assert_eq!(state.project.error, None);
 }
 
@@ -1950,7 +1825,7 @@ fn revealing_a_missing_path_does_nothing() {
     let effects = view_action(
         &mut state,
         ProjectAction::RevealRequested {
-            path: RelPath::new("res/gone.png"),
+            path: rel("res/gone.png"),
         },
     );
     assert!(effects.is_empty());

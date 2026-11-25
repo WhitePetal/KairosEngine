@@ -99,7 +99,13 @@ impl IgnoreRules {
         }
         let mut prefix = RelPath::default();
         for segment in path.as_str().split('/') {
-            prefix = prefix.child(segment);
+            // A segment of an already-canonical path; the refusal is unreachable,
+            // and "not ignored" is the conservative answer (a watcher event then
+            // forces a rescan).
+            let Ok(next) = prefix.child(segment) else {
+                return false;
+            };
+            prefix = next;
             if self.is_ignored(&prefix, segment) {
                 return true;
             }

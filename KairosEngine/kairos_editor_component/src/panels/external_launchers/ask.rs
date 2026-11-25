@@ -228,7 +228,7 @@ mod tests {
         state.external_launchers.detected = vec![cursor()];
         state.external_launchers.pending_ask = Some(PendingAsk {
             key: LauncherKey::Unknown,
-            path: RelPath::new("res/notes.unknown"),
+            path: RelPath::parse("res/notes.unknown").expect("test path"),
         });
         state
     }

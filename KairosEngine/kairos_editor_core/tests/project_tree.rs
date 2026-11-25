@@ -8,16 +8,21 @@ use kairos_editor_core::project::{
     FileTypeRegistry, Node, NodeKind, ProjectTree, ProjectView, RelPath, ScanEntry,
 };
 
+/// A canonical test path; `parse` is the only public constructor.
+fn rel(path: impl AsRef<str>) -> RelPath {
+    RelPath::parse(path.as_ref()).expect("test path is canonical")
+}
+
 fn dir(path: &str) -> ScanEntry {
     ScanEntry {
-        path: RelPath::new(path),
+        path: rel(path),
         is_dir: true,
     }
 }
 
 fn file(path: &str) -> ScanEntry {
     ScanEntry {
-        path: RelPath::new(path),
+        path: rel(path),
         is_dir: false,
     }
 }
@@ -86,7 +91,7 @@ fn assemble_orders_folders_first_then_system_dirs_last() {
         vec!["res", "scripts", ".gitignore", "AGENTS.md", "Library"]
     );
 
-    let res = tree.get(&RelPath::new("res")).expect("res");
+    let res = tree.get(&rel("res")).expect("res");
     let res_names: Vec<&str> = res
         .children
         .iter()
@@ -113,14 +118,14 @@ fn names_sort_case_insensitively_with_a_stable_tie_break() {
 #[test]
 fn system_dirs_are_ordinary_nodes_with_system_positions_and_counts() {
     let tree = assemble(&sample());
-    let library = RelPath::new("Library");
+    let library = rel("Library");
 
     assert!(tree.is_system_dir(&library));
-    assert!(!tree.is_system_dir(&RelPath::new("res")));
-    assert!(tree.is_under_system(&RelPath::new("Library/Logs/run.log")));
-    assert!(!tree.is_under_system(&RelPath::new("res/models")));
+    assert!(!tree.is_system_dir(&rel("res")));
+    assert!(tree.is_under_system(&rel("Library/Logs/run.log")));
+    assert!(!tree.is_under_system(&rel("res/models")));
     assert_eq!(tree.system_nodes(), 3, "Library, Logs and the log file");
-    assert!(tree.get(&RelPath::new("Library/Logs")).is_some());
+    assert!(tree.get(&rel("Library/Logs")).is_some());
 }
 
 #[test]
@@ -145,7 +150,7 @@ fn visible_rows_follow_expansion_in_pre_order() {
         vec!["res", "scripts", "AGENTS.md", "Library"]
     );
 
-    view.expanded.insert(RelPath::new("res"));
+    view.expanded.insert(rel("res"));
     assert_eq!(
         names(
             &tree,
@@ -161,7 +166,7 @@ fn visible_rows_follow_expansion_in_pre_order() {
         ]
     );
 
-    view.expanded.insert(RelPath::new("res/models"));
+    view.expanded.insert(rel("res/models"));
     assert_eq!(
         names(
             &tree,
@@ -185,14 +190,11 @@ fn visible_rows_follow_expansion_in_pre_order() {
 fn hidden_names_are_snapshotted_but_not_drawn_by_default() {
     let tree = assemble(&sample());
     let mut view = ProjectView::default();
-    view.expanded.insert(RelPath::new("res"));
-    view.expanded.insert(RelPath::new("res/models"));
+    view.expanded.insert(rel("res"));
+    view.expanded.insert(rel("res/models"));
 
-    assert!(tree.get(&RelPath::new(".gitignore")).is_some());
-    assert!(
-        tree.get(&RelPath::new("res/models/Suzanne.png.meta"))
-            .is_some()
-    );
+    assert!(tree.get(&rel(".gitignore")).is_some());
+    assert!(tree.get(&rel("res/models/Suzanne.png.meta")).is_some());
     assert!(
         !names(
             &tree,
@@ -216,7 +218,7 @@ fn a_file_is_not_a_folder_for_the_expansion_rule() {
     let tree = assemble(&sample());
     let mut view = ProjectView::default();
     view.show_hidden = true;
-    view.expanded.insert(RelPath::new("AGENTS.md"));
+    view.expanded.insert(rel("AGENTS.md"));
 
     assert_eq!(
         names(
@@ -237,7 +239,7 @@ fn assemble_accepts_unsorted_entries() {
     let tree = assemble(&entries);
 
     assert_eq!(tree.len(), 1 + entries.len());
-    assert!(tree.get(&RelPath::new("Library/Logs/run.log")).is_some());
+    assert!(tree.get(&rel("Library/Logs/run.log")).is_some());
     assert_eq!(
         tree.node(tree.children(tree.root())[0])
             .expect("first root child")
@@ -292,7 +294,7 @@ fn find_and_get_agree_for_every_snapshotted_path() {
         assert!(tree.find(path).is_some());
         assert_eq!(tree.get(path).map(|node| &node.path), Some(path));
     }
-    assert_eq!(tree.find(&RelPath::new("res/nope")), None);
+    assert_eq!(tree.find(&rel("res/nope")), None);
 }
 
 #[test]
@@ -302,20 +304,23 @@ fn rel_paths_split_and_join_without_allocation_surprises() {
     assert_eq!(root.name(), "");
     assert_eq!(root.parent(), None);
 
-    let deep = RelPath::new("res/models/Suzanne.png");
+    let deep = rel("res/models/Suzanne.png");
     assert_eq!(deep.name(), "Suzanne.png");
-    assert_eq!(deep.parent(), Some(RelPath::new("res/models")));
-    assert_eq!(RelPath::new("res").parent(), Some(root.clone()));
+    assert_eq!(deep.parent(), Some(rel("res/models")));
+    assert_eq!(rel("res").parent(), Some(root.clone()));
     assert_eq!(
-        root.child("res").child("models"),
-        RelPath::new("res/models")
+        root.child("res")
+            .expect("one name")
+            .child("models")
+            .expect("one name"),
+        rel("res/models")
     );
 
-    assert!(deep.is_under(&RelPath::new("res")));
+    assert!(deep.is_under(&rel("res")));
     assert!(deep.is_under(&deep));
-    assert!(!RelPath::new("res").is_under(&deep));
+    assert!(!rel("res").is_under(&deep));
     assert!(!deep.is_under(&root), "the root is not a parent prefix");
-    assert!(!RelPath::new("res2").is_under(&RelPath::new("res")));
+    assert!(!rel("res2").is_under(&rel("res")));
 }
 
 #[test]
@@ -332,12 +337,12 @@ fn a_deep_chain_keeps_every_parent_link() {
     let tree = assemble(&entries);
 
     assert_eq!(tree.len(), 33);
-    let leaf = tree.get(&RelPath::new(&path)).expect("leaf");
+    let leaf = tree.get(&rel(&path)).expect("leaf");
     assert_eq!(leaf.children.len(), 0);
     let parent = leaf.parent.expect("parent");
     assert_eq!(
         tree.node(parent).expect("parent node").path,
-        RelPath::new(
+        rel(
             "d0/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/d11/d12/d13/d14/d15/d16/d17/d18/d19/d20/d21/d22/d23/d24/d25/d26/d27/d28/d29/d30"
         )
     );

@@ -52,15 +52,15 @@ pub(crate) fn scan(
     let mut main_nodes = 0usize;
 
     // (relative path, depth). The root is the empty path at depth 0.
-    let mut stack: Vec<(String, u32)> = vec![(String::new(), 0)];
+    let mut stack: Vec<(RelPath, u32)> = vec![(RelPath::default(), 0)];
     'walk: while let Some((rel, depth)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let dir = if rel.is_empty() {
+        let dir = if rel.is_root() {
             root.to_path_buf()
         } else {
-            root.join(&rel)
+            root.join(rel.as_str())
         };
         let read = match fs::read_dir(&dir) {
             Ok(read) => read,
@@ -78,15 +78,16 @@ pub(crate) fn scan(
                 }
             };
             let name = entry.file_name().to_string_lossy().into_owned();
-            let child = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
+            // A directory entry is one segment by definition; the refusal is
+            // unreachable, and reporting it keeps a broken name out of the tree.
+            let Ok(child) = rel.child(&name) else {
+                record_error(&mut errors, &dir, "an entry name is not one path segment");
+                continue;
             };
             // System directories are exempt from the ignore rules: a rule that
             // matches everything must not make `Library` disappear.
-            let in_system = is_in_system(&rel, policy)
-                || (rel.is_empty() && policy.is_system_dir_name(&name));
+            let in_system =
+                is_in_system(&rel, policy) || (rel.is_root() && policy.is_system_dir_name(&name));
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(error) => {
@@ -103,8 +104,7 @@ pub(crate) fn scan(
             } else {
                 file_type.is_dir()
             };
-            if is_dir && !in_system && policy.ignore.is_ignored(&RelPath::new(child.clone()), &name)
-            {
+            if is_dir && !in_system && policy.ignore.is_ignored(&child, &name) {
                 continue;
             }
 
@@ -126,7 +126,7 @@ pub(crate) fn scan(
                 truncated = true;
             }
             entries.push(ScanEntry {
-                path: RelPath::new(child.clone()),
+                path: child.clone(),
                 is_dir,
             });
             if in_system {
@@ -156,11 +156,11 @@ pub(crate) fn scan(
 ///
 /// System directories sit at the project root by construction (see
 /// `ScanPolicy::system_dirs`), so the first segment is the whole question.
-fn is_in_system(rel: &str, policy: &ScanPolicy) -> bool {
-    if rel.is_empty() {
+fn is_in_system(rel: &RelPath, policy: &ScanPolicy) -> bool {
+    if rel.is_root() {
         return false;
     }
-    let first = rel.split('/').next().unwrap_or(rel);
+    let first = rel.as_str().split('/').next().unwrap_or_default();
     policy.is_system_dir_name(first)
 }
 

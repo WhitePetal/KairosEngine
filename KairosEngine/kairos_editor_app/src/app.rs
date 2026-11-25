@@ -1077,9 +1077,10 @@ mod tests {
             app.state
                 .project
                 .tree
-                .find(&kairos_editor_core::project::RelPath::new(
-                    "res-scan-test.md"
-                ))
+                .find(
+                    &kairos_editor_core::project::RelPath::parse("res-scan-test.md")
+                        .expect("test path"),
+                )
                 .is_some(),
             "the tree holds what the walk found"
         );
@@ -1284,7 +1285,9 @@ mod tests {
         assert_eq!(
             describe(&Action::Project(ProjectAction::ScanRequested {
                 reason: ScanReason::Manual,
-                focus: Some(kairos_editor_core::project::RelPath::new("res/models")),
+                focus: Some(
+                    kairos_editor_core::project::RelPath::parse("res/models").expect("test path"),
+                ),
             })),
             "project scan requested (Manual) -> res/models"
         );

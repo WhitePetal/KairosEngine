@@ -41,21 +41,20 @@ pub(crate) fn execute(
     }
 }
 
-/// The project-relative path as an absolute one, refusing anything that could
-/// escape the root.
-fn absolute(root: &Path, path: &RelPath) -> Result<PathBuf, String> {
+/// The project-relative path as an absolute one.
+///
+/// No escape check: a [`RelPath`] is canonical by construction, so it cannot
+/// contain `.`, `..` or a root. The type is the guard, not this function.
+fn absolute(root: &Path, path: &RelPath) -> PathBuf {
     let mut absolute = root.to_path_buf();
     for segment in path
         .as_str()
         .split('/')
         .filter(|segment| !segment.is_empty())
     {
-        if segment == "." || segment == ".." {
-            return Err(format!("refusing a path outside the project: \"{path}\""));
-        }
         absolute.push(segment);
     }
-    Ok(absolute)
+    absolute
 }
 
 /// An existing project entry as an absolute path.
@@ -64,7 +63,7 @@ fn absolute(root: &Path, path: &RelPath) -> Result<PathBuf, String> {
 /// path that no longer round-trips is reported as unrepresentable instead of
 /// being renamed into something else.
 fn existing(root: &Path, path: &RelPath) -> Result<PathBuf, String> {
-    let absolute = absolute(root, path)?;
+    let absolute = absolute(root, path);
     let matches = absolute
         .file_name()
         .is_some_and(|name| name.to_string_lossy() == path.name());
@@ -90,8 +89,12 @@ fn create(
     name: &str,
     kind: CreateKind,
 ) -> Result<FsOutcome, String> {
-    let directory = absolute(root, parent)?;
-    let target = directory.join(name);
+    // The name is joined through the path type, so a separator or a `..` cannot
+    // reach the OS even if a caller skipped the reducer's name rules.
+    let created = parent
+        .child(name)
+        .map_err(|error| format!("cannot create \"{name}\": {error}"))?;
+    let target = absolute(root, &created);
     match kind {
         CreateKind::Folder => fs::create_dir(&target)
             .map_err(|error| format!("cannot create folder \"{name}\": {error}"))?,
@@ -107,7 +110,7 @@ fn create(
                 .map_err(|error| format!("cannot write \"{name}\": {error}"))?;
         }
     }
-    Ok(FsOutcome::created(parent.child(name)))
+    Ok(FsOutcome::created(created))
 }
 
 fn rename(
@@ -117,7 +120,7 @@ fn rename(
     to: &RelPath,
 ) -> Result<FsOutcome, String> {
     let source = existing(root, from)?;
-    let target = absolute(root, to)?;
+    let target = absolute(root, to);
     // Sidecars belong to files (see [`trash`]): a directory is one entry, even
     // when a sibling happens to be named like its sidecar. Decided before the
     // rename, while the source still has the kind it was asked about.
@@ -140,7 +143,7 @@ fn move_entries(
     from: &[RelPath],
     to: &RelPath,
 ) -> Result<FsOutcome, String> {
-    let destination = absolute(root, to)?;
+    let destination = absolute(root, to);
     if !destination.is_dir() {
         return Err(format!("\"{to}\" is not a directory"));
     }
@@ -160,7 +163,10 @@ fn move_entries(
                 }
             }
         }
-        pairs.push((path.clone(), to.child(path.name())));
+        let new_path = to
+            .child(path.name())
+            .map_err(|error| format!("cannot move \"{path}\": {error}"))?;
+        pairs.push((path.clone(), new_path));
     }
     Ok(FsOutcome::moved(pairs))
 }
@@ -263,7 +269,7 @@ mod tests {
     }
 
     fn rel(path: &str) -> RelPath {
-        RelPath::new(path)
+        RelPath::parse(path).expect("test path is canonical")
     }
 
     #[test]
@@ -465,31 +471,22 @@ mod tests {
         assert!(!sidecar.exists(), "the sidecar travelled with it");
     }
 
+    /// `RelPath` cannot name something outside the root, so the only way a
+    /// create can still reach out is the name: it goes through `child`.
     #[test]
-    fn a_trash_refuses_a_path_that_escapes_the_root() {
+    fn a_create_name_cannot_reach_outside_the_parent() {
         let project = project();
-        let outcome = execute(
-            project.path(),
-            &["meta"],
-            &FsOpKind::Trash {
-                paths: vec![rel("../outside.png")],
-            },
-        );
-        assert!(outcome.is_err());
-    }
-
-    #[test]
-    fn a_path_that_escapes_the_root_is_refused() {
-        let project = project();
-        let outcome = execute(
-            project.path(),
-            &["meta"],
-            &FsOpKind::Create {
-                parent: rel(".."),
-                name: String::from("x"),
-                kind: CreateKind::Folder,
-            },
-        );
-        assert!(outcome.is_err());
+        for name in ["../outside", "a/b", "..", ""] {
+            let outcome = execute(
+                project.path(),
+                &["meta"],
+                &FsOpKind::Create {
+                    parent: RelPath::default(),
+                    name: String::from(name),
+                    kind: CreateKind::Folder,
+                },
+            );
+            assert!(outcome.is_err(), "{name:?} must be refused");
+        }
     }
 }

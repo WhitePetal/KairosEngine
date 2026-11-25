@@ -46,6 +46,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     kairos_log::info!(target: "kairos_editor", "editor starting");
 
+    // `Preferences/Engine/KairosSettings.toml` is resolved against the working
+    // directory, which the editor treats as the project root. This is the boot
+    // check that the process was started inside a project, so its error names
+    // the file and the directory (see `EngineSettings::load`).
     let settings = EngineSettings::load()?;
 
     // The shell hosts an engine; a machine without an audio device still gets a

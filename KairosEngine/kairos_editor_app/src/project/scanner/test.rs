@@ -203,7 +203,7 @@ fn a_non_utf8_name_does_not_break_the_walk() {
     let report = tree.assemble(&result.entries, &[], false);
     assert!(report.is_clean());
     let Resolved = tree
-        .find(&kairos_editor_core::project::RelPath::new("res"))
+        .find(&kairos_editor_core::project::RelPath::parse("res").expect("test path"))
         .expect("res assembled");
     assert_eq!(tree.children(Resolved).len(), 1);
 }

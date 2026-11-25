@@ -6,12 +6,17 @@
 
 use kairos_editor_core::project::{DEFAULT_IGNORE_LINES, IgnoreRules, RelPath};
 
+/// A canonical test path; `parse` is the only public constructor.
+fn rel(path: impl AsRef<str>) -> RelPath {
+    RelPath::parse(path.as_ref()).expect("test path is canonical")
+}
+
 fn rules(lines: &[&str]) -> IgnoreRules {
     IgnoreRules::parse(lines.iter().map(|line| (*line).to_owned())).0
 }
 
 fn ignored(rules: &IgnoreRules, path: &str) -> bool {
-    let path = RelPath::new(path);
+    let path = rel(path);
     rules.is_ignored(&path, path.name())
 }
 
@@ -134,10 +139,10 @@ fn an_empty_rule_set_ignores_nothing() {
 fn an_event_path_is_ignored_through_any_ancestor() {
     let rules = IgnoreRules::defaults();
 
-    assert!(rules.is_ignored_path(&RelPath::new("target/debug/deps/libfoo.rlib")));
-    assert!(rules.is_ignored_path(&RelPath::new(".git/objects/ab/cdef")));
-    assert!(!rules.is_ignored_path(&RelPath::new("res/models/Suzanne.png")));
-    assert!(!rules.is_ignored_path(&RelPath::new("targeted/file.rs")));
+    assert!(rules.is_ignored_path(&rel("target/debug/deps/libfoo.rlib")));
+    assert!(rules.is_ignored_path(&rel(".git/objects/ab/cdef")));
+    assert!(!rules.is_ignored_path(&rel("res/models/Suzanne.png")));
+    assert!(!rules.is_ignored_path(&rel("targeted/file.rs")));
     assert!(!rules.is_ignored_path(&RelPath::default()));
 }
 
@@ -145,6 +150,6 @@ fn an_event_path_is_ignored_through_any_ancestor() {
 fn a_prefix_rule_ignores_a_changed_file_below_it() {
     let rules = rules(&["res/generated"]);
 
-    assert!(rules.is_ignored_path(&RelPath::new("res/generated/tex/a.png")));
-    assert!(!rules.is_ignored_path(&RelPath::new("res/generatedish/a.png")));
+    assert!(rules.is_ignored_path(&rel("res/generated/tex/a.png")));
+    assert!(!rules.is_ignored_path(&rel("res/generatedish/a.png")));
 }

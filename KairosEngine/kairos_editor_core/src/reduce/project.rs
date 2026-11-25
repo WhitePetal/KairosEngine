@@ -29,7 +29,8 @@ use std::collections::BTreeSet;
 use crate::external_launchers::{PendingAsk, ResolvedTarget, effective_launcher, key_for_path};
 use crate::project::{
     CreateKind, FsOp, FsOpId, FsOpKind, FsOutcome, Node, ProjectError, ProjectState, ProjectTree,
-    ProjectView, RelPath, ScanReason, ScanState, SelectMode, name_collides, validate_name,
+    ProjectView, RelPath, RelPathError, ScanReason, ScanState, SelectMode, name_collides,
+    validate_name,
 };
 use crate::{EditorState, Effect, ProjectAction, ProjectEffect};
 
@@ -588,13 +589,12 @@ fn rename_requested(project: &mut ProjectState, path: RelPath, name: &str) -> Ve
             ),
         );
     }
-    push_fs(
-        project,
-        FsOpKind::Rename {
-            from: path,
-            to: parent.child(name),
-        },
-    )
+    // validate_name already refused separators, so this cannot fail; the branch
+    // keeps the reducer from building a path the type would not accept.
+    let Ok(to) = parent.child(name) else {
+        return fail(project, RelPathError::Separator.message());
+    };
+    push_fs(project, FsOpKind::Rename { from: path, to })
 }
 
 fn move_requested(project: &mut ProjectState, paths: &[RelPath], target: RelPath) -> Vec<Effect> {
@@ -730,7 +730,10 @@ fn rewrite_prefixes(view: &mut ProjectView, from: &RelPath, to: &RelPath) {
             return Some(to.clone());
         }
         if path.is_under(from) {
-            return Some(to.child(&path.as_str()[from.as_str().len() + 1..]));
+            let suffix = path
+                .strip_prefix(from)
+                .expect("a path under `from` has a suffix");
+            return Some(to.join(&suffix));
         }
         None
     }

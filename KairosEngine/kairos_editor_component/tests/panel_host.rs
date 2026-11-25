@@ -390,7 +390,7 @@ fn the_ask_chooser_is_reachable_from_outside_the_crate() {
     let mut state = EditorState::new();
     state.external_launchers.pending_ask = Some(kairos_editor_core::PendingAsk {
         key: kairos_editor_core::LauncherKey::Unknown,
-        path: kairos_editor_core::project::RelPath::new("res/notes.unknown"),
+        path: kairos_editor_core::project::RelPath::parse("res/notes.unknown").expect("test path"),
     });
     let shared_styles = SharedStyles::default();
     let mut out = UiOut::new();

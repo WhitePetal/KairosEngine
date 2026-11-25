@@ -112,15 +112,20 @@ fn worth_a_rescan(path: &Path, root: &Path, ignore: &IgnoreRules, system_dirs: &
     let Some(relative) = relative_to_root(path, root) else {
         return true;
     };
-    let relative = relative.to_string_lossy().replace('\\', "/");
-    if relative.is_empty() {
+    // One conversion for both kinds of host path: `components()` is the only
+    // place that knows a Windows `\` is a separator and a Unix `\` is a name
+    // character. A path the walk could not have produced is conservatively
+    // worth a rescan.
+    let Some(relative) = super::to_rel_path(&relative) else {
+        return true;
+    };
+    if relative.is_root() {
         // The root path is the directory's own metadata event, emitted by
         // FSEvents alongside the child that actually changed. The child is
         // what classifies the batch; a root-only metadata change cannot alter
         // the tree.
         return false;
     }
-    let relative = RelPath::new(relative);
     if ignore.is_ignored_path(&relative) {
         return false;
     }

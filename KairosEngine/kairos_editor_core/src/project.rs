@@ -40,7 +40,7 @@ pub use fs::{CreateKind, FsOp, FsOpId, FsOpKind, FsOutcome};
 pub use ignore::{DEFAULT_IGNORE_LINES, IgnoreRules};
 pub use name::{MAX_NAME_BYTES, NameError, collides as name_collides, validate as validate_name};
 pub use scan::{ScanEntry, ScanPolicy, ScanReason, ScanState};
-pub use tree::{AssembleReport, Node, NodeId, NodeKind, ProjectTree, RelPath};
+pub use tree::{AssembleReport, Node, NodeId, NodeKind, ProjectTree, RelPath, RelPathError};
 pub use view::{ProjectView, SelectMode, SortKey};
 
 use std::path::PathBuf;
