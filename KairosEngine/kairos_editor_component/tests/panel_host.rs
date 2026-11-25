@@ -85,7 +85,7 @@ fn the_catalog_declares_every_builtin_panel_once() {
         assert_eq!(panel.kind(), kind);
     }
 
-    assert_eq!(kinds.len(), 8);
+    assert_eq!(kinds.len(), 9);
     for kind in [
         panels::SCENE,
         panels::INSPECTOR,
@@ -95,6 +95,7 @@ fn the_catalog_declares_every_builtin_panel_once() {
         panels::PROFILER,
         panels::ABOUT,
         panels::PREFERENCES,
+        panels::EXTERNAL_LAUNCHERS,
     ] {
         assert!(kinds.contains(&kind), "missing {kind}");
     }
@@ -146,7 +147,7 @@ fn default_layout_reconciles_with_the_host() {
     let ids: Vec<PanelInstanceId> = host.ids().collect();
     assert_eq!(ids.len(), 2);
     assert!(ids.iter().all(|id| state.layout.is_open(id.kind)));
-    assert_eq!(host.kinds().count(), 8);
+    assert_eq!(host.kinds().count(), 9);
     assert_eq!(
         host.id_of(panels::SCENE).map(|id| id.kind),
         Some(panels::SCENE)
@@ -275,9 +276,9 @@ fn every_builtin_panel_with_a_tab_icon_points_at_an_existing_file() {
 }
 
 /// A text-only tab is allowed by the trait, but it has to be a decision, not a
-/// forgotten asset: this test names the only panel without artwork.
+/// forgotten asset: this test names every panel without artwork.
 #[test]
-fn preferences_is_the_only_text_only_tab() {
+fn the_text_only_tabs_are_named() {
     let context = PanelContext::new(test_info());
     let text_only: Vec<PanelId> = panels::catalog()
         .kinds()
@@ -290,7 +291,12 @@ fn preferences_is_the_only_text_only_tab() {
         })
         .collect();
 
-    assert_eq!(text_only, vec![panels::PREFERENCES]);
+    // External Launchers ships without tab artwork in v1 (plan §12); the tabs
+    // are sorted by id.
+    assert_eq!(
+        text_only,
+        vec![panels::EXTERNAL_LAUNCHERS, panels::PREFERENCES]
+    );
 }
 
 /// The Preferences editor reads live panels' self-drawing pages through the
@@ -370,4 +376,36 @@ fn pages_are_listed_and_replaced_through_the_host() {
     // action and an effect carry.
     let skin = Skin::new(next.clone());
     assert!(host.replace_skin(panels::CONSOLE, skin.into_any()));
+}
+
+/// The Ask chooser is app-level UI, not a panel: the composition root calls
+/// `panels::external_launchers::ask::show` with a [`Frame`] and collects the
+/// answer as an action, without going through any panel instance.
+#[test]
+fn the_ask_chooser_is_reachable_from_outside_the_crate() {
+    struct NoHost;
+
+    impl HostView for NoHost {}
+
+    let mut state = EditorState::new();
+    state.external_launchers.pending_ask = Some(kairos_editor_core::PendingAsk {
+        key: kairos_editor_core::LauncherKey::Unknown,
+        path: kairos_editor_core::project::RelPath::new("res/notes.unknown"),
+    });
+    let shared_styles = SharedStyles::default();
+    let mut out = UiOut::new();
+    let ctx = Context::default();
+    let mut input = RawInput::default();
+    input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)));
+    let frame = Frame::new(&state, &NoHost, &shared_styles);
+
+    let output = ctx.run_ui(input, |ui| {
+        kairos_editor_component::panels::external_launchers::ask::show(ui.ctx(), &frame, &mut out);
+    });
+
+    assert!(
+        !output.shapes.is_empty(),
+        "the chooser draws while a file open is pending"
+    );
+    assert!(out.is_empty(), "a plain pass emits nothing");
 }

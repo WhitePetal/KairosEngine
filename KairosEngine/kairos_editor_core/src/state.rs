@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::external_launchers::ExternalLaunchersState;
 use crate::panel::{PanelId, PanelInstanceId};
 use crate::project::ProjectState;
 
@@ -76,6 +77,9 @@ impl LayoutState {
 pub struct EditorState {
     pub layout: LayoutState,
     pub project: ProjectState,
+    /// Machine-level opening policy: which program opens each file family, plus
+    /// the sniffed applications and a pending chooser choice.
+    pub external_launchers: ExternalLaunchersState,
 }
 
 impl EditorState {

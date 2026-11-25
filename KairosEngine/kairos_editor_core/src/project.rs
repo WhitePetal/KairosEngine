@@ -32,7 +32,10 @@ mod scan;
 mod tree;
 mod view;
 
-pub use file_type::{CreateEntry, FileType, FileTypeRegistry, extension as file_extension};
+pub use file_type::{
+    CreateEntry, FileType, FileTypeRegistry, InternalOpen, OpenDefault, OpenFallback,
+    extension as file_extension,
+};
 pub use fs::{CreateKind, FsOp, FsOpId, FsOpKind, FsOutcome};
 pub use ignore::{DEFAULT_IGNORE_LINES, IgnoreRules};
 pub use name::{MAX_NAME_BYTES, NameError, collides as name_collides, validate as validate_name};
@@ -41,6 +44,8 @@ pub use tree::{AssembleReport, Node, NodeId, NodeKind, ProjectTree, RelPath};
 pub use view::{ProjectView, SelectMode, SortKey};
 
 use std::path::PathBuf;
+
+use crate::external_launchers::ResolvedTarget;
 
 /// The project slice of [`EditorState`](crate::EditorState).
 ///
@@ -217,10 +222,10 @@ pub enum ProjectAction {
     /// and its ancestors, and selects it. A file, or a path that is not in the
     /// tree, is ignored.
     Navigate { path: RelPath },
-    /// Open `path` with the system default program (M2; M5 replaces it with the
-    /// typed `OpenWith` dispatch). A pure request: the reducer changes no state
-    /// and answers with [`ProjectEffect::Open`]; a host failure comes back as
-    /// [`Self::Failed`].
+    /// Open `path` with the resolved external launcher (M5). A pure request:
+    /// the reducer resolves the user override / sniffed app / type default and
+    /// answers with [`ProjectEffect::Open`] (or a pending chooser when the
+    /// target is `Ask`); a host failure comes back as [`Self::Failed`].
     OpenRequested { path: RelPath },
     /// Show or hide dot files and `.meta` companions. They are in the tree
     /// either way; this only decides whether the panel draws them.
@@ -287,11 +292,19 @@ pub enum ProjectEffect {
         policy: ScanPolicy,
         generation: u64,
     },
-    /// Open `path` under `root` with the system default program (M2; M5 adds
-    /// the IDE dispatch). The effect carries the root because the executor has
+    /// Open `path` under `root` with the resolved external launcher (M5).
+    ///
+    /// The reducer resolves the user's override, the sniffed application and the
+    /// type default to plain [`ResolvedTarget`] data (see
+    /// [`crate::external_launchers::effective_launcher`]); the host only spawns
+    /// what it is handed. The effect carries the root because the executor has
     /// no access to the state tree. A host failure is reported as
     /// [`ProjectAction::Failed`].
-    Open { root: PathBuf, path: RelPath },
+    Open {
+        root: PathBuf,
+        path: RelPath,
+        target: ResolvedTarget,
+    },
     /// Execute one file operation (M3); the answer is
     /// [`ProjectAction::FsCompleted`]. The effect carries the root for the same
     /// reason `Open` does.

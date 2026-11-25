@@ -36,11 +36,18 @@ image = "0.25.10"
 # debounce window as the asset source's watcher (ADR 0006 deviations 7/8). The
 # crate is already in the workspace lockfile through `kairos_editor`.
 notify-debouncer-full = { version = "0.7.0", default-features = false }
-# Opening a project file with its OS default program (src/project/mod.rs):
-# `that_detached` asks ShellExecute/xdg-open/open(1) and returns at once, so a
-# slow editor cannot stall the host phase. Pinned to the version the legacy
-# editor already resolved, so this adds nothing new to the lockfile.
-open = "5.4.4"
+# Opening a project file with its OS default program (src/project.rs and
+# src/external_launchers/launch.rs): `that_detached` asks
+# ShellExecute/xdg-open/open(1) and returns at once, so a slow editor cannot
+# stall the host phase. 5.4.5 adds the immediate-failure observation the
+# launcher fallback needs; `shellexecute-on-windows` is the ShellExecuteEx path
+# (the crate's default Windows path is a PowerShell script).
+open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
+# The External Launchers panel's `Choose program...` (src/external_launchers/browse.rs):
+# the native file picker. macOS/Windows are NSOpenPanel/IFileDialog; Linux's
+# default `xdg-portal` backend needs no GTK development libraries and no
+# zenity/kdialog binary (native-dialog's Linux runtime dependency).
+rfd = "0.18"
 # The Project panel's delete (src/project/fs.rs): the OS recycle bin, never a
 # permanent removal (D5). Default features keep the Windows COM apartment
 # initialised per call, which is why a delete runs on its own worker thread

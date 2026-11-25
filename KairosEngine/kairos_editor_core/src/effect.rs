@@ -12,6 +12,7 @@
 //! styles are separate slices because they have different owners.
 
 use crate::PanelId;
+use crate::external_launchers::ExternalLaunchersEffect;
 use crate::project::ProjectEffect;
 use crate::style::{SharedStyleId, Skin};
 
@@ -25,6 +26,9 @@ pub enum Effect {
     /// Project work: the file system lives in the app, so scanning (and later
     /// persisting, file operations and opening) is asked for as data here.
     Project(ProjectEffect),
+    /// External-launcher work: sniffing runs on a worker thread, the native
+    /// picker and the user-level settings file are host resources.
+    ExternalLaunchers(ExternalLaunchersEffect),
     /// Skin work: a panel's style lives in the panel instance and its file is
     /// written by the app, so both are outside core.
     Style(StyleEffect),

@@ -32,6 +32,7 @@
 
 pub mod action;
 pub mod effect;
+pub mod external_launchers;
 pub mod panel;
 pub mod project;
 pub mod reduce;
@@ -40,6 +41,12 @@ pub mod style;
 
 pub use action::{Action, AppAction, LayoutAction, SharedStyleAction, StyleAction};
 pub use effect::{AppEffect, Effect, LayoutEffect, SharedStyleEffect, StyleEffect};
+pub use external_launchers::{
+    AskCandidate, BrowseTarget, DetectedApp, DetectionState, EffectiveLauncher,
+    ExternalLaunchersAction, ExternalLaunchersEffect, ExternalLaunchersState, LauncherKey,
+    LauncherProgram, LauncherSettings, LauncherSource, LauncherTarget, MissingPrograms, PendingAsk,
+    ResolvedTarget,
+};
 pub use panel::{PanelId, PanelInstanceId};
 pub use project::{ProjectAction, ProjectEffect, ProjectError, ProjectState};
 pub use reduce::reduce;

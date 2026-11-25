@@ -279,14 +279,9 @@ impl ProjectService {
                     })],
                 }
             }
-            ProjectEffect::Open { root, path } => {
+            ProjectEffect::Open { root, path, target } => {
                 let absolute = root.join(path.as_str());
-                match open::that_detached(&absolute) {
-                    Ok(()) => Vec::new(),
-                    Err(error) => vec![Action::Project(ProjectAction::Failed {
-                        message: format!("cannot open {}: {error}", absolute.display()),
-                    })],
-                }
+                crate::external_launchers::launch::open(&absolute, &target)
             }
         }
     }

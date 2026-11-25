@@ -17,7 +17,9 @@ use kairos_editor_core::project::{
     ScanReason, ScanState, SelectMode,
 };
 use kairos_editor_core::{
-    Action, EditorState, Effect, ProjectAction, ProjectEffect, ProjectState, reduce,
+    Action, EditorState, Effect, ExternalLaunchersAction, LauncherKey, LauncherProgram,
+    LauncherTarget, MissingPrograms, ProjectAction, ProjectEffect, ProjectState, ResolvedTarget,
+    reduce,
 };
 
 fn dir(path: &str) -> ScanEntry {
@@ -767,6 +769,63 @@ fn navigate_ignores_a_missing_path() {
     assert_eq!(state.project.view.active, None);
 }
 
+/// A user override whose program disappeared falls back to the type's
+/// resolution (here: the chooser, because no IDE was detected), and the
+/// Project status bar carries the warning. The fallback is never silent.
+#[test]
+fn a_missing_user_program_falls_back_and_warns_on_the_status_bar() {
+    let mut state = EditorState::new();
+    state.project = ProjectState::at(Path::new("res/project"));
+    scan_with(&mut state, vec![dir("res"), file("res/a.rs")]);
+
+    let key = LauncherKey::Type("script");
+    reduce(
+        &mut state,
+        Action::ExternalLaunchers(ExternalLaunchersAction::SetTarget {
+            key: key.clone(),
+            target: LauncherTarget::Program(LauncherProgram::new("Gone", "/nonexistent/editor")),
+        }),
+    );
+    let mut missing = MissingPrograms::new();
+    missing.insert(
+        key.clone(),
+        String::from("configured program not found: /nonexistent/editor"),
+    );
+    reduce(
+        &mut state,
+        Action::ExternalLaunchers(ExternalLaunchersAction::Validated { missing }),
+    );
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::OpenRequested {
+            path: RelPath::new("res/a.rs"),
+        },
+    );
+
+    assert!(
+        effects.is_empty(),
+        "the chooser answers the open, not the host"
+    );
+    assert!(
+        state
+            .external_launchers
+            .pending_ask
+            .as_ref()
+            .is_some_and(|pending| pending.path == RelPath::new("res/a.rs")),
+        "no sniffed app: the script family's fallback is the chooser"
+    );
+    assert!(
+        state
+            .project
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("configured program not found")),
+        "the fallback must be visible: {:?}",
+        state.project.error
+    );
+}
+
 /// A request, not a completion: the reducer changes no state and asks the host
 /// to open the file, carrying the project root the executor cannot read.
 #[test]
@@ -788,6 +847,8 @@ fn open_requested_asks_the_host_to_open_the_path() {
         vec![Effect::Project(ProjectEffect::Open {
             root: PathBuf::from("res/project"),
             path: RelPath::new("res/a.png"),
+            // .png is a texture: the type table's default is the OS association.
+            target: ResolvedTarget::SystemDefault,
         })]
     );
     assert_eq!(state.project.view, before, "opening changes no state");

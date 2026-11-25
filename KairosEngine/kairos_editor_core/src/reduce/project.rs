@@ -26,6 +26,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::external_launchers::{PendingAsk, ResolvedTarget, effective_launcher, key_for_path};
 use crate::project::{
     CreateKind, FsOp, FsOpId, FsOpKind, FsOutcome, Node, ProjectError, ProjectState, ProjectTree,
     ProjectView, RelPath, ScanReason, ScanState, SelectMode, name_collides, validate_name,
@@ -118,17 +119,42 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             Vec::new()
         }
         ProjectAction::OpenRequested { path } => {
-            // A request, not a completion: nothing in the state changes here.
-            // The app answers it with host work and reports a failure back as
-            // `Failed`; an open of a path the tree no longer has is dropped.
-            let project = &state.project;
-            if project.tree.find(&path).is_none() {
+            // A request, not a completion: the app answers it with host work and
+            // reports a failure back as `Failed`; an open of a path the tree no
+            // longer has is dropped. The program comes from the external-
+            // launchers slice, which is why the reducer (not the host) resolves
+            // it: the same table drives the panel and the double-click.
+            if state.project.tree.find(&path).is_none() {
                 return Vec::new();
             }
-            vec![Effect::Project(ProjectEffect::Open {
-                root: project.root.clone(),
-                path,
-            })]
+            let key = key_for_path(&state.project.file_types, &path);
+            let effective = effective_launcher(
+                &state.external_launchers,
+                &state.project.file_types,
+                key.clone(),
+            );
+            // A missing user program falls back to sniffing, but the fallback
+            // is never silent: the Project status bar (the panel that was
+            // double-clicked) carries the same warning the launcher row shows.
+            if let Some(warning) = &effective.warning {
+                state.project.error = Some(ProjectError::new(warning.clone()));
+            }
+            match effective.target {
+                ResolvedTarget::Ask => {
+                    state.external_launchers.pending_ask = Some(PendingAsk { key, path });
+                    Vec::new()
+                }
+                ResolvedTarget::Internal(_) => {
+                    state.project.error =
+                        Some(ProjectError::new("this file type has no internal view yet"));
+                    Vec::new()
+                }
+                target => vec![Effect::Project(ProjectEffect::Open {
+                    root: state.project.root.clone(),
+                    path,
+                    target,
+                })],
+            }
         }
         ProjectAction::SetShowHidden(show_hidden) => {
             state.project.view.show_hidden = show_hidden;

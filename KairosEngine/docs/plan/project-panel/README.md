@@ -60,7 +60,7 @@
 - **D11 引用维护并入**：作为 M7，5–8 人日，跨 `kairos_asset`/`kairos_graphics`/`app`/`component`；M3 先埋「移动/删除以簇为单位」的地基。
 - **D12 成品根搬进 `Library/`**：作为 M0.5，直接现在搬（`imported_assets/Default` → `Library/imported_assets/Default`），换掉 `ScanPolicy` 里的「跳过成品根」特例。
 - **D13 持久化范围 = 编辑器布局**：存 dock 布局（打开的 panel、分割树/比例、tab 顺序/焦点、浮动窗口位置尺寸）+ Project 面板左右比例；**面板会话态（展开/选中/当前目录/滚动/搜索）不落盘**，原 M4 的 `project_view.toml` 方案删除。理由：布局是用户立刻感知的收益；会话态细节低收益，架构文档本就把它归 `ViewStates`（可选、按需）。未来「打开的 World/Scene」另立文档/会话需求。
-- **D14 External Tools 面板（新需求，2026-11-25 已拍板）**：`Edit ▸ External Tools` 打开，按文件族记录/设置打开应用；嗅探结果是默认、用户设置优先、未知类型默认系统「打开方式」；见 §2.14。
+- **D14 External Launchers 面板（新需求，2026-11-25 已拍板；跨平台修订）**：`Edit ▸ External Launchers` 打开，按文件族记录/设置打开应用；**用户级设置、`rfd` Browse、三平台自绘 Ask 选择器**；配置程序丢失时嗅探兜底并显示警告；见 [`external-launchers.md`](./external-launchers.md)（取代 §2.14.9 的 P1–P3）。
 - **D15 Rust 脚本图标（2026-11-25 已交付）**：`.rs` 的类型图标从 Unity 的 C# 页（`#`）改为 Rust 页（`R` + Unity 绿，dark `#276A2A` / light `#2E7D32`）；保留页面外形，只换字符语义；见 §2.15。
 
 ---
@@ -799,7 +799,7 @@ D9 选「保持 cwd」，但**现在有三条纪律必须遵守**，否则将来
 
 ### 2.14 External Tools 面板（2026-11-25 新需求）
 
-> **状态**：需求由用户提出（2026-11-25）；**P1–P3 已于 2026-11-25 拍板（§2.14.9）：设置存 `Library/external_tools.toml`、Browse 用 `native-dialog`、`SystemPicker` 先做 Windows**。按本节方案执行，M5a / M5b 均可开工。
+> **状态**：需求由用户提出（2026-11-25）；**跨平台修订已拍板（2026-11-25）**：面板改名 **External Launchers**、Windows + macOS + Linux 同步实现、设置改用户级、Ask 用自绘选择器、Browse 用 `rfd`。**权威规格见 [`external-launchers.md`](./external-launchers.md)**；本节 §2.14.9 的 P1–P3 及其后的 Windows-first 细节已被取代，保留作历史。
 
 **需求原文**（用户 2026-11-25）：
 
@@ -1038,7 +1038,9 @@ kind = "system_default"
 
 **为什么先 M5a**：面板只是解析结果的可视化；如果先做面板，`OpenDefault`/`effective_open` 都还没有，面板会现场发明数据结构（与此前 M3a/M3b 的教训一致）。
 
-#### 2.14.9 已拍板项（P1–P3，2026-11-25）
+#### 2.14.9 已拍板项（P1–P3，2026-11-25；**已被跨平台修订取代**）
+
+> **2026-11-25 跨平台修订**：下表 P1–P3 已被 [`external-launchers.md`](./external-launchers.md) §1 的 L1–L7 取代（用户级设置、`rfd`、三平台自绘 Ask、面板改名 External Launchers）。原文保留仅作历史记录，不再按它执行。
 
 | # | 问题 | 拍板结果（2026-11-25 用户确认） |
 |---|---|---|
@@ -1061,7 +1063,7 @@ kind = "system_default"
 - `Edit ▸ External Tools` 打开面板（无 tab 时浮窗；拖进 dock 后 tab 标题正确；重启后随布局恢复）；
 - 面板列出检测到的 IDE 与全部文件族；把 Script 设为检测到的 IDE → 回 Project 面板双击 `.rs` 用该 IDE 打开；把 Texture 设为自定义程序 → 双击 `.png` 用该程序打开；
 - 设置 `Ask every time` 后双击未知扩展名文件 → 系统「打开方式」弹窗；改回 `System default` → 走 OS 关联；
-- 故意把配置路径改坏 → 面板黄字警告；双击文件 → 状态栏显示失败，**不**偷偷换应用；
+- 故意把配置路径改坏 → 面板黄字警告；双击文件 → **可见的嗅探兜底**（状态栏同时显示警告），不静默换应用；应用改回后恢复（2026-11-25 跨平台修订，见 [`external-launchers.md`](./external-launchers.md) §5.3）；
 - 重启编辑器 → 设置仍在；删掉 `Library/external_tools.toml` → 回到默认 + 嗅探；
 - 选择某 IDE 后把它从检测列表移除（模拟重装）→ 行显示路径缺失警告；`Follow default` 可恢复；
 - 写盘失败（把 `Library/` 设只读/占位）→ 面板错误行可见，设置仍在内存生效；
@@ -1484,7 +1486,11 @@ kind = "system_default"
 
 **目标**：加一个类型不再触碰树和面板；同时把「文件用哪个程序打开」从隐式嗅探变成 External Tools 设置（§2.14）。
 
-> **M5 修订（2026-11-25，新需求）**：原 M5 只写「`OpenWith` 五类 + IDE 探测从旧 crate 搬来」；按 §2.14 拆成两刀：**M5a**（core 解析 + app 嗅探/启动/设置，画面无变化）、**M5b**（External Tools 面板，可见）。M5a 先做，因为面板只是解析结果的视图。**P1–P3 已于 2026-11-25 拍板，M5a / M5b 均可开工。**
+> **M5 修订（2026-11-25，新需求；跨平台）**：原 M5 只写「`OpenWith` 五类 + IDE 探测从旧 crate 搬来」；按 §2.14 拆成两刀：**M5a**（core 解析 + app 嗅探/启动/设置，画面无变化）、**M5b**（面板，可见）。M5a 先做，因为面板只是解析结果的视图。
+>
+> **2026-11-25 跨平台修订（已拍板）**：交付清单、平台层、设置位置与估算以 [`external-launchers.md`](./external-launchers.md) §9 为准（M5a 约 3–4 人日、M5b 约 2.5–3.5 人日；面板改名 **External Launchers**）。本节下面的交付列表是修订前版本，按新文档执行。
+>
+> **实现状态（2026-11-25）**：M5a / M5b 已落地。macOS 自动测试全绿并实机启动验证（嗅探到本机 VS Code / Zed）；Windows / Linux 目标 `cargo check --all-targets` 绿，待实机 smoke。
 
 **M5a — 打开分发 + 嗅探 + 设置（2–2.5 天）**
 
@@ -1653,10 +1659,10 @@ kind = "system_default"
 
 | # | 决定 | 一句话理由 | 落在哪 |
 |---|---|---|---|
-| **D14** | **External Tools 面板**：`Edit ▸ External Tools`；按文件族记录/设置打开应用；嗅探结果是默认、用户设置优先、未知类型默认系统「打开方式」；设置存 `Library/external_tools.toml`、Browse 用 `native-dialog`、系统选择器先做 Windows | 当前打开方式由 OS 关联 + 硬编码嗅探决定，不可见不可改；用户明确要求一个 Panel | §2.14、M5a/M5b；**P1–P3 已拍板（§2.14.9）** |
+| **D14** | **External Launchers 面板**：`Edit ▸ External Launchers`；按文件族记录/设置打开应用；嗅探结果是默认、用户覆盖优先、配置程序丢失时嗅探兜底并显示警告；**设置用户级、Browse 用 `rfd`、Ask 用自绘选择器、三平台同步实现** | 当前打开方式由 OS 关联 + 硬编码嗅探决定，不可见不可改；用户明确要求一个 Panel，且改为 External Launchers 并跨平台 | [`external-launchers.md`](./external-launchers.md)、M5a/M5b；取代 §2.14.9 P1–P3 |
 | **D15** | **Rust 脚本图标**：`.rs` 的类型图标从 Unity C# 页（`#`）改为 Rust 页（8.3° 斜体 `R` + Unity 绿，dark `#276A2A` / light `#2E7D32`），保留页面外形 | 引擎主语言是 Rust，C# 图标语义错误；用户明确要求换 R，并两次反馈：红色不协调 → 改 Unity 绿，R 过大 → 缩小并斜体化 | §2.15；**已交付** |
 
-> D14 的细节（设置位置、Browse 方式、系统选择器平台范围）已拍板：`Library/external_tools.toml`、`native-dialog`、先做 Windows（§2.14.9）。D15 已交付，并按 2026-11-25 反馈把橙色改为 Unity 绿（§2.15）。
+> D14 的细节已按 2026-11-25 跨平台修订重新拍板：用户级设置、`rfd`、三平台自绘 Ask、External Launchers 命名（见 [`external-launchers.md`](./external-launchers.md) §1 L1–L7）。D15 已交付，并按 2026-11-25 反馈把橙色改为 Unity 绿（§2.15）。
 
 ---
 
@@ -1669,7 +1675,7 @@ kind = "system_default"
 | 2 面板 hierarchy + 导航 | **M2** | 增加 TreeView widget 这个前置；按 D1 一次做成左右两栏（右栏先占位） |
 | 3 持久化 | **M4** | 存编辑器布局（dock 树/焦点/浮动窗口/Project 分栏）；面板会话态不落盘（D13）；皮肤已有；GUID 注册表删除 |
 | 4 引入类型资源 | **M5**（seam + 每类一个任务） | 增加 `FileTypeRegistry` 这个前置 |
-| （新增 2026-11-25）External Tools 面板 | **M5b** | 打开方式从隐式变可配置：`Edit ▸ External Tools`；嗅探默认 + 用户覆盖 + 系统选择器兜底；设置存 `Library/`（P1 已拍板） |
+| （新增 2026-11-25）External Launchers 面板 | **M5b** | 打开方式从隐式变可配置：`Edit ▸ External Launchers`；嗅探默认 + 用户覆盖（用户级设置）+ 自绘 Ask 选择器；三平台；见 [`external-launchers.md`](./external-launchers.md) |
 | （新增 2026-11-25）Rust 脚本图标 | **M3 后续修正 / §2.15** | `script.png` 从 C# `#` 换成 Rust `R`；不改代码、不新增类型 |
 | 5 搜索 | **M6** | 名字/路径 + `t:` 类型过滤语法；内容搜索单独立项 |
 | （你的后端清单里的 CRUD） | **M3** | 你列了它但 5 步没排；它必须早于类型 |
@@ -1693,7 +1699,7 @@ kind = "system_default"
 - **文件变更的增量 diff**（watcher 一律整树重扫，靠 generation 保证正确）；
 - **Unity External Tools 的其它区块**：版本控制 diff/merge 工具、生成工程文件（`.csproj` / IDE 集成）、参数模板/行号跳转；本需求只做「按类型的打开应用」；
 - **系统文件关联的读写**：面板不写 Windows 注册表、不改 OS 默认应用；`System default` 只调用 OS 关联，`SystemPicker` 只调用系统「打开方式」；
-- **用户级（跨工程）设置目录**：v1 按项目存 `Library/`（P1）；升级为用户级是后续独立需求；
+- **工程级设置覆盖**：v1 只有用户级设置（L3）；工程级覆盖是后续独立需求；
 - **按文件内容/语言嗅探打开方式**：v1 只按扩展名家族；多扩展名家族（audio wav/ogg）共享一行；
 - **内置编辑器/预览**：`OpenDefault::Internal` 的落地归 M5 的每类任务与 Inspector/视口迁移，不在本需求；
 - **旧 `kairos_editor` 其他面板的迁移**。

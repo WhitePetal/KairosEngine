@@ -25,6 +25,10 @@
 
 mod about;
 mod console;
+// Public because the Ask chooser is app-level UI: the app calls
+// `panels::external_launchers::ask::show` from its own pass (the rest of the
+// panels stay reached only through their declarations).
+pub mod external_launchers;
 mod hierarchy;
 mod inspector;
 mod preferences;
@@ -37,6 +41,8 @@ pub use console::CONSOLE;
 // A panel's style type is part of its public surface: the app's tests build a
 // whole value to hand back, the same way the Preferences page does.
 pub use console::style::ConsoleStyle;
+pub use external_launchers::EXTERNAL_LAUNCHERS;
+pub use external_launchers::style::ExternalLaunchersPanelStyle;
 pub use hierarchy::HIERARCHY;
 pub use inspector::INSPECTOR;
 pub use preferences::PREFERENCES;
@@ -75,7 +81,13 @@ mod tests {
     fn every_panel_file_is_declared() {
         let declared: BTreeSet<String> = include_str!("panels.rs")
             .lines()
-            .filter_map(|line| line.trim().strip_prefix("mod "))
+            .filter_map(|line| {
+                let line = line.trim();
+                // The Ask chooser makes one panel module public; the file/module
+                // rule is the same whether or not the module is re-exported.
+                line.strip_prefix("pub mod ")
+                    .or_else(|| line.strip_prefix("mod "))
+            })
             .filter_map(|line| line.strip_suffix(';'))
             .map(str::to_owned)
             .collect();
@@ -96,7 +108,7 @@ mod tests {
     #[test]
     fn every_builtin_panel_is_collected_once() {
         let catalog = catalog();
-        assert_eq!(catalog.len(), 8);
+        assert_eq!(catalog.len(), 9);
 
         let mut kinds: Vec<PanelId> = catalog.kinds().collect();
         kinds.sort_unstable();

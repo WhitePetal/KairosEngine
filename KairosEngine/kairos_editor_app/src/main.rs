@@ -17,6 +17,7 @@ mod branding;
 mod consts;
 mod cursor;
 mod effects;
+mod external_launchers;
 mod eyedropper;
 mod host;
 mod layout;

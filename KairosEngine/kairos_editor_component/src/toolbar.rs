@@ -87,6 +87,14 @@ impl ToolBar {
                                 panel: panels::PREFERENCES,
                             }));
                         }
+                        if menu::menu_item(ui, "External Launchers").clicked() {
+                            // The same ordinary panel toggle: which program opens
+                            // a file family is editor state like any other, so the
+                            // toolbar only asks the layout to show the panel.
+                            out.push(Action::Layout(LayoutAction::ShowPanel {
+                                panel: panels::EXTERNAL_LAUNCHERS,
+                            }));
+                        }
                     });
 
                     menu::menu_button(ui, &menu_style, &button, "World", |ui| {
@@ -127,7 +135,7 @@ fn window_item(ui: &mut Ui, out: &mut UiOut, label: &str, panel: PanelId) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Context, Pos2, RawInput, Rect, vec2};
+    use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, Vec2, vec2};
     use kairos_editor_core::EditorState;
 
     use crate::{frame::HostView, shared_style::SharedStyles};
@@ -158,5 +166,126 @@ mod tests {
         // The bar paints at least the menu buttons' labels and the engine logo.
         assert!(!output.shapes.is_empty());
         assert!(out.is_empty(), "the toolbar only emits actions on click");
+    }
+
+    const CANVAS: Vec2 = vec2(960.0, 240.0);
+
+    fn press(pos: Pos2) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn release(pos: Pos2) -> Vec<Event> {
+        vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    struct Harness {
+        ctx: Context,
+        state: EditorState,
+        shared_styles: SharedStyles,
+        toolbar: ToolBar,
+        out: UiOut,
+        time: f64,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let mut harness = Self {
+                ctx: Context::default(),
+                state: EditorState::new(),
+                shared_styles: SharedStyles::default(),
+                toolbar: ToolBar::new(),
+                out: UiOut::new(),
+                time: 0.0,
+            };
+            // egui hit-tests against the previous pass's widget rects.
+            let _ = harness.frame_output(Vec::new());
+            harness
+        }
+
+        fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            self.time += 0.016;
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, CANVAS));
+            input.time = Some(self.time);
+            input.events = events;
+            let Self {
+                ctx,
+                state,
+                shared_styles,
+                toolbar,
+                out,
+                ..
+            } = self;
+            let frame = Frame::new(state, &EmptyHost, shared_styles);
+            ctx.run_ui(input, |ui| toolbar.ui(ui, &frame, out))
+        }
+
+        fn actions(&mut self, events: Vec<Event>) -> Vec<Action> {
+            let _ = self.frame_output(events);
+            self.out.take()
+        }
+
+        fn click(&mut self, at: Pos2) -> Vec<Action> {
+            let mut actions = self.actions(press(at));
+            actions.extend(self.actions(release(at)));
+            actions
+        }
+
+        /// The rect of the first text run equal to `label`.
+        fn text_rect(&mut self, label: &str) -> Option<Rect> {
+            fn walk(shape: &egui::Shape, label: &str, out: &mut Option<Rect>) {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == label && out.is_none() => {
+                        *out = Some(Rect::from_min_size(text.pos, text.galley.size()));
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| walk(shape, label, out));
+                    }
+                    _ => {}
+                }
+            }
+            let output = self.frame_output(Vec::new());
+            let mut rect = None;
+            for clipped in &output.shapes {
+                walk(&clipped.shape, label, &mut rect);
+            }
+            rect
+        }
+    }
+
+    /// The Edit menu's `External Launchers` entry is an ordinary panel toggle:
+    /// the menu emits `ShowPanel` and carries no layout logic of its own.
+    #[test]
+    fn the_edit_menu_opens_the_external_launchers_panel() {
+        let mut harness = Harness::new();
+
+        let edit = harness.text_rect("Edit").expect("the Edit menu label");
+        let _ = harness.click(edit.center());
+        // egui fades a popup in; jump past the fade so the item is painted.
+        harness.time += 2.0;
+        let item = harness
+            .text_rect("External Launchers")
+            .expect("the Edit menu item is painted");
+        let actions = harness.click(item.center());
+
+        assert_eq!(
+            actions,
+            vec![Action::Layout(LayoutAction::ShowPanel {
+                panel: panels::EXTERNAL_LAUNCHERS,
+            })]
+        );
     }
 }

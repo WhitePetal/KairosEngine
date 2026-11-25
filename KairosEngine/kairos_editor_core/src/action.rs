@@ -9,6 +9,7 @@
 //! `SelectionAction`, `ViewportAction`, ...) routed by the aggregate [`Action`],
 //! so no slice becomes a second global message bus.
 
+use crate::external_launchers::ExternalLaunchersAction;
 use crate::panel::PanelId;
 use crate::project::ProjectAction;
 use crate::style::{SharedStyleId, Skin};
@@ -23,6 +24,9 @@ pub enum Action {
     /// operations (M3). Completions produced by host work travel the same way,
     /// so the reducer has exactly one entry point.
     Project(ProjectAction),
+    /// External launchers: opening-policy overrides and the host work they ask
+    /// for (sniffing, the native picker, writing the user-level settings file).
+    ExternalLaunchers(ExternalLaunchersAction),
     /// Panel skins (the Preferences panel's field editor).
     Style(StyleAction),
     /// Shared styles: editor-shell appearance that no panel instance owns.

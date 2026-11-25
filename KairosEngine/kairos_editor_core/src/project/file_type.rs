@@ -57,6 +57,41 @@ pub struct FileType {
     /// Whether deleting this family asks for confirmation first (D5). Only an
     /// explicit false turns the dialog off; see [`FileTypeRegistry::delete_confirm`].
     pub delete_confirm: bool,
+    /// What opens this family when the user has no override (M5).
+    ///
+    /// The policy is type data, not user settings: `Sniffed` means "the first
+    /// detected IDE" and falls back when none is installed; `System` means the
+    /// OS association or the editor's chooser; `Internal` reserves the
+    /// editor's own view for a type task that has not landed yet.
+    pub open: OpenDefault,
+}
+
+/// The default opening policy of a file family (M5, plan §2.14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenDefault {
+    /// Use the first detected application; `OpenFallback` answers when none is
+    /// installed.
+    Sniffed(OpenFallback),
+    /// The OS association, or the editor's own chooser.
+    System(OpenFallback),
+    /// An editor-internal view (Inspector/Preview), added per type task.
+    Internal(InternalOpen),
+}
+
+/// What a `Sniffed`/`System` family does when no program is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFallback {
+    /// Open with the OS association.
+    SystemDefault,
+    /// Show the editor's "open with" chooser.
+    Ask,
+}
+
+/// Which editor-internal view opens a family (future type tasks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InternalOpen {
+    Inspector,
+    Preview,
 }
 
 impl FileType {
@@ -238,6 +273,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         companion: false,
         thumbnail: true,
         delete_confirm: true,
+        open: OpenDefault::System(OpenFallback::SystemDefault),
     },
     FileType {
         id: "mesh",
@@ -247,6 +283,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         companion: false,
         thumbnail: false,
         delete_confirm: true,
+        open: OpenDefault::System(OpenFallback::SystemDefault),
     },
     FileType {
         id: "material",
@@ -256,6 +293,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         companion: false,
         thumbnail: false,
         delete_confirm: true,
+        open: OpenDefault::System(OpenFallback::SystemDefault),
     },
     FileType {
         id: "audio",
@@ -265,6 +303,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         companion: false,
         thumbnail: false,
         delete_confirm: true,
+        open: OpenDefault::System(OpenFallback::SystemDefault),
     },
     FileType {
         id: "shader",
@@ -274,6 +313,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         companion: false,
         thumbnail: false,
         delete_confirm: true,
+        open: OpenDefault::Sniffed(OpenFallback::Ask),
     },
     FileType {
         id: "script",
@@ -283,6 +323,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         companion: false,
         thumbnail: false,
         delete_confirm: true,
+        open: OpenDefault::Sniffed(OpenFallback::Ask),
     },
     FileType {
         id: "document",
@@ -292,6 +333,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         companion: false,
         thumbnail: false,
         delete_confirm: true,
+        open: OpenDefault::Sniffed(OpenFallback::Ask),
     },
     FileType {
         id: "font",
@@ -301,6 +343,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         companion: false,
         thumbnail: false,
         delete_confirm: true,
+        open: OpenDefault::System(OpenFallback::SystemDefault),
     },
     FileType {
         id: "companion",
@@ -310,6 +353,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         companion: true,
         thumbnail: false,
         delete_confirm: true,
+        open: OpenDefault::System(OpenFallback::SystemDefault),
     },
 ];
 
@@ -396,6 +440,7 @@ mod tests {
                 companion: false,
                 thumbnail: false,
                 delete_confirm: true,
+                open: OpenDefault::System(OpenFallback::SystemDefault),
             },
             FileType {
                 id: "bundle",
@@ -405,6 +450,7 @@ mod tests {
                 companion: false,
                 thumbnail: false,
                 delete_confirm: true,
+                open: OpenDefault::System(OpenFallback::SystemDefault),
             },
         ];
         static NONE: [CreateEntry; 0] = [];
@@ -541,6 +587,7 @@ mod tests {
             companion: false,
             thumbnail: false,
             delete_confirm: false,
+            open: OpenDefault::System(OpenFallback::SystemDefault),
         }];
         static CREATE: [CreateEntry; 1] = [CreateEntry {
             menu: &["Test"],

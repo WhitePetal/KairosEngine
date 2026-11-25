@@ -10,8 +10,8 @@ use kairos_editor_component::{
 };
 use kairos_editor_core::project::{ScanReason, SelectMode};
 use kairos_editor_core::{
-    Action, AppAction, EditorState, Effect, LayoutAction, LayoutState, PanelId, ProjectAction,
-    ProjectState, SharedStyleAction, StyleAction, reduce,
+    Action, AppAction, EditorState, Effect, ExternalLaunchersAction, LayoutAction, LayoutState,
+    PanelId, ProjectAction, ProjectState, SharedStyleAction, StyleAction, reduce,
 };
 use kairos_editor_docking::{
     docker::{DockState, Docker},
@@ -24,6 +24,7 @@ use kairos_profile::{Category, Profiler};
 
 use crate::consts;
 use crate::effects::EffectExecutor;
+use crate::external_launchers::ExternalLaunchersService;
 use crate::layout::{self, LayoutFile, LayoutPersist};
 use crate::project::ProjectService;
 use crate::project::thumbnail::Thumbnails;
@@ -232,6 +233,10 @@ pub struct EditorApp {
     /// Host side of the project slice: scanning, watching and file operations.
     /// It owns the file system so the state tree does not have to.
     project: ProjectService,
+    /// Host side of the external-launchers slice: the user-level settings file,
+    /// installed-application sniffing, the native picker and launch dispatch
+    /// (M5a). It owns the machine's programs, not the project's files.
+    external_launchers: ExternalLaunchersService,
     /// Debounced writer for `Library/editor_layout.toml` (M4). The dock tree is
     /// host state and mutates itself while drawing, so the app observes it per
     /// frame instead of routing persistence through an effect (M4 L4).
@@ -346,7 +351,26 @@ impl EditorApp {
         // it returns are the order the slice requires — the policy first, then
         // the first scan — so they enter the inbox as a pair.
         let (project, boot_actions) = ProjectService::boot(root);
-        let inbox: VecDeque<Action> = boot_actions.into_iter().collect();
+
+        // The external launchers boot after the project: the project's actions
+        // install the scan policy and ask for the first walk, while the
+        // launchers read the machine-level settings file (outside the project
+        // root) and then ask for a sniff. Both pairs enter the inbox in that
+        // order, so the reducer owns the project policy before anything asks
+        // for a walk and the launcher policy before any file can be opened.
+        //
+        // Unit tests must not read the developer's real user-level settings file
+        // or start a sniffing thread (the path is outside the test's temp
+        // project root), so they boot the in-memory service instead; its `Loaded`
+        // carries the default settings an empty file gives.
+        #[cfg(not(test))]
+        let (external_launchers, launcher_actions) =
+            ExternalLaunchersService::boot(&state.project.file_types);
+        #[cfg(test)]
+        let (external_launchers, launcher_actions) =
+            ExternalLaunchersService::inline_boot(&state.project.file_types);
+        let mut inbox: VecDeque<Action> = boot_actions.into_iter().collect();
+        inbox.extend(launcher_actions);
 
         // Reaches stderr, the run log and the console sink attached above.
         kairos_log::info!(target: "kairos_editor", "editor booted");
@@ -360,6 +384,7 @@ impl EditorApp {
             pending_effects: Vec::new(),
             inbox,
             project,
+            external_launchers,
             layout,
             pages: Vec::new(),
             shared_styles,
@@ -399,7 +424,8 @@ impl EditorApp {
         // completions an effect produced last frame: both are actions waiting
         // for the reducer. An external change also invalidates every decoded
         // preview: the image behind a path may be a different image now.
-        let events = self.project.poll(now);
+        let mut events = self.project.poll(now);
+        events.extend(self.external_launchers.poll(now));
         if events.iter().any(|action| {
             matches!(
                 action,
@@ -520,10 +546,19 @@ impl EditorApp {
                 dock,
                 shared_styles,
                 project,
+                external_launchers,
                 pages,
                 ..
             } = self;
-            let mut executor = EffectExecutor::new(host, dock, shared_styles, project, pages, now);
+            let mut executor = EffectExecutor::new(
+                host,
+                dock,
+                shared_styles,
+                project,
+                external_launchers,
+                pages,
+                now,
+            );
             for effect in effects {
                 produced.extend(executor.apply(effect, ctx));
             }
@@ -555,9 +590,11 @@ impl EditorApp {
     }
 
     /// The engine loop is shutting down (`Layer::on_exit`): write the pending
-    /// layout so a change made in the last debounce window is not lost.
+    /// layout and external-launcher settings, so a change made in the last
+    /// debounce window is not lost.
     pub(crate) fn on_exit(&mut self) {
         self.layout.flush(Instant::now());
+        self.external_launchers.flush();
     }
 }
 
@@ -641,6 +678,71 @@ fn describe(action: &Action) -> String {
             },
             ProjectAction::RevealRequested { path } => format!("project reveal: {path}"),
         },
+        Action::ExternalLaunchers(action) => match action {
+            ExternalLaunchersAction::Loaded { settings, missing } => format!(
+                "external launchers loaded: {} overrides, {} missing programs",
+                settings.overrides.len(),
+                missing.len()
+            ),
+            ExternalLaunchersAction::Detected { apps } => {
+                format!("external launchers detected: {} applications", apps.len())
+            }
+            ExternalLaunchersAction::DetectionFailed { message } => {
+                format!("external launchers detection failed: {message}")
+            }
+            ExternalLaunchersAction::DetectRequested => {
+                "external launchers detect requested".to_owned()
+            }
+            ExternalLaunchersAction::SetTarget { key, target } => {
+                format!("external launchers set {}: {target:?}", key.persisted_id())
+            }
+            ExternalLaunchersAction::ClearTarget { key } => {
+                format!("external launchers follow default: {}", key.persisted_id())
+            }
+            ExternalLaunchersAction::SetArgs { key, args } => format!(
+                "external launchers set {} arguments: {} items",
+                key.persisted_id(),
+                args.len()
+            ),
+            ExternalLaunchersAction::BrowseRequested { key } => {
+                format!("external launchers choose program: {}", key.persisted_id())
+            }
+            ExternalLaunchersAction::BrowseCompleted { key, program } => format!(
+                "external launchers {} program: {}",
+                key.persisted_id(),
+                program.path.display()
+            ),
+            ExternalLaunchersAction::BrowseFailed { message } => {
+                format!("external launchers picker failed: {message}")
+            }
+            ExternalLaunchersAction::PersistFailed { message } => {
+                format!("external launchers save failed: {message}")
+            }
+            ExternalLaunchersAction::Validated { missing } => {
+                format!(
+                    "external launchers validated: {} missing programs",
+                    missing.len()
+                )
+            }
+            ExternalLaunchersAction::LaunchFailed { message } => {
+                format!("external launchers launch failed: {message}")
+            }
+            ExternalLaunchersAction::AskResolved { target } => {
+                format!("external launchers chooser resolved: {target:?}")
+            }
+            ExternalLaunchersAction::AskBrowseRequested => {
+                "external launchers chooser: choose program".to_owned()
+            }
+            ExternalLaunchersAction::AskBrowseCompleted { program } => {
+                format!(
+                    "external launchers chooser program: {}",
+                    program.path.display()
+                )
+            }
+            ExternalLaunchersAction::AskCancelled => {
+                "external launchers chooser cancelled".to_owned()
+            }
+        },
         Action::Style(action) => match action {
             StyleAction::Replace { panel, .. } => format!("replace {panel} skin"),
             StyleAction::Reset { panel } => format!("reset {panel} skin to defaults"),
@@ -671,6 +773,10 @@ fn is_quiet(action: &Action) -> bool {
         action,
         Action::Style(StyleAction::Replace { .. })
             | Action::SharedStyle(SharedStyleAction::Replace { .. })
+            // The arguments field emits one edit action per keystroke; the write
+            // it schedules is debounced, and typing noise carries no information
+            // the resulting settings line does not.
+            | Action::ExternalLaunchers(ExternalLaunchersAction::SetArgs { .. })
     )
 }
 
@@ -735,6 +841,17 @@ impl EditorApp {
                 tool_bar.ui(ui, &frame, &mut out);
                 let mut viewer = host.viewer(&mut out, frame);
                 Docker::new("kairos_editor_docker", dock).show(ui, &mut viewer);
+
+                // The open-with chooser is app-level UI: a pending open can
+                // come from the Project panel's double-click while the
+                // External Launchers tab is closed, so no panel instance can
+                // own it. It draws over the dock and pushes only actions; the
+                // pump below applies them through the one reducer.
+                kairos_editor_component::panels::external_launchers::ask::show(
+                    ui.ctx(),
+                    &frame,
+                    &mut out,
+                );
             }
 
             if !ui.ctx().will_discard() {
@@ -852,6 +969,9 @@ mod tests {
             // Scans run on the calling thread here: the protocol is what these
             // tests assert, and a scheduler would only add timing to it.
             project: ProjectService::inline(),
+            // Nothing is read from or written to the developer's real user
+            // settings file, and no sniffing thread starts (see `with_root`).
+            external_launchers: ExternalLaunchersService::inline(),
             // These tests build the app by hand and drive frames themselves;
             // a disk-writing layout observer would only add timing.
             layout: LayoutPersist::disabled(),
@@ -2185,5 +2305,88 @@ mod tests {
         assert_eq!(dock.tabs().len(), 2);
         assert!(dock.contains_tab(host.id_of(panels::CONSOLE).expect("console instance")));
         assert!(dock.contains_tab(host.id_of(panels::PROJECT).expect("project instance")));
+    }
+
+    // -----------------------------------------------------------------------
+    // external launchers (M5a): boot ordering, and the in-memory test service
+    // -----------------------------------------------------------------------
+
+    /// The launcher settings are user-level state: boot delivers them before the
+    /// first frame runs, and the action joins the inbox after the project's boot
+    /// pair (policy, first scan). Unit tests never read the developer's real
+    /// settings file — the app boots the in-memory service instead.
+    #[test]
+    fn boot_queues_the_external_launcher_settings_before_the_first_frame() {
+        scratch_style_root();
+        let root = fresh_root("launcher-boot");
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::with_root(&ctx, root);
+
+        let position = app
+            .inbox
+            .iter()
+            .position(|action| {
+                matches!(
+                    action,
+                    Action::ExternalLaunchers(ExternalLaunchersAction::Loaded { .. })
+                )
+            })
+            .expect("boot queues the loaded settings");
+        assert!(
+            position >= 2,
+            "the project's policy and scan actions come first"
+        );
+        assert!(
+            !app.external_launchers.persists_to_disk(),
+            "the app's test instance never touches the developer's user settings file"
+        );
+
+        app.begin_frame(&ctx);
+
+        assert!(
+            !app.inbox.iter().any(|action| matches!(
+                action,
+                Action::ExternalLaunchers(ExternalLaunchersAction::Loaded { .. })
+            )),
+            "the first host phase applies the loaded settings"
+        );
+    }
+
+    /// A detection request travels the normal effect path; the in-memory service
+    /// answers it with a completion that is applied on the next frame (the same
+    /// one-frame boundary a real scan thread has).
+    #[test]
+    fn an_external_launcher_detection_request_completes_through_the_inbox() {
+        let mut app = build();
+        let ctx = egui::Context::default();
+
+        apply(
+            &mut app,
+            Action::ExternalLaunchers(ExternalLaunchersAction::DetectRequested),
+            &ctx,
+        );
+
+        assert_eq!(
+            app.state.external_launchers.detection,
+            kairos_editor_core::DetectionState::Running,
+            "the request marks the slice running in the frame that ran the effect"
+        );
+        assert!(
+            matches!(
+                app.inbox.front(),
+                Some(Action::ExternalLaunchers(
+                    ExternalLaunchersAction::Detected { .. }
+                ))
+            ),
+            "the completion waits for the next frame's host phase"
+        );
+
+        app.begin_frame(&ctx);
+
+        assert_eq!(
+            app.state.external_launchers.detection,
+            kairos_editor_core::DetectionState::Idle,
+            "the detection completion landed on the next frame"
+        );
     }
 }

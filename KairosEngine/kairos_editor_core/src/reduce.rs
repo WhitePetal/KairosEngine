@@ -14,6 +14,7 @@
 //! lands.
 
 mod app;
+mod external_launchers;
 mod layout;
 mod project;
 mod shared_style;
@@ -26,6 +27,7 @@ pub fn reduce(state: &mut EditorState, action: Action) -> Vec<Effect> {
         Action::Layout(action) => layout::reduce(state, action),
         Action::App(action) => app::reduce(state, action),
         Action::Project(action) => project::reduce(state, action),
+        Action::ExternalLaunchers(action) => external_launchers::reduce(state, action),
         Action::Style(action) => style::reduce(state, action),
         Action::SharedStyle(action) => shared_style::reduce(state, action),
     }
