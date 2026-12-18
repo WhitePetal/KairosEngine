@@ -91,6 +91,79 @@ fn resumed_clock_measures_from_resume_instant() {
 }
 
 #[test]
+fn a_step_request_buys_exactly_one_paused_frame() {
+    let mut time = Time::new();
+    time.pause();
+
+    time.update_with_raw_delta(Duration::from_secs(1));
+    assert_eq!(time.delta_time(), Duration::ZERO);
+
+    time.request_step();
+    time.update_with_raw_delta(Duration::from_secs(1));
+    assert_eq!(time.delta_time(), STEP_DELTA);
+    assert_eq!(time.total_time(), STEP_DELTA);
+    assert!(time.is_paused(), "the clock is still paused after the step");
+    assert_eq!(time.pending_steps(), 0);
+
+    // The frame after the step is frozen again, and no wall-clock catch-up
+    // debt was accumulated by the long raw deltas.
+    time.update_with_raw_delta(Duration::from_secs(1));
+    assert_eq!(time.delta_time(), Duration::ZERO);
+    assert_eq!(time.total_time(), STEP_DELTA);
+}
+
+#[test]
+fn step_requests_are_served_one_per_frame() {
+    let mut time = Time::new();
+    time.pause();
+    time.request_step();
+    time.request_step();
+
+    assert_eq!(time.pending_steps(), 2);
+
+    time.update_with_raw_delta(Duration::from_millis(16));
+    assert_eq!(time.delta_time(), STEP_DELTA);
+    assert_eq!(time.pending_steps(), 1);
+
+    time.update_with_raw_delta(Duration::from_millis(16));
+    assert_eq!(time.delta_time(), STEP_DELTA);
+    assert_eq!(time.pending_steps(), 0);
+
+    time.update_with_raw_delta(Duration::from_millis(16));
+    assert_eq!(time.delta_time(), Duration::ZERO);
+}
+
+#[test]
+fn resume_drops_step_requests_that_were_not_served_yet() {
+    let mut time = Time::new();
+    time.pause();
+    time.request_step();
+
+    time.resume();
+    time.update_with_raw_delta(Duration::from_millis(16));
+
+    assert!(!time.is_paused());
+    assert_eq!(time.pending_steps(), 0);
+    assert_eq!(
+        time.delta_time(),
+        Duration::from_millis(16),
+        "a stale step request must not replace the live frame delta"
+    );
+}
+
+#[test]
+fn step_delta_scales_with_time_scale() {
+    let mut time = Time::new();
+    time.pause();
+    time.set_time_scale(0.5);
+    time.request_step();
+
+    time.update_with_raw_delta(Duration::from_millis(16));
+
+    assert_eq!(time.delta_time(), STEP_DELTA / 2);
+}
+
+#[test]
 fn wall_clock_update_measures_and_clamps() {
     let mut time = Time::new();
     time.max_delta = Duration::from_millis(5);

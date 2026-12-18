@@ -341,6 +341,143 @@ fn a_dynamic_ball_falls_while_the_ground_stays_put() {
     );
 }
 
+/// A reset teleports the body back to its initial pose, zeros both velocity
+/// channels and drops leftover forces; the following step then keeps the ball
+/// near its start instead of continuing the fall.
+#[test]
+fn reset_body_returns_the_ball_to_its_start_and_stops_its_motion() {
+    let mut world = boot();
+
+    let ground_pose = LocalTransform::new(float3::ZERO, quaternion::IDENTITY, float3::ONE);
+    spawn_ground(&mut world, ground_pose);
+
+    let ball_start = LocalTransform::new(
+        float3::new(0.0, 5.0, 0.0),
+        quaternion::IDENTITY,
+        float3::ONE,
+    );
+    let ball = spawn_ball(&mut world, ball_start);
+    for _ in 0..16 {
+        run_fixed_step(&mut world);
+    }
+    assert!(
+        transform_of(&world, ball).translation.y() < ball_start.translation.y() - 0.05,
+        "the ball must have fallen before the reset"
+    );
+
+    world.resource_scope::<PhysicsEngine, _>(|world, mut physics| {
+        let body = world.get::<RigidBody>(ball).expect("the ball has a body");
+        assert!(physics.reset_body(body, ball_start));
+    });
+    *world
+        .get_mut::<LocalTransform>(ball)
+        .expect("the ball has a transform") = ball_start;
+
+    {
+        let physics = world.resource::<PhysicsEngine>();
+        let body = world.get::<RigidBody>(ball).expect("the ball has a body");
+        let rapier_body = physics.rigid_body_set.get(body.handle).expect("handle");
+        assert_eq!(to_float3(rapier_body.translation()), ball_start.translation);
+        assert_eq!(rapier_body.linvel(), Vector3::ZERO);
+        assert_eq!(rapier_body.angvel(), Vector3::ZERO);
+    }
+
+    run_fixed_step(&mut world);
+    let after_reset = transform_of(&world, ball);
+    assert!(
+        (after_reset.translation.y() - ball_start.translation.y()).abs() < 0.05,
+        "a reset ball starts falling from its old start again, not from its old speed"
+    );
+}
+
+/// The velocity seam writes both channels, so the demo can give a freshly
+/// spawned ball its initial rolling motion.
+#[test]
+fn set_body_velocity_seeds_the_linear_and_angular_channels() {
+    let mut physics = PhysicsEngine::new();
+    let (body, _collider) = physics.insert_movable_sphere(
+        0.5,
+        ColliderMaterial { restitution: 0.2 },
+        initial_transform(),
+    );
+    let linear = float3::new(2.0, 0.0, -1.5);
+    let angular = float3::new(3.0, 0.0, 4.0);
+
+    assert!(physics.set_body_velocity(&body, linear, angular));
+
+    let rapier_body = physics.rigid_body_set.get(body.handle).expect("handle");
+    assert_eq!(to_float3(rapier_body.linvel()), linear);
+    assert_eq!(to_float3(rapier_body.angvel()), angular);
+}
+
+#[test]
+fn set_body_damping_sets_the_linear_and_angular_factors() {
+    let mut physics = PhysicsEngine::new();
+    let (body, _collider) = physics.insert_movable_sphere(
+        0.5,
+        ColliderMaterial { restitution: 0.2 },
+        initial_transform(),
+    );
+
+    assert!(physics.set_body_damping(&body, 0.25, 0.5));
+
+    let rapier_body = physics.rigid_body_set.get(body.handle).expect("handle");
+    assert_eq!(rapier_body.linear_damping(), 0.25);
+    assert_eq!(rapier_body.angular_damping(), 0.5);
+}
+
+/// A ball that lands with horizontal speed is turned by contact friction into
+/// a rolling ball: it keeps moving and its rotation follows the travel.
+#[test]
+fn a_ball_with_sideways_speed_rolls_across_the_floor() {
+    let mut world = boot();
+
+    let ground_pose = LocalTransform::new(float3::ZERO, quaternion::IDENTITY, float3::ONE);
+    spawn_ground(&mut world, ground_pose);
+
+    let start = LocalTransform::new(
+        float3::new(0.0, 5.0, 0.0),
+        quaternion::IDENTITY,
+        float3::ONE,
+    );
+    let ball = spawn_ball(&mut world, start);
+    world.resource_scope::<PhysicsEngine, _>(|world, mut physics| {
+        let body = world.get::<RigidBody>(ball).expect("the ball has a body");
+        assert!(
+            physics.set_body_velocity(
+                body,
+                float3::new(3.0, 0.0, 0.0),
+                float3::new(0.0, 0.0, -6.0),
+            ),
+            "the spawned sphere has a live body"
+        );
+    });
+
+    for _ in 0..STEPS * 4 {
+        run_fixed_step(&mut world);
+    }
+
+    let end = transform_of(&world, ball);
+    assert!(
+        end.translation.x() > start.translation.x() + 1.0,
+        "the ball must travel sideways: x {} -> {}",
+        start.translation.x(),
+        end.translation.x()
+    );
+    assert_ne!(
+        end.rotation, start.rotation,
+        "the contact friction must turn the ball's rotation"
+    );
+    let physics = world.resource::<PhysicsEngine>();
+    let body = world.get::<RigidBody>(ball).expect("the ball has a body");
+    let rapier_body = physics.rigid_body_set.get(body.handle).expect("handle");
+    assert!(
+        rapier_body.angvel().z < -1.0,
+        "the ball is still spinning as it rolls: {:?}",
+        rapier_body.angvel()
+    );
+}
+
 /// Push and pull move position/rotation only: `scale` is engine-side state
 /// with no rapier counterpart, so no fixed step may rewrite it.
 #[test]

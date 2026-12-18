@@ -104,3 +104,63 @@ Tab widths grow with the icon slot now: icon left padding 8 px, icon → title g
 with the tab's per-state `icon_tint` (the dark artwork is already #C4C4C4, so the
 default white tint leaves it untouched).
 
+
+## Main toolbar play controls and the Game tab (2026-12-18)
+
+The Game panel's tab icon is the Tuanjie `UnityEditor.GameView@2x` texture
+(`d_` dark / light pair), copied to `Preferences/Textures/tab_icons/game.png`
+and `Preferences/Textures/tab_icons/light/game.png`.
+
+The three controls in the row below the menu bar use the same editor's main
+toolbar glyphs. The `On` texture is the button's checked state:
+
+| Button | Unity asset (dark / light) | Runtime file |
+|---|---|---|
+| Play | `d_PlayButton` / `PlayButton` | `Preferences/Textures/play_toolbar/play.png` |
+| Play (checked) | `d_PlayButton On` / `PlayButton On` | `Preferences/Textures/play_toolbar/play_on.png` |
+| Pause | `d_PauseButton` / `PauseButton` | `Preferences/Textures/play_toolbar/pause.png` |
+| Pause (checked) | `d_PauseButton On` / `PauseButton On` | `Preferences/Textures/play_toolbar/pause_on.png` |
+| Next Frame (Step) | `d_StepButton` / `StepButton` | `Preferences/Textures/play_toolbar/step.png` |
+| Next Frame (checked) | `d_StepButton On` / `StepButton On` | `Preferences/Textures/play_toolbar/step_on.png` |
+
+The runtime files are the 32×32 `@2x` textures (painted into a 16 pt slot);
+the light copies live in `Preferences/Textures/play_toolbar/light/`. Provenance
+copies are in `icons/` (`PlayButton.*.32x32.png` etc.).
+
+The row's geometry and colours follow the Unity 2022.3 main toolbar tokens
+(also the 2023.2 USS built-in variables): 30 px high, `#191919` toolbar
+background, 30 × 30 buttons at `#383838` idle / `#424242` hover / `#6A6A6A`
+checked (light: `#8A8A8A` / `#C8C8C8` / `#BBBBBB` / `#656565`), a 16 px glyph
+and a 1 px gap showing the bar between adjacent buttons. The raised look is a
+1 px `#1F1F1F` border plus a 1 px `#4D4D4D` top highlight and `#272727` bottom
+shadow. Disabled buttons keep the idle fill (so the strip does not read as one
+lit button) while the icon dims. They are the
+`Preferences/Styles/PlayToolBar.ron` shared style, not constants in the widget.
+
+The buttons follow Unity's toggle semantics: Play enters play mode and a
+second Play leaves it (which rewinds the demo); Pause freezes and a second
+Pause resumes; Next Frame is enabled only in play mode. Pause can also be
+pressed before Play: it stays lit while stopped, and the next Play enters play
+mode already paused on the first frame (until Pause resumes or Next Frame
+steps). The editor's default layout puts Game and Scene in one tab group with
+Game in front.
+
+The lab's flat surfaces share a procedural full-UV quad. The committed
+`Plane.glb` top face is atlas-tiled (one quarter of the texture, with U
+mirrored), which clipped the emblem; the quad maps 0..1 directly. The walls
+yaw back from the emblem to form a bay corner (inner edges farthest), the floor
+is a 32 × 32 tile checker and the walls a 20 × 14 checker (1 m tiles on the
+20 × 14 m wall), so the grid reads as a dense lab tile pattern. The Kairos
+emblem plaque now shows its whole upright artwork.
+
+Each of the 25 balls is launched with a horizontal velocity and the matching
+no-slip angular velocity (`ω = (v.z / r, 0, -v.x / r)`). Floor contact friction
+therefore carries it into rolling instead of a straight drop that can only
+bounce in place; light linear/angular damping then lets the balls slow to rest.
+Stopping and playing again resets the launch velocities with the poses.
+
+[`kairos-play-toolbar-implemented.png`](kairos-play-toolbar-implemented.png) —
+the default layout with the Game tab active beside Scene, the beveled default
+buttons, and the `KairosGame` lab demo (tiled floor, checker walls, Kairos
+emblem, 25 rolling ECS spheres, sky clear colour and looping BGM) in the Game
+view.

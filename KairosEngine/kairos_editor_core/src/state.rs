@@ -14,6 +14,7 @@
 use std::collections::BTreeSet;
 
 use crate::external_launchers::ExternalLaunchersState;
+use crate::game::GameState;
 use crate::panel::{PanelId, PanelInstanceId};
 use crate::project::ProjectState;
 
@@ -80,6 +81,8 @@ pub struct EditorState {
     /// Machine-level opening policy: which program opens each file family, plus
     /// the sniffed applications and a pending chooser choice.
     pub external_launchers: ExternalLaunchersState,
+    /// Play-mode intent and the Game panel's render-target size.
+    pub game: GameState,
 }
 
 impl EditorState {

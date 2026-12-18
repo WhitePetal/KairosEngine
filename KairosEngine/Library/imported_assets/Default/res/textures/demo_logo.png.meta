@@ -1,0 +1,30 @@
+(
+    meta_format_version: "1.0",
+    processed_info: Some((
+        hash: (234, 93, 147, 47, 99, 222, 167, 182, 147, 113, 50, 227, 181, 206, 131, 152, 187, 78, 89, 144, 66, 246, 156, 183, 182, 13, 59, 190, 160, 65, 152, 97),
+        full_hash: (76, 9, 115, 8, 244, 90, 108, 215, 84, 221, 82, 253, 24, 225, 123, 80, 30, 149, 251, 150, 110, 161, 13, 77, 84, 71, 80, 56, 23, 75, 135, 25),
+        process_dependencies: [],
+    )),
+    asset: Load(
+        loader: "kairos_graphics::texture::TextureLoader",
+        settings: (
+            width: 1024,
+            height: 1024,
+            format: Rgba8Unorm,
+            sampler: (
+                filter_mode: Linear,
+                address_mode_u: Repeat,
+                address_mode_v: Repeat,
+                address_mode_w: Repeat,
+                mipmap: Some((
+                    filter: Linear,
+                    anisotropy_clamp: 4,
+                    lod_min_clamp: 0.0,
+                    lod_max_clamp: 10.0,
+                )),
+                compare: None,
+                border_color: None,
+            ),
+        ),
+    ),
+)

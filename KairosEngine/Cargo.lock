@@ -2682,6 +2682,7 @@ dependencies = [
  "rfd",
  "serde",
  "tempfile",
+ "tokio",
  "toml",
  "trash",
  "windows-sys 0.61.2",

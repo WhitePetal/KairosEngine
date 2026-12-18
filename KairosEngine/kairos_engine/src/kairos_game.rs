@@ -1,454 +1,511 @@
+//! Kairos's demo scene: the game content behind the editor's Game panel.
+//!
+//! The scene is a small physics lab: a bright tiled floor, two checkerboard
+//! walls, a bobbing Kairos emblem and a shower of differently-sized balls
+//! dropped from different heights. Every ball is one ECS entity carrying its
+//! mesh, material and physics body; the fixed-step physics system moves it,
+//! the shader lights it, the emblem is animated by a system, and a looping
+//! background track plays through the audio subsystem.
+//!
+//! [`KairosGame::new`] assembles the scene once. [`KairosGame::reset`] puts it
+//! back into its pre-play state — ball poses and velocities, the emblem's
+//! animation clock and the background track — without touching the ECS rails,
+//! the camera or the audio listener.
+
+use std::f32::consts::FRAC_PI_2;
 use std::path::PathBuf;
 
-use crate::asset::{AssetServer, Handle};
+use kairos_ecs::{
+    component::Component,
+    resource::Resource,
+    schedule::Schedules,
+    system::{Query, Res},
+    world::World,
+};
+use kairos_graphics::vertex::Vertex;
+use kairos_transform::LocalTransform;
 
 use crate::{
     Engine,
-    audio::audio::AudioAsset,
-    audio::background::BackgroundAudio,
-    audio::spatial::{
-        spatial_audio_listener::SpatialAudioListenerComponent,
-        spatial_audio_reverb::SpatialAudioReverb, spatial_audio_volume::SpatialAudioVolume,
+    audio::{
+        AudioEngine, background::BackgroundAudio,
+        spatial::spatial_audio_listener::SpatialAudioListenerComponent,
     },
-    audio::{AudioEngine, AudioUpdateSystems},
     graphics::{
         camera::Camera, lod_mesh_component::LODMesh, material::Material,
         material_component::MaterialComponent, mesh::Mesh, view_port::GameView,
     },
-    inputs::Input,
     math::{float3, quaternion},
-    physics::{PhysicsEngine, collider::ColliderMaterial},
+    physics::{PhysicsEngine, collider::ColliderMaterial, rigid_body::RigidBody},
     schedule,
-    spatial::AABB,
     time::Time,
 };
-use kairos_ecs::{
-    schedule::{IntoScheduleConfigs, Schedules},
-    system::{Local, Query, Res},
-    world::{FromWorld, World},
-};
-use kairos_transform::LocalTransform;
 
-// ── Minimal audible scene ─────────────────────────────────────────────
-//
-// The scene exists to make the restored audio path audible and drivable with no
-// graphics/physics/input dependency at all: one drifting listener, one reverb
-// zone, a ring of spatial volumes and one background track.
-//
-// The listener's circular drift is **temporary scaffolding** — it is what gives
-// the spatial path something to react to while input and the camera are still
-// being migrated, and it is deliberately pure local arithmetic so that it can be
-// deleted in one piece: when camera/input land, drop the `ListenerDrift` state,
-// `drift_listener_system` and the `LISTENER_DRIFT_*` constants, and hang
-// the listener component on the camera entity instead.
+// ── The scene's look ──────────────────────────────────────────────────
 
-/// Centre of the listener's circular drift, in world space — the axis the volume
-/// ring is built around.
-const LISTENER_DRIFT_CENTER: float3 = float3::ZERO;
+/// The Game view's clear colour: a fresh, light sky blue. Written to the
+/// engine's [`GameView`] resource, which the editor's Game panel pass reads.
+pub const SKY_CLEAR_COLOR: [f64; 4] = [0.50, 0.76, 0.96, 1.0];
 
-/// Radius of the listener's circular drift, in metres. Smaller than the volume
-/// ring so the drift sweeps the listener across every bearing of it.
-const LISTENER_DRIFT_RADIUS: f32 = 6.0;
+/// Camera framing the lab: above the floor, looking slightly down at the
+/// emblem and the falling balls. 55° vertical field of view leaves both the
+/// floor and the highest drop inside the frame.
+const GAME_CAMERA_POSITION: float3 = float3::new(0.0, 14.0, -32.0);
+const GAME_CAMERA_TARGET: float3 = float3::new(0.0, 7.0, 0.0);
+const GAME_CAMERA_FOV: f32 = 55.0;
+const GAME_CAMERA_NEAR: f32 = 0.3;
+const GAME_CAMERA_FAR: f32 = 1000.0;
 
-/// Angular speed of the drift, in radians per second: one lap per
-/// `TAU / LISTENER_DRIFT_ANGULAR_SPEED` ≈ 15.7 s, slow enough that a track
-/// handover has settled before the next one starts.
-const LISTENER_DRIFT_ANGULAR_SPEED: f32 = 0.4;
+/// The floor is one full-UV quad: 100 × 100 m, lying at y = 0. Its collider is
+/// a thin box whose top is also y = 0.
+const FLOOR_SIZE: f32 = 100.0;
+const FLOOR_HALF_EXTENTS: float3 = float3::new(50.0, 0.05, 50.0);
+const FLOOR_CENTER_Y: f32 = -0.05;
 
-/// Angle the listener starts at: the -Z bearing, i.e. just *outside* the reverb
-/// zone, so that the first lap makes the zone's boundary crossing audible.
-const LISTENER_DRIFT_START_ANGLE: f32 = std::f32::consts::PI;
+/// Checkerboard walls: 20 m wide and 14 m tall, standing upright behind the
+/// emblem. The quaternion tilts the quad's +Y normal to face the camera (-Z)
+/// and its local Z into world up.
+const WALL_WIDTH: f32 = 20.0;
+const WALL_HEIGHT: f32 = 14.0;
+const WALL_CENTER_Y: f32 = 7.0;
+const WALL_Z: f32 = 22.0;
+const WALL_CENTER_X: f32 = 10.0;
+const WALL_YAW: f32 = 0.30;
 
-/// Number of [`SpatialAudioVolume`] entities on the scene ring.
+/// The emblem plaque: a 9.5 m square in front of the walls, gently bobbing and
+/// swaying. It uses the Kairos icon artwork.
+const EMBLEM_SIZE: f32 = 9.5;
+const EMBLEM_POSITION: float3 = float3::new(0.0, 8.5, 17.0);
+const EMBLEM_SWAY_SPEED: f32 = 0.75;
+const EMBLEM_SWAY_ANGLE: f32 = 0.16;
+const EMBLEM_BOB_SPEED: f32 = 1.35;
+const EMBLEM_BOB_HEIGHT: f32 = 0.25;
+
+/// The ball shower: a 5 × 5 grid of differently-sized spheres with staggered
+/// columns and rows. `BALL_HEIGHT_STEP` is co-prime with its modulus so every
+/// ball starts at a different height; the lowest balls land first.
+const BALL_COUNT: usize = 25;
+const BALL_RESTITUTION: f32 = 0.72;
+/// Mild air/rolling drag so the balls roll visibly, then slow to rest instead
+/// of traversing the 100 m floor forever.
+const BALL_LINEAR_DAMPING: f32 = 0.35;
+const BALL_ANGULAR_DAMPING: f32 = 0.35;
+const BALL_COLUMNS: usize = 5;
+const BALL_COLUMN_SPACING: f32 = 5.5;
+const BALL_ROW_SPACING: f32 = 2.2;
+const BALL_MIN_RADIUS: f32 = 0.8;
+const BALL_RADIUS_STEP: f32 = 0.12;
+const BALL_MIN_HEIGHT: f32 = 3.5;
+const BALL_HEIGHT_STEP: f32 = 0.6;
+
+/// A single quad covering the material texture once, corner to corner.
 ///
-/// Deliberately larger than the engine's per-listener track capacity
-/// (`MAX_SPATIAL_TRACK_COUNT` = 8): only the eight volumes nearest the listener
-/// can hold a track at any moment, so four of these twelve are always losing the
-/// competition for one — and which four keeps changing as the listener drifts.
-/// That competition is the handover the scene exists to make audible.
-const AUDIO_VOLUME_COUNT: usize = 12;
-
-/// Distances from the scene origin the ring's volumes sit at, in metres: volume
-/// `index` sits on lane `index % 3`, one volume every
-/// `TAU / AUDIO_VOLUME_COUNT`, so one ring interleaves three concentric lanes at
-/// 16 m, 26 m and 36 m.
-///
-/// Mixing near and far emitters around the ring, rather than parking them all at
-/// one distance, is what makes kira's distance attenuation audible. kira's
-/// default spatial track fades from 0 dB at 1 m to -60 dB at 100 m and
-/// interpolates *in decibels* (`Tweenable for Decibels` lerps
-/// `Decibels::SILENCE` → `IDENTITY`), so it costs roughly 0.6 dB per metre: with
-/// the listener drifting on a 6 m-radius orbit, the ring's nearest emitter
-/// arrives about 5..7 dB down and its farthest about 24..25 dB down.
-///
-/// Interleaving the lanes — rather than giving each lane a contiguous arc — is
-/// what makes the handover audible: it keeps the emitters on either side of the
-/// eight-track boundary within about 1 dB of each other, so giving up a track is
-/// heard as a fade rather than as a level jump, and it lets all twelve volumes
-/// take a turn holding one as the listener drifts past.
-const AUDIO_VOLUME_LANE_RADII: [f32; 3] = [16.0, 26.0, 36.0];
-
-/// Width of the window the ring's looping blips are given random start offsets
-/// in, in seconds. The blip loops over ~0.5 s, so a window that is not a whole
-/// multiple of that loop length leaves the twelve copies spread out of phase.
-const AUDIO_VOLUME_START_OFFSET_WINDOW: f32 = 5.0;
-
-/// Bounds of the reverb zone: the +Z half of the listener's orbit.
-///
-/// Zones are tested against the *listener*, not against emitters: a zone whose
-/// bounds contain the listener decides the listener's reverb send, so the bounds
-/// are sized to the listener's 6 m orbit rather than to the 16..36 m volume ring.
-/// A zone covering `z >= 0` therefore puts the listener inside it for half of
-/// every lap and outside it for the other half: it crosses the boundary twice
-/// per 15.7 s lap.
-const REVERB_ZONE_MIN: float3 = float3::new(-10.0, -4.0, 0.0);
-const REVERB_ZONE_MAX: float3 = float3::new(10.0, 4.0, 10.0);
-
-/// Reverb-zone settings, in the units `SpatialAudioReverb` takes them — the
-/// pre-fork demo's values, unchanged.
-///
-/// KNOWN ISSUE (pre-existing in the engine, not introduced by this scene):
-/// `distance_range`, `min_volume` and `max_volume` have **no audible effect**.
-/// `SpatialAudioTracks::update_reverbs` feeds them to
-/// `SendTrackHandle::set_volume(Value::FromListenerDistance(..))`, but kira
-/// 0.12.1 processes send tracks with an `Info` whose `spatial_track_info` is
-/// `None` (`Mixer::process`), so `Info::listener_distance()` never resolves,
-/// `Parameter::calculate_new_raw_value` returns `None`, and the send volume
-/// stays at the `SendTrackBuilder` default of `Decibels::IDENTITY`. Only
-/// `feed_back`, `damping` and `mix` reach the effect.
-///
-/// KNOWN ISSUE (also pre-existing): those three are written only while a zone
-/// contains the listener, and `update_reverbs` never resets them when none does,
-/// so they latch. Entering the zone is audible — the listener starts outside it,
-/// where the reverb still has the settings `update_listeners_inner` built it
-/// with (kira's default feedback 0.9, the builder's `damping(0.5)`, `Mix::WET`),
-/// and the zone replaces them with the shorter, brighter, 60 %-wet values above
-/// — but leaving the zone is not: nothing puts the reverb back.
-const REVERB_DISTANCE_RANGE: f32 = 20.0;
-const REVERB_MIN_VOLUME: f32 = -12.0;
-const REVERB_MAX_VOLUME: f32 = 24.0;
-const REVERB_FEEDBACK: f32 = 0.2;
-const REVERB_DAMPING: f32 = 0.2;
-const REVERB_MIX: f32 = 0.6;
-
-/// A point on a horizontal circle: `radius` metres from `center`, at `angle`
-/// radians. `angle = 0` is the +Z bearing, and `angle` increases towards +X.
-///
-/// Both the listener's drift orbit and the volume ring are circles of this shape
-/// around [`LISTENER_DRIFT_CENTER`], so they share this one step from polar to
-/// world coordinates.
-fn point_on_circle(center: float3, radius: f32, angle: f32) -> float3 {
-    center + float3::new(radius * angle.sin(), 0.0, radius * angle.cos())
+/// The committed `Plane.glb` is atlas-tiled: its top face only samples one
+/// quarter of the texture and mirrors U, which clipped the emblem. The lab's
+/// floor, walls and emblem all want the whole artwork, so they share this
+/// 1 × 1 quad instead. Local X/Z span -0.5..0.5, the normal is +Y, and UVs run
+/// left → right and top → bottom with V = 0 at local +Z (the top of an upright
+/// wall after the -90° X tilt).
+fn lab_quad_mesh() -> Mesh {
+    let corners = [
+        (0.5, 0.5, 0.0, 0.0),
+        (-0.5, 0.5, 1.0, 0.0),
+        (-0.5, -0.5, 1.0, 1.0),
+        (0.5, -0.5, 0.0, 1.0),
+    ];
+    let mut vertices = Vec::with_capacity(corners.len());
+    for (x, z, u, v) in corners {
+        let mut vertex = Vertex::with_position(float3::new(x, 0.0, z));
+        vertex.texcoord = kairos_math::float2::new(u, v);
+        vertex.normal = [0.0, 1.0, 0.0];
+        vertex.tangent = [1.0, 0.0, 0.0, 1.0];
+        vertices.push(vertex);
+    }
+    // Counter-clockwise seen from +Y (the renderer's front face).
+    Mesh::new(vertices, vec![0, 2, 1, 0, 3, 2])
 }
 
-/// Where the listener sits on its drift orbit at `angle` radians.
-fn listener_drift_position(angle: f32) -> float3 {
-    point_on_circle(LISTENER_DRIFT_CENTER, LISTENER_DRIFT_RADIUS, angle)
-}
-
-/// The listener's placement at `angle`: on the drift orbit, facing its centre.
+/// A ball's initial horizontal velocity and the angular velocity that rolls
+/// it across the XZ plane without slipping.
 ///
-/// Facing the centre keeps every bearing of the ring in front of the listener,
-/// so the drift is heard as the ring sweeping past rather than as the listener
-/// turning away from it.
-fn listener_drift_transform(angle: f32) -> LocalTransform {
-    let mut transform = LocalTransform::new(
-        listener_drift_position(angle),
-        quaternion::IDENTITY,
-        float3::ONE,
-    );
-    transform.look_at(LISTENER_DRIFT_CENTER, float3::UP);
-    transform
+/// A sphere dropped straight down has no speed at its contact point, so the
+/// floor's friction cannot turn anything into rotation — it only bounces in
+/// place. The golden-angle heading spreads the 25 balls around the circle,
+/// and the cycling speed sends neighbours down different paths.
+fn ball_roll(index: usize, radius: f32) -> (float3, float3) {
+    const GOLDEN_ANGLE: f32 = 2.399_963_2;
+    let angle = index as f32 * GOLDEN_ANGLE;
+    let speed = 1.2 + (index % 4) as f32 * 0.4;
+    let linear = float3::new(angle.cos() * speed, 0.0, angle.sin() * speed);
+    // ω = (v.z / r, 0, -v.x / r) makes the contact point's velocity zero.
+    let angular = float3::new(linear.z() / radius, 0.0, -linear.x() / radius);
+    (linear, angular)
 }
 
-// ── KairosGame ────────────────────────────────────────────────────────
+/// A ball's initial local transform (and the record [`KairosGame::reset`]
+/// restores): one ECS entity per ball.
+#[derive(Component, Clone, Copy)]
+struct DemoBall {
+    start: LocalTransform,
+    linear_velocity: float3,
+    angular_velocity: float3,
+}
+
+/// The emblem's animation state: where it was placed and how much animation
+/// time it has accumulated. Resetting zeroes the clock and restores `start`.
+#[derive(Component)]
+struct DemoEmblem {
+    start: LocalTransform,
+    elapsed: f32,
+}
+
+/// Marker: [`KairosGame::new`] assembled the demo into this world. `reset`
+/// takes no action on worlds assembled without the demo (headless tests).
+#[derive(Resource)]
+struct DemoSceneInstalled;
 
 /// The demo's assembly entry.
 ///
 /// Stateless: everything the demo spawns lives in the `World`, and everything
 /// it does per frame rides the engine's schedules, so there is no per-frame
-/// state to keep. See the scene notes above for the temporary listener drift.
+/// state to keep here.
 pub struct KairosGame;
 
 impl KairosGame {
     pub fn new(engine: &mut Engine) -> Self {
-        engine.input_engine.registe_input(
-            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyW),
-            Input::W,
-        );
-        engine.input_engine.registe_input(
-            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyA),
-            Input::A,
-        );
-        engine.input_engine.registe_input(
-            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyS),
-            Input::S,
-        );
-        engine.input_engine.registe_input(
-            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyD),
-            Input::D,
-        );
-
-        let material = engine
+        // One procedural full-UV quad replaces the atlas-tiled Plane.glb for
+        // every flat lab surface (floor, walls and emblem plaque).
+        let quad_mesh = engine
             .world
-            .resource::<AssetServer>()
-            .load::<Material>(PathBuf::from("res/materials/material.mat"));
-
-        let background_audio = engine
+            .resource_mut::<crate::asset::Assets<Mesh>>()
+            .add(lab_quad_mesh());
+        let ball_mesh = engine
             .world
-            .resource::<AssetServer>()
-            .load::<AudioAsset>(PathBuf::from("res/audios/pad.audio"));
+            .resource::<crate::asset::AssetServer>()
+            .load::<Mesh>(PathBuf::from(
+                "Library/imported_assets/Default/res/models/Ball.glb",
+            ));
 
-        let blip_audio = engine
+        let floor_material = engine
             .world
-            .resource::<AssetServer>()
-            .load::<AudioAsset>(PathBuf::from("res/audios/blip.audio"));
+            .resource::<crate::asset::AssetServer>()
+            .load::<Material>(PathBuf::from("res/materials/demo_floor.mat"));
+        let wall_red_material = engine
+            .world
+            .resource::<crate::asset::AssetServer>()
+            .load::<Material>(PathBuf::from("res/materials/demo_wall_red.mat"));
+        let wall_green_material = engine
+            .world
+            .resource::<crate::asset::AssetServer>()
+            .load::<Material>(PathBuf::from("res/materials/demo_wall_green.mat"));
+        let logo_material = engine
+            .world
+            .resource::<crate::asset::AssetServer>()
+            .load::<Material>(PathBuf::from("res/materials/demo_logo.mat"));
+        let ball_materials = [
+            engine
+                .world
+                .resource::<crate::asset::AssetServer>()
+                .load::<Material>(PathBuf::from("res/materials/demo_ball_gold.mat")),
+            engine
+                .world
+                .resource::<crate::asset::AssetServer>()
+                .load::<Material>(PathBuf::from("res/materials/demo_ball_sky.mat")),
+            engine
+                .world
+                .resource::<crate::asset::AssetServer>()
+                .load::<Material>(PathBuf::from("res/materials/demo_ball_coral.mat")),
+            engine
+                .world
+                .resource::<crate::asset::AssetServer>()
+                .load::<Material>(PathBuf::from("res/materials/demo_ball_mint.mat")),
+        ];
+        let background_audio =
+            engine
+                .world
+                .resource::<crate::asset::AssetServer>()
+                .load::<crate::audio::audio::AudioAsset>(PathBuf::from("res/audios/pad.audio"));
 
-        // ── Game camera (wayfinder map #158) ──────────────────────────
+        // ── Game camera ────────────────────────────────────────────────
         //
-        // The game camera is game content, so it is spawned once here — not by
-        // a tab-opening handler like the editor camera. The world is therefore
-        // complete before any tab opens. Its view projection is derived each
-        // frame by the extract stage once `GameView.size` is known.
-        // The pose frames the whole vertical extent the demo occupies — the
-        // ground top at y = -0.9 through the ball top at y = 10.5 — inside the
-        // 45-degree vertical fov at the ~17 m framing distance. The target sits
-        // near the middle of that span, and the resulting downward tilt keeps
-        // the 200x200 ground a receding plane rather than an edge-on line.
-        let cam_pos = float3::new(0.0, 8.0, -18.0);
-        let cam_target = float3::new(0.0, 0.0, 0.0);
+        // The game camera is game content: spawn it once, bind it to the view
+        // and give the view its sky colour before any Game panel opens.
         let mut game_camera_transform =
-            LocalTransform::new(cam_pos, quaternion::IDENTITY, float3::ONE);
-        game_camera_transform.look_at(cam_target, float3::UP);
-        // Intrinsics are unchanged from the pre-fork values.
-        let game_camera = Camera::new(45.0, 0.3, 1000.0);
+            LocalTransform::new(GAME_CAMERA_POSITION, quaternion::IDENTITY, float3::ONE);
+        game_camera_transform.look_at(GAME_CAMERA_TARGET, float3::UP);
+        let game_camera = Camera::new(GAME_CAMERA_FOV, GAME_CAMERA_NEAR, GAME_CAMERA_FAR);
         let game_camera_entity = engine
             .world
             .spawn((game_camera_transform, game_camera))
             .id();
-        engine.world.resource_mut::<GameView>().camera = Some(game_camera_entity);
+        {
+            let mut view = engine.world.resource_mut::<GameView>();
+            view.camera = Some(game_camera_entity);
+            view.clear_color = SKY_CLEAR_COLOR;
+        }
 
-        Self::spawn_audio_scene(&mut engine.world, background_audio, blip_audio);
-
-        // ── Physics bodies (wayfinder map #150) ───────────────────────
-        //
-        // Plane / ball poses plus their physics bodies. The transforms are
-        // shared with the render region below, which returns the entity ids the
-        // physics components are appended onto — `Collider` for the immovable
-        // plane, `RigidBody` + `Collider` for the movable ball — never as
-        // separate parallel entities.
-        let plane_transform = LocalTransform::new(
-            float3::new(0.0, -1.0, 0.0),
-            quaternion::IDENTITY,
-            float3::new(10.0, 10.0, 10.0),
-        );
-
-        let ball_transform = LocalTransform::new(
-            float3::new(0.0, 10.0, 0.0),
-            quaternion::IDENTITY,
-            float3::ONE * 2.0,
-        );
-
-        // Colliders take world-space sizes, so the meshes' local bounds are
-        // folded with the scale above: the plane mesh is 200 x 0.2 x 200 (half
-        // (100, 0.1, 100)) at scale 10, and the ball mesh is a unit sphere
-        // (radius 0.5) at scale 2. The physics side never reads
-        // `LocalTransform.scale`, which has no rapier counterpart.
-        let plane_half_extents = float3::new(1000.0, 1.0, 1000.0);
-        let ball_radius = 1.0;
-
-        let mut physics = engine.world.resource_mut::<PhysicsEngine>();
-        let plane_collider = physics.insert_immovable_box(plane_half_extents, plane_transform);
-        let (ball_rigid_body, ball_collider) = physics.insert_movable_sphere(
-            ball_radius,
-            ColliderMaterial { restitution: 0.8 },
-            ball_transform,
-        );
-
-        // The mesh products are produced by the asset processor (see
-        // `kairos_graphics::mesh::MeshProcessor`) and committed under the
-        // processed root; the game only loads them.
-        let plan_mesh_asset = engine
+        // ── Audio: a listener and the looping background music ─────────
+        let listener_id = engine
             .world
-            .resource::<AssetServer>()
-            .load::<Mesh>(PathBuf::from(
-                "Library/imported_assets/Default/res/models/Plane.glb",
-            ));
-        let ball_mesh_asset = engine
-            .world
-            .resource::<AssetServer>()
-            .load::<Mesh>(PathBuf::from(
-                "Library/imported_assets/Default/res/models/Ball.glb",
-            ));
-        let plane_mesh = LODMesh::new(plan_mesh_asset);
-        let ball_mesh = LODMesh::new(ball_mesh_asset);
-
-        // ── Render demo (wayfinder map #158) ──────────────────────────
-        //
-        // Mesh side only: `LocalTransform` + `LODMesh` + `MaterialComponent`.
-        // The ids they return are the hosts for the physics components below,
-        // which reuse the plane / ball transforms above.
-        let plane_entity = engine
-            .world
-            .spawn((
-                plane_transform,
-                plane_mesh,
-                MaterialComponent::new(material.clone()),
-            ))
-            .id();
-        let ball_entity = engine
-            .world
-            .spawn((
-                ball_transform,
-                ball_mesh,
-                MaterialComponent::new(material.clone()),
-            ))
-            .id();
-
-        // ── Physics append (wayfinder map #150) ───────────────────────
-        //
-        // The components land on the same entities that carry the meshes, so
-        // the world holds one plane entity and one ball entity — no parallel
-        // physics-only copies.
-        engine.world.entity_mut(plane_entity).insert(plane_collider);
-        engine
-            .world
-            .entity_mut(ball_entity)
-            .insert((ball_rigid_body, ball_collider));
-
-        // Register the listener drift into the engine's `Update` stage, ordered
-        // *before* the audio driver: this frame's listener position must be
-        // written before the driver spatialises against it, so "audio reads the
-        // listener" is a schedule edge rather than a hand-call order.
-        let mut schedules = engine.world.get_resource_or_init::<Schedules>();
-        schedules.add_systems(
-            schedule::Update,
-            drift_listener_system.before(AudioUpdateSystems),
-        );
-
-        Self
-    }
-
-    /// Spawns the minimal audible scene — the listener, the reverb zone, the
-    /// volume ring and the background track — into `world`.
-    ///
-    /// Nothing here touches graphics, physics or input: every entity is built
-    /// from `kairos_transform` types plus the audio components, so the scene
-    /// stays runnable while those subsystems are still being migrated.
-    ///
-    /// The listener entity is not returned or kept: [`drift_listener_system`]
-    /// finds it through its component, so the scene needs no entity bookkeeping
-    /// in [`KairosGame`] and disappears cleanly when the drift does.
-    fn spawn_audio_scene(
-        world: &mut World,
-        background_audio: Handle<AudioAsset>,
-        blip_audio: Handle<AudioAsset>,
-    ) {
-        // The kira listener itself is owned by the audio engine's spatial track
-        // table — the `AudioEngine` World resource now — and the entity only
-        // carries its id (kira's handles are not `Clone`, so
-        // id-as-bookkeeping/handle-as-owner is the split the engine uses).
-        let listener_id =
-            world.resource_scope::<AudioEngine, _>(|_, mut audio| audio.create_listener());
+            .resource_scope::<AudioEngine, _>(|_, mut audio| audio.create_listener());
         if let Some(listener_id) = listener_id {
-            world.spawn((
-                listener_drift_transform(LISTENER_DRIFT_START_ANGLE),
+            engine.world.spawn((
+                LocalTransform::new(GAME_CAMERA_POSITION, quaternion::IDENTITY, float3::ONE),
                 SpatialAudioListenerComponent {
                     listener_id,
                     priority: 100,
                 },
             ));
         }
+        engine
+            .world
+            .spawn(BackgroundAudio::new(background_audio, true));
 
-        // The reverb zone: a room covering the +Z half of the listener's orbit.
-        let (reverb, bound) = SpatialAudioReverb::new(
-            REVERB_DISTANCE_RANGE,
-            REVERB_MIN_VOLUME,
-            REVERB_MAX_VOLUME,
-            REVERB_FEEDBACK,
-            REVERB_DAMPING,
-            REVERB_MIX,
-            AABB {
-                min: REVERB_ZONE_MIN,
-                max: REVERB_ZONE_MAX,
-            },
+        // ── Floor: the lab tiling and its static collider ──────────────
+        let floor_transform = LocalTransform::new(
+            float3::new(0.0, 0.0, 0.0),
+            quaternion::IDENTITY,
+            float3::new(FLOOR_SIZE, 1.0, FLOOR_SIZE),
         );
-        world.spawn((reverb, bound));
+        let floor_collider_transform = LocalTransform::new(
+            float3::new(0.0, FLOOR_CENTER_Y, 0.0),
+            quaternion::IDENTITY,
+            float3::ONE,
+        );
+        let floor_collider = engine
+            .world
+            .resource_mut::<PhysicsEngine>()
+            .insert_immovable_box(FLOOR_HALF_EXTENTS, floor_collider_transform);
+        engine.world.spawn((
+            floor_transform,
+            LODMesh::new(quad_mesh.clone()),
+            MaterialComponent::new(floor_material),
+            floor_collider,
+        ));
 
-        // The volume ring. Spawned one at a time rather than through
-        // `spawn_batch`, whose entity iterator is lazy and would silently spawn
-        // nothing if dropped; twelve entities do not need the batching.
-        let angle_step = std::f32::consts::TAU / AUDIO_VOLUME_COUNT as f32;
-        for index in 0..AUDIO_VOLUME_COUNT {
-            let angle = index as f32 * angle_step;
-            let radius = AUDIO_VOLUME_LANE_RADII[index % AUDIO_VOLUME_LANE_RADII.len()];
+        // ── Two checkerboard walls behind the emblem ──────────────────
+        //
+        // The yaw makes the walls recede back from the plaque like the corner
+        // of a lab bay: as each wall runs from its outer edge toward the
+        // emblem it recedes (+Z), so the inner edges sit furthest from the
+        // camera.
+        for (x, yaw, material) in [
+            (-WALL_CENTER_X, -WALL_YAW, wall_red_material),
+            (WALL_CENTER_X, WALL_YAW, wall_green_material),
+        ] {
+            let rotation =
+                quaternion::from_rotation_y(yaw) * quaternion::from_rotation_x(-FRAC_PI_2);
             let transform = LocalTransform::new(
-                point_on_circle(LISTENER_DRIFT_CENTER, radius, angle),
+                float3::new(x, WALL_CENTER_Y, WALL_Z),
+                rotation,
+                float3::new(WALL_WIDTH, 1.0, WALL_HEIGHT),
+            );
+            engine.world.spawn((
+                transform,
+                LODMesh::new(quad_mesh.clone()),
+                MaterialComponent::new(material),
+            ));
+        }
+
+        // ── The Kairos emblem plaque ───────────────────────────────────
+        let emblem_start = LocalTransform::new(
+            EMBLEM_POSITION,
+            quaternion::from_rotation_x(-FRAC_PI_2),
+            float3::new(EMBLEM_SIZE, 1.0, EMBLEM_SIZE),
+        );
+        engine.world.spawn((
+            emblem_start,
+            LODMesh::new(quad_mesh.clone()),
+            MaterialComponent::new(logo_material),
+            DemoEmblem {
+                start: emblem_start,
+                elapsed: 0.0,
+            },
+        ));
+
+        // ── The ball shower: 25 ECS entities, each with its own body ──
+        for index in 0..BALL_COUNT {
+            let column = (index % BALL_COLUMNS) as f32;
+            let row = (index / BALL_COLUMNS) as f32;
+            let stagger = if (index / BALL_COLUMNS) % 2 == 0 {
+                0.0
+            } else {
+                BALL_COLUMN_SPACING * 0.5
+            };
+            let x = (column - (BALL_COLUMNS as f32 - 1.0) * 0.5) * BALL_COLUMN_SPACING + stagger;
+            let z = (row - 2.0) * BALL_ROW_SPACING;
+            let height = BALL_MIN_HEIGHT + ((index * 7) % BALL_COUNT) as f32 * BALL_HEIGHT_STEP;
+            let radius = BALL_MIN_RADIUS + ((index * 3) % 5) as f32 * BALL_RADIUS_STEP;
+            let start = LocalTransform::new(
+                float3::new(x, height, z),
                 quaternion::IDENTITY,
-                float3::ONE,
+                float3::ONE * (radius * 2.0),
             );
-            // `auto_play` starts each blip as soon as its asset resolves; the
-            // random start offset keeps the twelve looping copies out of phase,
-            // so the ring is heard as a texture whose individual voices fade in
-            // and out rather than as one unison hit.
-            let volume = SpatialAudioVolume::new(
-                smallvec::smallvec![blip_audio.clone()],
-                true,
-                rand::random_range(0.0..AUDIO_VOLUME_START_OFFSET_WINDOW),
-            );
-            world.spawn((transform, volume));
+            let (body, collider) = engine
+                .world
+                .resource_mut::<PhysicsEngine>()
+                .insert_movable_sphere(
+                    radius,
+                    ColliderMaterial {
+                        restitution: BALL_RESTITUTION,
+                    },
+                    start,
+                );
+            let (linear_velocity, angular_velocity) = ball_roll(index, radius);
+            {
+                let mut physics = engine.world.resource_mut::<PhysicsEngine>();
+                physics.set_body_velocity(&body, linear_velocity, angular_velocity);
+                physics.set_body_damping(&body, BALL_LINEAR_DAMPING, BALL_ANGULAR_DAMPING);
+            }
+            engine.world.spawn((
+                start,
+                LODMesh::new(ball_mesh.clone()),
+                MaterialComponent::new(ball_materials[index % ball_materials.len()].clone()),
+                body,
+                collider,
+                DemoBall {
+                    start,
+                    linear_velocity,
+                    angular_velocity,
+                },
+            ));
         }
 
-        // The background track plays on the main (non-spatial) track, so it is
-        // audible from the first frame its asset resolves, wherever the listener
-        // happens to be.
-        world.spawn(BackgroundAudio::new(background_audio, true));
+        // The emblem's gentle bob/sway is a system (the ECS showcase). It is
+        // registered once with the scene; reset only rewinds its clock.
+        let mut schedules = engine.world.get_resource_or_init::<Schedules>();
+        schedules.add_systems(schedule::Update, animate_emblem_system);
+        engine.world.insert_resource(DemoSceneInstalled);
+
+        Self
+    }
+
+    /// Put the demo back into its pre-play state.
+    ///
+    /// Balls go back to their starting heights with the same rolling launch
+    /// velocities a fresh scene gets, the emblem's animation clock restarts,
+    /// and the background track rewinds to the beginning. The camera, the ECS
+    /// schedules and the audio listener stay — only what a run changed is
+    /// restored, so the editor can stop and play the same scene again.
+    pub fn reset(world: &mut World) {
+        if !world.contains_resource::<DemoSceneInstalled>() {
+            return;
+        }
+
+        let balls: Vec<(kairos_ecs::entity::Entity, DemoBall)> = {
+            let mut query = world.query::<(kairos_ecs::entity::Entity, &DemoBall)>();
+            query
+                .iter(world)
+                .map(|(entity, ball)| (entity, *ball))
+                .collect()
+        };
+        for (entity, ball) in &balls {
+            if let Some(mut transform) = world.get_mut::<LocalTransform>(*entity) {
+                *transform = ball.start;
+            }
+        }
+        world.resource_scope::<PhysicsEngine, _>(|world, mut physics| {
+            for (entity, ball) in &balls {
+                if let Some(body) = world.get::<RigidBody>(*entity) {
+                    physics.reset_body(body, ball.start);
+                    physics.set_body_velocity(body, ball.linear_velocity, ball.angular_velocity);
+                }
+            }
+        });
+
+        {
+            let mut query = world.query::<(&mut DemoEmblem, &mut LocalTransform)>();
+            for (mut emblem, mut transform) in query.iter_mut(world) {
+                emblem.elapsed = 0.0;
+                *transform = emblem.start;
+            }
+        }
+
+        let mut query = world.query::<&mut BackgroundAudio>();
+        for mut background in query.iter_mut(world) {
+            background.restart();
+        }
     }
 }
 
-/// The drifting listener's per-frame angle, held in [`drift_listener_system`]'s
-/// `Local` state.
-///
-/// A bare `Local<f32>` would seed to `0.0` (via the blanket
-/// `impl<T: Default> FromWorld for T`); wrapping the angle is what lets
-/// [`FromWorld`] start the drift at [`LISTENER_DRIFT_START_ANGLE`] instead, so
-/// the first frame matches the pose `spawn_audio_scene` spawned.
-struct ListenerDrift {
-    angle: f32,
-}
-
-impl FromWorld for ListenerDrift {
-    fn from_world(_world: &mut World) -> Self {
-        Self {
-            angle: LISTENER_DRIFT_START_ANGLE,
-        }
-    }
-}
-
-/// Advances the listener's purely-local circular drift by one frame.
-///
-/// The listener orbits [`LISTENER_DRIFT_CENTER`] at a constant radius and
-/// angular speed, always facing the centre. No input, camera or physics is
-/// consulted — see the scene notes above [`KairosGame`] for why, and for how to
-/// delete this.
-///
-/// Registered in the engine's `Update` stage, ordered before
-/// [`AudioUpdateSystems`]: this frame's listener position must be written before
-/// the audio driver spatialises against it.
-fn drift_listener_system(
+/// The emblem's per-frame animation: a slight sway around its own vertical
+/// axis and a small vertical bob, both driven by `Time` so a paused editor
+/// freezes it and `Next Frame` advances it by exactly one frame.
+fn animate_emblem_system(
     time: Res<Time>,
-    mut drift: Local<ListenerDrift>,
-    mut listeners: Query<(&mut LocalTransform, &SpatialAudioListenerComponent)>,
+    mut emblems: Query<(&mut DemoEmblem, &mut LocalTransform)>,
 ) {
-    drift.angle = (drift.angle + LISTENER_DRIFT_ANGULAR_SPEED * time.delta_time().as_secs_f32())
-        .rem_euclid(std::f32::consts::TAU);
+    let delta = time.delta_time().as_secs_f32();
+    for (mut emblem, mut transform) in emblems.iter_mut() {
+        emblem.elapsed += delta;
+        let elapsed = emblem.elapsed;
+        let sway = (elapsed * EMBLEM_SWAY_SPEED).sin() * EMBLEM_SWAY_ANGLE;
+        transform.rotation = emblem.start.rotation * quaternion::from_rotation_y(sway);
+        transform.translation = float3::new(
+            emblem.start.translation.x(),
+            emblem.start.translation.y() + (elapsed * EMBLEM_BOB_SPEED).sin() * EMBLEM_BOB_HEIGHT,
+            emblem.start.translation.z(),
+        );
+    }
+}
 
-    let transform = listener_drift_transform(drift.angle);
+#[cfg(test)]
+mod tests {
+    use super::{BALL_COUNT, BALL_MIN_RADIUS, BALL_RADIUS_STEP, ball_roll, lab_quad_mesh};
 
-    // A no-op while the scene holds no listener entity — the query is simply
-    // empty, so a failed `create_listener` degrades to a silent spatial path
-    // rather than a panic.
-    for (mut local_transform, _) in listeners.iter_mut() {
-        *local_transform = transform;
+    #[test]
+    fn the_lab_quad_spans_the_whole_texture_with_an_upward_normal() {
+        let mesh = lab_quad_mesh();
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.indices.len(), 6);
+
+        let uvs: Vec<[f32; 2]> = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.texcoord.to_array())
+            .collect();
+        assert_eq!(uvs, vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        for vertex in &mesh.vertices {
+            assert_eq!(vertex.normal, [0.0, 1.0, 0.0]);
+        }
+
+        // The triangle's geometric normal agrees with the vertex normal, so
+        // the back-face culling of the material keeps the front visible.
+        let [a, b, c] = [0, 2, 1].map(|index| mesh.vertices[index].position);
+        let edge1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let edge2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let normal = [
+            edge1[1] * edge2[2] - edge1[2] * edge2[1],
+            edge1[2] * edge2[0] - edge1[0] * edge2[2],
+            edge1[0] * edge2[1] - edge1[1] * edge2[0],
+        ];
+        assert!(normal[1] > 0.0, "front face points up: {normal:?}");
+    }
+
+    #[test]
+    fn every_ball_starts_out_rolling_without_slipping() {
+        for index in 0..BALL_COUNT {
+            let radius = BALL_MIN_RADIUS + ((index * 3) % 5) as f32 * BALL_RADIUS_STEP;
+            let (linear, angular) = ball_roll(index, radius);
+            let speed = linear.x().hypot(linear.z());
+            assert!(
+                speed > 1.0,
+                "ball {index} needs sideways speed to start rolling, got {speed}"
+            );
+            assert_eq!(linear.y(), 0.0);
+
+            // At the bottom of the sphere, ω × r cancels v: rolling, not
+            // sliding, over the XZ floor when the sphere lands.
+            let contact_x = linear.x() + angular.z() * radius;
+            let contact_z = linear.z() - angular.x() * radius;
+            assert!(
+                contact_x.abs() < 1e-4,
+                "ball {index}: contact x {contact_x}"
+            );
+            assert!(
+                contact_z.abs() < 1e-4,
+                "ball {index}: contact z {contact_z}"
+            );
+        }
     }
 }

@@ -48,12 +48,13 @@ pub mod field;
 pub mod form;
 pub mod list;
 
+pub use crate::play_toolbar::style::PLAY_TOOLBAR;
 pub use crate::toolbar::style::TOOLBAR;
 pub use catalog::{SharedStyleDef, StyleCatalog};
 pub use color_picker::{COLOR_PICKER, ColorPickerSkin};
 pub use field::{EDITOR_FIELD, EditorFieldStyle};
 pub use fonts::{EditorFontPriority, EditorFonts, FONTS};
-pub use form::{FORM, EditorFormStyle};
+pub use form::{EditorFormStyle, FORM};
 pub use list::{LIST, ListStyle};
 pub use modal::{MODAL, ModalSkin};
 pub use registry::SharedStyles;

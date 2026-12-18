@@ -36,9 +36,10 @@ use kairos_editor_widgets::modal::ModalStyle;
 use kairos_log::{Level, StackFrame};
 use kairos_profile::Profiler;
 
+use crate::play_toolbar::style::PlayToolBarStyle;
 use crate::shared_style::{
     COLOR_PICKER, ColorPickerSkin, EDITOR_FIELD, EditorFieldStyle, EditorFormStyle, FORM, LIST,
-    ListStyle, MODAL, ModalSkin, SharedStyle, SharedStyles, TOOLBAR,
+    ListStyle, MODAL, ModalSkin, PLAY_TOOLBAR, SharedStyle, SharedStyles, TOOLBAR,
 };
 use crate::toolbar::style::ToolBarStyle;
 
@@ -124,6 +125,18 @@ pub trait HostView {
     ) -> Option<egui::TextureId> {
         None
     }
+
+    /// The Game panel's view texture for this frame, when the host has rendered
+    /// one.
+    ///
+    /// A GPU texture handle is a host resource (same seam as
+    /// [`Self::project_thumbnail`]): the app owns the render target and binds
+    /// the texture after it presents; the panel only paints the id. `None`
+    /// until the first frame's texture has arrived, which the panel draws as
+    /// an empty black body.
+    fn game_view_texture(&self) -> Option<egui::TextureId> {
+        None
+    }
 }
 
 /// Read-only snapshot handed to feature components for one UI pass.
@@ -172,6 +185,11 @@ impl<'a> Frame<'a> {
     /// The live toolbar skin.
     pub fn toolbar_style(&self) -> &'a ToolBarStyle {
         self.shared_style(TOOLBAR)
+    }
+
+    /// The live Play / Pause / Next Frame toolbar skin.
+    pub fn play_toolbar_style(&self) -> &'a PlayToolBarStyle {
+        self.shared_style(PLAY_TOOLBAR)
     }
 
     /// The value fields' runtime tokens, projected from the shared skin.

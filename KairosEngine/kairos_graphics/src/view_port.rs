@@ -79,7 +79,7 @@ pub struct SceneView {
 }
 
 /// The Game window's view: the game camera's frame buffer.
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub struct GameView {
     /// Written by the UI layer (`Message::UpdateGameWindowSize` /
     /// `Message::CloseGameTab`).
@@ -88,6 +88,23 @@ pub struct GameView {
     pub camera: Option<Entity>,
     /// Rebuilt every frame by the extract stage.
     pub draws: Vec<DrawCommand>,
+    /// Colour the Game panel clears to before drawing (linear RGBA).
+    ///
+    /// Scene content: a clear-colour choice is part of the game's look, so the
+    /// scene assembly sets it. The host copies it onto the view's colour
+    /// attachment; the default is the engine's historical backdrop.
+    pub clear_color: [f64; 4],
+}
+
+impl Default for GameView {
+    fn default() -> Self {
+        Self {
+            size: ViewportSize::default(),
+            camera: None,
+            draws: Vec::new(),
+            clear_color: crate::attachment::DEFAULT_CLEAR_COLOR,
+        }
+    }
 }
 
 /// `ViewResource` is three accessors over the same three fields in every view

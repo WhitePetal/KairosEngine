@@ -39,6 +39,10 @@ pub struct ButtonStyle {
     pub hover_fill: Color32,
     /// Background while pressed, open, or selected (toggle on).
     pub active_fill: Color32,
+    /// Background when disabled. `None` keeps the historical transparent
+    /// disabled button; a toolbar that keeps its boxes visible while disabled
+    /// (Unity's play controls) sets it to its idle fill.
+    pub disabled_fill: Option<Color32>,
     /// Outline drawn inside the fill.
     ///
     /// `Stroke::NONE` (the default) is the flat editor chrome: menu bar items
@@ -62,6 +66,7 @@ impl ButtonStyle {
             fill: Color32::TRANSPARENT,
             hover_fill: Color32::TRANSPARENT,
             active_fill: Color32::TRANSPARENT,
+            disabled_fill: None,
             stroke: Stroke::NONE,
             corner_radius: CornerRadius::ZERO,
             padding: vec2(8.0, 2.0),
@@ -74,6 +79,12 @@ impl ButtonStyle {
         self.fill = fill;
         self.hover_fill = hover_fill;
         self.active_fill = active_fill;
+        self
+    }
+
+    /// Keep an idle-looking fill behind a disabled button.
+    pub fn disabled_fill(mut self, fill: Color32) -> Self {
+        self.disabled_fill = Some(fill);
         self
     }
 
@@ -292,7 +303,7 @@ impl Widget for Button<'_> {
         let response = ui.interact(rect, id, sense);
 
         let fill = if !enabled {
-            Color32::TRANSPARENT
+            self.style.disabled_fill.unwrap_or(Color32::TRANSPARENT)
         } else if self.selected == Some(true) || response.is_pointer_button_down_on() {
             self.style.active_fill
         } else if response.hovered() {
@@ -501,8 +512,9 @@ mod tests {
             .collect();
 
         assert!(
-            outlines.iter().any(|(painted, stroke)| *painted == rect
-                && *stroke == style.stroke),
+            outlines
+                .iter()
+                .any(|(painted, stroke)| *painted == rect && *stroke == style.stroke),
             "the outline should cover {rect:?}, painted {outlines:?}"
         );
     }

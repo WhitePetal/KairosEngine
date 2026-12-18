@@ -137,6 +137,52 @@ impl PhysicsEngine {
         )
     }
 
+    /// Gives a dynamic body a linear and an angular velocity.
+    ///
+    /// A sphere dropped straight onto a flat floor has zero speed at its
+    /// contact point, so friction has no tangential motion to turn into a
+    /// spin: it only bounces. Seeding a horizontal velocity is what lets the
+    /// contact friction start the ball rolling. Passing the matching angular
+    /// velocity (`(v.z / r, 0, -v.x / r)` for a sphere rolling over the XZ
+    /// plane) starts it out rolling without slipping instead of skidding.
+    /// Returns whether the handle resolved.
+    pub fn set_body_velocity(&mut self, body: &RigidBody, linear: float3, angular: float3) -> bool {
+        let Some(rapier_body) = self.rigid_body_set.get_mut(body.handle) else {
+            log::warn!(
+                "skipping dangling rigid body handle {:?} on set velocity",
+                body.handle
+            );
+            return false;
+        };
+        rapier_body.set_linvel(to_rapier_vec3(linear), true);
+        rapier_body.set_angvel(to_rapier_vec3(angular), true);
+        true
+    }
+
+    /// Sets a dynamic body's linear and angular damping.
+    ///
+    /// A rolling sphere on a flat floor has no implicit rolling resistance:
+    /// without damping it keeps its speed forever. These factors let a demo
+    /// turn its rolling balls gradually back into a resting pile. Returns
+    /// whether the handle resolved.
+    pub fn set_body_damping(
+        &mut self,
+        body: &RigidBody,
+        linear_damping: f32,
+        angular_damping: f32,
+    ) -> bool {
+        let Some(rapier_body) = self.rigid_body_set.get_mut(body.handle) else {
+            log::warn!(
+                "skipping dangling rigid body handle {:?} on set damping",
+                body.handle
+            );
+            return false;
+        };
+        rapier_body.set_linear_damping(linear_damping);
+        rapier_body.set_angular_damping(angular_damping);
+        true
+    }
+
     /// Eagerly inserts a standalone immovable box collider — no body — placed
     /// at `initial` once, at construction.
     ///
@@ -155,6 +201,31 @@ impl PhysicsEngine {
         Collider {
             handle: self.collider_set.insert(collider),
         }
+    }
+
+    /// Teleports a dynamic body back to `initial` and clears the motion its
+    /// previous run accumulated.
+    ///
+    /// The "stop and replay" seam an editor's play control needs: set the
+    /// body's pose, zero its linear and angular velocity, and drop any forces
+    /// left from the last step. The caller also restores the entity's
+    /// `LocalTransform` to `initial`; the physics step's push reads it back
+    /// into the body on the next fixed frame. Returns whether the handle
+    /// resolved.
+    pub fn reset_body(&mut self, body: &RigidBody, initial: LocalTransform) -> bool {
+        let Some(rapier_body) = self.rigid_body_set.get_mut(body.handle) else {
+            log::warn!(
+                "skipping dangling rigid body handle {:?} on reset",
+                body.handle
+            );
+            return false;
+        };
+        rapier_body.set_position(pose_from(initial), true);
+        rapier_body.set_linvel(Vector3::ZERO, true);
+        rapier_body.set_angvel(Vector3::ZERO, true);
+        rapier_body.reset_forces(true);
+        rapier_body.reset_torques(true);
+        true
     }
 
     /// Advances the rapier simulation by one step of `dt` seconds.

@@ -19,6 +19,7 @@ mod cursor;
 mod effects;
 mod external_launchers;
 mod eyedropper;
+mod game_view;
 mod host;
 mod layout;
 mod paths;
@@ -28,6 +29,7 @@ use kairos_engine::{
     Engine,
     kairos_settings::EngineSettings,
     runtime::{RuntimeConfig, run},
+    time::Time,
 };
 use winit::dpi::LogicalSize;
 
@@ -73,7 +75,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         texture_compression: settings.texture_compression,
     };
 
-    run(engine, config, |_engine, proxy| {
+    run(engine, config, |engine, proxy| {
+        // The `KairosGame` lab demo (tiled floor, checker walls, Kairos
+        // emblem, 25 falling balls, a looping BGM and a sky clear colour) is
+        // the game content the Game panel shows. It is assembled once, before
+        // the first frame, exactly as the legacy editor did in `Editor::new`.
+        //
+        // The audio scene needs the engine's `AudioEngine` resource. A machine
+        // that fell back to `Engine::headless` (no audio device) still gets
+        // the editor; there is simply no demo to play there.
+        if engine
+            .world
+            .contains_resource::<kairos_engine::audio::AudioEngine>()
+        {
+            kairos_engine::kairos_game::KairosGame::new(engine);
+            // The editor boots with the simulation stopped. The first
+            // `Engine::update` runs before any UI exists, so freeze the clock
+            // here rather than after the first toolbar pass.
+            engine.world.resource_mut::<Time>().pause();
+        } else {
+            kairos_log::warn!(
+                target: "kairos_editor",
+                "audio engine unavailable; the demo scene was not assembled"
+            );
+        }
         host::EditorLayer::new(proxy)
     })
 }

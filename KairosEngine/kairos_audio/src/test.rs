@@ -159,6 +159,28 @@ fn background_audio_plays_once_its_asset_is_loaded() {
     assert_eq!(playing.state(), PlaybackState::Playing);
 }
 
+/// Restart stops the current handle and rewinds the state machine: the next
+/// two updates walk the normal `Created → WaitLoading → Playing` chain again.
+#[test]
+fn restarting_background_audio_plays_it_from_the_start_again() {
+    let mut harness = Harness::with_loaded_asset(true);
+    harness.update();
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Playing);
+
+    harness
+        .world
+        .get_mut::<BackgroundAudio>(harness.entity)
+        .expect("the background entity keeps its component")
+        .restart();
+    assert_eq!(harness.state(), AudioState::Created);
+
+    harness.update();
+    assert_eq!(harness.state(), AudioState::WaitLoading);
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Playing);
+}
+
 /// `Playing` follows the kira handle: once the sound has run out the state
 /// machine reports `Completed`.
 #[test]

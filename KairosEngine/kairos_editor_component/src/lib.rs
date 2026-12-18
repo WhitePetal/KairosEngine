@@ -134,6 +134,7 @@ pub mod console;
 pub mod frame;
 pub mod panel;
 pub mod panels;
+pub mod play_toolbar;
 pub mod shared_style;
 pub mod skin;
 pub mod style_row;

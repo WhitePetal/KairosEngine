@@ -363,6 +363,15 @@ impl RenderPipeline {
         };
 
         let attachments = graphics_graph.attachments;
+        let attachment_clear_colors: Vec<wgpu::Color> = attachments
+            .iter()
+            .map(|attachment| wgpu::Color {
+                r: attachment.clear_color[0],
+                g: attachment.clear_color[1],
+                b: attachment.clear_color[2],
+                a: attachment.clear_color[3],
+            })
+            .collect();
         let mut attachment_views = Vec::with_capacity(attachments.len());
         let mut render_pass_color_attachments = Vec::with_capacity(attachments.len());
         let depth_attachments = graphics_graph.depth_attachments;
@@ -403,18 +412,13 @@ impl RenderPipeline {
                 attachment_views.push(view);
             }
         }
-        for view in &attachment_views {
+        for (view, clear_color) in attachment_views.iter().zip(&attachment_clear_colors) {
             let render_pass_color_attachment = RenderPassColorAttachment {
                 view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: Operations {
-                    load: LoadOp::Clear(wgpu::Color {
-                        r: 0.1,
-                        g: 0.2,
-                        b: 0.3,
-                        a: 1.0,
-                    }),
+                    load: LoadOp::Clear(*clear_color),
                     store: StoreOp::Store,
                 },
             };
@@ -615,12 +619,8 @@ impl RenderPipeline {
                         attachment.ops.load = LoadOp::Load;
                     }
                     super::attachment::AttachmentLoadAction::LoadClear => {
-                        attachment.ops.load = LoadOp::Clear(wgpu::Color {
-                            r: 0.1,
-                            g: 0.2,
-                            b: 0.3,
-                            a: 1.0,
-                        });
+                        // The cloned attachment already carries the LoadClear
+                        // built above with this attachment's own clear color.
                     }
                     super::attachment::AttachmentLoadAction::DontCare => {
                         attachment.ops.load = LoadOp::DontCare(LoadOpDontCare::default());

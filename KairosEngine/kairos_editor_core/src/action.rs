@@ -10,6 +10,7 @@
 //! so no slice becomes a second global message bus.
 
 use crate::external_launchers::ExternalLaunchersAction;
+use crate::game::GameAction;
 use crate::panel::PanelId;
 use crate::project::ProjectAction;
 use crate::style::{SharedStyleId, Skin};
@@ -31,6 +32,8 @@ pub enum Action {
     Style(StyleAction),
     /// Shared styles: editor-shell appearance that no panel instance owns.
     SharedStyle(SharedStyleAction),
+    /// The simulation: play/pause/step and the Game view's render-target size.
+    Game(GameAction),
 }
 
 /// Intents produced by panel chrome: tab close buttons, toolbar toggles, ...

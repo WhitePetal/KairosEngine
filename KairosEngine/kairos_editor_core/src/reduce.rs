@@ -15,6 +15,7 @@
 
 mod app;
 mod external_launchers;
+mod game;
 mod layout;
 mod project;
 mod shared_style;
@@ -30,5 +31,6 @@ pub fn reduce(state: &mut EditorState, action: Action) -> Vec<Effect> {
         Action::ExternalLaunchers(action) => external_launchers::reduce(state, action),
         Action::Style(action) => style::reduce(state, action),
         Action::SharedStyle(action) => shared_style::reduce(state, action),
+        Action::Game(action) => game::reduce(state, action),
     }
 }

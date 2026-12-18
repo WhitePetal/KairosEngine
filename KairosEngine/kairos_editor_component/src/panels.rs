@@ -29,6 +29,7 @@ mod console;
 // `panels::external_launchers::ask::show` from its own pass (the rest of the
 // panels stay reached only through their declarations).
 pub mod external_launchers;
+mod game;
 mod hierarchy;
 mod inspector;
 mod preferences;
@@ -43,6 +44,7 @@ pub use console::CONSOLE;
 pub use console::style::ConsoleStyle;
 pub use external_launchers::EXTERNAL_LAUNCHERS;
 pub use external_launchers::style::ExternalLaunchersPanelStyle;
+pub use game::GAME;
 pub use hierarchy::HIERARCHY;
 pub use inspector::INSPECTOR;
 pub use preferences::PREFERENCES;
@@ -108,7 +110,7 @@ mod tests {
     #[test]
     fn every_builtin_panel_is_collected_once() {
         let catalog = catalog();
-        assert_eq!(catalog.len(), 9);
+        assert_eq!(catalog.len(), 10);
 
         let mut kinds: Vec<PanelId> = catalog.kinds().collect();
         kinds.sort_unstable();

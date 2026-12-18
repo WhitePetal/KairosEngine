@@ -5,26 +5,36 @@ use std::time::Instant;
 
 use kairos_editor_component::{
     ConsoleLine, ConsoleLog, EditorInfo, Frame, HostView, PageSkin, PanelContext, PanelHost,
-    PanelInstanceId, UiOut, panels, shared_style::SharedStyles, shared_style::StyleCatalog,
-    toolbar::ToolBar,
+    PanelInstanceId, UiOut, panels, play_toolbar::PlayToolBar, shared_style::SharedStyles,
+    shared_style::StyleCatalog, toolbar::ToolBar,
 };
 use kairos_editor_core::project::{ScanReason, SelectMode};
 use kairos_editor_core::{
-    Action, AppAction, EditorState, Effect, ExternalLaunchersAction, LayoutAction, LayoutState,
-    PanelId, ProjectAction, ProjectState, SharedStyleAction, StyleAction, reduce,
+    Action, AppAction, EditorState, Effect, ExternalLaunchersAction, GameAction, LayoutAction,
+    LayoutState, PanelId, PlayMode, ProjectAction, ProjectState, SharedStyleAction, StyleAction,
+    reduce,
 };
 use kairos_editor_docking::{
     docker::{DockState, Docker},
     split::Fraction,
     tree::NodeIndex,
 };
-use kairos_engine::Engine;
+use kairos_engine::{
+    Engine,
+    graphics::{
+        graphics_graph::GraphicsCommand,
+        view_port::{GameView, ViewportSize},
+    },
+    kairos_game::KairosGame,
+    time::Time,
+};
 use kairos_log::SinkHandle;
 use kairos_profile::{Category, Profiler};
 
 use crate::consts;
 use crate::effects::EffectExecutor;
 use crate::external_launchers::ExternalLaunchersService;
+use crate::game_view::GameViewHost;
 use crate::layout::{self, LayoutFile, LayoutPersist};
 use crate::project::ProjectService;
 use crate::project::thumbnail::Thumbnails;
@@ -76,6 +86,7 @@ struct HostScope<'a> {
     console: Arc<ConsoleLog>,
     thumbnails: Arc<Thumbnails>,
     profiler: Option<&'a Profiler>,
+    game_view_texture: Option<egui::TextureId>,
 }
 
 impl HostView for HostScope<'_> {
@@ -94,6 +105,10 @@ impl HostView for HostScope<'_> {
         relative: &str,
     ) -> Option<egui::TextureId> {
         self.thumbnails.get(ctx, root, relative)
+    }
+
+    fn game_view_texture(&self) -> Option<egui::TextureId> {
+        self.game_view_texture
     }
 }
 
@@ -122,8 +137,9 @@ fn editor_info() -> EditorInfo {
 /// a placement effect. This is app policy, not panel metadata: which panels a
 /// fresh editor shows is a product decision, so it does not live in the
 /// catalog.
-const BOOT_PANELS: [PanelId; 6] = [
+const BOOT_PANELS: [PanelId; 7] = [
     panels::SCENE,
+    panels::GAME,
     panels::INSPECTOR,
     panels::PROJECT,
     panels::CONSOLE,
@@ -171,6 +187,7 @@ fn default_dock(host: &PanelHost) -> DockState<PanelInstanceId> {
     let console = host.id_of(panels::CONSOLE).expect("console instance");
     let profiler = host.id_of(panels::PROFILER).expect("profiler instance");
     let hierarchy = host.id_of(panels::HIERARCHY).expect("hierarchy instance");
+    let game = host.id_of(panels::GAME).expect("game instance");
 
     let mut dock: DockState<PanelInstanceId> = DockState::new();
     let [scene_leaf, _inspector_leaf] = dock.main_surface_mut().split_right(
@@ -179,6 +196,10 @@ fn default_dock(host: &PanelHost) -> DockState<PanelInstanceId> {
         vec![inspector],
     );
     dock.main_surface_mut()[scene_leaf].append_tab(scene);
+    // Unity/Tuanjie's default layout puts Game beside Scene in the same tab
+    // group and shows Game first. `append_tab` makes the tab it adds active, so
+    // appending Game after Scene is exactly that default.
+    dock.main_surface_mut()[scene_leaf].append_tab(game);
     let [top, _bottom] = dock.main_surface_mut().split_bottom(
         scene_leaf,
         Fraction::new(0.7),
@@ -222,6 +243,15 @@ pub struct EditorApp {
     dock: DockState<PanelInstanceId>,
     host_view: AppHost,
     tool_bar: ToolBar,
+    /// The Play / Pause / Next Frame row right below the menu bar.
+    play_tool_bar: PlayToolBar,
+    /// Host side of the Game view: the render pass and its egui texture.
+    game_view: GameViewHost,
+    /// The `state.game.step_requests` value the virtual clock has already been
+    /// told about; a larger value means the user asked for a new step frame.
+    applied_step_requests: u64,
+    /// The `state.game.reset_requests` value whose scene reset has already run.
+    applied_reset_requests: u64,
     /// Host work returned by the last reduce. Executed in the next frame's host
     /// phase, after the panel host has synced its instances.
     pending_effects: Vec<Effect>,
@@ -381,6 +411,10 @@ impl EditorApp {
             dock,
             host_view,
             tool_bar,
+            play_tool_bar: PlayToolBar::new(),
+            game_view: GameViewHost::new(),
+            applied_step_requests: 0,
+            applied_reset_requests: 0,
             pending_effects: Vec::new(),
             inbox,
             project,
@@ -755,6 +789,14 @@ fn describe(action: &Action) -> String {
             }
             SharedStyleAction::Commit { style } => format!("save {style} shared skin"),
         },
+        Action::Game(action) => match action {
+            GameAction::TogglePlay => "game toggle play".to_owned(),
+            GameAction::TogglePause => "game toggle pause".to_owned(),
+            GameAction::Step => "game next frame".to_owned(),
+            GameAction::SetViewSize { width, height } => {
+                format!("game view size: {width}x{height}")
+            }
+        },
     }
 }
 
@@ -801,7 +843,7 @@ impl EditorApp {
     /// engine's wall-clock `Time` in step with the loop — the engine samples its
     /// own delta in `First`, so it only needs the frames to keep coming, never a
     /// timestamp handed in by the host.
-    pub(crate) fn ui(&mut self, engine: &Engine, ui: &mut egui::Ui) {
+    pub(crate) fn ui(&mut self, engine: &mut Engine, ui: &mut egui::Ui) {
         let committed = {
             kairos_profile::scope!(Category::Editor, "Kairos.Editor.Frame");
 
@@ -818,12 +860,19 @@ impl EditorApp {
                 engine.profiler().set_recording(false);
             }
 
+            // The bind requested by the previous frame's present has arrived by
+            // now; take it before the UI pass so the Game panel paints this
+            // frame's texture.
+            self.game_view.poll();
+            let game_view_texture = self.game_view.texture_id();
+
             // Built before the destructure below: it borrows the engine, not the
             // app, so the dock pass can still take `self` apart by field.
             let host_scope = HostScope {
                 console: self.host_view.console.clone(),
                 thumbnails: self.host_view.thumbnails.clone(),
                 profiler: Some(engine.profiler()),
+                game_view_texture,
             };
 
             {
@@ -833,12 +882,16 @@ impl EditorApp {
                     host,
                     dock,
                     tool_bar,
+                    play_tool_bar,
                     pages,
                     shared_styles,
                     ..
                 } = self;
                 let frame = Frame::new(state, &host_scope, shared_styles).with_pages(pages);
                 tool_bar.ui(ui, &frame, &mut out);
+                // The play controls sit on their own strip directly below the
+                // menu bar, above the dock and every panel body.
+                play_tool_bar.ui(ui, &frame, &mut out);
                 let mut viewer = host.viewer(&mut out, frame);
                 Docker::new("kairos_editor_docker", dock).show(ui, &mut viewer);
 
@@ -859,6 +912,10 @@ impl EditorApp {
                 // Focus is instance-keyed in `LayoutState`; the dock owns the live
                 // instance ids, so the committed frame mirrors them back.
                 self.state.layout.set_focus(self.dock.focused_tab());
+                // Play / pause / step and the Game view size are intents in the
+                // state tree; this is where the committed pass hands them to
+                // the engine's clock and view resource.
+                self.sync_game(engine);
             }
 
             !ui.ctx().will_discard()
@@ -871,6 +928,80 @@ impl EditorApp {
         // is recording, record). This is the whole of the frame-pacing policy
         // for now — repaint every frame, capped by vsync.
         ui.ctx().request_repaint();
+    }
+
+    /// Hand the committed frame's game intent to the engine.
+    ///
+    /// `Play` / `Pause` / `Stopped` decide whether the virtual clock runs:
+    /// [`PlayMode::Stopped`] and [`PlayMode::Paused`] freeze it through
+    /// `Time::pause`, which stops fixed-step physics and every time-driven
+    /// system while rendering, asset loading and the editor keep running.
+    /// [`PlayMode::Playing`] resumes it. A new `step_requests` count queues
+    /// that many single-frame updates: each reports `STEP_DELTA` while still
+    /// paused, then the clock freezes again.
+    ///
+    /// The Game panel's requested pixel size becomes the engine's
+    /// `GameView.size`. A closed Game panel asks for `0 × 0`, so the host
+    /// builds no Game pass at all.
+    fn sync_game(&mut self, engine: &mut Engine) {
+        let play = self.state.game.play;
+        {
+            let mut time = engine.world.resource_mut::<Time>();
+            match play {
+                PlayMode::Playing => {
+                    if time.is_paused() {
+                        time.resume();
+                    }
+                }
+                PlayMode::Stopped | PlayMode::Paused => {
+                    if !time.is_paused() {
+                        time.pause();
+                    }
+                }
+            }
+        }
+
+        let requested = self.state.game.step_requests;
+        if play == PlayMode::Paused {
+            while self.applied_step_requests < requested {
+                engine.world.resource_mut::<Time>().request_step();
+                self.applied_step_requests += 1;
+            }
+        } else {
+            // Play overtook a step request (both acted on in one pass): the
+            // running clock advances on its own, so do not leave a step armed
+            // to fire the next time the simulation pauses.
+            self.applied_step_requests = requested;
+        }
+
+        // Steering Play off requests a reset: the demo goes back to its
+        // pre-play ball poses, velocities, emblem clock and background track.
+        let requested_resets = self.state.game.reset_requests;
+        while self.applied_reset_requests < requested_resets {
+            KairosGame::reset(&mut engine.world);
+            self.applied_reset_requests += 1;
+        }
+
+        let wanted = if self.state.layout.is_open(panels::GAME) {
+            let (width, height) = self.state.game.view_size;
+            ViewportSize::new(width, height)
+        } else {
+            ViewportSize::new(0, 0)
+        };
+        let mut view = engine.world.resource_mut::<GameView>();
+        if view.size != wanted {
+            view.size = wanted;
+        }
+    }
+
+    /// Build the Game panel's render pass for this frame.
+    ///
+    /// The host layer calls this after the UI pass and pushes the command
+    /// *before* the egui command: the pass's `BindAttachmentToEgui` node must
+    /// register the Game texture before the egui pass paints it. `None` means
+    /// the Game view has no renderable size.
+    pub(crate) fn game_view_command(&mut self, engine: &Engine) -> Option<GraphicsCommand> {
+        self.game_view.command(engine)
     }
 }
 
@@ -964,6 +1095,10 @@ mod tests {
             dock,
             host_view: AppHost::new(),
             tool_bar,
+            play_tool_bar: PlayToolBar::new(),
+            game_view: GameViewHost::new(),
+            applied_step_requests: 0,
+            applied_reset_requests: 0,
             pending_effects: Vec::new(),
             inbox: VecDeque::new(),
             // Scans run on the calling thread here: the protocol is what these
@@ -1141,12 +1276,12 @@ mod tests {
     fn draw_pipeline_runs_end_to_end() {
         let _guard = UI_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let mut app = build();
-        let engine = Engine::headless();
+        let mut engine = Engine::headless();
         let ctx = egui::Context::default();
 
         let expected = open_panel_count(&app);
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&engine, ui));
+        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
 
         assert_eq!(app.host.ids().count(), expected);
         assert_eq!(app.dock.tabs().len(), expected);
@@ -1165,7 +1300,7 @@ mod tests {
         // into the store.
         engine.update();
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&engine, ui));
+        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
         engine.update();
 
         let profiler = engine.profiler();
@@ -1378,7 +1513,7 @@ mod tests {
     fn quitting_asks_the_window_to_close() {
         let _guard = UI_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let mut app = build();
-        let engine = Engine::headless();
+        let mut engine = Engine::headless();
 
         let mut out = UiOut::new();
         out.push(Action::App(AppAction::QuitRequested));
@@ -1388,7 +1523,7 @@ mod tests {
         // close request therefore belongs to that frame's viewport output.
         let ctx = egui::Context::default();
         app.begin_frame(&ctx);
-        let output = ctx.run_ui(raw_input(), |ui| app.ui(&engine, ui));
+        let output = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
 
         let close_requested = output
             .viewport_output
@@ -1413,6 +1548,7 @@ mod tests {
             console: host.console.clone(),
             thumbnails: host.thumbnails.clone(),
             profiler: Some(engine.profiler()),
+            game_view_texture: None,
         };
         assert!(
             scope.profiler().is_some(),
@@ -1427,6 +1563,7 @@ mod tests {
             console: host.console.clone(),
             thumbnails: host.thumbnails.clone(),
             profiler: None,
+            game_view_texture: None,
         };
         host.console.push(&kairos_log::Record::new(
             kairos_log::Level::Info,
@@ -1446,12 +1583,12 @@ mod tests {
     fn closing_the_profiler_tab_stops_recording() {
         let _guard = UI_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let mut app = build();
-        let engine = Engine::headless();
+        let mut engine = Engine::headless();
         engine.profiler().set_recording(true);
 
         let ctx = egui::Context::default();
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&engine, ui));
+        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
         assert!(
             engine.profiler().is_recording(),
             "the first pass starts the capture"
@@ -1459,7 +1596,7 @@ mod tests {
 
         app.state.layout.close(panels::PROFILER);
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&engine, ui));
+        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
 
         assert!(
             !engine.profiler().is_recording(),
@@ -1477,6 +1614,7 @@ mod tests {
             console: app.host_view.console.clone(),
             thumbnails: app.host_view.thumbnails.clone(),
             profiler: Some(engine.profiler()),
+            game_view_texture: None,
         };
 
         let mut out = UiOut::new();
@@ -2037,11 +2175,11 @@ mod tests {
     fn preferences_publish_the_scrub_and_text_cursors() {
         let _guard = UI_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let mut app = build();
-        let engine = Engine::headless();
+        let mut engine = Engine::headless();
         let ctx = egui::Context::default();
 
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&engine, ui));
+        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
         apply(
             &mut app,
             Action::Layout(LayoutAction::ShowPanel {
@@ -2050,7 +2188,7 @@ mod tests {
             &ctx,
         );
         app.begin_frame(&ctx);
-        let mut output = ctx.run_ui(raw_input(), |ui| app.ui(&engine, ui));
+        let mut output = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
 
         for _ in 0..4 {
             let mut input = raw_input();
@@ -2064,11 +2202,11 @@ mod tests {
                 },
             ];
             app.begin_frame(&ctx);
-            output = ctx.run_ui(input, |ui| app.ui(&engine, ui));
+            output = ctx.run_ui(input, |ui| app.ui(&mut engine, ui));
         }
         for _ in 0..90 {
             app.begin_frame(&ctx);
-            output = ctx.run_ui(raw_input(), |ui| app.ui(&engine, ui));
+            output = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
         }
 
         let mut name = None;
@@ -2085,7 +2223,7 @@ mod tests {
             let mut input = raw_input();
             input.events = vec![egui::Event::PointerMoved(name + offset)];
             app.begin_frame(&ctx);
-            ctx.run_ui(input, |ui| app.ui(&engine, ui))
+            ctx.run_ui(input, |ui| app.ui(&mut engine, ui))
                 .platform_output
                 .cursor_icon
         };
@@ -2390,6 +2528,293 @@ mod tests {
             app.state.external_launchers.detection,
             kairos_editor_core::DetectionState::Idle,
             "the detection completion landed on the next frame"
+        );
+    }
+
+    /// One committed editor pass (the engine's `update` is the test's to call).
+    fn ui_pass(
+        app: &mut EditorApp,
+        engine: &mut Engine,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        app.begin_frame(ctx);
+        let mut input = raw_input();
+        input.time = Some(time);
+        input.events = events;
+        let _ = ctx.run_ui(input, |ui| app.ui(engine, ui));
+    }
+
+    fn game_action(action: GameAction) -> Action {
+        Action::Game(action)
+    }
+
+    /// The state tree's play intent is the only thing the clock listens to.
+    /// Stopped and Paused freeze the virtual clock; Play resumes it; each Step
+    /// buys exactly one `STEP_DELTA` update and freezes again.
+    #[test]
+    fn the_play_state_drives_the_virtual_clock_and_single_frame_steps() {
+        let _guard = UI_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut app = build();
+        let mut engine = Engine::headless();
+        let ctx = egui::Context::default();
+
+        ui_pass(&mut app, &mut engine, &ctx, Vec::new(), 0.0);
+        assert_eq!(app.state.game.play, PlayMode::Stopped);
+        assert!(
+            engine.time().is_paused(),
+            "a stopped editor boots with the virtual clock frozen"
+        );
+
+        app.pump({
+            let mut out = UiOut::new();
+            out.push(game_action(GameAction::TogglePlay));
+            out
+        });
+        ui_pass(&mut app, &mut engine, &ctx, Vec::new(), 0.016);
+        assert_eq!(app.state.game.play, PlayMode::Playing);
+        assert!(
+            !engine.time().is_paused(),
+            "Play lets the virtual clock run"
+        );
+
+        app.pump({
+            let mut out = UiOut::new();
+            out.push(game_action(GameAction::TogglePause));
+            out
+        });
+        ui_pass(&mut app, &mut engine, &ctx, Vec::new(), 0.032);
+        assert_eq!(app.state.game.play, PlayMode::Paused);
+        assert!(engine.time().is_paused(), "Pause freezes the virtual clock");
+
+        for step in 0..2 {
+            app.pump({
+                let mut out = UiOut::new();
+                out.push(game_action(GameAction::Step));
+                out
+            });
+            ui_pass(
+                &mut app,
+                &mut engine,
+                &ctx,
+                Vec::new(),
+                0.048 + step as f64 * 0.016,
+            );
+            assert_eq!(app.state.game.play, PlayMode::Paused);
+            assert_eq!(engine.time().pending_steps(), 1);
+
+            engine.update();
+            assert_eq!(
+                engine.time().delta_time(),
+                kairos_engine::time::STEP_DELTA,
+                "Next Frame advances exactly one step frame"
+            );
+            engine.update();
+            assert_eq!(
+                engine.time().delta_time(),
+                std::time::Duration::ZERO,
+                "the clock is frozen again after the one stepped frame"
+            );
+        }
+    }
+
+    /// The Play button is an ordinary egui widget: a real click through the
+    /// whole editor pass reaches the reducer and resumes the clock.
+    #[test]
+    fn clicking_the_play_button_resumes_the_virtual_clock() {
+        let _guard = UI_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut app = build();
+        let mut engine = Engine::headless();
+        let ctx = egui::Context::default();
+
+        ui_pass(&mut app, &mut engine, &ctx, Vec::new(), 0.0);
+        let rect = ctx
+            .read_response(egui::Id::new(("play_toolbar", "play")))
+            .expect("the Play button has a response")
+            .rect;
+        let center = rect.center();
+
+        ui_pass(
+            &mut app,
+            &mut engine,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.016,
+        );
+        ui_pass(
+            &mut app,
+            &mut engine,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.032,
+        );
+
+        assert_eq!(app.state.game.play, PlayMode::Playing);
+        assert!(!engine.time().is_paused());
+    }
+
+    /// The Game panel's measured pixel size is mirrored into `GameView.size`;
+    /// closing the panel narrows it to `0 × 0`, which makes the host build no
+    /// Game pass.
+    #[test]
+    fn the_game_view_size_follows_the_game_panel() {
+        let _guard = UI_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut app = build();
+        let mut engine = Engine::headless();
+        let ctx = egui::Context::default();
+        assert!(
+            app.state.layout.is_open(panels::GAME),
+            "a first-run layout now includes the Game panel"
+        );
+
+        ui_pass(&mut app, &mut engine, &ctx, Vec::new(), 0.0);
+        let size = engine.world.resource::<GameView>().size;
+        assert!(
+            size.is_renderable(),
+            "the active Game panel measured a view"
+        );
+        assert_eq!(
+            (size.width, size.height),
+            app.state.game.view_size,
+            "the panel's pixel request is what the host writes to GameView.size"
+        );
+
+        app.pump({
+            let mut out = UiOut::new();
+            out.push(Action::Layout(LayoutAction::ClosePanel {
+                panel: panels::GAME,
+            }));
+            out
+        });
+        ui_pass(&mut app, &mut engine, &ctx, Vec::new(), 0.016);
+        assert_eq!(
+            engine.world.resource::<GameView>().size,
+            ViewportSize::new(0, 0),
+            "a closed Game panel asks the host for no render target"
+        );
+    }
+
+    /// Unity's two toggles: Play enters and leaves play mode (leaving asks for
+    /// the demo reset); Pause freezes and a second Pause resumes.
+    #[test]
+    fn play_and_pause_are_toggles_the_second_press_stops_or_resumes() {
+        let _guard = UI_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut app = build();
+        let mut engine = Engine::headless();
+        let ctx = egui::Context::default();
+        ui_pass(&mut app, &mut engine, &ctx, Vec::new(), 0.0);
+
+        let press = |action: GameAction, time: f64, app: &mut EditorApp, engine: &mut Engine| {
+            app.pump({
+                let mut out = UiOut::new();
+                out.push(game_action(action));
+                out
+            });
+            ui_pass(app, engine, &ctx, Vec::new(), time);
+        };
+
+        press(GameAction::TogglePlay, 0.016, &mut app, &mut engine);
+        assert_eq!(app.state.game.play, PlayMode::Playing);
+        assert!(!engine.time().is_paused());
+
+        press(GameAction::TogglePause, 0.032, &mut app, &mut engine);
+        assert_eq!(app.state.game.play, PlayMode::Paused);
+        assert!(engine.time().is_paused());
+
+        press(GameAction::TogglePause, 0.048, &mut app, &mut engine);
+        assert_eq!(app.state.game.play, PlayMode::Playing);
+        assert!(!engine.time().is_paused());
+
+        press(GameAction::TogglePlay, 0.064, &mut app, &mut engine);
+        assert_eq!(app.state.game.play, PlayMode::Stopped);
+        assert_eq!(app.state.game.reset_requests, 1);
+        assert!(engine.time().is_paused());
+    }
+
+    /// Pause can be pressed before Play. It stays armed while stopped and the
+    /// next Play enters play mode already paused on the first frame.
+    #[test]
+    fn pause_pressed_while_stopped_holds_the_first_play_frame() {
+        let _guard = UI_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut app = build();
+        let mut engine = Engine::headless();
+        let ctx = egui::Context::default();
+        ui_pass(&mut app, &mut engine, &ctx, Vec::new(), 0.0);
+
+        let press = |action: GameAction, time: f64, app: &mut EditorApp, engine: &mut Engine| {
+            app.pump({
+                let mut out = UiOut::new();
+                out.push(game_action(action));
+                out
+            });
+            ui_pass(app, engine, &ctx, Vec::new(), time);
+        };
+
+        press(GameAction::TogglePause, 0.016, &mut app, &mut engine);
+        assert_eq!(app.state.game.play, PlayMode::Stopped);
+        assert!(
+            app.state.game.pause_armed,
+            "Pause stays armed while stopped"
+        );
+        assert!(app.state.game.pause_toggle_on());
+        assert!(engine.time().is_paused());
+
+        press(GameAction::TogglePlay, 0.032, &mut app, &mut engine);
+        assert_eq!(app.state.game.play, PlayMode::Paused);
+        assert!(app.state.game.pause_toggle_on());
+        assert!(
+            engine.time().is_paused(),
+            "Play starts held on the first frame"
+        );
+        assert_eq!(app.state.game.step_requests, 0);
+
+        press(GameAction::TogglePause, 0.048, &mut app, &mut engine);
+        assert_eq!(app.state.game.play, PlayMode::Playing);
+        assert!(!engine.time().is_paused());
+    }
+
+    /// Unity/Tuanjie's default layout: Game and Scene share one tab group and
+    /// the Game view is the one in front.
+    #[test]
+    fn the_default_layout_shows_game_in_the_scene_tab_group() {
+        let app = build();
+        let scene = app.host.id_of(panels::SCENE).expect("scene instance");
+        let game = app.host.id_of(panels::GAME).expect("game instance");
+
+        let leaf = app
+            .dock
+            .main_surface()
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                kairos_editor_docking::tree::Node::Leaf(leaf) if leaf.tabs.contains(&game) => {
+                    Some(leaf)
+                }
+                _ => None,
+            })
+            .expect("the Game panel has a default tab");
+
+        assert!(
+            leaf.tabs.contains(&scene),
+            "Game and Scene share a tab group"
+        );
+        assert_eq!(
+            leaf.tabs[leaf.active.0], game,
+            "the Game panel is the active default tab"
         );
     }
 }

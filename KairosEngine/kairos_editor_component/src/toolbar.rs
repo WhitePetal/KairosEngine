@@ -110,9 +110,7 @@ impl ToolBar {
                             window_item(ui, out, "Project", panels::PROJECT);
                             window_item(ui, out, "Console", panels::CONSOLE);
                             window_item(ui, out, "Scene", panels::SCENE);
-                            if menu::menu_item(ui, "Game").clicked() {
-                                todo!("需要实现 UiOut 发送 创建 Game窗口逻辑")
-                            }
+                            window_item(ui, out, "Game", panels::GAME);
                         });
                         menu::submenu(ui, "Analysis", |ui| {
                             window_item(ui, out, "Profiler", panels::PROFILER);

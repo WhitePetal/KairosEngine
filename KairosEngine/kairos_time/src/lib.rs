@@ -25,6 +25,13 @@ mod tests;
 /// virtual side).
 const DEFAULT_MAX_DELTA: Duration = Duration::from_millis(250);
 
+/// The virtual delta one paused `step` frame advances.
+///
+/// One 64 Hz fixed timestep, so a "next frame" click pays for exactly one
+/// `FixedUpdate` step and does not depend on how long the user took to click.
+/// It is the same length as [`FixedTime`]'s default timestep.
+pub const STEP_DELTA: Duration = Duration::from_micros(15_625);
+
 /// The engine's per-frame virtual clock: raw wall-clock measurement unified
 /// with `time_scale` and `paused` into one clock.
 ///
@@ -44,6 +51,12 @@ pub struct Time {
 
     time_scale: f32,
     paused: bool,
+    /// One-frame steps requested while paused (editor "Next Frame").
+    ///
+    /// Every entry buys exactly one paused update with [`STEP_DELTA`]; normal
+    /// unpaused frames do not consume them. `resume` drops whatever is left:
+    /// after resuming the clock runs every frame anyway.
+    pending_steps: u32,
 
     /// Ceiling for the raw frame delta before `time_scale` scaling (250 ms).
     max_delta: Duration,
@@ -61,6 +74,7 @@ impl Time {
             total_frame: 0,
             time_scale: 1.0,
             paused: false,
+            pending_steps: 0,
             max_delta: DEFAULT_MAX_DELTA,
         }
     }
@@ -83,13 +97,21 @@ impl Time {
     ///
     /// `raw_delta` is clamped to `max_delta` before `time_scale` scaling;
     /// `paused` freezes `delta_time` at zero without accumulating a catch-up
-    /// debt (the next frame measures from scratch). Public so the engine's
-    /// schedule smoke tests can script deterministic per-frame deltas; only the
-    /// wall-clock [`update`](Self::update) drives it in production.
+    /// debt (the next frame measures from scratch), except for a frame bought
+    /// with [`request_step`](Self::request_step): that one reports
+    /// [`STEP_DELTA`] and the steps after it go back to zero. Public so the
+    /// engine's schedule smoke tests can script deterministic per-frame deltas;
+    /// only the wall-clock [`update`](Self::update) drives it in production.
     pub fn update_with_raw_delta(&mut self, raw_delta: Duration) {
         self.total_frame = self.total_frame + 1;
 
         if self.paused {
+            if self.pending_steps > 0 {
+                self.pending_steps -= 1;
+                self.delta_time = STEP_DELTA.mul_f32(self.time_scale);
+                self.total_time += self.delta_time;
+                return;
+            }
             self.delta_time = Duration::ZERO;
             return;
         }
@@ -139,9 +161,31 @@ impl Time {
         self.paused = true;
     }
 
+    /// Whether the clock is frozen (`pause` is in effect).
+    #[inline(always)]
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Buy one paused frame: the next update reports [`STEP_DELTA`] instead of
+    /// zero, then the clock is frozen again. Queued requests are served one per
+    /// update. A host pauses first (the editor's Step action does), so this
+    /// does not change `paused` itself.
+    #[inline(always)]
+    pub fn request_step(&mut self) {
+        self.pending_steps = self.pending_steps.saturating_add(1);
+    }
+
+    /// How many step frames are still waiting to be served.
+    #[inline(always)]
+    pub fn pending_steps(&self) -> u32 {
+        self.pending_steps
+    }
+
     #[inline(always)]
     pub fn resume(&mut self) {
         self.paused = false;
+        self.pending_steps = 0;
         self.pre_time = Instant::now();
     }
 }

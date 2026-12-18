@@ -421,6 +421,12 @@ impl Layer for EditorLayer {
             .egui_ctx
             .tessellate(full_output.shapes, pixels_per_point);
 
+        // The Game view pass goes first: its bind node registers the texture
+        // the egui pass below paints (the id the previous frame handed back).
+        if let Some(command) = self.app.game_view_command(engine) {
+            out.push(command);
+        }
+
         out.push(self.egui_command(
             size_in_pixels,
             pixels_per_point,

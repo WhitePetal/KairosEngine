@@ -33,6 +33,7 @@
 pub mod action;
 pub mod effect;
 pub mod external_launchers;
+pub mod game;
 pub mod panel;
 pub mod project;
 pub mod reduce;
@@ -47,6 +48,7 @@ pub use external_launchers::{
     LauncherProgram, LauncherSettings, LauncherSource, LauncherTarget, MissingPrograms, PendingAsk,
     ResolvedTarget,
 };
+pub use game::{GameAction, GameState, PlayMode};
 pub use panel::{PanelId, PanelInstanceId};
 pub use project::{ProjectAction, ProjectEffect, ProjectError, ProjectState};
 pub use reduce::reduce;

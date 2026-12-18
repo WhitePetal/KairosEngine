@@ -31,6 +31,10 @@ kairos_profile = { path = "../kairos_profile" }
 # Profiler panel borrows the engine's recorder instead of creating a second one.
 kairos_engine = { path = "../kairos_engine" }
 kairos_editor_core = { path = "../kairos_editor_core" }
+# The Game view's egui-texture bind is a one-shot channel (the graphics graph
+# sends the handle after present); the same channel type the graphics crate
+# uses for `GraphicsCommand::bind_attachment_to_egui`.
+tokio = { version = "1.52.3", features = ["sync"] }
 image = "0.25.10"
 # The project tree's watcher (src/project/watcher.rs): the same backend and
 # debounce window as the asset source's watcher (ADR 0006 deviations 7/8). The

@@ -85,9 +85,10 @@ fn the_catalog_declares_every_builtin_panel_once() {
         assert_eq!(panel.kind(), kind);
     }
 
-    assert_eq!(kinds.len(), 9);
+    assert_eq!(kinds.len(), 10);
     for kind in [
         panels::SCENE,
+        panels::GAME,
         panels::INSPECTOR,
         panels::CONSOLE,
         panels::HIERARCHY,
@@ -147,7 +148,7 @@ fn default_layout_reconciles_with_the_host() {
     let ids: Vec<PanelInstanceId> = host.ids().collect();
     assert_eq!(ids.len(), 2);
     assert!(ids.iter().all(|id| state.layout.is_open(id.kind)));
-    assert_eq!(host.kinds().count(), 9);
+    assert_eq!(host.kinds().count(), 10);
     assert_eq!(
         host.id_of(panels::SCENE).map(|id| id.kind),
         Some(panels::SCENE)

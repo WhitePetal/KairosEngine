@@ -2557,6 +2557,7 @@ fn menu_button_style(style: &ColorPickerStyle, height: f32) -> ButtonStyle {
         fill: style.menu_button_fill,
         hover_fill: style.menu_button_hover,
         active_fill: style.menu_button_hover,
+        disabled_fill: None,
         stroke: Stroke::new(style.border_width, style.field_edge),
         corner_radius: CornerRadius::ZERO,
         padding: vec2(6.0, 0.0),
