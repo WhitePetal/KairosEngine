@@ -37,6 +37,7 @@ pub mod game;
 pub mod panel;
 pub mod project;
 pub mod reduce;
+pub mod source_sync;
 pub mod state;
 pub mod style;
 
@@ -52,5 +53,9 @@ pub use game::{GameAction, GameState, PlayMode};
 pub use panel::{PanelId, PanelInstanceId};
 pub use project::{ProjectAction, ProjectEffect, ProjectError, ProjectState};
 pub use reduce::reduce;
+pub use source_sync::{
+    SourceConflict, SourceConflictDetail, SourceSyncAction, SourceSyncChoice, SourceSyncDialog,
+    SourceSyncEffect, SourceSyncState,
+};
 pub use state::{EditorState, LayoutState};
 pub use style::SharedStyleId;

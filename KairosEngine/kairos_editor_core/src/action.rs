@@ -13,6 +13,7 @@ use crate::external_launchers::ExternalLaunchersAction;
 use crate::game::GameAction;
 use crate::panel::PanelId;
 use crate::project::ProjectAction;
+use crate::source_sync::SourceSyncAction;
 use crate::style::{SharedStyleId, Skin};
 
 /// Aggregate UI intent, routed by domain slice.
@@ -34,6 +35,9 @@ pub enum Action {
     SharedStyle(SharedStyleAction),
     /// The simulation: play/pause/step and the Game view's render-target size.
     Game(GameAction),
+    /// Source-asset reimport questions: the host's conflict prompt and the
+    /// user's answer.
+    SourceSync(SourceSyncAction),
 }
 
 /// Intents produced by panel chrome: tab close buttons, toolbar toggles, ...

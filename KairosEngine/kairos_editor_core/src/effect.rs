@@ -14,6 +14,7 @@
 use crate::PanelId;
 use crate::external_launchers::ExternalLaunchersEffect;
 use crate::project::ProjectEffect;
+use crate::source_sync::SourceSyncEffect;
 use crate::style::{SharedStyleId, Skin};
 
 /// One unit of host work returned by `reduce`.
@@ -34,6 +35,8 @@ pub enum Effect {
     Style(StyleEffect),
     /// Shared-style work: the editor shell owns these styles, not a panel.
     SharedStyle(SharedStyleEffect),
+    /// Source-asset sync: the host reads the store and the source files.
+    SourceSync(SourceSyncEffect),
 }
 
 /// Placement/focus work owned by the layout slice.

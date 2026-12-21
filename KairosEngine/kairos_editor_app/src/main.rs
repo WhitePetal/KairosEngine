@@ -24,6 +24,8 @@ mod host;
 mod layout;
 mod paths;
 mod project;
+mod source_assets;
+mod source_sync;
 
 use kairos_engine::{
     Engine,

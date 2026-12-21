@@ -19,6 +19,7 @@ mod game;
 mod layout;
 mod project;
 mod shared_style;
+mod source_sync;
 mod style;
 
 use crate::{Action, EditorState, Effect};
@@ -32,5 +33,6 @@ pub fn reduce(state: &mut EditorState, action: Action) -> Vec<Effect> {
         Action::Style(action) => style::reduce(state, action),
         Action::SharedStyle(action) => shared_style::reduce(state, action),
         Action::Game(action) => game::reduce(state, action),
+        Action::SourceSync(action) => source_sync::reduce(state, action),
     }
 }

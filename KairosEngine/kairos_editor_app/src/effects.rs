@@ -15,7 +15,7 @@ use kairos_editor_component::skin::SkinId;
 use kairos_editor_component::{PageSkin, PanelHost, PanelInstanceId, shared_style::SharedStyles};
 use kairos_editor_core::{
     Action, AppEffect, Effect, ExternalLaunchersEffect, LayoutEffect, PanelId, ProjectEffect,
-    SharedStyleEffect, StyleEffect,
+    SharedStyleEffect, SourceSyncEffect, StyleEffect,
 };
 use kairos_editor_docking::docker::DockState;
 
@@ -95,6 +95,22 @@ impl<'a> EffectExecutor<'a> {
                 self.apply_shared_style(effect, ctx);
                 Vec::new()
             }
+            Effect::SourceSync(effect) => self.apply_source_sync(effect),
+        }
+    }
+
+    /// Source-asset sync: the host reads the store and the source file; the
+    /// result is the next prompt (or none when every source is settled).
+    fn apply_source_sync(&mut self, effect: SourceSyncEffect) -> Vec<Action> {
+        match effect {
+            SourceSyncEffect::Check { root } => crate::source_sync::check(&root),
+            SourceSyncEffect::Reimport { root } => crate::source_sync::reimport_all(&root),
+            SourceSyncEffect::Export { root } => crate::source_sync::export_all(&root),
+            SourceSyncEffect::Resolve {
+                root,
+                source,
+                choice,
+            } => crate::source_sync::resolve(&root, &source, choice),
         }
     }
 

@@ -49,8 +49,8 @@ An asset's address: a source, a path within that source, and optionally a label.
 *Avoid*: file path, URL
 
 **Labeled asset**:
-A secondary asset a loader produces alongside its primary asset, addressed by a label appended to the same path.
-*Avoid*: sub-asset, child asset, sub-resource
+A secondary asset a loader produces alongside its primary asset, addressed by a label appended to the same path. Distinct from a sub-asset, which has its own asset guid and is produced for a source file.
+*Avoid*: child asset, sub-resource
 
 **Asset dependency**:
 Another asset that must finish loading before this one is ready. Direct dependencies are declared by the loader; recursive dependencies are all those reached transitively.
@@ -115,3 +115,39 @@ A query filter that matches entities holding a component whose asset changed sin
 **Asset id component** (`AsAssetId`):
 A component that names the asset it uses — in practice a handle — so the asset-changed filter can look through it to the asset's identity.
 *Avoid*: handle wrapper, asset reference
+
+**Source file**:
+A file an importer reads to produce one or more assets — a `.glb`, a `.png`, a `.mat`. It is not an asset itself (`.glb` is not a mesh); distinct from an asset source, which is a root.
+*Avoid*: source document, container, bundle, collection
+
+**Sub-asset**:
+An asset a source file produces, with its own asset guid and kind — a mesh or model from a `.glb`. "Sub" is provenance, not a loading address; distinct from a labeled asset.
+*Avoid*: source document, file id, child asset
+
+**Asset file**:
+The file that holds an asset's value. The asset's guid lives in its sidecar `.meta`; a source file's `.meta` holds the import record instead.
+*Avoid*: asset document, document store
+
+**Asset kind**:
+What an asset is semantically — mesh, skeleton, animation clip, material, texture, model — independent of the source format. Distinct from a file type, which is about showing and opening a file.
+*Avoid*: file type, extension family
+
+**Asset guid** (`AssetGuid`):
+An asset's persistent identity, independent of its path or its source. It is written into glTF `extras` on export so a reimport finds the same asset after a rename or reorder.
+*Avoid*: path id, file id
+
+**Import record** (`ImportRecord`):
+The ledger of what one source file produced, carried by the source file's `.meta`: one entry per asset with its asset guid, kind, source locator and base fingerprint.
+*Avoid*: manifest, asset map
+
+**Source locator**:
+Where an asset sits inside its source file (for example `mesh/0`). A hint for matching a reimport; never an asset's identity.
+*Avoid*: label, sub-asset id
+
+**Base fingerprint**:
+The `Fingerprint` of an imported asset's content at its last successful sync. Compared with the current source and asset fingerprints to tell which side moved.
+*Avoid*: checksum, version
+
+**Fingerprint** (`Fingerprint`):
+A fixed-size digest of an asset's semantic value, not of the file bytes — two tools resaving the same content must agree.
+*Avoid*: file hash, checksum

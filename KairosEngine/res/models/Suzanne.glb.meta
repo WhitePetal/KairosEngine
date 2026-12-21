@@ -1,5 +1,18 @@
 (
     meta_format_version: "1.0",
+    import_record: Some((
+        source_fingerprint: (64, 148, 27, 195, 162, 173, 244, 144, 118, 199, 190, 42, 1, 47, 240, 235, 201, 215, 160, 130, 249, 131, 83, 206, 184, 93, 244, 153, 181, 175, 244, 40),
+        entries: [
+            (
+                guid: "1b34218f-e49b-429d-8684-a096e7a8d821",
+                kind: mesh,
+                name: "Suzanne.002",
+                locator: "mesh/0",
+                base: (149, 208, 202, 121, 205, 172, 195, 241, 5, 76, 37, 43, 238, 178, 180, 239, 211, 250, 242, 197, 201, 107, 142, 177, 128, 7, 192, 203, 225, 246, 191, 245),
+                source_lost: false,
+            ),
+        ],
+    )),
     asset: Process(
         processor: "kairos_graphics::mesh::MeshProcessor",
         settings: (

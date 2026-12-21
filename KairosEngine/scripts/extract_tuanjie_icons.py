@@ -86,6 +86,15 @@ ICONS = [
         64,
     ),
     (
+        # A native Mesh asset file (.mesh): the editor's actual Mesh icon (the
+        # one its Inspector uses), not the source .glb's model/prefab icon.
+        "d_Mesh Icon",
+        "Mesh Icon",
+        "project/types/mesh_asset.png",
+        "project/types/light/mesh_asset.png",
+        64,
+    ),
+    (
         "d_Material Icon",
         "Material Icon",
         "project/types/material.png",

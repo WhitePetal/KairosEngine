@@ -17,6 +17,7 @@ use crate::external_launchers::ExternalLaunchersState;
 use crate::game::GameState;
 use crate::panel::{PanelId, PanelInstanceId};
 use crate::project::ProjectState;
+use crate::source_sync::SourceSyncState;
 
 /// Which panels are open and which panel instance has keyboard/focus.
 ///
@@ -83,6 +84,8 @@ pub struct EditorState {
     pub external_launchers: ExternalLaunchersState,
     /// Play-mode intent and the Game panel's render-target size.
     pub game: GameState,
+    /// A source-asset conflict question, when the host found one.
+    pub source_sync: SourceSyncState,
 }
 
 impl EditorState {

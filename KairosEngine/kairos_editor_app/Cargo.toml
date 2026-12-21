@@ -61,7 +61,9 @@ trash = "5.4.0"
 # Library/ holding the dock tree, tab order/focus, floating windows and the
 # Project split. Same versions as the rest of the workspace.
 serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
 toml = "1.1.2"
+ron = "0.12"
 
 [dev-dependencies]
 # Project-slice tests build real directory trees (src/project/scanner.rs,

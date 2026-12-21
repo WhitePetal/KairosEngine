@@ -21,7 +21,9 @@ mod test;
 
 pub mod wireframe;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Serialize, Deserialize, Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u16>,
@@ -196,9 +198,9 @@ fn node_transform_matrix(node: &gltf::Node<'_>) -> float4x4 {
     )
 }
 
-fn load_mesh_from_primitive(
+pub(crate) fn load_mesh_from_primitive(
     primitive: gltf::Primitive<'_>,
-    node_to_world: float4x4,
+    node_to_world: Option<float4x4>,
     buffers: &[gltf::buffer::Data],
 ) -> Option<Mesh> {
     if primitive.mode() != gltf::mesh::Mode::Triangles {
@@ -237,12 +239,27 @@ fn load_mesh_from_primitive(
             .and_then(|tangents| tangents.next())
             .unwrap_or([1.0, 0.0, 0.0, 1.0]);
 
-        let position = (node_to_world * float4::from((float3::from(position), 1.0))).xyz();
-        let normal = math::normalize((node_to_world * float4::from((normal, 0.0))).xyz());
-        let tangent_xyz = math::normalize(
-            (node_to_world * float4::from((float3::new(tangent[0], tangent[1], tangent[2]), 0.0)))
-                .xyz(),
-        );
+        // `None` is the mesh's own local space: use the stored values as they
+        // are. Normalising or multiplying by an identity matrix is almost a
+        // no-op, but it changes the last bits — and a value extracted from a
+        // mesh must survive export → extract unchanged.
+        let (position, normal, tangent_xyz) = match node_to_world {
+            Some(node_to_world) => {
+                let position = (node_to_world * float4::from((float3::from(position), 1.0))).xyz();
+                let normal = math::normalize((node_to_world * float4::from((normal, 0.0))).xyz());
+                let tangent_xyz = math::normalize(
+                    (node_to_world
+                        * float4::from((float3::new(tangent[0], tangent[1], tangent[2]), 0.0)))
+                    .xyz(),
+                );
+                (position, normal, tangent_xyz)
+            }
+            None => (
+                float3::from(position),
+                normal,
+                float3::new(tangent[0], tangent[1], tangent[2]),
+            ),
+        };
 
         vertices.push(Vertex {
             position: float4::from((position, 1.0)).to_array(),
@@ -281,7 +298,7 @@ fn load_mesh_from_node(
 
     if let Some(gltf_mesh) = node.mesh() {
         for primitive in gltf_mesh.primitives() {
-            if let Some(mesh) = load_mesh_from_primitive(primitive, node_to_world, buffers) {
+            if let Some(mesh) = load_mesh_from_primitive(primitive, Some(node_to_world), buffers) {
                 return Some(mesh);
             }
         }

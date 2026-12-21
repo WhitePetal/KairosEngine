@@ -286,6 +286,16 @@ const BUILTIN_TYPES: &[FileType] = &[
         open: OpenDefault::System(OpenFallback::SystemDefault),
     },
     FileType {
+        id: "mesh_asset",
+        label: "mesh",
+        extensions: &["mesh"],
+        icon: "mesh_asset.png",
+        companion: false,
+        thumbnail: false,
+        delete_confirm: true,
+        open: OpenDefault::Internal(InternalOpen::Inspector),
+    },
+    FileType {
         id: "material",
         label: "mat",
         extensions: &["mat"],
@@ -405,6 +415,23 @@ mod tests {
             registry.lookup("shader.WGSL").map(|kind| kind.id),
             Some("shader")
         );
+    }
+
+    #[test]
+    fn mesh_assets_are_a_file_family_of_their_own() {
+        let registry = builtin();
+        assert_eq!(
+            registry.lookup("Ball.Sphere.mesh").map(|kind| kind.id),
+            Some("mesh_asset")
+        );
+        assert_eq!(registry.label("Ball.Sphere.mesh"), Some("mesh"));
+        assert_eq!(registry.icon("Ball.Sphere.mesh"), Some("mesh_asset.png"));
+        // The source .glb keeps its existing family and icon.
+        assert_eq!(
+            registry.lookup("Ball.glb").map(|kind| kind.id),
+            Some("mesh")
+        );
+        assert_eq!(registry.icon("Ball.glb"), Some("mesh.png"));
     }
 
     #[test]

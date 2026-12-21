@@ -15,12 +15,13 @@ egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = "0.38.1"
 epaint = "0.38.1"
 futures-lite = "2.6.1"
-gltf = "1.4.1"
+gltf = { version = "1.4.1", features = ["extras", "KHR_lights_punctual"] }
 half = { version = "2.4", features = ["bytemuck"] }
 petgraph = "0.8.3"
 rayon = "1.12.0"
 rkyv = "0.8.16"
 serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
 strum = { version = "0.26", features = ["derive"] }
 toml = "1.1.2"
 wgpu = { version = "30.0.0", features = ["serde"] }

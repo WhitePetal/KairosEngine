@@ -137,6 +137,7 @@ pub mod panels;
 pub mod play_toolbar;
 pub mod shared_style;
 pub mod skin;
+pub mod source_sync;
 pub mod style_row;
 pub mod toolbar;
 

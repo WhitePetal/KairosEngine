@@ -73,6 +73,7 @@ mod event;
 mod folder;
 mod handle;
 mod id;
+pub mod import;
 mod index;
 mod install;
 pub mod io;

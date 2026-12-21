@@ -32,6 +32,10 @@ Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`sc
 | document | `types/document.png` | `d_TextAsset Icon` | `TextAsset Icon` |
 | font | `types/font.png` | `d_Font Icon` | `Font Icon` |
 
+- **原生 Mesh 资产**（`FileType` id `mesh_asset`，后缀 `.mesh`）另用
+  `types/mesh_asset.png` / `types/light/mesh_asset.png`，来源是 Tuanjie 资源包的
+  `d_Mesh Icon` / `Mesh Icon`——Mesh 资源自己的图标，不是 `.glb` 的
+  `d_PrefabModel Icon`（那个图标继续留给 `.glb` 源文件行）。
 - **dark 源名带 `d_` 前缀，light 版就是去掉前缀的同一名字**，7 个家族全部对得上；
   这是编辑器资源包的命名规律，不是本项目另起的名字。`script` 已不取自资源包（见下）。
 - `document` 用 `d_TextAsset Icon`：`.md`/`.txt`/`.json` 在 Unity 里就是 TextAsset，

@@ -38,7 +38,7 @@ use kairos_editor_core::project::{
     CreateEntry, CreateKind, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath,
     ScanReason, SelectMode, name_collides, validate_name,
 };
-use kairos_editor_core::{Action, ProjectAction};
+use kairos_editor_core::{Action, ProjectAction, SourceSyncAction};
 use kairos_editor_widgets::button::{Button, ButtonAlign, ButtonStyle};
 use kairos_editor_widgets::color::ColorExt;
 use kairos_editor_widgets::menu::{self, MenuStyle};
@@ -557,6 +557,45 @@ fn toolbar(ui: &mut Ui, style: &ProjectStyle, project: &ProjectState, out: &mut 
         x = toolbar_separator(&painter, row, style, rect.right());
     }
 
+    // Explicit source reimport: compare every recorded source with its local
+    // documents. Clean source changes are applied; a conflict opens the
+    // app-level source-sync dialog. (Booting also checks for conflicts, but
+    // never applies a clean change without this click.)
+    let label = "Sync Sources";
+    let button_width = label_width(ui, style, label);
+    let rect = Rect::from_min_size(pos2(x, row.top()), vec2(button_width, style.toolbar_height));
+    let response = ui.put(
+        rect,
+        Button::new(label, &button_style)
+            .width(button_width)
+            .height(style.toolbar_height)
+            .align(ButtonAlign::Center)
+            .id(ui.scope_id().with("project-toolbar-sync-sources")),
+    );
+    if response.clicked() {
+        out.push(Action::SourceSync(SourceSyncAction::ReimportRequested));
+    }
+    let x = toolbar_separator(&painter, row, style, rect.right());
+
+    // The other half of sync: write local-only changes back to their source
+    // documents. The host refuses a source whose plan is blocked or whose
+    // value the exporter cannot represent, showing a modal either way.
+    let label = "Export Changes";
+    let button_width = label_width(ui, style, label);
+    let rect = Rect::from_min_size(pos2(x, row.top()), vec2(button_width, style.toolbar_height));
+    let response = ui.put(
+        rect,
+        Button::new(label, &button_style)
+            .width(button_width)
+            .height(style.toolbar_height)
+            .align(ButtonAlign::Center)
+            .id(ui.scope_id().with("project-toolbar-export-changes")),
+    );
+    if response.clicked() {
+        out.push(Action::SourceSync(SourceSyncAction::ExportRequested));
+    }
+    toolbar_separator(&painter, row, style, rect.right());
+
     // Hidden files is Unity's eye toggle (the Project browser's own visibility
     // affordance): icon-only and square, two states. A label would read as a
     // fourth text segment, and the open / crossed-out eye already answers the only
@@ -1070,7 +1109,10 @@ fn delete_dialog(
     // The dialog is a window: its title strip drags it, and the panel owns the
     // remembered offset so reopening it starts centred again.
     let choice = Modal::new("project-delete", "Delete", &body)
-        .buttons(&[ModalButton::new("Cancel", ModalRole::Default), ModalButton::new("Delete", ModalRole::Danger)])
+        .buttons(&[
+            ModalButton::new("Cancel", ModalRole::Default),
+            ModalButton::new("Delete", ModalRole::Danger),
+        ])
         .show_draggable(ui, &style, &mut dialog.offset);
     match choice {
         Some(ModalChoice::Button(1)) => {
@@ -1757,7 +1799,9 @@ mod tests {
                 ..
             } = self;
             let frame = Frame::new(state, &EmptyHost, &shared_styles);
-            kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| panel.ui(ui, &frame, &mut *out))
+            kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
+                panel.ui(ui, &frame, &mut *out)
+            })
         }
 
         /// One frame's actions.
@@ -2062,6 +2106,32 @@ mod tests {
         let mut harness = ProjectHarness::new(&["res"]);
         let actions = harness.click(pos2(4.0, 10.0));
         assert!(has(&actions, &ProjectAction::CollapseAll));
+    }
+
+    #[test]
+    fn the_toolbar_has_an_explicit_source_sync_action() {
+        let mut harness = ProjectHarness::new(&[]);
+        let rect = harness
+            .text_rect(Vec::new(), "Sync Sources")
+            .expect("the Sync Sources button is painted");
+        let actions = harness.click(rect.center());
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::SourceSync(SourceSyncAction::ReimportRequested)
+        )));
+    }
+
+    #[test]
+    fn the_toolbar_has_an_explicit_export_changes_action() {
+        let mut harness = ProjectHarness::new(&[]);
+        let rect = harness
+            .text_rect(Vec::new(), "Export Changes")
+            .expect("the Export Changes button is painted");
+        let actions = harness.click(rect.center());
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::SourceSync(SourceSyncAction::ExportRequested)
+        )));
     }
 
     #[test]
@@ -2400,7 +2470,7 @@ mod tests {
             let output = harness.frame_output(vec![
                 Event::PointerMoved(row_center(3)),
                 Event::MouseWheel {
-source: egui::MouseWheelSource::Wheel,
+                    source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, -40.0),
                     phase: egui::TouchPhase::Move,
@@ -2780,19 +2850,20 @@ source: egui::MouseWheelSource::Wheel,
         let mut pending = None;
         let mut confirm = None;
         let project = &harness.state.project;
-        let output = kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
-            apply_menu_command(
-                ui,
-                project,
-                MenuCommand::CopyPath {
-                    path: rel("res/readme.md"),
-                },
-                &mut rename,
-                &mut pending,
-                &mut confirm,
-                &mut out,
-            );
-        });
+        let output =
+            kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
+                apply_menu_command(
+                    ui,
+                    project,
+                    MenuCommand::CopyPath {
+                        path: rel("res/readme.md"),
+                    },
+                    &mut rename,
+                    &mut pending,
+                    &mut confirm,
+                    &mut out,
+                );
+            });
 
         assert!(
             output

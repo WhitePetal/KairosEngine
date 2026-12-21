@@ -31,6 +31,7 @@ use thiserror::Error;
 
 use crate::asset::{Asset, VisitAssetDependencies};
 use crate::id::UntypedAssetId;
+use crate::import::{AssetGuid, ImportRecord};
 use crate::io::{AssetReaderError, Reader, Writer};
 use crate::loader::{AssetLoader, LoadContext};
 use crate::path::AssetPath;
@@ -211,6 +212,20 @@ pub struct AssetMeta<L: AssetLoader, P: Process> {
     /// not appear in hand-authored sidecars.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub processed_info: Option<ProcessedInfo>,
+    /// The stable identity of the asset this sidecar belongs to.
+    ///
+    /// An asset's `.meta` is the authority for its [`AssetGuid`]; source-file
+    /// import records only reference that guid. `None` on a source file's
+    /// sidecar: the file is a source, not an asset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_guid: Option<AssetGuid>,
+    /// What a source file produced on its last successful import.
+    ///
+    /// Only source sidecars (for example `.glb.meta`) carry this. The source
+    /// locator and base fingerprint live here; they describe the relationship,
+    /// not the asset's value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_record: Option<ImportRecord>,
     /// How this asset should be handled.
     pub asset: AssetAction<L::Settings, P::Settings>,
 }
@@ -222,7 +237,26 @@ impl<L: AssetLoader, P: Process> AssetMeta<L, P> {
         Self {
             meta_format_version: META_FORMAT_VERSION.to_string(),
             processed_info: None,
+            asset_guid: None,
+            import_record: None,
             asset,
+        }
+    }
+
+    /// Creates a sidecar carrying the stable identity of an imported asset.
+    ///
+    /// The asset action is `Ignore`: these engine-native files are not part of
+    /// the old processor pipeline.
+    pub fn for_imported_asset() -> Self
+    where
+        L: Sized,
+    {
+        Self {
+            meta_format_version: META_FORMAT_VERSION.to_string(),
+            processed_info: None,
+            asset_guid: None,
+            import_record: None,
+            asset: AssetAction::Ignore,
         }
     }
 
