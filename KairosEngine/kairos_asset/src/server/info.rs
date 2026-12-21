@@ -26,7 +26,7 @@ use crate::loader::ErasedLoadedAsset;
 use crate::meta::{AssetHash, MetaTransform};
 use crate::path::AssetPath;
 
-use super::{AssetLoadError, InternalAssetEvent};
+use super::{AssetLoadError, InternalAssetEvent, PathRebaseError};
 
 /// What the server knows about one asset.
 #[derive(Debug)]
@@ -160,6 +160,102 @@ impl core::fmt::Debug for AssetInfos {
 }
 
 impl AssetInfos {
+    /// Re-points every path-addressed entry whose base is `old` to the same
+    /// relative address below `new`. See [`super::AssetServer::rebase_path`].
+    pub(crate) fn rebase_path(
+        &mut self,
+        old: &AssetPath<'static>,
+        new: &AssetPath<'static>,
+    ) -> Result<(), PathRebaseError> {
+        let moved_keys: Vec<AssetPath<'static>> = self
+            .path_to_index
+            .keys()
+            .filter(|path| path.without_label() == *old)
+            .cloned()
+            .collect();
+        if moved_keys.is_empty() {
+            return Err(PathRebaseError::SourceNotFound(old.clone_owned()));
+        }
+        if moved_keys.iter().any(|path| path.without_label() == *new) {
+            return Err(PathRebaseError::TargetInUse(new.clone_owned()));
+        }
+
+        let mut planned = Vec::with_capacity(moved_keys.len());
+        for key in &moved_keys {
+            let mut target = new.clone_owned();
+            if let Some(label) = key.label() {
+                target = target.with_label(label.to_owned());
+            }
+            if self.path_to_index.contains_key(&target) {
+                return Err(PathRebaseError::TargetInUse(target));
+            }
+            let ids: Vec<_> = self.path_to_index[key].values().copied().collect();
+            if ids.iter().any(|id| self.pending_tasks.contains_key(id)) {
+                return Err(PathRebaseError::Loading(old.clone_owned()));
+            }
+            planned.push((key.clone(), target, ids));
+        }
+
+        for (key, target, ids) in planned {
+            let by_type = self
+                .path_to_index
+                .remove(&key)
+                .expect("the key was enumerated from path_to_index");
+            for id in ids {
+                if let Some(info) = self.infos.get_mut(&id) {
+                    info.path = Some(target.clone());
+                }
+            }
+            self.path_to_index.insert(target, by_type);
+        }
+
+        // Keep the watcher's reverse indexes on the same moved paths. A path
+        // can occur as both a dependency key and a dependent value.
+        for info in self.infos.values_mut() {
+            if info.loader_dependencies.is_empty() {
+                continue;
+            }
+            let dependencies = core::mem::take(&mut info.loader_dependencies);
+            for (path, hash) in dependencies {
+                let path = if path.without_label() == *old {
+                    rebase_with_same_label(&path, new)
+                } else {
+                    path
+                };
+                info.loader_dependencies.insert(path, hash);
+            }
+        }
+        if self.watching_for_changes {
+            let dependents = core::mem::take(&mut self.loader_dependents);
+            for (dependency, paths) in dependents {
+                let dependency = if dependency.without_label() == *old {
+                    rebase_with_same_label(&dependency, new)
+                } else {
+                    dependency
+                };
+                let paths: HashSet<AssetPath<'static>> = paths
+                    .into_iter()
+                    .map(|path| {
+                        if path.without_label() == *old {
+                            rebase_with_same_label(&path, new)
+                        } else {
+                            path
+                        }
+                    })
+                    .collect();
+                self.loader_dependents
+                    .entry(dependency)
+                    .or_default()
+                    .extend(paths);
+            }
+            if let Some(labels) = self.living_labeled_assets.remove(old) {
+                self.living_labeled_assets.insert(new.clone_owned(), labels);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Registers a fresh handle provider for `A`, so handles for that type can
     /// be allocated. Does nothing if one is already registered.
     #[allow(dead_code)] // used by tests and the `Assets`-less processor path
@@ -881,6 +977,16 @@ impl AssetInfos {
         for waiting_id in dependents_waiting_on_rec_load {
             Self::propagate_failed_state(self, failed_id, waiting_id, &error);
         }
+    }
+}
+
+fn rebase_with_same_label(
+    path: &AssetPath<'static>,
+    new_base: &AssetPath<'static>,
+) -> AssetPath<'static> {
+    match path.label() {
+        Some(label) => new_base.clone_owned().with_label(label.to_owned()),
+        None => new_base.clone_owned(),
     }
 }
 

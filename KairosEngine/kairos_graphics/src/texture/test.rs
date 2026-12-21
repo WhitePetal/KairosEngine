@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use futures_lite::future::block_on;
 use kairos_asset::io::{AssetSourceBuilder, AssetSourceBuilders, AssetSourceId};
+use kairos_asset::meta::{AssetAction, AssetMeta};
 use kairos_asset::{
     AssetEvent, AssetLoadFailedEvent, AssetProcessor, Assets, FileTransactionLogFactory,
     UntypedAssetLoadFailedEvent, handle_internal_asset_events,
@@ -11,7 +12,7 @@ use kairos_asset::{
 use kairos_ecs::message::Messages;
 use kairos_ecs::world::World;
 
-use super::{Texture, TextureFormat, TextureLoader, TextureProcessor};
+use super::{Texture, TextureAssetLoader, TextureFormat, TextureLoader, TextureProcessor};
 
 /// A source `Probe.png` runs through [`TextureProcessor`] and the resulting
 /// product loads back through the processor's own server (layout ②, gated
@@ -92,78 +93,20 @@ fn res_textures_dir() -> PathBuf {
         .join("res/textures")
 }
 
-/// The committed `res/textures/white.png` source, with its `AssetAction::Process`
-/// `.meta`, processes to a product that loads back through the gated server —
-/// the texture half of the `res/` migration (issue #239).
+/// The committed white texture is a direct runtime load: its loader and
+/// settings live in the source-side `.meta`, not in a processed `.meta`.
 #[test]
-fn committed_white_texture_processes_and_loads() {
-    let root = crate::test_support::file_dir("texture_committed_white");
-    let unprocessed = root.join("res");
-    let processed = root.join("imported_assets/Default");
-    std::fs::create_dir_all(unprocessed.join("textures")).unwrap();
-
-    // Stage the committed source and its sidecar so the `Process` meta drives the
-    // run, not the `.png` default processor.
-    std::fs::copy(
-        res_textures_dir().join("white.png"),
-        unprocessed.join("textures/white.png"),
-    )
-    .expect("copy white.png into the temp root");
-    std::fs::copy(
-        res_textures_dir().join("white.png.meta"),
-        unprocessed.join("textures/white.png.meta"),
-    )
-    .expect("copy white.png.meta into the temp root");
-
-    let builder = AssetSourceBuilder::platform_default(
-        unprocessed.to_str().unwrap(),
-        Some(processed.to_str().unwrap()),
-    );
-    let mut builders = AssetSourceBuilders::default();
-    builders.insert(AssetSourceId::Default, builder);
-    let (processor, _sources) = AssetProcessor::new(&mut builders, false);
-
-    processor
-        .data()
-        .set_log_factory(Box::new(FileTransactionLogFactory {
-            file_path: root.join("log"),
-        }))
-        .expect("the log factory is set before the processor starts");
-    processor.server().register_loader(TextureLoader);
-    processor.register_processor(TextureProcessor);
-    processor.set_default_processor::<TextureProcessor>("png");
-
-    block_on(processor.run_initial_processing());
-
-    let product = processed.join("textures/white.png");
-    assert!(product.is_file(), "the product was not written");
-    assert!(
-        processed.join("textures/white.png.meta").is_file(),
-        "the product sidecar was not written"
-    );
-
-    let server = processor.server().clone();
-    let assets = Assets::<Texture>::default();
-    server.register_asset(&assets);
-    let mut world = World::new();
-    world.insert_resource(assets);
-    world.insert_resource(server.clone());
-    world.insert_resource(Messages::<AssetEvent<Texture>>::default());
-    world.insert_resource(Messages::<AssetLoadFailedEvent<Texture>>::default());
-    world.insert_resource(Messages::<UntypedAssetLoadFailedEvent>::default());
-
-    let handle = server.load::<Texture>("textures/white.png");
-    let mut loaded = None;
-    for _ in 0..500 {
-        handle_internal_asset_events(&mut world);
-        if let Some(texture) = world.resource::<Assets<Texture>>().get(handle.id()) {
-            loaded = Some((texture.width, texture.height, texture.format));
-            break;
+fn committed_white_texture_uses_the_direct_loader() {
+    let bytes = std::fs::read(res_textures_dir().join("white.png.meta")).unwrap();
+    let meta = AssetMeta::<TextureAssetLoader, ()>::deserialize(&bytes).unwrap();
+    match &meta.asset {
+        AssetAction::Load { loader, settings } => {
+            assert_eq!(loader, kairos_asset::loader_name::<TextureAssetLoader>());
+            assert_eq!((settings.width, settings.height), (2, 2));
+            assert_eq!(settings.format, TextureFormat::Rgba8Unorm);
         }
-        thread::sleep(Duration::from_millis(1));
+        _ => panic!("white.png.meta must use the direct texture loader"),
     }
-
-    assert_eq!(loaded, Some((2, 2, TextureFormat::Rgba8Unorm)));
 }
 
 /// The processor honours explicit target dimensions in the settings.

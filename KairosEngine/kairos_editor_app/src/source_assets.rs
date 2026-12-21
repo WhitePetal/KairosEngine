@@ -1,22 +1,22 @@
 //! Asset files and the source-file → asset relationship.
 //!
 //! This is the storage side of ADR 0020. A source file (`.glb`, …) is not an
-//! asset. It produces **assets**: each has its own file, its own
-//! [`AssetGuid`] in that file's `.meta`, and its own kind.
+//! asset. It produces **assets**: each has its own file, its own durable
+//! [`AssetGuid`] in that file's `.meta` record, and its own stable type.
 //!
 //! For a `.glb` source, the layout is:
 //!
 //! ```text
 //! res/models/Ball.glb
-//! res/models/Ball.glb.meta          import record: source fingerprint + entries
+//! res/models/Ball.glb.meta          project record + legacy processor settings
 //! res/models/Ball.Sphere.mesh       the Mesh value (no identity inside)
-//! res/models/Ball.Sphere.mesh.meta  asset_guid: the Mesh asset's identity
+//! res/models/Ball.Sphere.mesh.meta  the Mesh asset's project record and loader
 //! ```
 //!
-//! The source's sidecar carries **the relationship** — the `ImportRecord`, whose
+//! The source's record carries **the relationship** — the `ImportRecord`, whose
 //! entries reference an asset by [`AssetGuid`] and record its source locator
 //! and last-synced fingerprint. It never carries the asset's value. The asset
-//! file carries the value; its sidecar carries the identity. The two sides
+//! file carries the value; its `.meta` record carries the identity. The two sides
 //! point at the same guid, not at a path, so moving or renaming an asset file
 //! leaves the relationship intact.
 //!
@@ -24,73 +24,35 @@
 //! other glTF kinds exists in `kairos_graphics`, but until the engine has an
 //! asset type for them they do not become `ImportRecord` entries.
 //!
-//! The `AssetIndex` (guid → asset) is **derived**: it is rebuilt by scanning
-//! asset sidecars and is never written to disk. There is no central ledger.
-//! Duplicate-guid and missing-sidecar detection is deliberately left as a TODO
-//! for the file-operation round (see `docs/plan/source-assets/README.md`).
+//! The `AssetIndex` (guid → asset) is **derived**: it is rebuilt from the
+//! shared [`AssetCatalog`] and is never written to disk. There is no central
+//! ledger. Duplicate guids, missing asset files and malformed records are
+//! catalog errors rather than first-file-wins.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use kairos_engine::asset::import::{
     AssetGuid, AssetKind, CandidateMatch, Fingerprint, ImportCandidate, ImportEntry, ImportRecord,
     MatchConflictReason, SourceLocator, SyncState, classify,
 };
-use kairos_engine::asset::meta::processor_name;
-use kairos_engine::asset::{AssetAction, AssetMeta, AssetMetaDyn, LoadTransformAndSaveSettings};
-use kairos_engine::graphics::gltf_extract::{
-    AnimationClipDocument, CameraDocument, LightDocument, MaterialDocument, MeshDocument, MeshEdit,
-    ModelDocument, SkeletonDocument, TextureDocument, export_meshes, extract_meshes,
+use kairos_engine::asset::meta::AssetMetaMinimal;
+use kairos_engine::asset::project::{
+    AssetCatalog, AssetTypeId, PROJECT_RECORD_SUFFIX, ProjectRecord, project_record_path,
 };
+use kairos_engine::asset::{AssetAction, AssetMeta, AssetMetaDyn, loader_name};
+pub use kairos_engine::graphics::gltf_extract::AssetValue;
+use kairos_engine::graphics::gltf_extract::{MeshEdit, export_meshes, extract_meshes};
 use kairos_engine::graphics::gltf_source;
-use kairos_engine::graphics::mesh::MeshProcessor;
-use serde::{Deserialize, Serialize};
+use kairos_engine::graphics::mesh::{MeshLoader, MeshProcessor};
 
 /// The extension of a native Mesh asset file.
 pub const MESH_EXTENSION: &str = "mesh";
 
-/// The value of an asset file.
-///
-/// One variant per kind that has an extracted value type. Only `Mesh` is
-/// written today; the others stay here because the glTF extraction already
-/// produces them.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum AssetValue {
-    /// A mesh: one or more primitives, in the mesh's local space.
-    Mesh(MeshDocument),
-    /// A skin's joint hierarchy.
-    Skeleton(SkeletonDocument),
-    /// An animation clip: channels targeting glTF nodes.
-    AnimationClip(AnimationClipDocument),
-    /// A material: PBR factors and texture references.
-    Material(MaterialDocument),
-    /// A scene: its node hierarchy and transforms, referencing meshes/skins.
-    Model(ModelDocument),
-    /// A decoded image.
-    Texture(TextureDocument),
-    /// A camera projection.
-    Camera(CameraDocument),
-    /// A KHR_lights_punctual light.
-    Light(LightDocument),
-}
-
-impl AssetValue {
-    /// The kind of asset this value is.
-    pub fn kind(&self) -> AssetKind {
-        match self {
-            Self::Mesh(_) => AssetKind::Mesh,
-            Self::Skeleton(_) => AssetKind::Skeleton,
-            Self::AnimationClip(_) => AssetKind::AnimationClip,
-            Self::Material(_) => AssetKind::Material,
-            Self::Model(_) => AssetKind::Model,
-            Self::Texture(_) => AssetKind::Texture,
-            Self::Camera(_) => AssetKind::Camera,
-            Self::Light(_) => AssetKind::Light,
-        }
-    }
-}
+/// The stable project-asset type of a native Mesh asset.
+pub const MESH_ASSET_TYPE: &str = "mesh";
 
 /// Fingerprints a source candidate or a local asset: its name and its value.
 ///
@@ -102,13 +64,13 @@ pub fn asset_fingerprint(name: &str, value: &AssetValue) -> Fingerprint {
     Fingerprint::new(&bytes)
 }
 
-/// One asset read from its asset file and sidecar.
+/// One asset read from its asset file and project record.
 ///
 /// This is a read model, not the on-disk format: the value lives in the asset
 /// file, the guid in its `.meta`, and the path is where that file is now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asset {
-    /// The asset's persistent identity, read from `*.meta`.
+    /// The asset's persistent identity, read from its project record.
     pub guid: AssetGuid,
     /// Project-relative path of the asset file.
     pub path: String,
@@ -127,27 +89,33 @@ impl Asset {
 /// Every asset file the project currently has.
 ///
 /// The index is rebuilt from the filesystem on every load. It is a cache, not a
-/// source of truth — the asset sidecars are.
+/// source of truth — the project records inside the `.meta` files are.
 #[derive(Clone, Debug, Default)]
 pub struct AssetIndex {
     assets: Vec<Asset>,
 }
 
 impl AssetIndex {
-    /// Scans the project for `.mesh` asset files and their sidecars.
+    /// Rebuilds the index from project asset records and their `.mesh` values.
     ///
-    /// TODO(multi-user): this scan does not yet report duplicate guids, a
-    /// `.mesh` without a `.meta`, or a `.meta` whose asset file vanished. Two
-    /// branches importing the same new `.glb` are also an ordinary add/add
-    /// conflict for now; those guards belong to the file-operation round.
+    /// The shared [`AssetCatalog`] performs the identity/type checks before this
+    /// index reads the mesh values. Duplicate guids and records whose asset file
+    /// vanished are therefore errors, not a choice of the first file in scan
+    /// order.
     pub fn load(root: &Path) -> Result<Self, String> {
+        let catalog = AssetCatalog::load(root).map_err(|error| error.to_string())?;
         let mut assets = Vec::new();
-        for path in scan_files(root, ".mesh")? {
-            if path.starts_with("Library/") {
+        for project_asset in catalog.assets() {
+            if project_asset.asset_type.as_str() != MESH_ASSET_TYPE {
                 continue;
             }
-            assets.push(read_asset(root, &path)?);
+            let path = project_asset
+                .path
+                .to_str()
+                .ok_or_else(|| format!("{}: non-UTF-8 asset path", project_asset.path.display()))?;
+            assets.push(read_asset(root, path)?);
         }
+        assets.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(Self { assets })
     }
 
@@ -169,7 +137,7 @@ impl AssetIndex {
 pub struct ImportedSource {
     /// The assets this import created.
     pub assets: Vec<Asset>,
-    /// The import record now in the source's `.meta`.
+    /// The import record now in the source's `.meta` project record.
     pub record: ImportRecord,
 }
 
@@ -231,26 +199,26 @@ fn scan_files(root: &Path, suffix: &str) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-/// The source path of a `.glb.meta` path, or `None` when the name is not one.
-fn source_of_sidecar(path: &str) -> Option<&str> {
-    path.strip_suffix(".meta")
-}
-
-fn source_meta_path(root: &Path, source: &str) -> PathBuf {
-    let mut path = root.join(source).into_os_string();
-    path.push(".meta");
-    PathBuf::from(path)
+fn read_project_record(root: &Path, asset: &str) -> Result<Option<ProjectRecord>, String> {
+    let path = root.join(project_record_path(asset));
+    match fs::read(&path) {
+        Ok(bytes) => AssetMetaMinimal::deserialize(&bytes)
+            .map(|meta| meta.project)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 fn default_source_meta() -> AssetMeta<(), MeshProcessor> {
-    AssetMeta::new(AssetAction::Process {
-        processor: processor_name::<MeshProcessor>().to_owned(),
-        settings: LoadTransformAndSaveSettings::default(),
-    })
+    // A source file is not an asset. New imports do not opt into the retired
+    // path-based processor pipeline; old files that still carry Process remain
+    // readable through the typed compatibility action.
+    AssetMeta::new(AssetAction::Ignore)
 }
 
 fn read_source_meta(root: &Path, source: &str) -> Result<AssetMeta<(), MeshProcessor>, String> {
-    let path = source_meta_path(root, source);
+    let path = root.join(project_record_path(source));
     match fs::read(&path) {
         Ok(bytes) => AssetMeta::<(), MeshProcessor>::deserialize(&bytes)
             .map_err(|error| format!("{}: {error}", path.display())),
@@ -265,59 +233,69 @@ fn write_source_meta(
     meta: &AssetMeta<(), MeshProcessor>,
 ) -> Result<(), String> {
     write_atomic(
-        &source_meta_path(root, source),
+        &root.join(project_record_path(source)),
         &AssetMetaDyn::serialize(meta),
     )
 }
 
 /// The source's import record, or `None` before its first successful import.
 pub fn read_import_record(root: &Path, source: &str) -> Result<Option<ImportRecord>, String> {
-    Ok(read_source_meta(root, source)?.import_record)
+    Ok(read_project_record(root, source)?.and_then(|record| record.import_record))
 }
 
 fn save_import_record(root: &Path, source: &str, record: &ImportRecord) -> Result<(), String> {
     let mut meta = read_source_meta(root, source)?;
-    meta.import_record = Some(record.clone());
+    let mut project_record;
+    if let Some(existing) = meta.project.take() {
+        project_record = existing;
+    } else {
+        project_record = ProjectRecord::for_source(record.clone());
+    }
+    project_record.import_record = Some(record.clone());
+    meta.project = Some(project_record);
     write_source_meta(root, source, &meta)
 }
 
-/// Every source sidecar with an import record, keyed by the project-relative
-/// source path. This is a projection of the `.meta` files, not an independent
+/// Every source project record with an import record, keyed by the project-relative
+/// source path. This is a projection of the project records, not an independent
 /// ledger.
 pub fn source_records(root: &Path) -> Result<BTreeMap<String, ImportRecord>, String> {
     let mut records = BTreeMap::new();
-    for sidecar in scan_files(root, ".glb.meta")? {
-        if sidecar.starts_with("Library/") {
+    for record_path in scan_files(root, PROJECT_RECORD_SUFFIX)? {
+        if record_path.starts_with("Library/") {
             continue;
         }
-        let Some(source) = source_of_sidecar(&sidecar) else {
+        let Some(source) = record_path.strip_suffix(PROJECT_RECORD_SUFFIX) else {
             continue;
         };
-        let meta = read_source_meta(root, source)?;
-        if let Some(record) = meta.import_record {
+        if let Some(record) =
+            read_project_record(root, source)?.and_then(|record| record.import_record)
+        {
             records.insert(source.to_owned(), record);
         }
     }
     Ok(records)
 }
 
-fn asset_meta_path(path: &Path) -> PathBuf {
-    kairos_engine::asset::get_meta_path(path)
-}
-
-/// Reads the value of one asset file and the guid from its sidecar.
+/// Reads the value of one asset file and the identity from its project record.
 fn read_asset(root: &Path, relative: &str) -> Result<Asset, String> {
     let path = root.join(relative);
-    let meta_bytes = fs::read(asset_meta_path(&path))
-        .map_err(|error| format!("{}: {error}", asset_meta_path(&path).display()))?;
-    let meta: AssetMeta<(), ()> = AssetMeta::deserialize(&meta_bytes)
-        .map_err(|error| format!("{}: {error}", asset_meta_path(&path).display()))?;
-    let guid = meta.asset_guid.ok_or_else(|| {
+    let record = read_project_record(root, relative)?
+        .ok_or_else(|| format!("{}: the asset has no project record", path.display()))?;
+    let identity = record.asset.ok_or_else(|| {
         format!(
-            "{}: the asset meta has no asset_guid",
-            asset_meta_path(&path).display()
+            "{}: the project record has no asset identity",
+            path.display()
         )
     })?;
+    if identity.asset_type.as_str() != MESH_ASSET_TYPE {
+        return Err(format!(
+            "{}: expected asset type `{MESH_ASSET_TYPE}`, found `{}`",
+            path.display(),
+            identity.asset_type
+        ));
+    }
+    let guid = identity.guid;
     let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     let value: AssetValue =
         ron::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -335,7 +313,7 @@ fn read_asset(root: &Path, relative: &str) -> Result<Asset, String> {
     })
 }
 
-/// Writes one asset file and its identity sidecar.
+/// Writes one asset file and its project record.
 fn write_asset_file(
     root: &Path,
     relative: &str,
@@ -347,12 +325,22 @@ fn write_asset_file(
         .map_err(|error| error.to_string())?;
     write_atomic(&path, text.as_bytes())?;
 
-    let mut meta = AssetMeta::<(), ()>::for_imported_asset();
-    meta.asset_guid = Some(guid);
-    write_atomic(&asset_meta_path(&path), &AssetMetaDyn::serialize(&meta))
+    let mut meta = AssetMeta::<MeshLoader, ()>::new(AssetAction::Load {
+        loader: loader_name::<MeshLoader>().to_owned(),
+        settings: (),
+    });
+    meta.project = Some(ProjectRecord::for_asset(
+        guid,
+        AssetTypeId::new(MESH_ASSET_TYPE),
+    ));
+    write_atomic(
+        &root.join(project_record_path(relative)),
+        &AssetMetaDyn::serialize(&meta),
+    )
 }
 
-/// Rewrites only the value of an existing asset file; its `.meta` stays put.
+/// Rewrites only the value of an existing asset file; its record and loader
+/// metadata stay put.
 pub(crate) fn write_asset_value(
     root: &Path,
     relative: &str,
@@ -361,6 +349,96 @@ pub(crate) fn write_asset_value(
     let text = ron::ser::to_string_pretty(value, ron::ser::PrettyConfig::default())
         .map_err(|error| error.to_string())?;
     write_atomic(&root.join(relative), text.as_bytes())
+}
+
+/// Copies one asset value and its metadata while assigning a fresh GUID.
+///
+/// This is the primitive a future "Duplicate asset" action should call.
+/// Copying the two files by hand would carry the same GUID and make the
+/// catalog reject the project; a copy has its own identity. Loader settings
+/// remain untouched, the source import ledger is never copied (a copy is not
+/// another output of the old source), and references in other files still
+/// point at the original asset.
+#[allow(dead_code)] // the primitive lands before the project-panel Duplicate command
+pub fn duplicate_asset_file(
+    root: &Path,
+    source: &str,
+    destination: &str,
+) -> Result<AssetGuid, String> {
+    if source == destination {
+        return Err("cannot duplicate an asset onto itself".to_owned());
+    }
+
+    let source_path = root.join(source);
+    if !source_path.is_file() {
+        return Err(format!("{}: asset file not found", source_path.display()));
+    }
+    let destination_path = root.join(destination);
+    let destination_meta = root.join(project_record_path(destination));
+    if destination_path.exists() || destination_meta.exists() {
+        return Err(format!(
+            "{}: the copy target already exists",
+            destination_path.display()
+        ));
+    }
+
+    let source_meta_path = root.join(project_record_path(source));
+    let bytes = fs::read(&source_meta_path)
+        .map_err(|error| format!("{}: {error}", source_meta_path.display()))?;
+    let minimal = AssetMetaMinimal::deserialize(&bytes)
+        .map_err(|error| format!("{}: {error}", source_meta_path.display()))?;
+    let project = minimal
+        .project
+        .ok_or_else(|| format!("{}: no project record", source_meta_path.display()))?;
+    let identity = project
+        .asset
+        .as_ref()
+        .ok_or_else(|| format!("{}: source file is not an asset", source_path.display()))?;
+    if project.import_record.is_some() {
+        return Err(format!(
+            "{}: a source ledger cannot be copied with an asset",
+            source_meta_path.display()
+        ));
+    }
+
+    let catalog = AssetCatalog::load(root).map_err(|error| error.to_string())?;
+    let mut new_guid = AssetGuid::new();
+    while catalog.get(new_guid).is_some() {
+        new_guid = AssetGuid::new();
+    }
+
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("{}: {error}", source_meta_path.display()))?;
+    let old_guid = identity.guid;
+    let needle = format!("guid: \"{old_guid}\"");
+    if text.matches(&needle).count() != 1 {
+        return Err(format!(
+            "{}: expected exactly one asset guid field to rewrite",
+            source_meta_path.display()
+        ));
+    }
+    let updated = text.replacen(&needle, &format!("guid: \"{new_guid}\""), 1);
+    let reparsed = AssetMetaMinimal::deserialize(updated.as_bytes())
+        .map_err(|error| format!("{}: {error}", source_meta_path.display()))?;
+    let new_identity = reparsed
+        .project
+        .and_then(|record| record.asset)
+        .ok_or_else(|| "the copied metadata lost its asset identity".to_owned())?;
+    if new_identity.guid != new_guid || new_identity.asset_type != identity.asset_type {
+        return Err(format!(
+            "{}: could not rewrite the asset identity",
+            source_meta_path.display()
+        ));
+    }
+
+    fs::copy(&source_path, &destination_path)
+        .map_err(|error| format!("{}: {error}", destination_path.display()))?;
+    if let Err(error) = write_atomic(&destination_meta, updated.as_bytes()) {
+        let _ = fs::remove_file(&destination_path);
+        return Err(error);
+    }
+
+    Ok(new_guid)
 }
 
 /// Makes a source-side entity name safe to use as one file name.
@@ -417,7 +495,7 @@ fn new_asset_path(root: &Path, source: &str, name: &str, kind: AssetKind) -> Str
             format!("{directory}/{file}")
         };
         let absolute = root.join(&relative);
-        if !absolute.exists() && !asset_meta_path(&absolute).exists() {
+        if !absolute.exists() && !root.join(project_record_path(&relative)).exists() {
             return relative;
         }
         suffix += 1;
@@ -427,7 +505,7 @@ fn new_asset_path(root: &Path, source: &str, name: &str, kind: AssetKind) -> Str
 /// First-imports a glTF source's Mesh assets as real asset files.
 ///
 /// Each mesh becomes one `.mesh` file next to the source plus one
-/// `.mesh.meta` carrying its guid. The source's `.glb.meta` receives the
+/// `.mesh.meta` carrying its identity. The source's `.glb.meta` receives the
 /// [`ImportRecord`] that references those guids. Everything else the loader can
 /// extract stays out of this first cut.
 pub fn import_source(root: &Path, source: &str, bytes: &[u8]) -> Result<ImportedSource, String> {
@@ -790,7 +868,7 @@ pub fn apply_reimport(
         for path in &created_paths {
             let abs = root.join(path);
             let _ = fs::remove_file(&abs);
-            let _ = fs::remove_file(asset_meta_path(&abs));
+            let _ = fs::remove_file(root.join(project_record_path(path)));
         }
         let _ = save_import_record(root, source, &old_record);
         return Err(error);
@@ -1007,6 +1085,39 @@ mod tests {
     }
 
     #[test]
+    fn checked_in_project_records_build_a_valid_catalog() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the workspace root is the project root");
+        let catalog = AssetCatalog::load(root).unwrap();
+        assert!(
+            catalog
+                .assets()
+                .any(|asset| asset.asset_type.as_str() == "texture")
+        );
+        assert!(
+            catalog
+                .assets()
+                .any(|asset| asset.asset_type.as_str() == "material")
+        );
+        assert!(
+            catalog
+                .assets()
+                .any(|asset| asset.asset_type.as_str() == "shader")
+        );
+        assert!(
+            catalog
+                .assets()
+                .any(|asset| asset.asset_type.as_str() == "mesh")
+        );
+        assert!(
+            catalog
+                .assets()
+                .any(|asset| asset.asset_type.as_str() == "audio")
+        );
+    }
+
+    #[test]
     fn first_import_writes_one_mesh_file_with_its_meta_and_the_source_record() {
         let dir = root();
         let root = dir.path();
@@ -1022,17 +1133,17 @@ mod tests {
         assert!(root.join("res/models/Ball.Sphere.mesh.meta").is_file());
         assert!(root.join("res/models/Ball.glb.meta").is_file());
 
-        // The asset file has the value only; identity is in its sidecar.
+        // The asset file has the value only; identity is in its project record.
         let text = fs::read_to_string(root.join(&asset.path)).unwrap();
         assert!(text.contains("primitives"));
         assert!(!text.contains(&asset.guid.to_string()));
 
-        // The asset sidecar carries the guid; the source record references it.
-        let meta: AssetMeta<(), ()> = AssetMeta::deserialize(
+        // The asset record carries the guid; the source record references it.
+        let meta = AssetMetaMinimal::deserialize(
             &fs::read(root.join("res/models/Ball.Sphere.mesh.meta")).unwrap(),
         )
         .unwrap();
-        assert_eq!(meta.asset_guid, Some(asset.guid));
+        assert_eq!(meta.project.unwrap().asset.unwrap().guid, asset.guid);
         let record = read_import_record(root, "res/models/Ball.glb")
             .unwrap()
             .unwrap();
@@ -1051,6 +1162,47 @@ mod tests {
                 .all(|entry| entry.kind == AssetKind::Mesh)
         );
         assert!(!root.join("res/models/Ball.Scene.model").exists());
+    }
+
+    #[test]
+    fn duplicating_an_asset_assigns_a_new_guid_and_keeps_loader_settings() {
+        let dir = root();
+        let root = dir.path();
+        let imported = import(root, "res/models/Ball.glb", &sample("Ball.glb"));
+        let original = &imported.assets[0];
+        let copy_path = "res/models/Ball.Sphere.copy.mesh";
+
+        let copy_guid = duplicate_asset_file(root, &original.path, copy_path).unwrap();
+        assert_ne!(copy_guid, original.guid);
+
+        let catalog = AssetCatalog::load(root).unwrap();
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.get(copy_guid).unwrap().asset_type.as_str(), "mesh");
+        assert_eq!(catalog.get(original.guid).unwrap().path, original.path);
+
+        let copy_meta = AssetMetaMinimal::deserialize(
+            &fs::read(root.join(project_record_path(copy_path))).unwrap(),
+        )
+        .unwrap();
+        let copy_identity = copy_meta.project.unwrap().asset.unwrap();
+        assert_eq!(copy_identity.guid, copy_guid);
+        assert_eq!(copy_identity.asset_type.as_str(), "mesh");
+        assert!(
+            fs::read_to_string(root.join(project_record_path(copy_path)))
+                .unwrap()
+                .contains("kairos_graphics::mesh::MeshLoader"),
+            "the copy must keep the loader action"
+        );
+
+        let record = read_import_record(root, "res/models/Ball.glb")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.entries.len(), 1);
+        assert_eq!(record.entries[0].guid, original.guid);
+        assert!(
+            duplicate_asset_file(root, "res/models/Ball.glb", "res/models/Ball.copy.glb").is_err(),
+            "a source-only file is not an asset and cannot be identity-copied"
+        );
     }
 
     #[test]

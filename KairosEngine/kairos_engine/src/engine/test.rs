@@ -11,12 +11,16 @@
 use crate::asset::{AssetServer, AssetStages, Assets};
 use crate::audio::audio::AudioAsset;
 use crate::graphics::material::Material;
+use crate::graphics::shader::ShaderAsset;
+use crate::graphics::texture::Texture;
 use crate::graphics::view_port::SceneView;
 use crate::kairos_ui::font::Font;
 use crate::physics::PhysicsEngine;
+use crate::project_assets::ProjectAssets;
 use crate::schedule::{PostUpdate, PreUpdate, Startup};
 use crate::time::Time;
 use kairos_ecs::schedule::ScheduleLabel;
+use kairos_ecs::world::World;
 
 /// Puffin's frame collector is process-wide, so only one live recorder may
 /// exist at a time (see `kairos_profile`'s ownership notes). `Engine` owns a
@@ -169,7 +173,7 @@ fn a_capture_reserves_a_lane_for_every_task_pool_worker() {
 
 #[test]
 fn build_world_mounts_the_asset_core_on_the_engine_stages() {
-    let world = super::build_world();
+    let mut world = super::build_world();
 
     let stages = world.resource::<AssetStages>();
     assert_eq!(
@@ -186,5 +190,100 @@ fn build_world_mounts_the_asset_core_on_the_engine_stages() {
         stages.startup,
         Startup.intern(),
         "the asset processor must start in the engine's `Startup`"
+    );
+
+    // Cargo runs this test with the package directory as cwd, while the project
+    // root (and its records) is the workspace above it. Install that catalog on
+    // the same world to prove the server and resolver use one mapping.
+    let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("kairos_engine lives inside the project");
+    crate::project_assets::install(&mut world, project_root).unwrap();
+    let white_texture_guid = world
+        .resource::<ProjectAssets>()
+        .catalog()
+        .get_by_path("res/textures/white.png")
+        .expect("the workspace has the white texture record")
+        .guid;
+    assert!(
+        world
+            .resource::<AssetServer>()
+            .resolve_asset_ref(
+                white_texture_guid.into(),
+                &kairos_asset::project::AssetTypeId::new("texture"),
+            )
+            .is_ok(),
+        "the asset server must be wired to the same catalog the world carries"
+    );
+}
+
+/// The whole demo path now hangs off one GUID: material -> Shader/Texture ->
+/// runtime stores. No `Library/` path participates.
+#[test]
+fn a_project_material_loads_through_its_durable_reference() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("kairos_engine lives inside the project");
+    // The package test cwd is `kairos_engine/`, while cargo-run from the
+    // repository root has the project as its cwd. Point this minimal world's
+    // default source at the project so the test proves the same path the app
+    // uses rather than relying on the test process's cwd.
+    let mut builders = kairos_asset::io::AssetSourceBuilders::default();
+    builders.insert(
+        kairos_asset::io::AssetSourceId::Default,
+        kairos_asset::io::AssetSourceBuilder::platform_default(
+            root.to_str().expect("the project root is UTF-8"),
+            None,
+        ),
+    );
+    let mut world = World::new();
+    world.insert_resource(builders);
+    crate::schedule::install(&mut world);
+    crate::asset::install(
+        &mut world,
+        crate::asset::AssetOptions::new(PreUpdate, PostUpdate, Startup)
+            .with_watch_for_changes_override(false),
+    );
+    crate::project_assets::install(&mut world, root).unwrap();
+    crate::graphics::install_assets(&mut world, crate::schedule::Extract);
+    let material_guid = world
+        .resource::<ProjectAssets>()
+        .catalog()
+        .get_by_path("res/materials/demo_ball_coral.mat")
+        .expect("demo_ball_coral.mat is a project asset")
+        .guid;
+    let server = world.resource::<AssetServer>().clone();
+    let handle = server
+        .try_load_ref::<Material>(material_guid.into())
+        .expect("the material reference resolves");
+
+    let mut loaded = None;
+    let mut last_state = None;
+    for _ in 0..500 {
+        world.run_schedule(PreUpdate);
+        last_state = server.get_load_state(handle.id());
+        if let Some(material) = world.resource::<Assets<Material>>().get(handle.id()) {
+            let shader_loaded = material.shader.as_ref().is_some_and(|shader| {
+                world
+                    .resource::<Assets<ShaderAsset>>()
+                    .get(shader.id())
+                    .is_some()
+            });
+            let texture_loaded = material.texture.as_ref().is_some_and(|texture| {
+                world
+                    .resource::<Assets<Texture>>()
+                    .get(texture.id())
+                    .is_some()
+            });
+            if shader_loaded && texture_loaded {
+                loaded = Some(());
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        loaded.is_some(),
+        "the material and both referenced runtime views must load (last state: {last_state:?})"
     );
 }

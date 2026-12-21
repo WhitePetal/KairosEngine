@@ -1,0 +1,14 @@
+(
+    meta_format_version: "1.0",
+    project: Some((
+        format_version: 1,
+        asset: Some((
+            guid: "d62714a6-4941-45f4-b112-8534b59d3fee",
+            asset_type: "audio_source",
+        )),
+    )),
+    asset: Load(
+        loader: "kairos_audio::audio::AudioSourceLoader",
+        settings: (),
+    ),
+)

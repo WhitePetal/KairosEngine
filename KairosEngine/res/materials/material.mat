@@ -1,6 +1,5 @@
-source_path = "res/materials/material.mat"
-shader_path = "res/shaders/shader.wgsl"
-texture_path = "Library/imported_assets/Default/res/textures/kairos_texture.png"
+shader = "e3497646-04bb-4f02-9a64-7e411f3e89b0"
+texture = "d8bef17e-3e95-4329-9e78-7fbd3c68a66f"
 
 [render_state]
 depth_test = "LessEqual"

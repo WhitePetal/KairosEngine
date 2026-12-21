@@ -1,6 +1,5 @@
-source_path = "res/materials/demo_floor.mat"
-shader_path = "res/shaders/demo.wgsl"
-texture_path = "Library/imported_assets/Default/res/textures/demo_floor.png"
+shader = "15a23faf-c968-47f2-a0a4-bf179f65c1eb"
+texture = "8f5a0f78-131e-4f37-ab64-d40700aba605"
 
 [render_state]
 depth_test = "LessEqual"

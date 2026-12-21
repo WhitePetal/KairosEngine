@@ -82,6 +82,7 @@ mod loader_builders;
 pub mod meta;
 mod path;
 mod processor;
+pub mod project;
 mod server;
 
 pub use asset::{Asset, VisitAssetDependencies};
@@ -119,7 +120,7 @@ pub use path::{AssetPath, ParseAssetPathError};
 pub use server::{
     AddAsyncError, AssetLoadError, AssetLoaderError, AssetServer, AssetServerMode,
     DependencyLoadState, LoadBuilder, LoadState, MissingAssetLoaderForExtensionError,
-    MissingAssetLoaderForTypeIdError, MissingAssetLoaderForTypeNameError,
+    MissingAssetLoaderForTypeIdError, MissingAssetLoaderForTypeNameError, PathRebaseError,
     RecursiveDependencyLoadState, WaitForAssetError, WriteDefaultMetaError,
     handle_internal_asset_events,
 };

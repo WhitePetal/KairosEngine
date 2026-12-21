@@ -255,6 +255,10 @@ pub struct EditorApp {
     /// Host work returned by the last reduce. Executed in the next frame's host
     /// phase, after the panel host has synced its instances.
     pending_effects: Vec<Effect>,
+    /// The project records on disk changed since the runtime catalog was last
+    /// built. Consumed at the start of the next UI pass, after file effects
+    /// have completed, by rebuilding the shared [`ProjectAssets`] catalog.
+    catalog_dirty: bool,
     /// Actions waiting to be applied to the state tree at the next frame's host
     /// phase (`begin_frame`). The reducer is the only writer, so host work
     /// (scan results, watcher rescans, file-operation completions) enters
@@ -420,6 +424,7 @@ impl EditorApp {
             applied_step_requests: 0,
             applied_reset_requests: 0,
             pending_effects: Vec::new(),
+            catalog_dirty: false,
             inbox,
             project,
             external_launchers,
@@ -487,6 +492,9 @@ impl EditorApp {
 
         // 2. Apply everything queued; the reducer returns this frame's effects.
         let batch: Vec<Action> = self.inbox.drain(..).collect();
+        if batch.iter().any(may_change_project_records) {
+            self.catalog_dirty = true;
+        }
         self.apply_actions(batch);
 
         // 3. Instances and tabs must match the layout before effects run: a
@@ -823,6 +831,24 @@ fn describe(action: &Action) -> String {
     }
 }
 
+/// Whether handling this action may have changed files that carry project
+/// records (or completed a filesystem operation that did).
+///
+/// The catalog is rebuilt before the next UI pass, never inside this predicate:
+/// file effects run after the reducer, so the refresh must happen after them.
+fn may_change_project_records(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Project(ProjectAction::FsCompleted { result: Ok(_), .. })
+            | Action::Project(ProjectAction::Scanned { .. })
+            | Action::SourceSync(
+                SourceSyncAction::ReimportRequested
+                    | SourceSyncAction::ExportRequested
+                    | SourceSyncAction::Decided { .. }
+            )
+    )
+}
+
 /// Whether an action is too frequent to log.
 ///
 /// A skin drag emits one `Replace` per frame; logging every frame of a gesture
@@ -867,6 +893,16 @@ impl EditorApp {
     /// own delta in `First`, so it only needs the frames to keep coming, never a
     /// timestamp handed in by the host.
     pub(crate) fn ui(&mut self, engine: &mut Engine, ui: &mut egui::Ui) {
+        if self.catalog_dirty {
+            self.catalog_dirty = false;
+            let root = self.state.project.root.clone();
+            if let Err(error) = kairos_engine::project_assets::install(&mut engine.world, root) {
+                kairos_log::error!(
+                    target: "kairos_editor",
+                    "project asset catalog is invalid after a project change: {error}"
+                );
+            }
+        }
         let committed = {
             kairos_profile::scope!(Category::Editor, "Kairos.Editor.Frame");
 
@@ -1127,6 +1163,7 @@ mod tests {
             applied_step_requests: 0,
             applied_reset_requests: 0,
             pending_effects: Vec::new(),
+            catalog_dirty: false,
             inbox: VecDeque::new(),
             // Scans run on the calling thread here: the protocol is what these
             // tests assert, and a scheduler would only add timing to it.

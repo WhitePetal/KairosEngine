@@ -1,5 +1,11 @@
 //! Generating the processed assets under `Library/imported_assets/Default`.
 //!
+//! **Legacy path.** Project assets now load from their canonical value through
+//! the project-record resolver (`crate::project_assets`; ADR 0021). This module
+//! remains for the old path-based processor pipeline and its compatibility
+//! tests; a project asset does not need a processed file under `Library/` just
+//! to load.
+//!
 //! The runtime host runs in [`AssetMode::Unprocessed`] — layout ① — and reads
 //! the processed assets by path: the project tree pairs a source (`.glb` /
 //! `.png`) with the processed asset under `Library/imported_assets/Default`, and that
@@ -102,5 +108,3 @@ pub fn run_bake(world: &World) {
     };
     pollster::block_on(processor.run_initial_processing());
 }
-
-

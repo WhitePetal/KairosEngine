@@ -1,6 +1,5 @@
-source_path = "res/materials/demo_logo.mat"
-shader_path = "res/shaders/demo.wgsl"
-texture_path = "Library/imported_assets/Default/res/textures/demo_logo.png"
+shader = "15a23faf-c968-47f2-a0a4-bf179f65c1eb"
+texture = "ca67ff08-8940-4d17-b57b-e25c1ab86876"
 
 [render_state]
 depth_test = "LessEqual"

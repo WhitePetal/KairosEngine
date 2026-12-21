@@ -1,5 +1,4 @@
-source_path = "res/materials/gizmos/preview_wireframe.mat"
-shader_path = "res/shaders/wireframe.wgsl"
+shader = "abc5caf8-6d71-4508-9048-7f8b97f08324"
 
 [render_state]
 depth_test = "LessEqual"

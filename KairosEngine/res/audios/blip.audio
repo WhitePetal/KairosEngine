@@ -1,4 +1,4 @@
-source_path = "res/audios/blip.ogg"
+source = "1725ea79-5c5b-4bb3-b734-2db995fa9776"
 
 [audio_asset_settings]
 sample_rate = 48000

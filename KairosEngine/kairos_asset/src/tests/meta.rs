@@ -9,6 +9,7 @@ use crate::meta::{
 };
 use crate::path::AssetPath;
 use crate::processor::{Process, ProcessContext, ProcessError};
+use crate::project::{AssetTypeId, ProjectRecord};
 use futures_lite::future::block_on;
 use kairos_tasks::ConditionalSendFuture;
 
@@ -128,6 +129,23 @@ fn minimal_meta_names_the_loader_without_settings() {
             assert_eq!(loader, loader_name::<TestSettings>());
         }
         _ => panic!("expected a Load action"),
+    }
+}
+
+#[test]
+fn project_record_and_loader_action_share_one_meta() {
+    let guid = crate::import::AssetGuid::new();
+    let meta = load_meta(TestSettings { value: 42 })
+        .with_project_record(ProjectRecord::for_asset(guid, AssetTypeId::new("probe")));
+    let bytes = AssetMetaDyn::serialize(&meta);
+
+    let minimal = AssetMetaMinimal::deserialize(&bytes).unwrap();
+    assert_eq!(minimal.project.unwrap().asset.unwrap().guid, guid);
+    let parsed = AssetMeta::<TestLoader, ()>::deserialize(&bytes).unwrap();
+    assert_eq!(parsed.project.unwrap().asset.unwrap().guid, guid);
+    match parsed.asset {
+        AssetAction::Load { settings, .. } => assert_eq!(settings.value, 42),
+        _ => panic!("the loader action must survive alongside the project record"),
     }
 }
 

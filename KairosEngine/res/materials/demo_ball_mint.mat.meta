@@ -1,0 +1,14 @@
+(
+    meta_format_version: "1.0",
+    project: Some((
+        format_version: 1,
+        asset: Some((
+            guid: "47b9c8b6-660b-4b21-bd9d-63c7d4757f14",
+            asset_type: "material",
+        )),
+    )),
+    asset: Load(
+        loader: "kairos_graphics::material::MaterialLoader",
+        settings: (),
+    ),
+)

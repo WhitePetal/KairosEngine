@@ -19,6 +19,7 @@ pub mod kairos_game;
 pub mod kairos_paths;
 pub mod kairos_settings;
 pub mod kairos_ui;
+pub mod project_assets;
 
 // The asset core is its own crate (`kairos_asset`); re-export it under the name
 // engine code uses, so `crate::asset::…` resolves like `crate::graphics` /

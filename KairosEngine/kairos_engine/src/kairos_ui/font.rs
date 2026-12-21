@@ -4,6 +4,7 @@
 //! (`AssetLoader` + `Assets<Font>` + `Handle<Font>`), so the loader, its
 //! registration, and the capacity knob all live next to the type they belong to.
 
+use crate::asset::project::ProjectAssetType;
 use crate::asset::{
     Asset, AssetLoader, AssetWorldExt, LoadContext, Reader, VisitAssetDependencies,
 };
@@ -17,6 +18,9 @@ pub struct Font {
 }
 
 impl Asset for Font {}
+impl ProjectAssetType for Font {
+    const PROJECT_ASSET_TYPE: &'static str = "font";
+}
 impl VisitAssetDependencies for Font {}
 
 /// How many font slots [`Assets<Font>`](crate::asset::Assets) preallocates.

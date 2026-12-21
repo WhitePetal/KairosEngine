@@ -1,6 +1,5 @@
-source_path = "res/materials/demo_ball_gold.mat"
-shader_path = "res/shaders/demo.wgsl"
-texture_path = "Library/imported_assets/Default/res/textures/demo_ball_gold.png"
+shader = "15a23faf-c968-47f2-a0a4-bf179f65c1eb"
+texture = "3004422f-63bf-4f1a-9479-beebbd67bbf4"
 
 [render_state]
 depth_test = "LessEqual"

@@ -1,5 +1,4 @@
-source_path = "res/materials/gizmos/preview_shaded.mat"
-shader_path = "res/shaders/gizmos/preview_shaded.wgsl"
+shader = "dcd1b15d-8bf7-4009-aa22-e6211ee85671"
 
 [render_state]
 depth_test = "LessEqual"

@@ -1,6 +1,5 @@
-source_path = "res/materials/demo_wall_red.mat"
-shader_path = "res/shaders/demo.wgsl"
-texture_path = "Library/imported_assets/Default/res/textures/demo_wall_red.png"
+shader = "15a23faf-c968-47f2-a0a4-bf179f65c1eb"
+texture = "8f807fe3-e463-473e-b3c6-0b5336bb682e"
 
 [render_state]
 depth_test = "LessEqual"

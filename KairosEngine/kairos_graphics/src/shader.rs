@@ -1,5 +1,4 @@
-use std::path::PathBuf;
-
+use kairos_asset::project::ProjectAssetType;
 use kairos_asset::{
     Asset, AssetLoader, AssetWorldExt, LoadContext, Reader, VisitAssetDependencies,
 };
@@ -11,17 +10,16 @@ use serde::{Deserialize, Serialize};
 use crate::consts::SHADER_ASSETS_CAPACITY;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Meta {
-    pub source_path: PathBuf,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShaderAsset {
-    pub meta: Meta,
+    /// The WGSL source. The asset's location belongs to the project catalog,
+    /// not to the loaded value; a rename must not leave a stale path in it.
     pub shader_string: String,
 }
 
 impl Asset for ShaderAsset {}
+impl ProjectAssetType for ShaderAsset {
+    const PROJECT_ASSET_TYPE: &'static str = "shader";
+}
 impl VisitAssetDependencies for ShaderAsset {}
 
 /// Reads a WGSL source file into a [`ShaderAsset`].
@@ -37,18 +35,13 @@ impl AssetLoader for ShaderLoader {
         &self,
         reader: &mut dyn Reader,
         _settings: &(),
-        load_context: &mut LoadContext,
+        _load_context: &mut LoadContext,
     ) -> impl ConditionalSendFuture<Output = Result<ShaderAsset, KairosError>> {
         async move {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await?;
             let shader_string = String::from_utf8(bytes)?;
-            Ok(ShaderAsset {
-                meta: Meta {
-                    source_path: load_context.path().path().to_path_buf(),
-                },
-                shader_string,
-            })
+            Ok(ShaderAsset { shader_string })
         }
     }
 

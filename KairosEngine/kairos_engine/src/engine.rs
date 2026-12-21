@@ -160,6 +160,13 @@ fn build_world() -> World {
             schedule::Startup,
         ),
     );
+    // The project layer is what makes durable GUID references resolvable by
+    // the asset server and by loaders declaring dependencies. It runs before
+    // any asset-type install so every loader sees the same catalog.
+    match crate::project_assets::install(&mut world, std::env::current_dir().unwrap_or_default()) {
+        Ok(_) => {}
+        Err(error) => log::error!("project asset catalog is invalid: {error}"),
+    }
     // The first migrated asset type: `Font` registers its store, loader, and
     // driver systems with the core just installed. P2 slices add the rest here.
     crate::kairos_ui::font::install(&mut world);

@@ -1,0 +1,14 @@
+(
+    meta_format_version: "1.0",
+    project: Some((
+        format_version: 1,
+        asset: Some((
+            guid: "d27f1d4e-2426-41c1-8ca8-638f6837baee",
+            asset_type: "shader",
+        )),
+    )),
+    asset: Load(
+        loader: "kairos_graphics::shader::ShaderLoader",
+        settings: (),
+    ),
+)

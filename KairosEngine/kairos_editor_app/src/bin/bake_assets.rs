@@ -1,5 +1,10 @@
 //! The editor's offline bake: regenerate `Library/imported_assets/Default`.
 //!
+//! **Legacy path.** Runtime project assets load from their canonical values via
+//! the project-record resolver (ADR 0021). This command is retained for the old
+//! path-based processor pipeline; it is not the way a new project asset becomes
+//! loadable.
+//!
 //! Baking is an authoring-time **editor** feature, not a runtime engine one. The
 //! engine provides the instruments —
 //! [`bake_world`](kairos_engine::asset_pipeline::bake_world) boots the asset core
@@ -214,11 +219,8 @@ mod tests {
         let root = tempfile::TempDir::new().expect("a temp dir");
         // A realistic project file spells the built-in defaults out: the file
         // replaces them, it does not add to them.
-        std::fs::write(
-            root.path().join(IGNORE_FILE),
-            ".*\ntarget\nignored\n",
-        )
-        .expect("the ignore file");
+        std::fs::write(root.path().join(IGNORE_FILE), ".*\ntarget\nignored\n")
+            .expect("the ignore file");
         for directory in ["res", "ignored"] {
             let target = root.path().join(directory);
             std::fs::create_dir_all(&target).expect("the source tree");
@@ -287,7 +289,10 @@ mod tests {
     fn the_source_excludes_the_projects_ignored_directories() {
         let root = project();
         let rules = ignore_rules(root.path());
-        let world = bake_world(source_builders(root.path(), excluded_directories(root.path(), &rules)));
+        let world = bake_world(source_builders(
+            root.path(),
+            excluded_directories(root.path(), &rules),
+        ));
         let processor = world.resource::<AssetProcessor>();
         let source = processor
             .get_source(AssetSourceId::Default)
@@ -307,7 +312,10 @@ mod tests {
     fn the_bake_leaves_no_product_for_an_ignored_directory() {
         let root = project();
         let rules = ignore_rules(root.path());
-        let world = bake_world(source_builders(root.path(), excluded_directories(root.path(), &rules)));
+        let world = bake_world(source_builders(
+            root.path(),
+            excluded_directories(root.path(), &rules),
+        ));
         // Keep the transaction log inside the temp tree; the processor otherwise
         // writes it beside its processed root.
         world

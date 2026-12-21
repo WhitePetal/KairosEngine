@@ -12,9 +12,6 @@
 //! animation clock and the background track — without touching the ECS rails,
 //! the camera or the audio listener.
 
-use std::f32::consts::FRAC_PI_2;
-use std::path::PathBuf;
-
 use kairos_ecs::{
     component::Component,
     resource::Resource,
@@ -24,6 +21,7 @@ use kairos_ecs::{
 };
 use kairos_graphics::vertex::Vertex;
 use kairos_transform::LocalTransform;
+use std::f32::consts::FRAC_PI_2;
 
 use crate::{
     Engine,
@@ -159,6 +157,16 @@ struct DemoEmblem {
     elapsed: f32,
 }
 
+/// Parses a checked-in demo asset reference.
+///
+/// Gameplay values are expected to come from scenes/documents later; these
+/// constants only seed the built-in laboratory and exercise the same durable
+/// reference path the documents will use.
+fn asset_ref(guid: &str) -> crate::asset::project::AssetRef {
+    guid.parse()
+        .unwrap_or_else(|error| panic!("invalid demo asset guid {guid}: {error}"))
+}
+
 /// Marker: [`KairosGame::new`] assembled the demo into this world. `reset`
 /// takes no action on worlds assembled without the demo (headless tests).
 #[derive(Resource)]
@@ -179,52 +187,42 @@ impl KairosGame {
             .world
             .resource_mut::<crate::asset::Assets<Mesh>>()
             .add(lab_quad_mesh());
-        let ball_mesh = engine
-            .world
-            .resource::<crate::asset::AssetServer>()
-            .load::<Mesh>(PathBuf::from(
-                "Library/imported_assets/Default/res/models/Ball.glb",
-            ));
+        let item_server = engine.world.resource::<crate::asset::AssetServer>().clone();
+        let ball_mesh = item_server
+            .try_load_ref::<Mesh>(asset_ref("08c6a72c-5d2a-4bc5-8c3a-3cee8bc2f81b"))
+            .expect("demo ball mesh reference resolves");
 
-        let floor_material = engine
-            .world
-            .resource::<crate::asset::AssetServer>()
-            .load::<Material>(PathBuf::from("res/materials/demo_floor.mat"));
-        let wall_red_material = engine
-            .world
-            .resource::<crate::asset::AssetServer>()
-            .load::<Material>(PathBuf::from("res/materials/demo_wall_red.mat"));
-        let wall_green_material = engine
-            .world
-            .resource::<crate::asset::AssetServer>()
-            .load::<Material>(PathBuf::from("res/materials/demo_wall_green.mat"));
-        let logo_material = engine
-            .world
-            .resource::<crate::asset::AssetServer>()
-            .load::<Material>(PathBuf::from("res/materials/demo_logo.mat"));
+        let floor_material = item_server
+            .try_load_ref::<Material>(asset_ref("44233efd-c45f-4771-9aa2-d9f695f36039"))
+            .expect("demo floor material reference resolves");
+        let wall_red_material = item_server
+            .try_load_ref::<Material>(asset_ref("00ae36f6-305e-425f-89f0-2614a88fd8d6"))
+            .expect("demo wall material reference resolves");
+        let wall_green_material = item_server
+            .try_load_ref::<Material>(asset_ref("434fccd6-44db-4813-883e-7a6138d1d77a"))
+            .expect("demo wall material reference resolves");
+        let logo_material = item_server
+            .try_load_ref::<Material>(asset_ref("852298b1-c5d4-451b-8998-31dda019fd76"))
+            .expect("demo logo material reference resolves");
         let ball_materials = [
-            engine
-                .world
-                .resource::<crate::asset::AssetServer>()
-                .load::<Material>(PathBuf::from("res/materials/demo_ball_gold.mat")),
-            engine
-                .world
-                .resource::<crate::asset::AssetServer>()
-                .load::<Material>(PathBuf::from("res/materials/demo_ball_sky.mat")),
-            engine
-                .world
-                .resource::<crate::asset::AssetServer>()
-                .load::<Material>(PathBuf::from("res/materials/demo_ball_coral.mat")),
-            engine
-                .world
-                .resource::<crate::asset::AssetServer>()
-                .load::<Material>(PathBuf::from("res/materials/demo_ball_mint.mat")),
+            item_server
+                .try_load_ref::<Material>(asset_ref("09effa24-4a1f-44a4-ab83-f2a59a0953c2"))
+                .expect("gold ball material reference resolves"),
+            item_server
+                .try_load_ref::<Material>(asset_ref("cfdf6b52-e275-4c12-b3eb-809270ba4198"))
+                .expect("sky ball material reference resolves"),
+            item_server
+                .try_load_ref::<Material>(asset_ref("6c1890ef-b529-4e15-9760-8b0dc99cb8db"))
+                .expect("coral ball material reference resolves"),
+            item_server
+                .try_load_ref::<Material>(asset_ref("47b9c8b6-660b-4b21-bd9d-63c7d4757f14"))
+                .expect("mint ball material reference resolves"),
         ];
-        let background_audio =
-            engine
-                .world
-                .resource::<crate::asset::AssetServer>()
-                .load::<crate::audio::audio::AudioAsset>(PathBuf::from("res/audios/pad.audio"));
+        let background_audio = item_server
+            .try_load_ref::<crate::audio::audio::AudioAsset>(asset_ref(
+                "f886edd3-3d0c-47ad-893a-f144fbecea8e",
+            ))
+            .expect("demo audio reference resolves");
 
         // ── Game camera ────────────────────────────────────────────────
         //

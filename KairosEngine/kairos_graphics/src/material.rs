@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use kairos_asset::project::{AssetRef, ProjectAssetType};
 use kairos_asset::{
     Asset, AssetLoader, AssetWorldExt, Handle, LoadContext, Reader, UntypedAssetId,
     VisitAssetDependencies,
@@ -21,14 +22,33 @@ mod test;
 
 mod serialize;
 
-/// The on-disk form of a `.mat` file: the shader and texture it names by path,
-/// plus the fixed-function render state.
+/// The canonical, persisted Material asset document.
 ///
-/// This stays a separate asset from [`Material`] because the two are different
-/// things: this is the editable, persistable document (paths and state), while
-/// [`Material`] is the resolved runtime value (handles and state). The loader
-/// turns one into the other; the material inspector edits this one and saves it
-/// back to disk.
+/// Its dependencies are durable references, not filesystem paths. The runtime
+/// [`Material`] is a resolved view of this document and owns handles for the
+/// same referenced assets; it is never a second project asset.
+///
+/// [`SerializedMaterial`] remains the legacy path-based inspector document.
+/// New files use this type; the old editor can be retired without changing the
+/// identity model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialAsset {
+    /// The Shader asset this material uses.
+    pub shader: AssetRef,
+    /// The optional default Texture asset for this material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<AssetRef>,
+    /// Fixed-function render state.
+    pub render_state: RenderState,
+}
+
+/// The legacy path-based form of a `.mat` file: the shader and texture it names
+/// by path, plus the fixed-function render state.
+///
+/// New/current material files use [`MaterialAsset`] (durable asset references).
+/// This type remains only for the legacy path-based editor and its loader;
+/// keeping it compiling does not make it a current asset format. It is not the
+/// material's identity, and no project record is derived from it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializedMaterial {
     pub source_path: PathBuf,
@@ -58,6 +78,9 @@ impl Default for Material {
 }
 
 impl Asset for Material {}
+impl ProjectAssetType for Material {
+    const PROJECT_ASSET_TYPE: &'static str = "material";
+}
 impl VisitAssetDependencies for Material {
     fn visit_dependencies(&self, visit: &mut impl FnMut(UntypedAssetId)) {
         self.shader.visit_dependencies(visit);
@@ -65,8 +88,8 @@ impl VisitAssetDependencies for Material {
     }
 }
 
-/// Loads a `.mat` document and resolves the shader and texture it names into
-/// handles, declaring both as dependencies through [`LoadContext::load`].
+/// Loads a `.mat` document and resolves its durable references into handles,
+/// declaring both as dependencies through [`LoadContext::try_load_ref`].
 #[derive(Debug)]
 pub struct MaterialLoader;
 
@@ -84,17 +107,23 @@ impl AssetLoader for MaterialLoader {
         async move {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await?;
-            let serialized: SerializedMaterial = toml::from_slice(&bytes)?;
+            let document: MaterialAsset = toml::from_slice(&bytes)?;
 
-            let shader = load_context.load::<ShaderAsset>(serialized.shader_path.clone());
-            let texture = serialized
-                .texture_path
-                .as_ref()
-                .map(|path| load_context.load::<Texture>(path.clone()));
+            let shader = load_context
+                .try_load_ref::<ShaderAsset>(document.shader)
+                .map_err(|error| KairosError::error(error.to_string()))?;
+            let texture = document
+                .texture
+                .map(|reference| {
+                    load_context
+                        .try_load_ref::<Texture>(reference)
+                        .map_err(|error| KairosError::error(error.to_string()))
+                })
+                .transpose()?;
 
             Ok(Material {
                 shader: Some(shader),
-                render_state: serialized.render_state,
+                render_state: document.render_state,
                 texture,
             })
         }
@@ -106,10 +135,16 @@ impl AssetLoader for MaterialLoader {
 }
 
 impl Asset for SerializedMaterial {}
+impl ProjectAssetType for SerializedMaterial {
+    const PROJECT_ASSET_TYPE: &'static str = "material";
+}
 impl VisitAssetDependencies for SerializedMaterial {}
 
-/// Reads a `.mat` file into its editable [`SerializedMaterial`] form, without
-/// resolving the shader or texture.
+/// Legacy loader for the old path-based [`SerializedMaterial`] document,
+/// without resolving the shader or texture.
+///
+/// Current `.mat` files use [`MaterialAsset`] and [`MaterialLoader`]. This
+/// loader stays only so the old editor keeps compiling until it is retired.
 #[derive(Debug)]
 pub struct SerializedMaterialLoader;
 

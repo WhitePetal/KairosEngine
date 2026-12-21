@@ -1,6 +1,5 @@
-source_path = "res/materials/demo_ball_coral.mat"
-shader_path = "res/shaders/demo.wgsl"
-texture_path = "Library/imported_assets/Default/res/textures/demo_ball_coral.png"
+shader = "15a23faf-c968-47f2-a0a4-bf179f65c1eb"
+texture = "7db634f3-0b33-488c-b6b6-25ceac74546f"
 
 [render_state]
 depth_test = "LessEqual"

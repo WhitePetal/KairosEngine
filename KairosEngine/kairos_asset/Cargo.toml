@@ -55,3 +55,4 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # The `FromTemplate` derive, used to test how `Handle<A>` fields resolve to
 # `HandleTemplate<A>` in a template.
 kairos_ecs_macros = { path = "../kairos_ecs/macros" }
+tempfile = "3"

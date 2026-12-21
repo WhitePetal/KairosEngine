@@ -1,7 +1,14 @@
 (
     meta_format_version: "1.0",
-    asset: Process(
-        processor: "kairos_graphics::texture::TextureProcessor",
+    project: Some((
+        format_version: 1,
+        asset: Some((
+            guid: "6461daf3-9dfa-4961-98aa-fbf63e6b4261",
+            asset_type: "texture",
+        )),
+    )),
+    asset: Load(
+        loader: "kairos_graphics::texture::TextureAssetLoader",
         settings: (
             width: 512,
             height: 512,

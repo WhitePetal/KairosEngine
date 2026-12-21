@@ -445,6 +445,35 @@ fn repeated_loads_reuse_the_same_id() {
 }
 
 #[test]
+fn rebasing_a_path_keeps_the_loaded_id_and_value() {
+    let server = server_with_files(&[("old.bytes", b"hello"), ("new.bytes", b"unused")]);
+    server.register_loader(ByteLoader);
+    let mut world = world_for(&server);
+
+    let handle = server.load::<ByteAsset>("old.bytes");
+    let id = handle.id();
+    wait_for(&mut world, &server, id.untyped());
+    let old = AssetPath::from("old.bytes");
+    let new = AssetPath::from("new.bytes");
+
+    server.rebase_path(&old, &new).unwrap();
+
+    assert_eq!(server.get_path(id), Some(new.clone_owned()));
+    assert_eq!(
+        server.get_handle::<ByteAsset>("new.bytes").unwrap().id(),
+        id
+    );
+    assert!(server.get_handle::<ByteAsset>("old.bytes").is_none());
+    assert_eq!(
+        world.resource::<Assets<ByteAsset>>().get(id).unwrap().0,
+        b"hello"
+    );
+
+    let again = server.load::<ByteAsset>("new.bytes");
+    assert_eq!(again.id(), id, "a path rebind must not create a new slot");
+}
+
+#[test]
 fn missing_file_fails_without_panicking() {
     let server = server_with_files(&[]);
     server.register_loader(ByteLoader);

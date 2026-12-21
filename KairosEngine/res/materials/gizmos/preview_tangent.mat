@@ -1,5 +1,4 @@
-source_path = "res/materials/gizmos/preview_tangent.mat"
-shader_path = "res/shaders/gizmos/preview_tangent.wgsl"
+shader = "235df182-848b-4532-9df7-8bb9e7b502f3"
 
 [render_state]
 depth_test = "LessEqual"

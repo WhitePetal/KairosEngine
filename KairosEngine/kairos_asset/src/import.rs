@@ -4,7 +4,7 @@
 //! `.mat`. One source file can produce several **assets** — a `.glb` holds
 //! meshes, materials, skeletons and animation clips at once. The asset is the
 //! unit that has a semantic [`AssetKind`], its own persistent [`AssetGuid`],
-//! its own location and its own editable document.
+//! its own location and its own editable value.
 //!
 //! An [`ImportRecord`] is the ledger between the two. It remembers, per source
 //! file, which assets it produced, where each one sits inside the source
@@ -27,7 +27,7 @@ use uuid::Uuid;
 ///
 /// [`AssetId`](crate::AssetId) is a runtime slot id (or a UUID for a registered
 /// asset); this is the content-level identity an importer writes into an asset
-/// document and into the source's glTF `extras` so a reimport can find the same
+/// record and into the source's glTF `extras` so a reimport can find the same
 /// asset again after a rename or reorder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -303,7 +303,7 @@ pub struct ImportEntry {
 /// The record is per *source file*: its [`source_fingerprint`] is a digest
 /// of the source file bytes (a cheap "did anything change?" gate) and its
 /// [`entries`] map one produced asset each. The authoritative identity remains
-/// the asset-owned [`AssetGuid`] and its own document; this ledger is the
+/// the asset-owned [`AssetGuid`] and its own project record; this ledger is the
 /// relationship between the two and the base for change classification.
 ///
 /// [`source_fingerprint`]: ImportRecord::source_fingerprint

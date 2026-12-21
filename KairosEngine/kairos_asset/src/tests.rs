@@ -612,6 +612,7 @@ mod meta;
 mod path;
 mod process;
 mod processor;
+mod project;
 mod server;
 mod template;
 #[cfg(feature = "file_watcher")]

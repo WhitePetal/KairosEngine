@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
-    path::PathBuf,
     sync::Arc,
 };
 
@@ -30,6 +29,7 @@ use winit::{dpi::PhysicalSize, window::Window};
 use kairos_ecs::world::World;
 use kairos_math::{float4, float4x4};
 
+use kairos_asset::project::AssetRef;
 use kairos_asset::{AssetId, AssetServer, Assets, Handle, UntypedAssetId};
 
 use crate::{
@@ -45,10 +45,10 @@ use crate::{
     vertex::Vertex,
 };
 
-/// Data path of the fallback white texture the pipeline binds when a material
-/// has none. Relative to the engine's working directory; it names the texture
-/// processor's committed product under the processed root (issue #239).
-const PATH_WHITE_TEXTURE: &str = "Library/imported_assets/Default/res/textures/white.png";
+/// Durable reference to the white texture the pipeline binds when a material
+/// has none. The runtime reaches the file through the project catalog, never
+/// through a baked-product path.
+const WHITE_TEXTURE_REF: &str = "d8df1c3e-916b-4c48-8d89-4652c7c7db60";
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct PipelineKey {
@@ -316,7 +316,7 @@ impl RenderPipeline {
             unready_assets: HashSet::new(),
             white_texture_fallback: world
                 .resource::<AssetServer>()
-                .load::<Texture>(PathBuf::from(PATH_WHITE_TEXTURE)),
+                .try_load_ref::<Texture>(WHITE_TEXTURE_REF.parse::<AssetRef>()?)?,
         })
     }
 
@@ -625,7 +625,8 @@ impl RenderPipeline {
                         // built above with this attachment's own clear color.
                     }
                     super::attachment::AttachmentLoadAction::DontCare => {
-                        attachment.ops.load = LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() });
+                        attachment.ops.load =
+                            LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() });
                     }
                 }
                 match bind.store_action {

@@ -1,24 +1,20 @@
 (
     meta_format_version: "1.0",
-    import_record: Some((
-        source_fingerprint: (230, 250, 81, 47, 137, 49, 177, 45, 220, 228, 245, 125, 93, 130, 5, 37, 195, 221, 229, 47, 24, 213, 23, 145, 245, 121, 147, 66, 85, 175, 20, 202),
-        entries: [
-            (
-                guid: "850f9987-8cf2-454e-9adf-5e56506da199",
-                kind: mesh,
-                name: "Cube.001",
-                locator: "mesh/0",
-                base: (29, 225, 27, 61, 144, 66, 49, 101, 37, 37, 247, 142, 2, 244, 234, 44, 196, 252, 208, 253, 33, 233, 139, 188, 39, 97, 195, 232, 73, 44, 229, 125),
-                source_lost: false,
-            ),
-        ],
+    project: Some((
+        format_version: 1,
+        import_record: Some((
+            source_fingerprint: (230, 250, 81, 47, 137, 49, 177, 45, 220, 228, 245, 125, 93, 130, 5, 37, 195, 221, 229, 47, 24, 213, 23, 145, 245, 121, 147, 66, 85, 175, 20, 202),
+            entries: [
+                (
+                    guid: "850f9987-8cf2-454e-9adf-5e56506da199",
+                    kind: mesh,
+                    name: "Cube.001",
+                    locator: "mesh/0",
+                    base: (29, 225, 27, 61, 144, 66, 49, 101, 37, 37, 247, 142, 2, 244, 234, 44, 196, 252, 208, 253, 33, 233, 139, 188, 39, 97, 195, 232, 73, 44, 229, 125),
+                    source_lost: false,
+                ),
+            ],
+        )),
     )),
-    asset: Process(
-        processor: "kairos_graphics::mesh::MeshProcessor",
-        settings: (
-            loader_settings: (),
-            transformer_settings: (),
-            saver_settings: (),
-        ),
-    ),
+    asset: Ignore,
 )

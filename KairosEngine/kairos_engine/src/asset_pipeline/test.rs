@@ -4,7 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use kairos_asset::io::{AssetSourceBuilder, AssetSourceBuilders, AssetSourceId, get_meta_path};
-use kairos_asset::{AssetProcessor, FileTransactionLogFactory};
+use kairos_asset::{
+    AssetAction, AssetMeta, AssetMetaDyn, AssetProcessor, FileTransactionLogFactory,
+    LoadTransformAndSaveSettings, loader_name,
+};
+use kairos_graphics::mesh::MeshProcessor;
 
 use super::{bake_world, run_bake};
 
@@ -29,6 +33,16 @@ fn staged_source(name: &str) -> (tempfile::TempDir, AssetSourceBuilders) {
         std::fs::copy(&staged, sources.join(format!("{name}{suffix}")))
             .unwrap_or_else(|error| panic!("stage {}: {error}", staged.display()));
     }
+    // This is the explicit legacy-pipeline test: current project sources use
+    // `Ignore`, so opt this staged copy into the old `.glb` processor by hand.
+    let meta_path = sources.join(format!("{name}.glb.meta"));
+    let mut meta = AssetMeta::<(), MeshProcessor>::deserialize(&std::fs::read(&meta_path).unwrap())
+        .expect("the staged meta parses");
+    meta.asset = AssetAction::Process {
+        processor: loader_name::<MeshProcessor>().to_owned(),
+        settings: LoadTransformAndSaveSettings::default(),
+    };
+    std::fs::write(&meta_path, AssetMetaDyn::serialize(&meta)).unwrap();
 
     let mut builders = AssetSourceBuilders::default();
     builders.insert(
@@ -110,7 +124,7 @@ fn the_run_registers_the_graphics_processors_and_writes_a_processed_asset() {
     let meta = read_or_panic(&get_meta_path(&processed_path(root.path(), "Ball")));
     let meta = String::from_utf8(meta).expect("the processed asset's `.meta` is text");
     assert!(
-        meta.contains("kairos_graphics::mesh::MeshLoader"),
+        meta.contains("kairos_graphics::mesh::ProcessedMeshLoader"),
         "the processed asset's `.meta` must name the output loader, got:\n{meta}"
     );
 }

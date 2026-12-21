@@ -21,11 +21,53 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use kairos_asset::import::{AssetGuid, Fingerprint};
+use kairos_asset::import::{AssetGuid, AssetKind, Fingerprint};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::mesh::Mesh;
+
+/// The canonical value of an imported glTF-derived asset.
+///
+/// These are authoring values (the editable document), not the runtime values
+/// the graphics pipeline consumes. A runtime representation is produced from
+/// this value by a loader; it is not a second asset and does not get its own
+/// GUID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AssetValue {
+    /// A mesh: one or more primitives, in the mesh's local space.
+    Mesh(MeshDocument),
+    /// A skin's joint hierarchy.
+    Skeleton(SkeletonDocument),
+    /// An animation clip: channels targeting glTF nodes.
+    AnimationClip(AnimationClipDocument),
+    /// A material: PBR factors and texture references.
+    Material(MaterialDocument),
+    /// A scene: its node hierarchy and transforms, referencing meshes/skins.
+    Model(ModelDocument),
+    /// A decoded image.
+    Texture(TextureDocument),
+    /// A camera projection.
+    Camera(CameraDocument),
+    /// A KHR_lights_punctual light.
+    Light(LightDocument),
+}
+
+impl AssetValue {
+    /// The kind of asset this value is.
+    pub fn kind(&self) -> AssetKind {
+        match self {
+            Self::Mesh(_) => AssetKind::Mesh,
+            Self::Skeleton(_) => AssetKind::Skeleton,
+            Self::AnimationClip(_) => AssetKind::AnimationClip,
+            Self::Material(_) => AssetKind::Material,
+            Self::Model(_) => AssetKind::Model,
+            Self::Texture(_) => AssetKind::Texture,
+            Self::Camera(_) => AssetKind::Camera,
+            Self::Light(_) => AssetKind::Light,
+        }
+    }
+}
 
 /// One primitive of a glTF mesh: local-space geometry plus the glTF material
 /// index it names.

@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::{thread, time::Duration};
 
+use kairos_asset::project::{
+    AssetCatalog, AssetRef, AssetTypeId, MissingAsset, ProjectAssetResolver, ProjectRecord,
+    project_record_path,
+};
 use kairos_asset::{
     AssetAction, AssetMeta, AssetMetaDyn, AssetOptions, AssetServer, Assets, install,
 };
@@ -8,8 +12,80 @@ use kairos_ecs::schedule::ScheduleLabel;
 use kairos_ecs::world::World;
 use kairos_math::float3;
 
-use super::{Mesh, MeshLoader, install as install_mesh};
+use super::{Mesh, MeshLoader, ProcessedMeshLoader, install as install_mesh};
 use crate::vertex::Vertex;
+
+struct TempProjectResolver {
+    catalog: AssetCatalog,
+    prefix: PathBuf,
+}
+
+impl ProjectAssetResolver for TempProjectResolver {
+    fn resolve_asset_ref(
+        &self,
+        reference: AssetRef,
+        asset_type: &AssetTypeId,
+    ) -> Result<PathBuf, MissingAsset> {
+        self.catalog
+            .resolve_as(reference, asset_type)
+            .map(|asset| self.prefix.join(&asset.path))
+    }
+}
+
+/// Loading the canonical `.mesh` asset through its durable GUID produces the
+/// same runtime geometry view; the loader does not create another identity.
+#[test]
+fn canonical_mesh_loads_by_guid() {
+    let dir = tempfile::Builder::new()
+        .tempdir_in(".")
+        .expect("a temp dir in the cwd");
+    let cwd = std::env::current_dir().expect("the cwd");
+    let guid = kairos_asset::import::AssetGuid::new();
+    let asset_path = dir.path().join("Probe.mesh");
+    let committed = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("res/models/Cube.Cube.001.mesh");
+    std::fs::copy(&committed, &asset_path).expect("copy a canonical mesh document");
+    let meta = AssetMeta::<MeshLoader, ()>::new(AssetAction::Load {
+        loader: kairos_asset::loader_name::<MeshLoader>().to_owned(),
+        settings: (),
+    })
+    .with_project_record(ProjectRecord::for_asset(guid, AssetTypeId::new("mesh")));
+    std::fs::write(
+        project_record_path(&asset_path),
+        AssetMetaDyn::serialize(&meta),
+    )
+    .expect("write the mesh metadata");
+
+    let catalog = AssetCatalog::load(dir.path()).expect("the temp catalog parses");
+    let prefix = dir
+        .path()
+        .strip_prefix(&cwd)
+        .expect("the temp dir is under the cwd")
+        .to_path_buf();
+    let mut world = World::new();
+    install(&mut world, AssetOptions::new(Tracking, Events, Boot));
+    install_mesh(&mut world);
+    world
+        .resource::<AssetServer>()
+        .set_project_asset_resolver(std::sync::Arc::new(TempProjectResolver { catalog, prefix }));
+
+    let handle = world
+        .resource::<AssetServer>()
+        .try_load_ref::<Mesh>(AssetRef::new(guid))
+        .expect("the durable mesh reference resolves");
+    let mut vertices = None;
+    for _ in 0..200 {
+        world.run_schedule(Tracking);
+        if let Some(mesh) = world.resource::<Assets<Mesh>>().get(handle.id()) {
+            vertices = Some(mesh.vertices.len());
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(vertices.is_some_and(|count| count > 0));
+}
 
 /// The three committed sample models (issue #149). They are decoded
 /// exactly the way the runtime asset loader does (`rkyv::from_bytes` on
@@ -156,8 +232,8 @@ fn mesh_loads_through_the_core() {
     )
     .expect("write the mesh product");
 
-    let meta = AssetMeta::<MeshLoader, ()>::new(AssetAction::Load {
-        loader: kairos_asset::loader_name::<MeshLoader>().to_string(),
+    let meta = AssetMeta::<ProcessedMeshLoader, ()>::new(AssetAction::Load {
+        loader: kairos_asset::loader_name::<ProcessedMeshLoader>().to_string(),
         settings: (),
     });
     std::fs::write(

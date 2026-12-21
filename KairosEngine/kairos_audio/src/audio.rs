@@ -1,5 +1,6 @@
 use std::{io::Cursor, path::PathBuf, time::Duration};
 
+use kairos_asset::project::{AssetRef, ProjectAssetType};
 use kairos_asset::{
     Asset, AssetLoader, AssetWorldExt, LoadContext, Reader, VisitAssetDependencies,
 };
@@ -17,10 +18,29 @@ use serde::{Deserialize, Serialize};
 
 mod serialize;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SerializedAudioAsset {
     pub source_path: PathBuf,
     pub audio_asset_settings: SerializedAudioAssetSettings,
+}
+
+/// A `.audio` document that points at a source asset by durable reference.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AudioAssetDocument {
+    /// The raw audio source asset (`.ogg` / `.wav`).
+    pub source: AssetRef,
+    /// Playback settings applied after decoding.
+    #[serde(default)]
+    pub audio_asset_settings: SerializedAudioAssetSettings,
+}
+
+/// Old path-based `.audio` documents and the new reference form share one
+/// loader while the old editor is retired.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AudioDocument {
+    Referenced(AudioAssetDocument),
+    Legacy(SerializedAudioAsset),
 }
 
 /// Serializable settings for an AudioAsset.
@@ -165,7 +185,54 @@ pub struct AudioAsset {
 }
 
 impl Asset for AudioAsset {}
+impl ProjectAssetType for AudioAsset {
+    const PROJECT_ASSET_TYPE: &'static str = "audio";
+}
 impl VisitAssetDependencies for AudioAsset {}
+
+/// The raw bytes of a source audio file (`.ogg` or `.wav`).
+///
+/// This is a project asset of type `audio_source`; a `.audio` document's
+/// settings refer to it through an [`AssetRef`]. The source bytes are a loader
+/// input, not the playback asset itself.
+#[derive(Debug, Clone)]
+pub struct AudioSource {
+    /// The original encoded audio bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl Asset for AudioSource {}
+impl ProjectAssetType for AudioSource {
+    const PROJECT_ASSET_TYPE: &'static str = "audio_source";
+}
+impl VisitAssetDependencies for AudioSource {}
+
+/// Loads a source audio file's bytes for a `.audio` document.
+#[derive(Debug)]
+pub struct AudioSourceLoader;
+
+impl AssetLoader for AudioSourceLoader {
+    type Asset = AudioSource;
+    type Settings = ();
+    type Error = KairosError;
+
+    fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _settings: &(),
+        _load_context: &mut LoadContext,
+    ) -> impl ConditionalSendFuture<Output = Result<AudioSource, KairosError>> {
+        async move {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await?;
+            Ok(AudioSource { bytes })
+        }
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["ogg", "wav"]
+    }
+}
 
 /// How many audio slots [`Assets<AudioAsset>`](kairos_asset::Assets)
 /// preallocates. Carried over from the legacy stack's `AUDIO_ASSETS_CAPACITY`.
@@ -174,11 +241,11 @@ pub const AUDIO_ASSETS_CAPACITY: usize = 512;
 /// Loads a `.audio` descriptor and the source audio it names into a runtime
 /// [`AudioAsset`].
 ///
-/// The descriptor is TOML naming `source_path` plus the settings applied to the
-/// decoded sound; the source itself is decoded with kira into a
-/// [`StaticSoundData`]. The source is read through `async_fs`, not the asset
-/// reader, because it is a sibling file the descriptor points at rather than the
-/// asset's own bytes.
+/// The descriptor is TOML naming a source [`AssetRef`] plus the settings
+/// applied to the decoded sound; the source is decoded with kira into a
+/// [`StaticSoundData`]. The source asset's bytes are read as an immediate
+/// loader dependency through the project resolver. A legacy `source_path`
+/// document still loads for the old editor's compatibility path.
 #[derive(Debug)]
 pub struct AudioAssetLoader;
 
@@ -191,25 +258,39 @@ impl AssetLoader for AudioAssetLoader {
         &self,
         reader: &mut dyn Reader,
         _settings: &(),
-        _load_context: &mut LoadContext,
+        load_context: &mut LoadContext,
     ) -> impl ConditionalSendFuture<Output = Result<AudioAsset, KairosError>> {
         async move {
             let mut toml_bytes = Vec::new();
             reader.read_to_end(&mut toml_bytes).await?;
-            let serialized: SerializedAudioAsset = toml::from_slice(&toml_bytes)?;
-
-            let source_bytes = async_fs::read(&serialized.source_path)
-                .await
-                .map_err(|error| {
-                    KairosError::error(format!(
-                        "AudioAsset: failed to read source '{}': {error}",
-                        serialized.source_path.display()
-                    ))
-                })?;
+            let document: AudioDocument = toml::from_slice(&toml_bytes)?;
+            let (source_bytes, settings) = match document {
+                AudioDocument::Referenced(document) => {
+                    let path = load_context
+                        .resolve_ref_path::<AudioSource>(document.source)
+                        .map_err(|error| KairosError::error(error.to_string()))?;
+                    let source = load_context
+                        .load_builder()
+                        .load_value::<AudioSource>(path)
+                        .await
+                        .map_err(|error| KairosError::error(error.to_string()))?;
+                    (source.take().bytes, document.audio_asset_settings)
+                }
+                AudioDocument::Legacy(serialized) => {
+                    let source_bytes =
+                        async_fs::read(&serialized.source_path)
+                            .await
+                            .map_err(|error| {
+                                KairosError::error(format!(
+                                    "AudioAsset: failed to read source '{}': {error}",
+                                    serialized.source_path.display()
+                                ))
+                            })?;
+                    (source_bytes, serialized.audio_asset_settings)
+                }
+            };
             let sound_data = StaticSoundData::from_cursor(Cursor::new(source_bytes))?;
-            let sound_data = serialized
-                .audio_asset_settings
-                .apply_to_static_sound_data(sound_data);
+            let sound_data = settings.apply_to_static_sound_data(sound_data);
 
             Ok(AudioAsset { sound_data })
         }
@@ -226,6 +307,8 @@ impl AssetLoader for AudioAssetLoader {
 /// `AssetServer` and the `AssetStages` this reads.
 pub fn install(world: &mut World) {
     world.init_asset_with_capacity::<AudioAsset>(AUDIO_ASSETS_CAPACITY);
+    world.init_asset::<AudioSource>();
+    world.register_asset_loader(AudioSourceLoader);
     world.register_asset_loader(AudioAssetLoader);
 }
 
@@ -240,16 +323,40 @@ pub enum AudioState {
 
 #[cfg(test)]
 mod test {
-    use std::{thread, time::Duration};
+    use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
+    use kairos_asset::import::AssetGuid;
+    use kairos_asset::meta::{AssetAction, AssetMeta, AssetMetaDyn};
+    use kairos_asset::project::{
+        AssetCatalog, AssetRef, AssetTypeId, MissingAsset, ProjectAssetResolver, ProjectRecord,
+        project_record_path,
+    };
     use kairos_asset::{AssetOptions, AssetServer, Assets, install};
     use kairos_ecs::schedule::ScheduleLabel;
     use kairos_ecs::world::World;
 
     use super::{
-        AudioAsset, SerializedAudioAsset, SerializedAudioAssetSettings, install as install_audio,
+        AudioAsset, AudioAssetDocument, AudioAssetLoader, AudioSourceLoader, SerializedAudioAsset,
+        SerializedAudioAssetSettings, install as install_audio,
     };
     use crate::audio_ext::pcm::wav_bytes;
+
+    struct TempProjectResolver {
+        catalog: AssetCatalog,
+        prefix: PathBuf,
+    }
+
+    impl ProjectAssetResolver for TempProjectResolver {
+        fn resolve_asset_ref(
+            &self,
+            reference: AssetRef,
+            asset_type: &AssetTypeId,
+        ) -> Result<PathBuf, MissingAsset> {
+            self.catalog
+                .resolve_as(reference, asset_type)
+                .map(|asset| self.prefix.join(&asset.path))
+        }
+    }
 
     /// The three ad-hoc stages the asset drivers are installed into.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -327,6 +434,81 @@ mod test {
             thread::sleep(Duration::from_millis(5));
         }
 
+        assert_eq!(sample_rate, Some(22050));
+    }
+
+    /// The project form: `.audio` points at an `audio_source` asset by GUID and
+    /// the source bytes load through the asset server, not `async_fs`.
+    #[test]
+    fn audio_asset_source_reference_loads_through_the_project_catalog() {
+        let dir = tempfile::Builder::new()
+            .tempdir_in(".")
+            .expect("a temp dir in the cwd");
+        let cwd = std::env::current_dir().expect("the cwd");
+
+        let source_path = dir.path().join("Probe.wav");
+        std::fs::write(&source_path, wav_bytes(&[0.0, 0.5, -0.5, 0.0], 44100)).unwrap();
+        let source_guid = AssetGuid::new();
+        let source_meta = AssetMeta::<AudioSourceLoader, ()>::new(AssetAction::Load {
+            loader: kairos_asset::loader_name::<AudioSourceLoader>().to_owned(),
+            settings: (),
+        })
+        .with_project_record(ProjectRecord::for_asset(
+            source_guid,
+            AssetTypeId::new("audio_source"),
+        ));
+        std::fs::write(
+            project_record_path(&source_path),
+            AssetMetaDyn::serialize(&source_meta),
+        )
+        .unwrap();
+
+        let descriptor_path = dir.path().join("Probe.audio");
+        let descriptor_guid = AssetGuid::new();
+        let descriptor_meta = AssetMeta::<AudioAssetLoader, ()>::new(AssetAction::Load {
+            loader: kairos_asset::loader_name::<AudioAssetLoader>().to_owned(),
+            settings: (),
+        })
+        .with_project_record(ProjectRecord::for_asset(
+            descriptor_guid,
+            AssetTypeId::new("audio"),
+        ));
+        std::fs::write(
+            project_record_path(&descriptor_path),
+            AssetMetaDyn::serialize(&descriptor_meta),
+        )
+        .unwrap();
+        let descriptor = AudioAssetDocument {
+            source: AssetRef::new(source_guid),
+            audio_asset_settings: SerializedAudioAssetSettings {
+                sample_rate: 22050,
+                ..Default::default()
+            },
+        };
+        std::fs::write(&descriptor_path, toml::to_string(&descriptor).unwrap()).unwrap();
+
+        let mut world = World::new();
+        install(&mut world, AssetOptions::new(Tracking, Events, Boot));
+        install_audio(&mut world);
+        let catalog = AssetCatalog::load(dir.path()).unwrap();
+        let prefix = dir.path().strip_prefix(&cwd).unwrap().to_path_buf();
+        world
+            .resource::<AssetServer>()
+            .set_project_asset_resolver(Arc::new(TempProjectResolver { catalog, prefix }));
+        let handle = world
+            .resource::<AssetServer>()
+            .try_load_ref::<AudioAsset>(AssetRef::new(descriptor_guid))
+            .unwrap();
+
+        let mut sample_rate = None;
+        for _ in 0..200 {
+            world.run_schedule(Tracking);
+            if let Some(audio) = world.resource::<Assets<AudioAsset>>().get(handle.id()) {
+                sample_rate = Some(audio.sound_data.sample_rate);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(sample_rate, Some(22050));
     }
 }

@@ -3,6 +3,7 @@ use gltf::Gltf;
 use rkyv::Archive;
 use serde::{Deserialize, Serialize};
 
+use kairos_asset::project::ProjectAssetType;
 use kairos_asset::{
     Asset, AssetLoader, AssetProcessor, AssetSaver, AssetWorldExt, IdentityAssetTransformer,
     LoadContext, LoadTransformAndSave, LoadTransformAndSaveSettings, Process, ProcessContext,
@@ -14,6 +15,7 @@ use kairos_math::{self as math, AABB, float2, float3, float4, float4x4, quaterni
 use kairos_tasks::ConditionalSendFuture;
 
 use crate::consts::MESH_ASSETS_CAPACITY;
+use crate::gltf_extract::AssetValue;
 use crate::vertex::Vertex;
 
 #[cfg(test)]
@@ -30,9 +32,15 @@ pub struct Mesh {
 }
 
 impl Asset for Mesh {}
+impl ProjectAssetType for Mesh {
+    const PROJECT_ASSET_TYPE: &'static str = "mesh";
+}
 impl VisitAssetDependencies for Mesh {}
 
-/// Loads the **processed** [`Mesh`] produced by [`MeshProcessor`].
+/// Legacy loader for the **processed** [`Mesh`] product of [`MeshProcessor`].
+///
+/// New project assets use the canonical [`MeshLoader`] over `.mesh` values;
+/// this loader remains for the old `mesh_bin` bake path.
 ///
 /// This is the processor's [`OutputLoader`](Process::OutputLoader): the product
 /// is a single `rkyv` archive of the geometry, so the loader decodes the whole
@@ -40,9 +48,9 @@ impl VisitAssetDependencies for Mesh {}
 /// anymore — the settings the loader needs are carried by the product's `.meta`
 /// (`AssetAction::Load` naming this loader with `()` settings).
 #[derive(Debug)]
-pub struct MeshLoader;
+pub struct ProcessedMeshLoader;
 
-impl AssetLoader for MeshLoader {
+impl AssetLoader for ProcessedMeshLoader {
     type Asset = Mesh;
     type Settings = ();
     type Error = KairosError;
@@ -63,6 +71,56 @@ impl AssetLoader for MeshLoader {
 
     fn extensions(&self) -> &[&str] {
         &["mesh_bin"]
+    }
+}
+
+/// Loads a canonical `.mesh` project asset into the runtime [`Mesh`].
+///
+/// The file holds an authoring value (`AssetValue::Mesh`) and its sibling
+/// `.meta` holds the project identity. The loader produces the runtime geometry
+/// view; it never creates or writes an identity.
+#[derive(Debug)]
+pub struct MeshLoader;
+
+impl AssetLoader for MeshLoader {
+    type Asset = Mesh;
+    type Settings = ();
+    type Error = KairosError;
+
+    fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _settings: &(),
+        _load_context: &mut LoadContext,
+    ) -> impl ConditionalSendFuture<Output = Result<Mesh, KairosError>> {
+        async move {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await?;
+            let text =
+                String::from_utf8(bytes).map_err(|error| KairosError::error(error.to_string()))?;
+            let value: AssetValue = ron::from_str(&text)
+                .map_err(|error| KairosError::error(format!("invalid .mesh asset: {error}")))?;
+            let AssetValue::Mesh(document) = value else {
+                return Err(KairosError::error(format!(
+                    "asset type mesh expected an AssetValue::Mesh, found {:?}",
+                    value.kind()
+                )));
+            };
+            let mut primitives = document.primitives.into_iter();
+            let Some(primitive) = primitives.next() else {
+                return Err(KairosError::error("a .mesh asset has no primitives"));
+            };
+            if primitives.next().is_some() {
+                return Err(KairosError::error(
+                    "a .mesh asset with multiple primitives needs a Model asset; this runtime Mesh loader takes exactly one",
+                ));
+            }
+            Ok(primitive.mesh)
+        }
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["mesh"]
     }
 }
 
@@ -102,7 +160,7 @@ impl AssetLoader for GltfMeshLoader {
     }
 }
 
-/// Writes a [`Mesh`] as the `rkyv` archive [`MeshLoader`] reads: the save step of
+/// Writes a [`Mesh`] as the `rkyv` archive [`ProcessedMeshLoader`] reads: the save step of
 /// [`MeshProcessor`].
 #[derive(Debug)]
 pub struct MeshSaver;
@@ -110,7 +168,7 @@ pub struct MeshSaver;
 impl AssetSaver for MeshSaver {
     type Asset = Mesh;
     type Settings = ();
-    type OutputLoader = MeshLoader;
+    type OutputLoader = ProcessedMeshLoader;
     type Error = KairosError;
 
     fn save(
@@ -156,7 +214,7 @@ impl Default for MeshProcessor {
 
 impl Process for MeshProcessor {
     type Settings = LoadTransformAndSaveSettings<(), (), ()>;
-    type OutputLoader = MeshLoader;
+    type OutputLoader = ProcessedMeshLoader;
 
     fn process(
         &self,
@@ -168,12 +226,13 @@ impl Process for MeshProcessor {
     }
 }
 
-/// Registers the [`Mesh`] asset and its [`MeshLoader`] with the core.
+/// Registers the [`Mesh`] asset and its loaders with the core.
 ///
 /// Must run after [`kairos_asset::install`], which creates the
 /// `AssetServer` and the `AssetStages` this reads.
 pub fn install(world: &mut World) {
     world.init_asset_with_capacity::<Mesh>(MESH_ASSETS_CAPACITY);
+    world.register_asset_loader(ProcessedMeshLoader);
     world.register_asset_loader(MeshLoader);
     world.register_asset_loader(GltfMeshLoader);
 }

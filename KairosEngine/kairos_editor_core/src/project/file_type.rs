@@ -46,8 +46,8 @@ pub struct FileType {
     /// "the generic file icon": a family whose artwork has not been committed
     /// yet still draws.
     pub icon: &'static str,
-    /// A sidecar of another file (today only [`.meta`]): kept out of the tree
-    /// unless hidden files are shown, and moved/renamed/deleted with its owner.
+    /// A sidecar of another file (`.meta`): kept out of the tree unless hidden
+    /// files are shown, and moved/renamed/deleted with its owner.
     pub companion: bool,
     /// The row icon is the file's own content, decoded by the host, instead of
     /// the family's [`Self::icon`]. True for textures: an asset browser that

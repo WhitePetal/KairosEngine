@@ -1,5 +1,4 @@
-source_path = "res/materials/gizmos/axes.mat"
-shader_path = "res/shaders/gizmos/axes.wgsl"
+shader = "192a9ceb-1192-4d82-889e-0353762b86ed"
 
 [render_state]
 depth_test = "LessEqual"

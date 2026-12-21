@@ -1,4 +1,5 @@
 use futures_lite::AsyncWriteExt;
+use kairos_asset::project::ProjectAssetType;
 use kairos_asset::{
     Asset, AssetLoader, AssetProcessor, AssetWorldExt, LoadContext, Process, ProcessContext,
     ProcessError, Reader, VisitAssetDependencies, Writer,
@@ -107,6 +108,9 @@ pub struct Texture {
 }
 
 impl Asset for Texture {}
+impl ProjectAssetType for Texture {
+    const PROJECT_ASSET_TYPE: &'static str = "texture";
+}
 impl VisitAssetDependencies for Texture {}
 
 /// Loads the **processed** [`Texture`] produced by [`TextureProcessor`].
@@ -159,6 +163,47 @@ impl AssetLoader for TextureLoader {
 
     fn extensions(&self) -> &[&str] {
         &["texture_bin"]
+    }
+}
+
+/// Loads the canonical texture asset directly from its source image.
+///
+/// The settings in the `.meta` sidecar are the same [`TextureSettings`] the
+/// inspector edits: decode, resize and mip generation happen here, producing
+/// the runtime [`Texture`] view. Nothing is written beside the source and no
+/// second asset identity is created; the old offline processor and its
+/// `Library/` product remain a lower-level path for hosts that explicitly bake.
+#[derive(Debug)]
+pub struct TextureAssetLoader;
+
+impl AssetLoader for TextureAssetLoader {
+    type Asset = Texture;
+    type Settings = TextureSettings;
+    type Error = KairosError;
+
+    fn load(
+        &self,
+        reader: &mut dyn Reader,
+        settings: &TextureSettings,
+        _load_context: &mut LoadContext,
+    ) -> impl ConditionalSendFuture<Output = Result<Texture, KairosError>> {
+        async move {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await?;
+            let (resolved, data) = TextureSettings::convert_source(&bytes, settings)
+                .map_err(|error| KairosError::error(error.to_string()))?;
+            Ok(Texture {
+                width: resolved.width,
+                height: resolved.height,
+                format: resolved.format,
+                data,
+                sampler: resolved.sampler,
+            })
+        }
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["png"]
     }
 }
 
@@ -215,6 +260,7 @@ impl Process for TextureProcessor {
 pub fn install(world: &mut World) {
     world.init_asset_with_capacity::<Texture>(TEXTURE_ASSETS_CAPACITY);
     world.register_asset_loader(TextureLoader);
+    world.register_asset_loader(TextureAssetLoader);
 }
 
 /// Registers [`TextureProcessor`] with the processor and makes it the default

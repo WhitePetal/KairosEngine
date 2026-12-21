@@ -1,5 +1,12 @@
-//! Asset metadata: the `.meta` sidecars that say which loader handles an asset
-//! and with what settings.
+//! Asset metadata: the single `.meta` sidecar for a file.
+//!
+//! One sidecar carries both layers, each under its own field:
+//!
+//! - `project`: durable project facts — asset identity (GUID and stable asset
+//!   type), the source import ledger, and the project schema version. See
+//!   [`crate::project`].
+//! - `asset`: the [`AssetAction`] that says which loader or processor handles
+//!   the file and with what settings.
 //!
 //! Every asset file may have a sidecar beside it — `foo` → `foo.meta`, see
 //! [`get_meta_path`](crate::io::get_meta_path) — carrying an
@@ -18,7 +25,9 @@
 //!
 //! `Load` and `Ignore` drive the load pipeline; `Process` is resolved by the
 //! processor through the [`Process`] trait family (the processor body itself is
-//! a later slice).
+//! a later slice). The project layer reads the `project` field without knowing
+//! the loader's settings type, and the loader reads the `asset` field; neither
+//! has to own the other's facts.
 
 use core::any::Any;
 use std::sync::Arc;
@@ -31,11 +40,11 @@ use thiserror::Error;
 
 use crate::asset::{Asset, VisitAssetDependencies};
 use crate::id::UntypedAssetId;
-use crate::import::{AssetGuid, ImportRecord};
 use crate::io::{AssetReaderError, Reader, Writer};
 use crate::loader::{AssetLoader, LoadContext};
 use crate::path::AssetPath;
 use crate::processor::{Process, ProcessContext, ProcessError};
+use crate::project::ProjectRecord;
 
 /// The version of the `.meta` format. Bump it on any breaking change to the
 /// sidecar layout or its hashing.
@@ -212,20 +221,14 @@ pub struct AssetMeta<L: AssetLoader, P: Process> {
     /// not appear in hand-authored sidecars.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub processed_info: Option<ProcessedInfo>,
-    /// The stable identity of the asset this sidecar belongs to.
+    /// Durable project-level facts for the file this sidecar belongs to.
     ///
-    /// An asset's `.meta` is the authority for its [`AssetGuid`]; source-file
-    /// import records only reference that guid. `None` on a source file's
-    /// sidecar: the file is a source, not an asset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub asset_guid: Option<AssetGuid>,
-    /// What a source file produced on its last successful import.
-    ///
-    /// Only source sidecars (for example `.glb.meta`) carry this. The source
-    /// locator and base fingerprint live here; they describe the relationship,
-    /// not the asset's value.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub import_record: Option<ImportRecord>,
+    /// This is optional because loader-only metadata can exist outside a
+    /// project (for example a build cache product). Project assets and sources
+    /// always carry this record; it is where their GUID, stable type and import
+    /// ledger live. The loader/processing action stays in [`asset`](Self::asset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectRecord>,
     /// How this asset should be handled.
     pub asset: AssetAction<L::Settings, P::Settings>,
 }
@@ -237,27 +240,15 @@ impl<L: AssetLoader, P: Process> AssetMeta<L, P> {
         Self {
             meta_format_version: META_FORMAT_VERSION.to_string(),
             processed_info: None,
-            asset_guid: None,
-            import_record: None,
+            project: None,
             asset,
         }
     }
 
-    /// Creates a sidecar carrying the stable identity of an imported asset.
-    ///
-    /// The asset action is `Ignore`: these engine-native files are not part of
-    /// the old processor pipeline.
-    pub fn for_imported_asset() -> Self
-    where
-        L: Sized,
-    {
-        Self {
-            meta_format_version: META_FORMAT_VERSION.to_string(),
-            processed_info: None,
-            asset_guid: None,
-            import_record: None,
-            asset: AssetAction::Ignore,
-        }
+    /// Attaches the file's project-level record to this sidecar.
+    pub fn with_project_record(mut self, project: ProjectRecord) -> Self {
+        self.project = Some(project);
+        self
     }
 
     /// Deserializes a sidecar from its RON bytes.
@@ -380,6 +371,13 @@ impl Process for () {
 /// is known.
 #[derive(Serialize, Deserialize)]
 pub struct AssetMetaMinimal {
+    /// The project-level record, when this file has one.
+    ///
+    /// Readable without knowing the loader's settings type, which is what lets
+    /// one scan build the project catalog from the same `.meta` files the
+    /// asset server reads.
+    #[serde(default)]
+    pub project: Option<ProjectRecord>,
     /// How the asset should be handled, without settings.
     pub asset: AssetActionMinimal,
 }

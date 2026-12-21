@@ -1,6 +1,5 @@
-source_path = "res/materials/demo_ball_mint.mat"
-shader_path = "res/shaders/demo.wgsl"
-texture_path = "Library/imported_assets/Default/res/textures/demo_ball_mint.png"
+shader = "15a23faf-c968-47f2-a0a4-bf179f65c1eb"
+texture = "622b2583-3859-4036-90b3-c1b591f1b3e4"
 
 [render_state]
 depth_test = "LessEqual"

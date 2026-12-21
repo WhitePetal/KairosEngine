@@ -1,5 +1,4 @@
-source_path = "res/materials/gizmos/preview_vertex_color.mat"
-shader_path = "res/shaders/gizmos/preview_vertex_color.wgsl"
+shader = "6bd8d522-6a91-4337-8395-7f12d9b7cb3f"
 
 [render_state]
 depth_test = "LessEqual"

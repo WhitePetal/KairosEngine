@@ -1,4 +1,4 @@
-source_path = "res/audios/pad.ogg"
+source = "d62714a6-4941-45f4-b112-8534b59d3fee"
 
 [audio_asset_settings]
 sample_rate = 44100

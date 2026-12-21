@@ -733,6 +733,11 @@ kairos_editor_component/src/
 
 ### 2.11 资源身份与引用维护（D4）
 
+> 2026-12-21：[ADR 0021](../../adr/0021-project-asset-records-and-references.md) /
+> [ADR 0022](../../adr/0022-single-meta-and-runtime-artifacts.md) 已把身份和 loader/加工
+> 配置统一到 `<file>.meta` 的不同字段，并否决下文的「guid + 路径兜底」；路径提示只能
+> 用于人工重新关联。这里的路径方案作为当时的选择记录保留。
+
 先把话说准：**旧 `asset_registry` 确实是 guid ↔ path 索引**，我的意思只是「它不加速重建树」（§2.7.1）。真正要决定的是：**资产的持久身份放哪、引用怎么维护**。
 
 #### 2.11.1 现状：Kairos 的引用是纯路径

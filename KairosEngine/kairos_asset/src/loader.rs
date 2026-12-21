@@ -55,6 +55,7 @@ use crate::meta::{
     ProcessedInfoMinimal, Settings, loader_name,
 };
 use crate::path::AssetPath;
+use crate::project::{AssetRef, AssetTypeId, ProjectAssetType, ResolveAssetRefError};
 use crate::server::{AssetServer, AssetServerMode};
 
 /// Loads an [`Asset`] from a byte [`Reader`].
@@ -704,6 +705,39 @@ impl<'a> LoadContext<'a> {
     /// reserved.
     pub fn load<'b, A: Asset>(&mut self, path: impl Into<AssetPath<'b>>) -> Handle<A> {
         self.load_builder().load(path)
+    }
+
+    /// Resolves a durable project reference and declares the resulting runtime
+    /// value as a dependency of this load.
+    ///
+    /// Unlike a path load, this fails before creating a handle when the project
+    /// has no matching asset record (or the record has a different
+    /// [`ProjectAssetType`]). A loader can therefore turn a broken durable
+    /// reference into its own load error instead of silently reserving an empty
+    /// handle forever.
+    pub fn try_load_ref<A: ProjectAssetType>(
+        &mut self,
+        reference: AssetRef,
+    ) -> Result<Handle<A>, ResolveAssetRefError> {
+        let path = self
+            .asset_server
+            .resolve_asset_ref(reference, &AssetTypeId::new(A::PROJECT_ASSET_TYPE))?;
+        Ok(self.load(path))
+    }
+
+    /// Resolves a durable reference to its current load path without creating
+    /// a deferred handle.
+    ///
+    /// Loaders that need the referenced bytes immediately (instead of a handle
+    /// in their value) use this with
+    /// [`load_builder`](Self::load_builder) and `load_value`. The reference is
+    /// checked against `A`'s project type exactly as for [`try_load_ref`](Self::try_load_ref).
+    pub fn resolve_ref_path<A: ProjectAssetType>(
+        &self,
+        reference: AssetRef,
+    ) -> Result<AssetPath<'static>, ResolveAssetRefError> {
+        self.asset_server
+            .resolve_asset_ref(reference, &AssetTypeId::new(A::PROJECT_ASSET_TYPE))
     }
 }
 

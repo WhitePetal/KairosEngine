@@ -1,6 +1,5 @@
-source_path = "res/materials/demo_ball_sky.mat"
-shader_path = "res/shaders/demo.wgsl"
-texture_path = "Library/imported_assets/Default/res/textures/demo_ball_sky.png"
+shader = "15a23faf-c968-47f2-a0a4-bf179f65c1eb"
+texture = "177b3e4a-8747-47ac-baa7-9b67707fd288"
 
 [render_state]
 depth_test = "LessEqual"

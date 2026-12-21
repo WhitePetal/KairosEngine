@@ -62,6 +62,9 @@ use crate::meta::{
     MetaTransform, Settings, loader_settings_meta_transform,
 };
 use crate::path::AssetPath;
+use crate::project::{
+    AssetRef, AssetTypeId, ProjectAssetResolver, ProjectAssetType, ResolveAssetRefError,
+};
 
 use info::{AssetInfos, HandleLoadingMode};
 use loaders::AssetLoaders;
@@ -95,6 +98,8 @@ pub(crate) struct AssetServerData {
     /// Load results travelling from load tasks back to the main thread.
     internal_event_sender: Sender<InternalAssetEvent>,
     internal_event_receiver: Receiver<InternalAssetEvent>,
+    /// The host-installed bridge from durable project references to load paths.
+    project_resolver: RwLock<Option<Arc<dyn ProjectAssetResolver>>>,
 }
 
 /// The "asset mode" the server is currently in.
@@ -104,6 +109,20 @@ pub enum AssetServerMode {
     Unprocessed,
     /// This server loads processed assets.
     Processed,
+}
+
+/// A path rebind could not be applied to the loaded-asset table.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum PathRebaseError {
+    /// No loaded asset is registered at the old path.
+    #[error("no loaded asset is registered at `{0}`")]
+    SourceNotFound(AssetPath<'static>),
+    /// A loaded asset already occupies the target path.
+    #[error("a loaded asset already occupies `{0}`")]
+    TargetInUse(AssetPath<'static>),
+    /// At least one asset at the old path still has a load task in flight.
+    #[error("an asset at `{0}` is still loading")]
+    Loading(AssetPath<'static>),
 }
 
 impl AssetServer {
@@ -186,6 +205,7 @@ impl AssetServer {
                 unapproved_path_mode,
                 internal_event_sender,
                 internal_event_receiver,
+                project_resolver: RwLock::new(None),
             }),
         }
     }
@@ -231,6 +251,86 @@ impl AssetServer {
     /// be registered before they can read assets.
     pub fn register_loader<L: crate::AssetLoader>(&self, loader: L) {
         self.write_loaders().push(loader);
+    }
+
+    /// Installs the project catalog bridge used by [`AssetRef`] loads and by
+    /// loaders that declare dependencies through
+    /// [`LoadContext::try_load_ref`](crate::LoadContext::try_load_ref).
+    ///
+    /// The asset server deliberately does not parse project records itself: a
+    /// host supplies an adapter that turns a GUID and expected type into the
+    /// path of the file to read. Installed on the shared server state, so every
+    /// clone and every load task sees it.
+    pub fn set_project_asset_resolver(&self, resolver: Arc<dyn ProjectAssetResolver>) {
+        *self
+            .data
+            .project_resolver
+            .write()
+            .expect("project resolver lock poisoned") = Some(resolver);
+    }
+
+    /// Removes the project resolver, restoring path-only operation.
+    pub fn clear_project_asset_resolver(&self) {
+        *self
+            .data
+            .project_resolver
+            .write()
+            .expect("project resolver lock poisoned") = None;
+    }
+
+    /// Re-points already-loaded assets from `old` to `new` without changing
+    /// their [`AssetId`](crate::AssetId)s or dropping their values.
+    ///
+    /// This is the file-rename counterpart of loading: a handle and its value
+    /// remain the same asset, while path lookup, [`AssetServer::get_path`] and
+    /// later reloads use the new path. Labeled sub-assets of `old` move with it.
+    /// Labels are not accepted on `old` / `new` themselves; move the base asset.
+    ///
+    /// Existing handles' [`Handle::path`](crate::Handle::path) still reports the
+    /// path the value was originally loaded from; ask the server for the current
+    /// path with [`AssetServer::get_path`].
+    pub fn rebase_path(
+        &self,
+        old: &AssetPath<'_>,
+        new: &AssetPath<'_>,
+    ) -> Result<(), PathRebaseError> {
+        if old.label().is_some() || new.label().is_some() {
+            return Err(PathRebaseError::SourceNotFound(old.clone_owned()));
+        }
+        self.write_infos()
+            .rebase_path(&old.clone_owned(), &new.clone_owned())
+    }
+
+    /// Resolves a durable project reference to an asset-server path.
+    pub fn resolve_asset_ref(
+        &self,
+        reference: AssetRef,
+        asset_type: &AssetTypeId,
+    ) -> Result<AssetPath<'static>, ResolveAssetRefError> {
+        let resolver = self
+            .data
+            .project_resolver
+            .read()
+            .expect("project resolver lock poisoned")
+            .clone()
+            .ok_or(ResolveAssetRefError::NoResolver)?;
+        resolver
+            .resolve_asset_ref(reference, asset_type)
+            .map(AssetPath::from_path_buf)
+            .map_err(ResolveAssetRefError::Missing)
+    }
+
+    /// Begins loading the project asset named by `reference`.
+    ///
+    /// `A` declares which project content type its runtime representation is a
+    /// view of through [`ProjectAssetType`]. A wrong type or missing identity is
+    /// returned before any runtime handle is created.
+    pub fn try_load_ref<A: ProjectAssetType>(
+        &self,
+        reference: AssetRef,
+    ) -> Result<Handle<A>, ResolveAssetRefError> {
+        let path = self.resolve_asset_ref(reference, &AssetTypeId::new(A::PROJECT_ASSET_TYPE))?;
+        Ok(self.load(path))
     }
 
     /// Pre-registers a loader that will later be added.
@@ -1881,11 +1981,7 @@ fn handle_source_event(
 /// The pool is initialized on first use so loading works without an explicit
 /// startup step (ADR 0001).
 pub(crate) fn io_task_pool() -> &'static IoTaskPool {
-    IoTaskPool::get_or_init(|| {
-        TaskPoolBuilder::new()
-            .thread_name("Io".to_owned())
-            .build()
-    })
+    IoTaskPool::get_or_init(|| TaskPoolBuilder::new().thread_name("Io".to_owned()).build())
 }
 
 /// Appended to an asset source name for an untyped load, so the

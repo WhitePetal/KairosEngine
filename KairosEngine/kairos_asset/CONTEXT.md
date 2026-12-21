@@ -4,13 +4,48 @@ Loading, storing, and handing out assets by handle.
 
 ## Language
 
+**Project asset**:
+A durable, referencable piece of authored content with one asset guid and one stable asset
+type. Its canonical value lives in an asset file; runtime stores hold loaded views of it.
+*Avoid*: resource, runtime value
+
 **Asset**:
 A loadable piece of content — texture, mesh, material, sound, and so on — that the engine owns and hands out by handle.
 *Avoid*: resource, file
 
 **Asset id**:
-An asset's identity, independent of who holds it. A weak handle carries only an id and neither keeps the asset loaded nor proves it exists.
-*Avoid*: index, uuid, key
+The runtime identity of a loaded asset value. It is not persisted and does not name a project
+asset across runs; a weak handle carries only an id and neither keeps the value loaded nor
+proves it exists.
+*Avoid*: project identity, guid
+
+**Asset reference** (`AssetRef`):
+A durable reference to a project asset by its asset guid. Resolution through the project catalog
+finds the asset's current file; a path is never a fallback identity.
+*Avoid*: asset path, link
+
+**Asset type** (`AssetTypeId`):
+The stable content type a project asset declares in its record — for example `texture`, `shader`,
+`material`, or `mesh`. Independent of file suffix, loader, runtime representation, and editor
+file type.
+*Avoid*: file type, extension
+
+**Runtime view**:
+A loaded representation produced from an asset — the resolved `Material`, the runtime `Mesh`, a
+`Texture`. One asset may have several views in different runtime stores; a view is not a second
+project asset and has no asset guid of its own.
+*Avoid*: sub-asset, variant asset
+
+**Derived product**:
+An output of a processor or bake stored under `Library/` for a particular build. It is
+rebuildable, has no project identity, and is never the target of a durable asset reference.
+*Avoid*: processed asset, baked asset
+
+**Asset record** (`ProjectRecord`):
+The file's project-level facts, carried in the `project` field of its single `<file>.meta`
+sidecar. It holds the optional asset identity (guid and stable asset type) and the optional
+import record; a source-only file has only the latter.
+*Avoid*: asset document, manifest
 
 **Handle**:
 A reference to an asset. A strong handle keeps the asset loaded while it lives; a weak handle names it without keeping it alive.
@@ -101,7 +136,8 @@ A load of a whole directory: the folder is walked recursively, each file it hold
 *Avoid*: directory load, folder scan
 
 **Meta sidecar**:
-A file beside an asset recording which loader handles it and the settings to load it with.
+A file beside a resource — `<file>.meta` — carrying two distinct sections: its asset record
+(project identity and import ledger) and its loader/processor action with settings.
 *Avoid*: config, manifest
 
 **Asset event**:
@@ -125,19 +161,26 @@ An asset a source file produces, with its own asset guid and kind — a mesh or 
 *Avoid*: source document, file id, child asset
 
 **Asset file**:
-The file that holds an asset's value. The asset's guid lives in its sidecar `.meta`; a source file's `.meta` holds the import record instead.
+The file that holds an asset's value. Its identity and stable type live in the sibling
+`<file>.meta` record, in the same sidecar as its loader/processor settings.
 *Avoid*: asset document, document store
 
 **Asset kind**:
-What an asset is semantically — mesh, skeleton, animation clip, material, texture, model — independent of the source format. Distinct from a file type, which is about showing and opening a file.
+The vocabulary an importer uses for what a source offers — mesh, skeleton, animation clip,
+material, texture, model — independent of the source format. It is the import candidate's
+classification, not the persistent asset type. Distinct from a file type, which is about
+showing and opening a file.
 *Avoid*: file type, extension family
 
 **Asset guid** (`AssetGuid`):
-An asset's persistent identity, independent of its path or its source. It is written into glTF `extras` on export so a reimport finds the same asset after a rename or reorder.
+An asset's persistent identity, independent of its path or its source. It is stored once in its
+own asset record and referenced by asset references. A copy in glTF `extras` or an import record
+is only a matching hint; a reimport uses it to find the same asset after a rename or reorder.
 *Avoid*: path id, file id
 
 **Import record** (`ImportRecord`):
-The ledger of what one source file produced, carried by the source file's `.meta`: one entry per asset with its asset guid, kind, source locator and base fingerprint.
+The ledger of what one source file produced, carried in the source file's `.meta` project
+record: one entry per asset with its asset guid, kind, source locator and base fingerprint.
 *Avoid*: manifest, asset map
 
 **Source locator**:

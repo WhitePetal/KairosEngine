@@ -1,5 +1,4 @@
-source_path = "res/materials/gizmos/grid_plane.mat"
-shader_path = "res/shaders/gizmos/grid_plane.wgsl"
+shader = "7fad9405-8f9c-45cc-840f-bf6b6582a986"
 
 [render_state]
 depth_test = "LessEqual"
