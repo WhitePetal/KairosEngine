@@ -135,8 +135,11 @@ pub trait Layer {
 pub struct RuntimeConfig {
     /// Window title.
     pub title: String,
-    /// Initial inner size, in logical pixels.
+    /// Initial inner size, in logical pixels. Also the size the window restores
+    /// to when it is opened maximized.
     pub size: LogicalSize<f32>,
+    /// Whether the window opens maximized.
+    pub maximized: bool,
     /// Minimum inner size, in logical pixels, if the host wants one.
     pub min_size: Option<LogicalSize<f32>>,
     /// Window icon, if the host has one.
@@ -232,6 +235,7 @@ impl<L: Layer> EngineRunner<L> {
         let mut attributes = Window::default_attributes()
             .with_title(self.config.title.clone())
             .with_inner_size(self.config.size)
+            .with_maximized(self.config.maximized)
             .with_decorations(true)
             .with_transparent(false)
             .with_visible(false)

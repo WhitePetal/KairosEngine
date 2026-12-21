@@ -72,6 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = RuntimeConfig {
         title: format!("{} {}", consts::APP_NAME, consts::VERSION),
         size: LogicalSize::new(1280.0, 820.0),
+        maximized: true,
         min_size: Some(LogicalSize::new(960.0, 600.0)),
         icon: branding::load_icon(),
         texture_compression: settings.texture_compression,

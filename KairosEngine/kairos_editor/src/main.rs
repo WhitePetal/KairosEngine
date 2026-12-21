@@ -25,6 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = RuntimeConfig {
         title: format!("{} {}", consts::APP_NAME, consts::VERSION),
         size: LogicalSize::new(800.0, 600.0),
+        maximized: true,
         min_size: None,
         icon: host::load_icon(),
         texture_compression: settings.texture_compression,
