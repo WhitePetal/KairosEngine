@@ -119,9 +119,9 @@ pub struct DockArea<'tree, Drawer> {
 }
 
 impl<'tree, Drawer> DockArea<'tree, Drawer> {
-    pub fn new(id: impl Into<Id>, tree: &'tree mut DockState<Drawer>) -> DockArea<'tree, Drawer> {
+    pub fn new(id: impl egui::AsIdSalt, tree: &'tree mut DockState<Drawer>) -> DockArea<'tree, Drawer> {
         Self {
-            id: id.into(),
+            id: Id::unique(id),
             dock_state: tree,
             style: None,
             show_add_popup: false,
@@ -812,7 +812,7 @@ impl<Drawer> DockArea<'_, Drawer> {
         fade_style: Option<(&Style, f32, SurfaceIndex)>,
     ) {
         // Construct egui window
-        let id = format!("window {surf_index:?}").into();
+        let id = Id::unique(format!("window {surf_index:?}"));
         let bounds = self.window_bounds.unwrap();
         let open = true;
         let window = self
@@ -1645,7 +1645,7 @@ impl<Drawer> DockArea<'_, Drawer> {
             ),
         );
 
-        let popup_id = ui.id().with("tab_add_popup");
+        let popup_id = ui.scope_id().with("tab_add_popup");
         if self.show_add_popup {
             Popup::from_toggle_button_response(&response)
                 .id(popup_id)
@@ -2518,7 +2518,7 @@ pub(super) fn fade_visuals(visuals: &mut Visuals, factor: f32) {
     visuals.hyperlink_color = visuals.hyperlink_color.linear_multiply(factor);
     visuals.faint_bg_color = visuals.faint_bg_color.linear_multiply(factor);
     visuals.extreme_bg_color = visuals.extreme_bg_color.linear_multiply(factor);
-    visuals.code_bg_color = visuals.code_bg_color.linear_multiply(factor);
+    visuals.code.bg_color = visuals.code.bg_color.linear_multiply(factor);
     visuals.warn_fg_color = visuals.warn_fg_color.linear_multiply(factor);
     visuals.error_fg_color = visuals.error_fg_color.linear_multiply(factor);
     visuals.window_fill = visuals.window_fill.linear_multiply(factor);

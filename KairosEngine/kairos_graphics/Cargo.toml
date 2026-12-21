@@ -11,9 +11,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)
 [dependencies]
 async-fs = "2.1"
 bytemuck = { version = "1.25.0", features = ["derive"] }
-egui = "0.35.0"
-egui-wgpu = "0.35.0"
-epaint = "0.35.0"
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-wgpu = "0.38.1"
+epaint = "0.38.1"
 futures-lite = "2.6.1"
 gltf = "1.4.1"
 half = { version = "2.4", features = ["bytemuck"] }
@@ -23,7 +23,7 @@ rkyv = "0.8.16"
 serde = { version = "1.0.228", features = ["derive"] }
 strum = { version = "0.26", features = ["derive"] }
 toml = "1.1.2"
-wgpu = { version = "29.0.3", features = ["serde"] }
+wgpu = { version = "30.0.0", features = ["serde"] }
 winit = { version = "0.30", features = ["android-native-activity"] }
 image = { version = "0.25.10", features = ["rayon", "serde", "png"] }
 log = "0.4"

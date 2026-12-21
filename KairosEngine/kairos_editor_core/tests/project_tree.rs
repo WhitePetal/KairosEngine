@@ -16,14 +16,14 @@ fn rel(path: impl AsRef<str>) -> RelPath {
 fn dir(path: &str) -> ScanEntry {
     ScanEntry {
         path: rel(path),
-        is_dir: true,
+        kind: NodeKind::Folder,
     }
 }
 
 fn file(path: &str) -> ScanEntry {
     ScanEntry {
         path: rel(path),
-        is_dir: false,
+        kind: NodeKind::File,
     }
 }
 

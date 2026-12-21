@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 
-use egui::{CursorIcon, Id, Key, Rect, Sense, Ui, WidgetType, pos2, vec2};
+use egui::{CursorIcon, Id, Key, Rect, Sense, Ui, Role, pos2, vec2};
 
 use super::edit::{select_all, text_edit_box};
 use super::label::FieldLabelResponse;
@@ -242,7 +242,7 @@ impl<'a, N: Number> NumberField<'a, N> {
         let mut response = ui
             .interact(rect, self.id, sense)
             .on_hover_and_drag_cursor(CursorIcon::Text);
-        labelled_widget_info(&response, WidgetType::DragValue, self.label, None);
+        labelled_widget_info(&response, Role::SpinButton, self.label, None);
 
         if response.clicked() {
             *edit = Some(NumberEdit::new(self.value.text()));
@@ -425,10 +425,10 @@ mod tests {
         edit: &mut Option<NumberEdit>,
         range: Option<(f64, f64)>,
     ) {
-        let label = FieldLabel::new(Id::new("kairos-number-name"), "Width", style).draggable(true);
+        let label = FieldLabel::new(Id::unique("kairos-number-name"), "Width", style).draggable(true);
         let gesture = label.interact(ui, label_rect());
         let mut field =
-            NumberField::new(Id::new("kairos-number-box"), value, style).dragged_by(&gesture);
+            NumberField::new(Id::unique("kairos-number-box"), value, style).dragged_by(&gesture);
         if let Some((min, max)) = range {
             field = field.range(min, max);
         }
@@ -438,13 +438,13 @@ mod tests {
     fn drag(from: egui::Pos2, by: f32, ctx: &Context, mut draw: impl FnMut(&mut Ui)) {
         let mut hover = input();
         hover.events = vec![Event::PointerMoved(from)];
-        let _ = ctx.run_ui(hover, &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, hover, &mut draw);
         let mut press = input();
         press.events = vec![button(from, true)];
-        let _ = ctx.run_ui(press, &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, press, &mut draw);
         let mut moved = input();
         moved.events = vec![Event::PointerMoved(from + egui::vec2(by, 0.0))];
-        let _ = ctx.run_ui(moved, &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, moved, &mut draw);
     }
 
     #[test]
@@ -454,17 +454,17 @@ mod tests {
         let mut value = 1.0_f32;
         let mut edit: Option<NumberEdit> = None;
 
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         click(&ctx, rect().center(), |ui| {
             row(ui, &style, &mut value, &mut edit, None)
         });
         assert!(edit.is_some(), "a click opens the text editor");
 
         // One pass with no events so the editor can focus and select its text.
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         let mut typed = input();
         typed.events = vec![Event::Text("7".to_owned()), enter()];
-        let _ = ctx.run_ui(typed, |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, typed, |ui| row(ui, &style, &mut value, &mut edit, None));
 
         assert_eq!(value, 7.0);
         assert!(edit.is_none(), "Enter ends the edit");
@@ -477,14 +477,14 @@ mod tests {
         let mut value = 2.5_f32;
         let mut edit: Option<NumberEdit> = None;
 
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         click(&ctx, rect().center(), |ui| {
             row(ui, &style, &mut value, &mut edit, None)
         });
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         let mut typed = input();
         typed.events = vec![Event::Text("9".to_owned())];
-        let _ = ctx.run_ui(typed, |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, typed, |ui| row(ui, &style, &mut value, &mut edit, None));
         assert_eq!(value, 9.0, "typing writes the value as it goes");
 
         let mut escape = input();
@@ -495,7 +495,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::default(),
         }];
-        let _ = ctx.run_ui(escape, |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, escape, |ui| row(ui, &style, &mut value, &mut edit, None));
         assert_eq!(
             value, 2.5,
             "Escape restores the value the edit started from"
@@ -510,14 +510,14 @@ mod tests {
         let mut value = 3_u8;
         let mut edit: Option<NumberEdit> = None;
 
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         click(&ctx, rect().center(), |ui| {
             row(ui, &style, &mut value, &mut edit, None)
         });
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         let mut typed = input();
         typed.events = vec![Event::Text("999".to_owned()), enter()];
-        let _ = ctx.run_ui(typed, |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, typed, |ui| row(ui, &style, &mut value, &mut edit, None));
 
         assert_eq!(value, 255, "a u8 saturates instead of wrapping");
     }
@@ -529,21 +529,21 @@ mod tests {
         let mut value = 0_u64;
         let mut edit: Option<NumberEdit> = None;
 
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         click(&ctx, rect().center(), |ui| {
             row(ui, &style, &mut value, &mut edit, None)
         });
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         let mut typed = input();
         typed.events = vec![Event::Text(u64::MAX.to_string()), enter()];
-        let _ = ctx.run_ui(typed, |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, typed, |ui| row(ui, &style, &mut value, &mut edit, None));
         assert_eq!(value, u64::MAX);
 
         // Escape restores the exact original text, not an f64 approximation.
         click(&ctx, rect().center(), |ui| {
             row(ui, &style, &mut value, &mut edit, None)
         });
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         let mut typed = input();
         typed.events = vec![
             Event::Text("1".to_owned()),
@@ -555,7 +555,7 @@ mod tests {
                 modifiers: egui::Modifiers::default(),
             },
         ];
-        let _ = ctx.run_ui(typed, |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, typed, |ui| row(ui, &style, &mut value, &mut edit, None));
         assert_eq!(value, u64::MAX);
     }
 
@@ -566,18 +566,18 @@ mod tests {
         let mut value = 3_u32;
         let mut edit: Option<NumberEdit> = None;
 
-        let _ = ctx.run_ui(input(), |ui| {
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| {
             row(ui, &style, &mut value, &mut edit, Some((0.0, 64.0)))
         });
         click(&ctx, rect().center(), |ui| {
             row(ui, &style, &mut value, &mut edit, Some((0.0, 64.0)))
         });
-        let _ = ctx.run_ui(input(), |ui| {
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| {
             row(ui, &style, &mut value, &mut edit, Some((0.0, 64.0)))
         });
         let mut typed = input();
         typed.events = vec![Event::Text("900".to_owned()), enter()];
-        let _ = ctx.run_ui(typed, |ui| {
+        let _ = crate::test_util::run_ui(&ctx, typed, |ui| {
             row(ui, &style, &mut value, &mut edit, Some((0.0, 64.0)))
         });
 
@@ -593,7 +593,7 @@ mod tests {
         let mut value = 10.0_f32;
         let mut edit: Option<NumberEdit> = None;
 
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         drag(label_rect().center(), 20.0, &ctx, |ui| {
             row(ui, &style, &mut value, &mut edit, None)
         });
@@ -609,7 +609,7 @@ mod tests {
         let mut value = 10.0_f32;
         let mut edit: Option<NumberEdit> = None;
 
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         drag(rect().center(), 20.0, &ctx, |ui| {
             row(ui, &style, &mut value, &mut edit, None)
         });
@@ -625,15 +625,15 @@ mod tests {
         let mut edit: Option<NumberEdit> = None;
 
         let mut draw = |ui: &mut Ui| {
-            NumberField::new(Id::new("kairos-number-box"), &mut value, &style).show(
+            NumberField::new(Id::unique("kairos-number-box"), &mut value, &style).show(
                 ui,
                 rect(),
                 &mut edit,
             );
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         drag(rect().center(), 20.0, &ctx, |ui| {
-            NumberField::new(Id::new("kairos-number-box"), &mut value, &style).show(
+            NumberField::new(Id::unique("kairos-number-box"), &mut value, &style).show(
                 ui,
                 rect(),
                 &mut edit,
@@ -650,10 +650,10 @@ mod tests {
         let mut value = 1.0_f32;
         let mut edit: Option<NumberEdit> = None;
 
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         let mut hover = input();
         hover.events = vec![Event::PointerMoved(rect().center())];
-        let output = ctx.run_ui(hover, |ui| row(ui, &style, &mut value, &mut edit, None));
+        let output = crate::test_util::run_ui(&ctx, hover, |ui| row(ui, &style, &mut value, &mut edit, None));
 
         assert_eq!(
             output.platform_output.cursor_icon,
@@ -668,7 +668,7 @@ mod tests {
         let style = style();
         let mut value = 1.0_f32;
         let mut edit: Option<NumberEdit> = None;
-        let output = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
 
         let fills: Vec<Rect> = output
             .shapes
@@ -704,18 +704,18 @@ mod tests {
         let mut edit: Option<NumberEdit> = None;
 
         let from = label_rect().center();
-        let _ = ctx.run_ui(input(), |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| row(ui, &style, &mut value, &mut edit, None));
         let mut hover = input();
         hover.events = vec![Event::PointerMoved(from)];
-        let _ = ctx.run_ui(hover, |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, hover, |ui| row(ui, &style, &mut value, &mut edit, None));
         let mut press = input();
         press.events = vec![button(from, true)];
-        let _ = ctx.run_ui(press, |ui| row(ui, &style, &mut value, &mut edit, None));
+        let _ = crate::test_util::run_ui(&ctx, press, |ui| row(ui, &style, &mut value, &mut edit, None));
 
         let mut moved = input();
         moved.events = vec![Event::PointerMoved(from + egui::vec2(20.0, 0.0))];
         let passes = std::cell::Cell::new(0);
-        let _ = ctx.run_ui(moved, |ui| {
+        let _ = crate::test_util::run_ui(&ctx, moved, |ui| {
             passes.set(passes.get() + 1);
             row(ui, &style, &mut value, &mut edit, None);
             ui.ctx().request_discard("two-pass number drag");

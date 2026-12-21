@@ -327,7 +327,7 @@ fn draw_highlight_rect(rect: Rect, ui: &Ui, style: &Style) {
 }
 
 fn make_overlay_painter(ui: &Ui) -> Painter {
-    let id = Id::new("overly");
+    let id = Id::unique("overly");
     let layer_id = LayerId::new(Order::Foreground, id);
     ui.ctx().layer_painter(layer_id)
 }

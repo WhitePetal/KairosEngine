@@ -984,7 +984,7 @@ mod tests {
             font: FontId::proportional(10.0),
         };
         let row = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 20.0));
-        let output = ctx.run_ui(
+        let output = crate::test_util::run_ui(&ctx, 
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 20.0))),
                 ..Default::default()

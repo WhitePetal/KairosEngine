@@ -247,11 +247,11 @@ mod tests {
             };
             let enabled = self.enabled;
             let mut captured = None;
-            let output = self.ctx.run_ui(input, |ui| {
+            let output = crate::test_util::run_ui(&self.ctx, input, |ui| {
                 let (bar, _) = ui.allocate_exact_size(vec2(260.0, 28.0), Sense::hover());
                 captured = Some(window_controls(
                     ui,
-                    Id::new("controls"),
+                    Id::unique("controls"),
                     bar,
                     &WindowControlsStyle::default(),
                     enabled,
@@ -297,7 +297,7 @@ mod tests {
     fn the_three_lights_keep_macos_order_and_disabled_ones_are_grey() {
         let mut harness = Harness::new(WindowControlsEnabled::CLOSE_ONLY);
         let output = harness.frame(Vec::new());
-        let id = Id::new("controls");
+        let id = Id::unique("controls");
         let close = harness
             .ctx
             .read_response(id.with(WindowControl::Close))
@@ -334,7 +334,7 @@ mod tests {
     fn enabled_lights_each_report_their_click() {
         let mut harness = Harness::new(WindowControlsEnabled::ALL);
         harness.frame(Vec::new());
-        let id = Id::new("controls");
+        let id = Id::unique("controls");
         let close = harness
             .ctx
             .read_response(id.with(WindowControl::Close))

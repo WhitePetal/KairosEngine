@@ -415,7 +415,7 @@ impl Panel for ProjectPanel {
             )
             .show_in(
                 ui,
-                ui.id().with("project-column-splitter"),
+                ui.scope_id().with("project-column-splitter"),
                 strip,
                 &mut left_width,
                 total,
@@ -547,7 +547,7 @@ fn toolbar(ui: &mut Ui, style: &ProjectStyle, project: &ProjectState, out: &mut 
                 .width(button_width)
                 .height(style.toolbar_height)
                 .align(ButtonAlign::Center)
-                .id(ui.id().with("project-toolbar").with(label)),
+                .id(ui.scope_id().with("project-toolbar").with(label)),
         );
         if response.clicked() {
             out.push(Action::Project(action));
@@ -587,7 +587,7 @@ fn toolbar(ui: &mut Ui, style: &ProjectStyle, project: &ProjectState, out: &mut 
             .height(style.toolbar_height)
             .selected(project.view.show_hidden)
             .tooltip(tooltip)
-            .id(ui.id().with("project-toolbar-hidden")),
+            .id(ui.scope_id().with("project-toolbar-hidden")),
     );
     if response.clicked() {
         out.push(Action::Project(ProjectAction::SetShowHidden(
@@ -1429,7 +1429,7 @@ fn drag_ghost(
     let label = egui::RichText::new(drag.label.clone())
         .size(style.row_text_size)
         .color(style.toolbar_text.to_egui());
-    egui::Area::new(egui::Id::new("project-drag-ghost"))
+    egui::Area::new(egui::Id::unique("project-drag-ghost"))
         .order(egui::Order::Tooltip)
         .fixed_pos(drag.pos + vec2(12.0, 8.0))
         .interactable(false)
@@ -1623,7 +1623,7 @@ mod tests {
     use crate::shared_style::SharedStyles;
     use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput};
     use kairos_editor_core::EditorState;
-    use kairos_editor_core::project::ScanEntry;
+    use kairos_editor_core::project::{NodeKind, ScanEntry};
     use kairos_editor_widgets::modal::ModalStyle;
     use kairos_editor_widgets::style::Style;
 
@@ -1676,10 +1676,10 @@ mod tests {
         out
     }
 
-    fn entry(path: &str, is_dir: bool) -> ScanEntry {
+    fn entry(path: &str, kind: NodeKind) -> ScanEntry {
         ScanEntry {
             path: rel(path),
-            is_dir,
+            kind,
         }
     }
 
@@ -1703,12 +1703,12 @@ mod tests {
             state.project = ProjectState::at("D:/project");
             state.project.tree.assemble(
                 &[
-                    entry("res", true),
-                    entry("res/models", true),
-                    entry("res/models/Suzanne.png", false),
-                    entry("res/readme.md", false),
-                    entry("Library", true),
-                    entry("Library/Logs", true),
+                    entry("res", NodeKind::Folder),
+                    entry("res/models", NodeKind::Folder),
+                    entry("res/models/Suzanne.png", NodeKind::File),
+                    entry("res/readme.md", NodeKind::File),
+                    entry("Library", NodeKind::Folder),
+                    entry("Library/Logs", NodeKind::Folder),
                 ],
                 &[String::from("Library")],
                 false,
@@ -1743,10 +1743,11 @@ mod tests {
             let mut input = RawInput::default();
             input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, CANVAS));
             input.time = Some(self.time);
+            // egui 0.36+ takes the modifier state from the event stream instead of
+            // RawInput: a Ctrl+click has to set both the event and the pointer events.
+            let mut events = events;
+            events.insert(0, Event::ModifiersChanged(modifiers));
             input.events = events;
-            // egui takes the modifier state from RawInput, not from the pointer
-            // events: a Ctrl+click has to set both.
-            input.modifiers = modifiers;
             let Self {
                 ctx,
                 state,
@@ -1756,7 +1757,7 @@ mod tests {
                 ..
             } = self;
             let frame = Frame::new(state, &EmptyHost, &shared_styles);
-            ctx.run_ui(input, |ui| panel.ui(ui, &frame, &mut *out))
+            kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| panel.ui(ui, &frame, &mut *out))
         }
 
         /// One frame's actions.
@@ -2325,9 +2326,9 @@ mod tests {
     fn tall_state(rows: usize) -> EditorState {
         let mut state = EditorState::default();
         state.project = ProjectState::at("D:/project");
-        let mut entries = vec![entry("res", true)];
+        let mut entries = vec![entry("res", NodeKind::Folder)];
         for index in 0..rows {
-            entries.push(entry(&format!("res/item_{index:02}.png"), false));
+            entries.push(entry(&format!("res/item_{index:02}.png"), NodeKind::File));
         }
         state.project.tree.assemble(&entries, &[], false);
         state.project.view.expanded.insert(rel("res"));
@@ -2364,6 +2365,57 @@ mod tests {
     #[test]
     fn the_panel_owns_its_scroll_areas() {
         assert_eq!(ProjectPanel::default().scroll_bars(), [false, false]);
+    }
+
+    /// egui's debug check paints a red rect for a screen rect claimed by a
+    /// different widget id two passes in a row. A virtualized list does that on
+    /// purpose when its window moves: the tree must not trip the check.
+    fn id_change_warning_rects(output: &FullOutput) -> Vec<Rect> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.stroke == egui::Stroke::new(2.0, egui::Color32::RED) =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Scrolling a folder tree: the warning the widget-level regression test
+    /// covers, driven through the panel the user actually scrolls.
+    #[test]
+    fn scrolling_the_tree_does_not_trip_the_id_change_warning() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness
+            .ctx
+            .global_style_mut(|style| style.debug.warn_if_rect_changes_id = true);
+        harness.state = tall_state(80);
+        let _ = harness.frame_output(Vec::new());
+        let mut warned = Vec::new();
+        for step in 0..20 {
+            let output = harness.frame_output(vec![
+                Event::PointerMoved(row_center(3)),
+                Event::MouseWheel {
+source: egui::MouseWheelSource::Wheel,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -40.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            let rects = id_change_warning_rects(&output);
+            if !rects.is_empty() {
+                warned.push((step, rects));
+            }
+        }
+        assert!(
+            warned.is_empty(),
+            "scrolling warned about changed ids: {warned:?}"
+        );
     }
 
     /// A right click selects the row it landed on (unless it is already part of
@@ -2595,10 +2647,10 @@ mod tests {
 
         harness.state.project.tree.assemble(
             &[
-                entry("res", true),
-                entry("res/New Folder", true),
-                entry("res/readme.md", false),
-                entry("Library", true),
+                entry("res", NodeKind::Folder),
+                entry("res/New Folder", NodeKind::Folder),
+                entry("res/readme.md", NodeKind::File),
+                entry("Library", NodeKind::Folder),
             ],
             &[String::from("Library")],
             false,
@@ -2728,7 +2780,7 @@ mod tests {
         let mut pending = None;
         let mut confirm = None;
         let project = &harness.state.project;
-        let output = harness.ctx.run_ui(RawInput::default(), |ui| {
+        let output = kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
             apply_menu_command(
                 ui,
                 project,
@@ -2768,7 +2820,7 @@ mod tests {
         let mut pending = None;
         let mut confirm = None;
         let project = &harness.state.project;
-        let _ = harness.ctx.run_ui(RawInput::default(), |ui| {
+        let _ = kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
             apply_menu_command(
                 ui,
                 project,
@@ -2813,7 +2865,7 @@ mod tests {
         let mut pending = None;
         let mut confirm = None;
         let project = &harness.state.project;
-        let _ = harness.ctx.run_ui(RawInput::default(), |ui| {
+        let _ = kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
             apply_menu_command(
                 ui,
                 project,
@@ -3036,13 +3088,13 @@ mod tests {
         let mut harness = ProjectHarness::new(&[]);
         harness.state.project.tree.assemble(
             &[
-                entry("res", true),
-                entry("res/models", true),
-                entry("res/models/Suzanne.png", false),
-                entry("res/readme.md", false),
-                entry("Library", true),
-                entry("Library/Logs", true),
-                entry("Library/readme.md", false),
+                entry("res", NodeKind::Folder),
+                entry("res/models", NodeKind::Folder),
+                entry("res/models/Suzanne.png", NodeKind::File),
+                entry("res/readme.md", NodeKind::File),
+                entry("Library", NodeKind::Folder),
+                entry("Library/Logs", NodeKind::Folder),
+                entry("Library/readme.md", NodeKind::File),
             ],
             &[String::from("Library")],
             false,

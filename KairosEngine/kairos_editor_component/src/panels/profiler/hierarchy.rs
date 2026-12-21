@@ -353,7 +353,7 @@ impl ProfilerPanel {
         let scrolled = MinMaxScroll::vertical(&scroll_style)
             .show(
                 ui,
-                ui.id().with("profiler.hierarchy.vscroll"),
+                ui.scope_id().with("profiler.hierarchy.vscroll"),
                 layout.vertical_bar,
                 &mut window,
             )
@@ -394,7 +394,7 @@ impl ProfilerPanel {
 
             let response = ui.interact(
                 rect,
-                ui.id().with(("profiler.hierarchy.row", entry.index)),
+                ui.scope_id().with(("profiler.hierarchy.row", entry.index)),
                 Sense::click(),
             );
             if response.hovered() {
@@ -534,7 +534,7 @@ impl ProfilerPanel {
         for (sort, cell) in columns.header_cells(ruler) {
             let response = ui.interact(
                 cell,
-                ui.id().with(("profiler.hierarchy.head", sort.label())),
+                ui.scope_id().with(("profiler.hierarchy.head", sort.label())),
                 Sense::click(),
             );
             if response.clicked() {

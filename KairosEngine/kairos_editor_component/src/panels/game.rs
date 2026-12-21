@@ -102,7 +102,7 @@ mod tests {
         let shared = SharedStyles::default();
         let mut out = UiOut::new();
         let mut panel = GamePanel;
-        let _ = ctx.run_ui(raw_input(size), |ui| {
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(size), |ui| {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let frame = Frame::new(state, host, &shared);
                 panel.ui(ui, &frame, &mut out);
@@ -163,7 +163,7 @@ mod tests {
         let shared = SharedStyles::default();
         let mut out = UiOut::new();
         let mut panel = GamePanel;
-        let output = ctx.run_ui(raw_input(vec2(320.0, 240.0)), |ui| {
+        let output = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(vec2(320.0, 240.0)), |ui| {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let frame = Frame::new(&state, &host, &shared);
                 panel.ui(ui, &frame, &mut out);

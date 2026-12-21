@@ -1281,7 +1281,7 @@ mod tests {
 
         let expected = open_panel_count(&app);
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| app.ui(&mut engine, ui));
 
         assert_eq!(app.host.ids().count(), expected);
         assert_eq!(app.dock.tabs().len(), expected);
@@ -1300,7 +1300,7 @@ mod tests {
         // into the store.
         engine.update();
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| app.ui(&mut engine, ui));
         engine.update();
 
         let profiler = engine.profiler();
@@ -1523,7 +1523,7 @@ mod tests {
         // close request therefore belongs to that frame's viewport output.
         let ctx = egui::Context::default();
         app.begin_frame(&ctx);
-        let output = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
+        let output = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| app.ui(&mut engine, ui));
 
         let close_requested = output
             .viewport_output
@@ -1588,7 +1588,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| app.ui(&mut engine, ui));
         assert!(
             engine.profiler().is_recording(),
             "the first pass starts the capture"
@@ -1596,7 +1596,7 @@ mod tests {
 
         app.state.layout.close(panels::PROFILER);
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| app.ui(&mut engine, ui));
 
         assert!(
             !engine.profiler().is_recording(),
@@ -2179,7 +2179,7 @@ mod tests {
         let ctx = egui::Context::default();
 
         app.begin_frame(&ctx);
-        let _ = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| app.ui(&mut engine, ui));
         apply(
             &mut app,
             Action::Layout(LayoutAction::ShowPanel {
@@ -2188,13 +2188,14 @@ mod tests {
             &ctx,
         );
         app.begin_frame(&ctx);
-        let mut output = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
+        let mut output = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| app.ui(&mut engine, ui));
 
         for _ in 0..4 {
             let mut input = raw_input();
             input.events = vec![
                 egui::Event::PointerMoved(egui::pos2(800.0, 450.0)),
                 egui::Event::MouseWheel {
+source: egui::MouseWheelSource::Wheel,
                     unit: egui::MouseWheelUnit::Line,
                     delta: egui::vec2(0.0, -12.0),
                     modifiers: egui::Modifiers::NONE,
@@ -2202,11 +2203,11 @@ mod tests {
                 },
             ];
             app.begin_frame(&ctx);
-            output = ctx.run_ui(input, |ui| app.ui(&mut engine, ui));
+            output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| app.ui(&mut engine, ui));
         }
         for _ in 0..90 {
             app.begin_frame(&ctx);
-            output = ctx.run_ui(raw_input(), |ui| app.ui(&mut engine, ui));
+            output = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| app.ui(&mut engine, ui));
         }
 
         let mut name = None;
@@ -2223,7 +2224,7 @@ mod tests {
             let mut input = raw_input();
             input.events = vec![egui::Event::PointerMoved(name + offset)];
             app.begin_frame(&ctx);
-            ctx.run_ui(input, |ui| app.ui(&mut engine, ui))
+            kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| app.ui(&mut engine, ui))
                 .platform_output
                 .cursor_icon
         };
@@ -2543,7 +2544,7 @@ mod tests {
         let mut input = raw_input();
         input.time = Some(time);
         input.events = events;
-        let _ = ctx.run_ui(input, |ui| app.ui(engine, ui));
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| app.ui(engine, ui));
     }
 
     fn game_action(action: GameAction) -> Action {
@@ -2630,7 +2631,7 @@ mod tests {
 
         ui_pass(&mut app, &mut engine, &ctx, Vec::new(), 0.0);
         let rect = ctx
-            .read_response(egui::Id::new(("play_toolbar", "play")))
+            .read_response(egui::Id::unique(("play_toolbar", "play")))
             .expect("the Play button has a response")
             .rect;
         let center = rect.center();

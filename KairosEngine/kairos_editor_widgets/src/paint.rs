@@ -7,7 +7,7 @@
 //! and the *values* (colours, sizes); this module only knows how to paint.
 
 use egui::{
-    Color32, Painter, Pos2, Response, Shape, Stroke, WidgetInfo, WidgetType, pos2, vec2,
+    Color32, Painter, Pos2, Response, Shape, Stroke, WidgetInfo, Role, pos2, vec2,
 };
 
 /// A downward-pointing caret, used by split buttons and dropdown triggers.
@@ -38,7 +38,7 @@ pub fn magnifier(painter: &Painter, center: Pos2, color: Color32) {
 /// queries (headless tests included); built-in widgets report this themselves.
 pub fn labelled_widget_info(
     response: &Response,
-    widget: WidgetType,
+    widget: Role,
     label: &str,
     selected: Option<bool>,
 ) {

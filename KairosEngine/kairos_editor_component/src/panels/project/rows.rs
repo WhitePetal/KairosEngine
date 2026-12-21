@@ -219,7 +219,7 @@ pub(crate) fn suffix(name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kairos_editor_core::project::{FileTypeRegistry, ProjectState, ScanEntry};
+    use kairos_editor_core::project::{FileTypeRegistry, NodeKind, ProjectState, ScanEntry};
 
     /// A canonical test path; `parse` is the only public constructor.
     fn rel(path: impl AsRef<str>) -> RelPath {
@@ -243,10 +243,10 @@ mod tests {
         ..ICONS
     };
 
-    fn entry(path: &str, is_dir: bool) -> ScanEntry {
+    fn entry(path: &str, kind: NodeKind) -> ScanEntry {
         ScanEntry {
             path: rel(path),
-            is_dir,
+            kind,
         }
     }
 
@@ -254,16 +254,16 @@ mod tests {
         let mut project = ProjectState::at("D:/project");
         project.tree.assemble(
             &[
-                entry("res", true),
-                entry("res/models", true),
-                entry("res/models/Suzanne.png", false),
-                entry("res/readme.md", false),
-                entry("Library", true),
-                entry("Library/Logs", true),
-                entry(".git", true),
-                entry(".git/HEAD", false),
-                entry("target", true),
-                entry("res/.hidden.png", false),
+                entry("res", NodeKind::Folder),
+                entry("res/models", NodeKind::Folder),
+                entry("res/models/Suzanne.png", NodeKind::File),
+                entry("res/readme.md", NodeKind::File),
+                entry("Library", NodeKind::Folder),
+                entry("Library/Logs", NodeKind::Folder),
+                entry(".git", NodeKind::Folder),
+                entry(".git/HEAD", NodeKind::File),
+                entry("target", NodeKind::Folder),
+                entry("res/.hidden.png", NodeKind::File),
             ],
             &[String::from("Library")],
             false,

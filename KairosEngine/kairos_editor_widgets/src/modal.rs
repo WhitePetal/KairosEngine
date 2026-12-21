@@ -294,7 +294,7 @@ impl<'a> Modal<'a> {
         mut drag_offset: Option<&mut Vec2>,
     ) -> Option<ModalChoice> {
         let ctx = ui.ctx().clone();
-        let id = ui.id().with(("kairos.modal", self.id_salt));
+        let id = ui.scope_id().with(("kairos.modal", self.id_salt));
         // The area is centred by default; a dragged dialog anchors the same
         // centre plus the remembered offset.
         let offset_now = drag_offset.as_deref().copied().unwrap_or_default();
@@ -543,7 +543,7 @@ mod tests {
             input.events = events;
             let style = self.style.clone();
             let mut choice = None;
-            let output = self.ctx.run_ui(input, |ui| {
+            let output = crate::test_util::run_ui(&self.ctx, input, |ui| {
                 let dialog = Modal::new("test", "Delete", "Delete 2 items?").buttons(&BUTTONS);
                 choice = match drag.as_deref_mut() {
                     Some(offset) => dialog.show_draggable(ui, &style, offset),

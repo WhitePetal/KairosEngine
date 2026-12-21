@@ -78,17 +78,17 @@ mod tests {
     fn typing_writes_the_string_as_it_goes() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-text");
+        let id = Id::unique("kairos-field-text");
         let mut value = "icons/".to_owned();
 
         let mut draw = |ui: &mut Ui| {
             TextField::new(id, &mut value, &style).show(ui, rect());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(&ctx, rect().center(), &mut draw);
         let mut typed = input();
         typed.events = vec![Event::Text("info.png".to_owned())];
-        let _ = ctx.run_ui(typed, &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, typed, &mut draw);
 
         assert_eq!(value, "info.png", "the click selected, so typing replaced");
     }
@@ -99,15 +99,15 @@ mod tests {
     fn clicking_the_value_selects_all_of_it() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-text-select");
+        let id = Id::unique("kairos-field-text-select");
         let mut value = "Preferences/Textures/info.png".to_owned();
 
         let mut draw = |ui: &mut Ui| {
             TextField::new(id, &mut value, &style).show(ui, rect());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(&ctx, rect().center(), &mut draw);
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
 
         let state = egui::TextEdit::load_state(&ctx, id).expect("the editor state");
         let [min, max] = state
@@ -125,16 +125,16 @@ mod tests {
     fn hovering_the_value_shows_the_text_cursor() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-text-cursor");
+        let id = Id::unique("kairos-field-text-cursor");
         let mut value = "icons/".to_owned();
 
         let mut draw = |ui: &mut Ui| {
             TextField::new(id, &mut value, &style).show(ui, rect());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         let mut hover = input();
         hover.events = vec![Event::PointerMoved(rect().center())];
-        let output = ctx.run_ui(hover, &mut draw);
+        let output = crate::test_util::run_ui(&ctx, hover, &mut draw);
 
         assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::Text);
     }

@@ -7,18 +7,23 @@
 //! directories are values a test can inject and a future "open project" can
 //! replace without touching the walk.
 
-use super::RelPath;
 use super::ignore::IgnoreRules;
+use super::{NodeKind, RelPath};
 
 /// One directory entry as the scanner saw it.
 ///
 /// The scanner walks directories only (one `read_dir` per directory); turning
 /// this flat, path-sorted list into a tree is `ProjectTree`'s job, which keeps the
 /// walk testable as a pure loop and the tree rules as pure functions.
+///
+/// The scanner classifies the entry where the file-system fact is at hand and
+/// hands the tree its own [`NodeKind`] vocabulary. `assemble` stores the kind
+/// instead of translating a `bool`, so a new kind is never silently read as a
+/// file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanEntry {
     pub path: RelPath,
-    pub is_dir: bool,
+    pub kind: NodeKind,
 }
 
 /// Why a scan was requested.

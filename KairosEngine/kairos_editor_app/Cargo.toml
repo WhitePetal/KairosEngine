@@ -11,13 +11,13 @@ default-run = "kairos_editor_app"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
 
 [dependencies]
-egui = "0.35.0"
+egui = { version = "0.38.1", features = ["default_fonts"] }
 # The app's own egui pass on the engine's loop (src/host.rs): raw input,
 # tessellation and the egui render-graph node. The engine owns the loop.
-egui-winit = "0.35.0"
-egui-wgpu = "0.35.0"
-egui_extras = { version = "0.35.0", default-features = false, features = ["file", "image"] }
-epaint = "0.35.0"
+egui-winit = "0.38.1"
+egui-wgpu = "0.38.1"
+egui_extras = { version = "0.38.1", default-features = false, features = ["file", "image"] }
+epaint = "0.38.1"
 # The window type the runtime config needs (size, min size, icon).
 winit = { version = "0.30", features = ["android-native-activity"] }
 

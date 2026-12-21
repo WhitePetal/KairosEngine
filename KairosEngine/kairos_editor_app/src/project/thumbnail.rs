@@ -146,7 +146,7 @@ mod tests {
         let path = png_fixture(100, 50);
         let image = decode(&path).expect("an image decodes");
         assert_eq!(
-            image.size,
+            image.resolution(),
             [32, 16],
             "the longest edge is the thumbnail box"
         );

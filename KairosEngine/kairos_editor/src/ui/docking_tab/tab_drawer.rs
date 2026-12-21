@@ -49,7 +49,7 @@ pub trait TabDrawer {
     ///
     /// If not implemented, uses tab title text as an ID source.
     fn id(&self, tab: &mut Self::Tab, drawers: &Vec<Box<dyn Drawer>>) -> Id {
-        Id::new(self.title(tab, drawers).text())
+        Id::unique(self.title(tab, drawers).text())
     }
 
     /// Called after each tab button is shown, so you can add a tooltip, check for clicks, etc.

@@ -23,7 +23,7 @@
 use std::fmt::Display;
 
 use egui::{
-    Color32, CursorIcon, Id, Rect, Response, Sense, Ui, WidgetInfo, WidgetType,
+    Color32, CursorIcon, Id, Rect, Response, Sense, Ui, WidgetInfo, Role,
     containers::menu::MenuConfig, vec2,
 };
 use strum::IntoEnumIterator;
@@ -255,7 +255,7 @@ fn show_menu(
     let current_text = current.clone();
     if !response.clicked() {
         response.widget_info(|| {
-            let mut info = WidgetInfo::new(WidgetType::ComboBox);
+            let mut info = WidgetInfo::new(Role::ComboBox);
             info.enabled = enabled;
             info.label = Some(label.to_owned());
             info.current_text_value = Some(current_text.clone());
@@ -383,13 +383,13 @@ mod tests {
     fn click_in(ctx: &Context, at: Pos2, draw: &mut impl FnMut(&mut Ui)) {
         let mut moved = input();
         moved.events = vec![Event::PointerMoved(at)];
-        let _ = ctx.run_ui(moved, &mut *draw);
+        let _ = crate::test_util::run_ui(&ctx, moved, &mut *draw);
         let mut press = input();
         press.events = vec![button(at, true)];
-        let _ = ctx.run_ui(press, &mut *draw);
+        let _ = crate::test_util::run_ui(&ctx, press, &mut *draw);
         let mut release = input();
         release.events = vec![button(at, false)];
-        let _ = ctx.run_ui(release, &mut *draw);
+        let _ = crate::test_util::run_ui(&ctx, release, &mut *draw);
     }
 
     fn painted_text(output: &egui::FullOutput) -> String {
@@ -429,13 +429,13 @@ mod tests {
     fn the_box_shows_the_active_variant_label() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-label");
+        let id = Id::unique("kairos-field-enum-label");
         let mut value = TestMode::Push;
 
         let mut draw = |ui: &mut Ui| {
             EnumField::new(id, &mut value, &style).show(ui, rect());
         };
-        let output = ctx.run_ui(input(), &mut draw);
+        let output = crate::test_util::run_ui(&ctx, input(), &mut draw);
 
         assert!(painted_text(&output).contains("Push"));
     }
@@ -444,10 +444,10 @@ mod tests {
     fn the_trigger_reads_as_the_project_popup_field() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-trigger");
+        let id = Id::unique("kairos-field-enum-trigger");
         let mut value = TestMode::First;
 
-        let output = ctx.run_ui(input(), |ui| {
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             EnumField::new(id, &mut value, &style).show(ui, rect());
         });
 
@@ -472,16 +472,16 @@ mod tests {
     fn clicking_the_box_opens_a_menu_with_every_variant() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-open");
+        let id = Id::unique("kairos-field-enum-open");
         let mut value = TestMode::First;
 
         let mut draw = |ui: &mut Ui| {
             EnumField::new(id, &mut value, &style).show(ui, rect());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(&ctx, rect().center(), &mut draw);
-        let _ = ctx.run_ui(input(), &mut draw);
-        let output = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
+        let output = crate::test_util::run_ui(&ctx, input(), &mut draw);
 
         let text = painted_text(&output);
         assert!(text.contains("First"), "{text}");
@@ -496,7 +496,7 @@ mod tests {
     fn choosing_a_variant_writes_the_borrowed_enum() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-choose");
+        let id = Id::unique("kairos-field-enum-choose");
         let mut value = TestMode::First;
         let mut changes = Vec::new();
 
@@ -505,12 +505,12 @@ mod tests {
                 let outcome = EnumField::new(id, &mut value, &style).show(ui, rect());
                 changes.push(outcome.changed());
             };
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
             click(&ctx, rect().center(), &mut draw);
             // The menu settles its position on the pass after it opens, so let
             // it land before reading a row's rect.
-            let _ = ctx.run_ui(input(), &mut draw);
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
 
             let item = ctx
                 .read_response(enum_item_id(id, 1))
@@ -531,10 +531,10 @@ mod tests {
     fn a_modified_payload_still_shows_its_variant() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-payload-state");
+        let id = Id::unique("kairos-field-enum-payload-state");
         let mut value = TestPayloadMode::Push(TestPayload { value: 7 });
 
-        let output = ctx.run_ui(input(), |ui| {
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             EnumField::new(id, &mut value, &style).show(ui, rect());
         });
 
@@ -551,17 +551,17 @@ mod tests {
     fn choosing_a_tuple_variant_writes_its_default_payload() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-payload");
+        let id = Id::unique("kairos-field-enum-payload");
         let mut value = TestPayloadMode::First;
 
         {
             let mut draw = |ui: &mut Ui| {
                 EnumField::new(id, &mut value, &style).show(ui, rect());
             };
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
             click(&ctx, rect().center(), &mut draw);
-            let _ = ctx.run_ui(input(), &mut draw);
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
             let item = ctx
                 .read_response(enum_item_id(id, 1))
                 .expect("the tuple variant row was laid out")
@@ -575,7 +575,7 @@ mod tests {
     fn choosing_the_active_variant_is_not_an_edit() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-same");
+        let id = Id::unique("kairos-field-enum-same");
         let mut value = TestMode::First;
         let mut changes = Vec::new();
 
@@ -584,10 +584,10 @@ mod tests {
                 let outcome = EnumField::new(id, &mut value, &style).show(ui, rect());
                 changes.push(outcome.changed());
             };
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
             click(&ctx, rect().center(), &mut draw);
-            let _ = ctx.run_ui(input(), &mut draw);
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
             let item = ctx
                 .read_response(enum_item_id(id, 0))
                 .expect("the first row was laid out")
@@ -604,19 +604,19 @@ mod tests {
     fn clicking_outside_closes_the_menu() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-outside");
+        let id = Id::unique("kairos-field-enum-outside");
         let mut value = TestMode::First;
 
         let mut draw = |ui: &mut Ui| {
             EnumField::new(id, &mut value, &style).show(ui, rect());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(&ctx, rect().center(), &mut draw);
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         assert!(egui::Popup::is_id_open(&ctx, enum_popup_id(id)));
 
         click(&ctx, pos2(10.0, 70.0), &mut draw);
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         assert!(!egui::Popup::is_id_open(&ctx, enum_popup_id(id)));
     }
 
@@ -625,16 +625,16 @@ mod tests {
         let ctx = Context::default();
         ctx.all_styles_mut(|style| style.animation_time = 0.0);
         let style = style();
-        let id = Id::new("kairos-field-enum-skin");
+        let id = Id::unique("kairos-field-enum-skin");
         let mut value = TestMode::First;
 
         let mut draw = |ui: &mut Ui| {
             EnumField::new(id, &mut value, &style).show(ui, rect());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(&ctx, rect().center(), &mut draw);
-        let _ = ctx.run_ui(input(), &mut draw);
-        let output = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
+        let output = crate::test_util::run_ui(&ctx, input(), &mut draw);
 
         assert!(
             painted_fill(&output, style.menu.popup_fill, pos2(70.0, 20.0)),
@@ -650,15 +650,15 @@ mod tests {
     fn hovering_the_box_shows_the_hand_cursor() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-cursor");
+        let id = Id::unique("kairos-field-enum-cursor");
         let mut value = TestMode::First;
 
-        let _ = ctx.run_ui(input(), |ui| {
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| {
             EnumField::new(id, &mut value, &style).show(ui, rect());
         });
         let mut hover = input();
         hover.events = vec![Event::PointerMoved(rect().center())];
-        let output = ctx.run_ui(hover, |ui| {
+        let output = crate::test_util::run_ui(&ctx, hover, |ui| {
             EnumField::new(id, &mut value, &style).show(ui, rect());
         });
 
@@ -674,17 +674,17 @@ mod tests {
     fn the_variant_menu_writes_the_selected_id() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-enum-variant-menu");
+        let id = Id::unique("kairos-field-enum-variant-menu");
         let mut selected = "First".to_owned();
 
         {
             let mut draw = |ui: &mut Ui| {
                 VariantMenu::new(id, &mut selected, VARIANTS, &style).show(ui, rect());
             };
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
             click(&ctx, rect().center(), &mut draw);
-            let _ = ctx.run_ui(input(), &mut draw);
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
             let item = ctx
                 .read_response(enum_item_id(id, 1))
                 .expect("the second row was laid out")

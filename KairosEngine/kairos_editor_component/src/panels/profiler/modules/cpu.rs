@@ -122,7 +122,7 @@ impl ProfilerPanel {
             // out of the chart and leaves the row behind, dimmed.
             let response = ui.interact(
                 row_rect,
-                ui.id().with(("profiler.category", category as usize)),
+                ui.scope_id().with(("profiler.category", category as usize)),
                 Sense::click(),
             );
             if response.hovered() {
@@ -222,7 +222,7 @@ impl ProfilerPanel {
         // selection, which is also how the selected-frame cursor moves.
         let response = ui.interact(
             chart,
-            ui.id().with("profiler.module.cpu"),
+            ui.scope_id().with("profiler.module.cpu"),
             Sense::click_and_drag(),
         );
         if response.clicked() || response.dragged() {

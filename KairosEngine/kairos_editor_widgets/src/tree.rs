@@ -53,9 +53,9 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use egui::{
-    Align, Color32, CornerRadius, EventFilter, FontId, Key, Layout, Margin, Painter, PointerButton,
-    Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureId, Ui,
-    UiBuilder, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, EventFilter, FontId, Key, Layout, Margin, Painter,
+    PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit,
+    TextureId, Ui, UiBuilder, pos2, vec2,
 };
 
 use crate::ui_image;
@@ -528,6 +528,15 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
         let tree_rect = ui.available_rect_before_wrap();
         let tree_response = ui.interact(tree_rect, tree_id, Sense::click());
         ui.memory_mut(|memory| memory.set_focus_lock_filter(tree_id, TREE_KEY_FILTER));
+
+        // The rows are virtualized: scrolling or expanding/collapsing a folder
+        // deliberately gives a screen rect to a different row (and widget id).
+        // This is egui's official opt-out for such a region (new in 0.37), so the
+        // debug "Widget rect ... changed id between passes" check stays quiet.
+        // The exclusion has to cover the partly-visible rows show_rows still
+        // builds just outside the viewport (one row above and below).
+        ui.ctx()
+            .allow_widget_id_changes_in(tree_rect.expand(style.row_height));
 
         if style.bg.a() > 0 {
             ui.painter()
@@ -1016,7 +1025,7 @@ fn draw_editor(
         .text_color(style.text)
         .frame(egui::Frame::NONE)
         .margin(Margin::ZERO)
-        .vertical_align(Align::Center)
+        .align(Align2::LEFT_CENTER)
         .desired_width(label.width())
         .show(&mut child)
         .response;
@@ -1092,7 +1101,7 @@ fn paint_expander(painter: &Painter, center: Pos2, expander: Expander, color: Co
 fn salt_id(id_salt: impl Hash) -> egui::Id {
     let mut hasher = DefaultHasher::new();
     id_salt.hash(&mut hasher);
-    egui::Id::new(("kairos_editor_widgets.tree", hasher.finish()))
+    egui::Id::unique(("kairos_editor_widgets.tree", hasher.finish()))
 }
 
 /// The egui id of one row: stable for a given tree and row id across frames.
@@ -1317,7 +1326,7 @@ mod tests {
         } = extras;
         let mut editing = editing;
         let mut output: Option<TreeOutput<usize>> = None;
-        let full = ctx.run_ui(input(time, events), |ui| {
+        let full = crate::test_util::run_ui(&ctx, input(time, events), |ui| {
             let mut view = TreeView::new("tree-tests", rows, style, |id| {
                 let spec = describe(id);
                 TreeRow {
@@ -2332,6 +2341,7 @@ mod tests {
             0.3,
             None,
             vec![Event::MouseWheel {
+source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Point,
                 delta: vec2(0.0, -240.0),
                 phase: egui::TouchPhase::Move,
@@ -2416,6 +2426,114 @@ mod tests {
         assert!(
             region.height() > 4.0 * style.row_height,
             "the box covers the visible descendants, got {region:?}"
+        );
+    }
+
+    /// The red boxes egui paints when the same screen rect is claimed by a
+    /// different widget id in two subsequent passes
+    /// (`warn_if_rect_changes_id`). A virtualized list changes the widget at a
+    /// screen rect on purpose when its visible window moves, so the tree must
+    /// never draw one of these.
+    fn id_change_warning_rects(output: &FullOutput) -> Vec<Rect> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Rect(shape) if shape.stroke == Stroke::new(2.0, Color32::RED) => {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Scrolling a virtualized tree must not trip egui's "widget rect changed id
+    /// between passes" debug check: the visible window updates every frame, and
+    /// rows scrolled out of it are replaced by the rows that enter it.
+    #[test]
+    fn scrolling_does_not_trip_the_id_change_warning() {
+        let ctx = Context::default();
+        // egui 0.38 ships the check off by default; it is the check this test is
+        // about, so switch it back on.
+        ctx.global_style_mut(|style| style.debug.warn_if_rect_changes_id = true);
+        let style = style();
+        let rows = ids(60);
+        let describe = |id: usize| RowSpec {
+            expander: (id % 4 == 0).then_some(Expander::Collapsed),
+            ..RowSpec::default()
+        };
+
+        let _ = draw(&ctx, &rows, &style, &describe, 0.0, None, Vec::new());
+        let mut warned = Vec::new();
+        for step in 0..20 {
+            let (output, _) = draw(
+                &ctx,
+                &rows,
+                &style,
+                &describe,
+                0.1 + f64::from(step) * 0.016,
+                None,
+                vec![
+                    Event::PointerMoved(pos2(120.0, 100.0)),
+                    Event::MouseWheel {
+source: egui::MouseWheelSource::Wheel,
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -40.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            let rects = id_change_warning_rects(&output);
+            if !rects.is_empty() {
+                warned.push((step, rects));
+            }
+        }
+        assert!(
+            warned.is_empty(),
+            "scroll warned about changed ids: {warned:?}"
+        );
+    }
+
+    /// Expanding or collapsing a folder replaces the rows on screen: the same
+    /// rect holds a different row afterwards. That is a deliberate content
+    /// change, not an unstable widget id.
+    #[test]
+    fn expanding_or_collapsing_does_not_trip_the_id_change_warning() {
+        let ctx = Context::default();
+        ctx.global_style_mut(|style| style.debug.warn_if_rect_changes_id = true);
+        let style = style();
+        let collapsed = ids(20);
+        let mut expanded = vec![0, 1];
+        expanded.extend(100..106);
+        expanded.extend(2..20);
+        let open = std::cell::Cell::new(false);
+        let describe = |id: usize| RowSpec {
+            expander: (id == 1).then_some(if open.get() {
+                Expander::Expanded
+            } else {
+                Expander::Collapsed
+            }),
+            ..RowSpec::default()
+        };
+
+        let (output, _) = draw(&ctx, &collapsed, &style, &describe, 0.0, None, Vec::new());
+        assert!(id_change_warning_rects(&output).is_empty());
+
+        open.set(true);
+        let (output, _) = draw(&ctx, &expanded, &style, &describe, 0.1, None, Vec::new());
+        let warned = id_change_warning_rects(&output);
+        assert!(
+            warned.is_empty(),
+            "expanding warned about changed ids: {warned:?}"
+        );
+
+        open.set(false);
+        let (output, _) = draw(&ctx, &collapsed, &style, &describe, 0.2, None, Vec::new());
+        let warned = id_change_warning_rects(&output);
+        assert!(
+            warned.is_empty(),
+            "collapsing warned about changed ids: {warned:?}"
         );
     }
 

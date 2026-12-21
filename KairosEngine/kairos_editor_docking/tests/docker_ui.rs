@@ -45,7 +45,7 @@ fn docker_draws_the_active_tab_body() {
     let mut input = RawInput::default();
     input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
 
-    let _ = ctx.run_ui(input, |ui| {
+    let _ = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
         Docker::new("dock", &mut dock).show(ui, &mut viewer);
     });
 
@@ -80,7 +80,7 @@ fn docker_draws_a_floating_window_surface() {
     let mut input = RawInput::default();
     input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
 
-    let _ = ctx.run_ui(input, |ui| {
+    let _ = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
         Docker::new("dock", &mut dock).show(ui, &mut viewer);
     });
 
@@ -88,7 +88,7 @@ fn docker_draws_a_floating_window_surface() {
     // normal (non-initial) path with custom title bar and no tab bar (single tab).
     let mut input = RawInput::default();
     input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
-    let _ = ctx.run_ui(input, |ui| {
+    let _ = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
         Docker::new("dock", &mut dock).show(ui, &mut viewer);
     });
 
@@ -160,7 +160,7 @@ fn tab_icon_is_painted_inside_the_tab_header() {
 
     let mut input = RawInput::default();
     input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
-    let output = ctx.run_ui(input, |ui| {
+    let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
         Docker::new("dock", &mut dock).show(ui, &mut viewer);
     });
 
@@ -205,7 +205,7 @@ fn focused_floating_window_is_raised_above_other_windows() {
     fn run_frame(ctx: &Context, dock: &mut DockState<Id>, viewer: &mut Viewer) {
         let mut input = RawInput::default();
         input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
-        let _ = ctx.run_ui(input, |ui| {
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
             Docker::new("dock", dock).show(ui, viewer);
         });
     }
@@ -220,7 +220,7 @@ fn focused_floating_window_is_raised_above_other_windows() {
 
     let expected = egui::LayerId::new(
         egui::Order::Middle,
-        egui::Id::new("dock").with(("window", first.0)),
+        egui::Id::unique("dock").with(("window", first.0)),
     );
     assert_eq!(
         ctx.memory(|memory| memory.areas().top_layer_id(egui::Order::Middle)),
@@ -240,7 +240,7 @@ fn focusing_a_tab_paints_the_blue_headerline() {
     let ctx = Context::default();
     let mut input = RawInput::default();
     input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
-    let output = ctx.run_ui(input, |ui| {
+    let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
         Docker::new("dock", &mut dock).show(ui, &mut viewer);
     });
 
@@ -276,7 +276,7 @@ fn focused_tab_headerline_is_not_covered_by_the_split_separator() {
     let ctx = Context::default();
     let mut input = RawInput::default();
     input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
-    let output = ctx.run_ui(input, |ui| {
+    let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
         Docker::new("dock", &mut dock).show(ui, &mut viewer);
     });
 

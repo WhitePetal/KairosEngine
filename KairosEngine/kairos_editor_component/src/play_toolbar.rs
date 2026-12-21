@@ -60,7 +60,7 @@ impl PlayToolBar {
                     };
                     let response = ui.add(
                         Button::icon_only(play_icon, style.icon_size, &button)
-                            .id(Id::new(("play_toolbar", "play")))
+                            .id(Id::unique(("play_toolbar", "play")))
                             .width(style.button_width)
                             .selected(playing)
                             .tooltip("Play"),
@@ -79,7 +79,7 @@ impl PlayToolBar {
                     };
                     let response = ui.add(
                         Button::icon_only(pause_icon, style.icon_size, &button)
-                            .id(Id::new(("play_toolbar", "pause")))
+                            .id(Id::unique(("play_toolbar", "pause")))
                             .width(style.button_width)
                             .selected(paused)
                             .tooltip("Pause"),
@@ -93,7 +93,7 @@ impl PlayToolBar {
 
                     let response = ui.add(
                         Button::icon_only(style.icons.step.as_str(), style.icon_size, &button)
-                            .id(Id::new(("play_toolbar", "next_frame")))
+                            .id(Id::unique(("play_toolbar", "next_frame")))
                             .width(style.button_width)
                             .enabled(playing)
                             .tooltip("Next Frame"),
@@ -218,7 +218,7 @@ mod tests {
                 ..
             } = self;
             let frame = Frame::new(state, &EmptyHost, shared_styles);
-            ctx.run_ui(input, |ui| toolbar.ui(ui, &frame, out))
+            kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| toolbar.ui(ui, &frame, out))
         }
 
         fn actions(&mut self, events: Vec<Event>) -> Vec<Action> {
@@ -235,7 +235,7 @@ mod tests {
         fn rect(&mut self, name: &str) -> Rect {
             let _ = self.frame_output(Vec::new());
             self.ctx
-                .read_response(Id::new(("play_toolbar", name)))
+                .read_response(Id::unique(("play_toolbar", name)))
                 .unwrap_or_else(|| panic!("the {name} button has a response"))
                 .rect
         }

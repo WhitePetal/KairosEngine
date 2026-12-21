@@ -493,9 +493,9 @@ pub struct Docker<'tree, T: TabId> {
 }
 
 impl<'tree, T: TabId> Docker<'tree, T> {
-    pub fn new(id: impl Into<Id>, state: &'tree mut DockState<T>) -> Docker<'tree, T> {
+    pub fn new(id: impl egui::AsIdSalt, state: &'tree mut DockState<T>) -> Docker<'tree, T> {
         Self {
-            id: id.into(),
+            id: Id::unique(id),
             dock_state: state,
             window_bounds: None,
             draggable_tabs: true,
@@ -1006,7 +1006,7 @@ impl<T: TabId> Docker<'_, T> {
 
             let controls = window_controls(
                 ui,
-                ui.id().with("window-controls"),
+                ui.scope_id().with("window-controls"),
                 bar_rect,
                 &window_style.controls,
                 WindowControlsEnabled::ALL,
@@ -1018,7 +1018,7 @@ impl<T: TabId> Docker<'_, T> {
             let drag_response = ui
                 .interact(
                     drag_rect,
-                    ui.id().with("window-drag"),
+                    ui.scope_id().with("window-drag"),
                     Sense::click_and_drag(),
                 )
                 .on_hover_cursor(CursorIcon::Grab);
@@ -2370,7 +2370,7 @@ fn fade_visuals(visuals: &mut Visuals, factor: f32) {
     visuals.hyperlink_color = visuals.hyperlink_color.linear_multiply(factor);
     visuals.faint_bg_color = visuals.faint_bg_color.linear_multiply(factor);
     visuals.extreme_bg_color = visuals.extreme_bg_color.linear_multiply(factor);
-    visuals.code_bg_color = visuals.code_bg_color.linear_multiply(factor);
+    visuals.code.bg_color = visuals.code.bg_color.linear_multiply(factor);
     visuals.warn_fg_color = visuals.warn_fg_color.linear_multiply(factor);
     visuals.error_fg_color = visuals.error_fg_color.linear_multiply(factor);
     visuals.window_fill = visuals.window_fill.linear_multiply(factor);
@@ -2403,7 +2403,7 @@ mod tests {
         let mut input = RawInput::default();
         input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
         let f = std::cell::RefCell::new(Some(f));
-        ctx.run_ui(input, |ui| {
+        kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
             if let Some(f) = f.borrow_mut().take() {
                 f(ui);
             }

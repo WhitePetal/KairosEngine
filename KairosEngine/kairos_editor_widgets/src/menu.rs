@@ -146,7 +146,7 @@ pub fn menu_button<R>(
     label: &str,
     content: impl FnOnce(&mut Ui) -> R,
 ) -> Response {
-    let id = ui.id().with(("kairos-menu-button", label));
+    let id = ui.scope_id().with(("kairos-menu-button", label));
     let open = Popup::is_id_open(ui.ctx(), id.with("popup"));
     let response = ui.add(Button::new(label, button).id(id).selected(open));
     show_popup(&response, style, content);
@@ -163,7 +163,7 @@ pub fn image_menu_button<R>(
     label: &str,
     content: impl FnOnce(&mut Ui) -> R,
 ) -> Response {
-    let id = ui.id().with(("kairos-menu-image", label));
+    let id = ui.scope_id().with(("kairos-menu-image", label));
     let open = Popup::is_id_open(ui.ctx(), id.with("popup"));
     let response = ui.add(
         Button::new("", button)
@@ -371,7 +371,7 @@ mod tests {
         let mut item_rect = None;
 
         let mut trigger = None;
-        let _ = ctx.run_ui(input(0.0), |ui| {
+        let _ = crate::test_util::run_ui(&ctx, input(0.0), |ui| {
             trigger = Some(menu_button(ui, &menu, &button, "Window", |ui| {
                 item_rect = Some(menu_item(ui, "Console").rect);
             }));
@@ -383,7 +383,7 @@ mod tests {
             Event::PointerMoved(trigger_rect.center()),
             pointer(trigger_rect.center(), true),
         ];
-        let _ = ctx.run_ui(press, |ui| {
+        let _ = crate::test_util::run_ui(&ctx, press, |ui| {
             menu_button(ui, &menu, &button, "Window", |ui| {
                 item_rect = Some(menu_item(ui, "Console").rect);
             });
@@ -394,7 +394,7 @@ mod tests {
             Event::PointerMoved(trigger_rect.center()),
             pointer(trigger_rect.center(), false),
         ];
-        let _ = ctx.run_ui(release, |ui| {
+        let _ = crate::test_util::run_ui(&ctx, release, |ui| {
             menu_button(ui, &menu, &button, "Window", |ui| {
                 item_rect = Some(menu_item(ui, "Console").rect);
             });
@@ -402,7 +402,7 @@ mod tests {
 
         // egui fades popup areas in over `animation_time`; jump past the fade so
         // the assertion sees the settled, opaque menu colour.
-        let opened = ctx.run_ui(input(2.0), |ui| {
+        let opened = crate::test_util::run_ui(&ctx, input(2.0), |ui| {
             menu_button(ui, &menu, &button, "Window", |ui| {
                 item_rect = Some(menu_item(ui, "Console").rect);
             });
@@ -419,7 +419,7 @@ mod tests {
 
         let mut hover = input(2.1);
         hover.events = vec![Event::PointerMoved(item.center())];
-        let hovered = ctx.run_ui(hover, |ui| {
+        let hovered = crate::test_util::run_ui(&ctx, hover, |ui| {
             menu_button(ui, &menu, &button, "Window", |ui| {
                 item_rect = Some(menu_item(ui, "Console").rect);
             });
@@ -453,7 +453,7 @@ mod tests {
     ) -> (egui::FullOutput, Option<Response>, Option<Response>) {
         let mut popup = None;
         let mut item = None;
-        let output = ctx.run_ui(raw, |ui| {
+        let output = crate::test_util::run_ui(&ctx, raw, |ui| {
             popup = None;
             item = None;
             popup = context_menu(ui, menu, "row", context_menu_pos(), open, |ui| {

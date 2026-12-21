@@ -4,7 +4,7 @@
 //! show Unity's selected-text wash: a translucent accent behind the digits
 //! instead of egui's solid default, which would hide the value being edited.
 
-use egui::{Align, Color32, Id, Rect, Response, Stroke, TextEdit, Ui, UiBuilder, vec2};
+use egui::{Align2, Color32, Id, Rect, Response, Stroke, TextEdit, Ui, UiBuilder, vec2};
 
 use super::paint::value_padding;
 use super::style::FieldStyle;
@@ -38,8 +38,7 @@ pub(super) fn text_edit_box(
                 .font(font)
                 .text_color(style.text.text_color())
                 .frame(egui::Frame::NONE.inner_margin(padding))
-                .horizontal_align(Align::Min)
-                .vertical_align(Align::Center)
+                .align(Align2::LEFT_CENTER)
                 .min_size(vec2(rect.width(), rect.height()))
                 .desired_width(rect.width()),
         )

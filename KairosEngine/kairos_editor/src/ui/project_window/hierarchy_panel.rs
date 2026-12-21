@@ -235,7 +235,7 @@ impl HierarchyPanel {
 
         // 3. 全宽交互覆盖层（点击 + 拖拽）
         let row_rect = egui::Rect::from_min_size(row_start, egui::vec2(row_width, row_height));
-        let response = ui.interact(row_rect, ui.id().with("row"), egui::Sense::click_and_drag());
+        let response = ui.interact(row_rect, ui.scope_id().with("row"), egui::Sense::click_and_drag());
         if response.clicked() || response.secondary_clicked() {
             messager.send(Message::SelectProjectNode(Some(node)));
             // 点击文件时同时导航到其父目录，更新 ContentPanel

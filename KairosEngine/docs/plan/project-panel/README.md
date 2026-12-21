@@ -176,7 +176,6 @@ pub struct Node {
     pub kind: NodeKind,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>, // 已排序：目录在前，然后按不区分大小写的名字
-    pub row_id: u64,           // FNV-1a(path)，建树时算一次，给 egui 当行 id（跨重扫稳定）
 }
 
 impl Node {
@@ -216,7 +215,7 @@ impl ProjectTree {
 
 ```rust
 // core/src/project/scan.rs —— 只有数据，没有 fs
-pub struct ScanEntry { pub path: RelPath, pub is_dir: bool }
+pub struct ScanEntry { pub path: RelPath, pub kind: NodeKind }
 
 pub struct ScanPolicy {
     /// 忽略规则（D2）：来自项目根的 `.kairosignore`。
@@ -541,7 +540,7 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
 三处必须和原型不同（否则到了 2 万行会痛）：
 
 1. **只对可见行回调**：`ScrollArea::show_rows` 给可见区间，widget 只对区间内行调用 `row(id)`。原型把所有行物化成 `Vec<TreeRow>`，全展开时每帧 MB 级分配。
-2. **行 id 来自 `Node.row_id`**（建树时算一次），不在绘制期做哈希。
+2. **行 id 来自 `TreeView` 的 `Id`**（面板传 `NodeId`）；原型的 `Node.row_id` 没有接上，已删。
 3. **不做 `PanelChrome`**：标题栏属于 dock（`Panel` trait 只管 body，见 `panel.rs:77`），面板 body 从工具栏开始 —— 和 Console 一致。
 
 **面板自己持有的视图状态**（关掉标签页就丢，这是对的）：搜索框文本、重命名 buffer、删除确认、拖拽中的路径、滚动定位。**core 持有**：`expanded`/`active`/`selection`/`sort`/`show_hidden`。判据：**关掉面板再打开还该在的 → core；只影响这一帧的 → 面板**。这条规则有硬理由：`PanelHost::sync` 的 `retain` 会直接 drop 关闭的面板实例（`panel/host.rs:52`），面板里存不住任何东西。滚动定位因此是面板态，但**重开标签页必须补回来**：新实例首帧把 `selection`（没有则 `active`）交给 `TreeView::scroll_to`，否则状态还在、视口却回到顶部。

@@ -1004,7 +1004,7 @@ impl<'a> FormRows<'a> {
             return;
         };
 
-        let layer = LayerId::new(Order::Tooltip, Id::new(("kairos.list.block", list_id)));
+        let layer = LayerId::new(Order::Tooltip, Id::unique(("kairos.list.block", list_id)));
         let mut child = self.ui.new_child(UiBuilder::new().layer_id(layer));
         // The floating copy escapes the list's scroll viewport: clipping it to
         // the panel/window is what lets a half-scrolled block drag whole.
@@ -1228,7 +1228,7 @@ mod tests {
                 chrome,
                 picker: ColorPickerStyle::default(),
                 state: FormState::default(),
-                seed: Id::new("kairos.form.test"),
+                seed: Id::unique("kairos.form.test"),
             }
         }
 
@@ -1247,7 +1247,7 @@ mod tests {
                 state,
                 seed,
             } = self;
-            let _ = ctx.run_ui(input, |ui| {
+            let _ = crate::test_util::run_ui(&ctx, input, |ui| {
                 let mut rows =
                     FormRows::new(ui, *seed, form, field, chrome, picker, state, 360.0);
                 StyleRow::row(style, "", &mut rows);

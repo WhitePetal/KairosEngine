@@ -13,7 +13,7 @@
 
 use egui::{
     Color32, CornerRadius, Id, Response, Sense, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo,
-    WidgetType, vec2,
+    Role, vec2,
 };
 
 use crate::text::TextStyle;
@@ -371,9 +371,9 @@ impl Widget for Button<'_> {
         };
         response.widget_info(|| match self.selected {
             Some(selected) => {
-                WidgetInfo::selected(WidgetType::SelectableLabel, enabled, selected, label)
+                WidgetInfo::selected(Role::Button, enabled, selected, label)
             }
-            None => WidgetInfo::labeled(WidgetType::Button, enabled, label),
+            None => WidgetInfo::labeled(Role::Button, enabled, label),
         });
 
         match self.tooltip {
@@ -421,9 +421,9 @@ mod tests {
     fn hover_paints_the_style_hover_fill() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-button-hover");
+        let id = Id::unique("kairos-button-hover");
 
-        let _ = ctx.run_ui(input(), |ui| {
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| {
             ui.add(Button::new("Edit", &style).id(id));
         });
         let rect = ctx
@@ -433,7 +433,7 @@ mod tests {
 
         let mut hover = input();
         hover.events = vec![Event::PointerMoved(rect.center())];
-        let output = ctx.run_ui(hover, |ui| {
+        let output = crate::test_util::run_ui(&ctx, hover, |ui| {
             ui.add(Button::new("Edit", &style).id(id));
         });
 
@@ -448,8 +448,8 @@ mod tests {
     fn selected_buttons_use_the_active_fill() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-button-selected");
-        let output = ctx.run_ui(input(), |ui| {
+        let id = Id::unique("kairos-button-selected");
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             ui.add(Button::new("Collapse", &style).id(id).selected(true));
         });
         let rect = ctx.read_response(id).expect("button response").rect;
@@ -462,8 +462,8 @@ mod tests {
     /// Draw one icon-only button and read back its rect.
     fn measured(style: &ButtonStyle, icon_size: f32, height: Option<f32>) -> Rect {
         let ctx = Context::default();
-        let id = Id::new("kairos-icon-button");
-        let _ = ctx.run_ui(input(), |ui| {
+        let id = Id::unique("kairos-icon-button");
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| {
             let button = Button::icon_only("icon.png", icon_size, style).id(id);
             ui.add(match height {
                 Some(height) => button.height(height),
@@ -493,9 +493,9 @@ mod tests {
     fn a_bordered_button_paints_its_outline_inside_its_rect() {
         let ctx = Context::default();
         let style = style().stroke(Stroke::new(1.0, Color32::from_rgb(0x6e, 0x6e, 0x6e)));
-        let id = Id::new("kairos-button-outline");
+        let id = Id::unique("kairos-button-outline");
 
-        let output = ctx.run_ui(input(), |ui| {
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             ui.add(Button::new("Close", &style).id(id));
         });
         let rect = ctx.read_response(id).expect("button response").rect;
@@ -525,9 +525,9 @@ mod tests {
     fn a_flat_button_paints_no_outline() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-button-flat");
+        let id = Id::unique("kairos-button-flat");
 
-        let output = ctx.run_ui(input(), |ui| {
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             ui.add(Button::new("Edit", &style).id(id));
         });
 
@@ -550,8 +550,8 @@ mod tests {
     fn fixed_width_and_centre_alignment_keep_the_requested_rect() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-button-sized");
-        let _ = ctx.run_ui(input(), |ui| {
+        let id = Id::unique("kairos-button-sized");
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| {
             ui.add(
                 Button::new("Collapse", &style)
                     .width(58.0)

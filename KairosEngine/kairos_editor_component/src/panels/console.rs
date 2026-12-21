@@ -24,7 +24,7 @@ pub mod style;
 use kairos_editor_widgets::color::ColorExt;
 use std::collections::HashMap;
 
-use egui::{Align2, CornerRadius, Rect, Sense, Stroke, Ui, WidgetText, WidgetType, pos2, vec2};
+use egui::{Align2, CornerRadius, Rect, Sense, Stroke, Ui, WidgetText, Role, pos2, vec2};
 use kairos_editor_widgets::button::{Button, ButtonAlign, ButtonStyle};
 use kairos_editor_widgets::paint::{labelled_widget_info, magnifier};
 use kairos_editor_widgets::splitter::Splitter;
@@ -117,12 +117,20 @@ impl Panel for ConsolePanel {
             CornerRadius::ZERO,
             self.style.row_even.to_egui(),
         );
+        // The toolbar's buttons are positioned with `ui.put`, which re-anchors
+        // the layout cursor to the last button rather than the 21 px band the
+        // toolbar reserved (egui 0.38's taller search field makes that gap
+        // visible). Lay the body out from the band's own bottom edge.
+        let body_top = ui.cursor().top() + self.style.toolbar_height + self.style.separator_width;
         self.toolbar(ui, &lines);
 
-        let body = ui.available_rect_before_wrap();
+        let body = Rect::from_min_max(
+            pos2(ui.max_rect().left(), body_top),
+            ui.max_rect().max,
+        );
         // Explicit ids keep egui's multi-pass id bookkeeping stable (the dock
         // can run the UI twice per frame; auto ids would clash between passes).
-        let _ = ui.interact(body, ui.id().with("console-body"), Sense::hover());
+        let _ = ui.interact(body, ui.scope_id().with("console-body"), Sense::hover());
         self.resolve_selection(&lines);
 
         let rows = self.rows(&lines);
@@ -185,7 +193,7 @@ impl ConsolePanel {
             .reset_to(body.height() - self.style.detail_height)
             .show_in(
                 ui,
-                ui.id().with("console-detail-splitter"),
+                ui.scope_id().with("console-detail-splitter"),
                 band,
                 &mut list_height,
                 body.height(),
@@ -288,7 +296,7 @@ impl ConsolePanel {
                 .height(clear.height())
                 .padding(vec2(5.0, 0.0))
                 .caret()
-                .id(ui.id().with("console-clear")),
+                .id(ui.scope_id().with("console-clear")),
         );
         if response.clicked() {
             self.cleared_through = lines.last().map_or(0, |line| line.id);
@@ -309,7 +317,7 @@ impl ConsolePanel {
                 .height(collapse.height())
                 .align(ButtonAlign::Center)
                 .selected(self.collapse)
-                .id(ui.id().with("console-collapse")),
+                .id(ui.scope_id().with("console-collapse")),
         );
         if response.clicked() {
             self.collapse = !self.collapse;
@@ -327,7 +335,7 @@ impl ConsolePanel {
                 .height(pause.height())
                 .align(ButtonAlign::Center)
                 .selected(self.error_pause)
-                .id(ui.id().with("console-error-pause")),
+                .id(ui.scope_id().with("console-error-pause")),
         );
         if response.clicked() {
             self.error_pause = !self.error_pause;
@@ -347,7 +355,7 @@ impl ConsolePanel {
                 .padding(vec2(8.0, 0.0))
                 .caret()
                 .caret_inset(13.0)
-                .id(ui.id().with("console-source")),
+                .id(ui.scope_id().with("console-source")),
         );
         x = toolbar_separator(&painter, bar, editor.right(), &self.style);
 
@@ -384,7 +392,7 @@ impl ConsolePanel {
         ui.put(
             edit,
             egui::TextEdit::singleline(&mut self.search)
-                .id(ui.id().with("console-search"))
+                .id(ui.scope_id().with("console-search"))
                 .font(text.font_id(ui.style()))
                 .text_color(text.text_color())
                 .frame(egui::Frame::NONE)
@@ -418,7 +426,7 @@ impl ConsolePanel {
                 Rect::from_min_size(pos2(x, bar.top()), vec2(widths[index], bar.height()));
             let response = ui.interact(
                 segment,
-                ui.id().with(("console-level", index)),
+                ui.scope_id().with(("console-level", index)),
                 Sense::click(),
             );
             if response.clicked() {
@@ -437,7 +445,7 @@ impl ConsolePanel {
             let label = format!("{} {}", level_name(level), counts[index]);
             labelled_widget_info(
                 &response,
-                WidgetType::SelectableLabel,
+                Role::Button,
                 &label,
                 Some(visible),
             );
@@ -512,7 +520,7 @@ impl ConsolePanel {
     fn row(&mut self, ui: &mut Ui, index: usize, line: &ConsoleLine, count: usize) {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(vec2(width, self.style.row_height), Sense::hover());
-        let response = ui.interact(rect, ui.id().with(("console-row", line.id)), Sense::click());
+        let response = ui.interact(rect, ui.scope_id().with(("console-row", line.id)), Sense::click());
         if response.clicked() {
             self.selected = Some(line.id);
             self.follow_latest = false;
@@ -809,7 +817,7 @@ mod tests {
                 out,
             } = self;
             let frame = Frame::new(state, *host, shared);
-            ctx.run_ui(input, |ui| panel.ui(ui, &frame, &mut *out))
+            kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| panel.ui(ui, &frame, &mut *out))
         }
 
         /// Runs one frame with `events` and returns every filled rect it painted.

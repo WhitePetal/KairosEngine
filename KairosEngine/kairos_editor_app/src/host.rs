@@ -373,7 +373,7 @@ impl Layer for EditorLayer {
 
         let raw_input = state.take_egui_input(window);
 
-        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             self.app.ui(engine, ui);
         });
 
@@ -421,6 +421,18 @@ impl Layer for EditorLayer {
             .egui_ctx
             .tessellate(full_output.shapes, pixels_per_point);
 
+        // egui 0.38 groups texture deltas by texture id (and frees in a set);
+        // the graphics graph still takes flat lists. Flatten in order so every
+        // texture's queued deltas are applied oldest-first, then leave the
+        // delta empty for its Drop check.
+        let mut textures_delta = std::mem::take(&mut full_output.textures_delta);
+        let set_textures: Vec<_> = textures_delta
+            .set
+            .drain()
+            .flat_map(|(id, deltas)| deltas.into_iter().map(move |delta| (id, delta)))
+            .collect();
+        let free_textures: Vec<_> = textures_delta.free.drain().collect();
+
         // The Game view pass goes first: its bind node registers the texture
         // the egui pass below paints (the id the previous frame handed back).
         if let Some(command) = self.app.game_view_command(engine) {
@@ -431,8 +443,8 @@ impl Layer for EditorLayer {
             size_in_pixels,
             pixels_per_point,
             clipped_primitives,
-            full_output.textures_delta.set,
-            full_output.textures_delta.free,
+            set_textures,
+            free_textures,
         ));
 
         output

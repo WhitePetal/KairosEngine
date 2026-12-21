@@ -25,7 +25,7 @@ use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, Id, Key, Margin, Pos2, Rect,
     Response, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, UiBuilder,
-    Widget, WidgetType, Window, pos2, vec2,
+    Widget, Role, Window, pos2, vec2,
 };
 use kairos_color::{Color, ColorUsage, linear_to_srgb, srgb_to_linear};
 use serde::{Deserialize, Serialize};
@@ -423,7 +423,7 @@ struct OpenPicker {
 }
 
 fn open_picker_id() -> Id {
-    Id::new("kairos.color_picker.open")
+    Id::unique("kairos.color_picker.open")
 }
 
 /// Whether the floating picker is open for `field`.
@@ -530,23 +530,23 @@ pub mod eyedropper {
     const PICK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
     fn support_id() -> Id {
-        Id::new("kairos.color_picker.eyedropper.support")
+        Id::unique("kairos.color_picker.eyedropper.support")
     }
 
     fn session_id() -> Id {
-        Id::new("kairos.color_picker.eyedropper.session")
+        Id::unique("kairos.color_picker.eyedropper.session")
     }
 
     fn update_id() -> Id {
-        Id::new("kairos.color_picker.eyedropper.update")
+        Id::unique("kairos.color_picker.eyedropper.update")
     }
 
     fn committed_id() -> Id {
-        Id::new("kairos.color_picker.eyedropper.committed")
+        Id::unique("kairos.color_picker.eyedropper.committed")
     }
 
     fn counter_id() -> Id {
-        Id::new("kairos.color_picker.eyedropper.counter")
+        Id::unique("kairos.color_picker.eyedropper.counter")
     }
 
     /// Tell the widgets whether this host can sample the screen.
@@ -904,7 +904,7 @@ impl Widget for ColorField<'_> {
             .on_hover_cursor(CursorIcon::PointingHand);
         labelled_widget_info(
             &swatch_response,
-            WidgetType::ColorButton,
+            Role::ColorWell,
             if value.is_hdr() { "HDR Color" } else { "Color" },
             None,
         );
@@ -1458,7 +1458,7 @@ pub fn install_swatches(ctx: &egui::Context, path: impl Into<PathBuf>) {
 }
 
 fn swatches_id() -> Id {
-    Id::new("kairos.color_picker.swatches")
+    Id::unique("kairos.color_picker.swatches")
 }
 
 /// The context-wide swatch store, if one has been installed or created.
@@ -2355,7 +2355,7 @@ fn wheel(
     let response = ui
         .interact(rect, color_wheel_id(field), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::Crosshair);
-    labelled_widget_info(&response, WidgetType::Other, "Color wheel", None);
+    labelled_widget_info(&response, Role::Unknown, "Color wheel", None);
 
     let geometry = WheelGeometry::new(rect, style);
     paint_wheel(ui, &geometry, state, style);
@@ -2441,7 +2441,7 @@ fn paint_wheel(ui: &Ui, geometry: &WheelGeometry, state: &PickerState, style: &C
 /// (432 px at 2x) texture; generating it at 2x and letting the painter scale it
 /// keeps the edge smooth at every DPI without a 144-segment polygon silhouette.
 fn color_ring_texture(ctx: &egui::Context, style: &ColorPickerStyle) -> TextureHandle {
-    let key = Id::new((
+    let key = Id::unique((
         "kairos.color_picker.ring",
         style.ring_thickness.round() as i32,
         style.wheel_size.round() as i32,
@@ -2485,7 +2485,7 @@ fn color_ring_texture(ctx: &egui::Context, style: &ColorPickerStyle) -> TextureH
 
 fn paint_sv_square(ui: &Ui, painter: &egui::Painter, rect: Rect, hue: f32) {
     let bucket = (hue.rem_euclid(1.0) * 360.0).round() as u16;
-    let key = Id::new("kairos.color_picker.sv-square");
+    let key = Id::unique("kairos.color_picker.sv-square");
     let cached = ui
         .ctx()
         .data(|data| data.get_temp::<(TextureHandle, u16)>(key));
@@ -2716,7 +2716,7 @@ fn channel_row(
         .on_hover_cursor(CursorIcon::ResizeHorizontal);
     labelled_widget_info(
         &track_response,
-        WidgetType::Slider,
+        Role::Slider,
         channel_name(state.mode, index),
         None,
     );
@@ -3115,7 +3115,7 @@ fn intensity_row(
     let track_response = ui
         .interact(track, color_channel_id(field, 4), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::ResizeHorizontal);
-    labelled_widget_info(&track_response, WidgetType::Slider, "Intensity", None);
+    labelled_widget_info(&track_response, Role::Slider, "Intensity", None);
 
     let mut changed = false;
     if track_response.is_pointer_button_down_on() {
@@ -3843,8 +3843,7 @@ fn text_edit_box(
                 .font(style.text.font_id(ui.style()))
                 .text_color(style.value)
                 .frame(egui::Frame::NONE.inner_margin(padding))
-                .horizontal_align(align)
-                .vertical_align(Align::Center)
+                .align(Align2::new(align, Align::Center))
                 .min_size(vec2(rect.width(), rect.height()))
                 .desired_width(rect.width()),
         )
@@ -3898,7 +3897,7 @@ mod tests {
                 ctx: egui::Context::default(),
                 value,
                 style: ColorPickerStyle::dark(),
-                field: Id::new("color-field"),
+                field: Id::unique("color-field"),
                 swatches: ColorSwatches::default(),
                 global_swatches: false,
                 show_field: true,
@@ -3926,7 +3925,7 @@ mod tests {
                 committed,
             } = self;
             *committed = false;
-            ctx.run_ui(input, |ui| {
+            crate::test_util::run_ui(&ctx, input, |ui| {
                 ui.add_space(20.0);
                 if *show_field {
                     ui.horizontal(|ui| {

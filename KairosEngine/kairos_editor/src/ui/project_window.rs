@@ -461,7 +461,7 @@ impl ProjectWindow {
         if ui.ctx().is_being_dragged(response.id) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             if let Some(pos) = ui.ctx().pointer_interact_pos() {
-                let ghost_id = ui.id().with("drag_ghost");
+                let ghost_id = ui.scope_id().with("drag_ghost");
                 let ghost_pos = pos + egui::vec2(12.0, 12.0);
                 egui::Area::new(ghost_id)
                     .fixed_pos(ghost_pos)

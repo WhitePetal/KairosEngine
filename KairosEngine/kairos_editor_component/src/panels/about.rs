@@ -58,12 +58,12 @@ use self::style::AboutPanelStyle;
 /// singleton in practice (`ShowPanel` focuses the existing instance), so two
 /// live instances sharing this id is not reachable from the UI.
 fn close_button_id() -> Id {
-    Id::new("kairos.about.close")
+    Id::unique("kairos.about.close")
 }
 
 /// Stable id of the Copy button; see [`close_button_id`].
 fn copy_button_id() -> Id {
-    Id::new("kairos.about.copy")
+    Id::unique("kairos.about.copy")
 }
 
 /// The About panel. Holds the injected identity and the loaded skin; no other
@@ -331,7 +331,7 @@ mod tests {
         let shared_styles = SharedStyles::default();
         let frame = Frame::new(&state, &host, &shared_styles);
         let mut out = UiOut::new();
-        let output = ctx.run_ui(raw_input(events), |ui| panel.ui(ui, &frame, &mut out));
+        let output = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(events), |ui| panel.ui(ui, &frame, &mut out));
         (output, out)
     }
 
@@ -467,7 +467,7 @@ mod tests {
         let mut out = UiOut::new();
         let mut size = egui::Vec2::ZERO;
 
-        let _ = ctx.run_ui(raw_input(Vec::new()), |ui| {
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(Vec::new()), |ui| {
             let allocated = ui.allocate_ui(vec2(width, 1.0), |ui| {
                 panel.ui(ui, &frame, &mut out);
             });

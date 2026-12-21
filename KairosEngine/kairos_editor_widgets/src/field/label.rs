@@ -99,7 +99,7 @@ mod tests {
     use egui::{Context, Event};
 
     fn draw(style: &FieldStyle, ui: &mut Ui) -> FieldLabelResponse {
-        FieldLabel::new(Id::new("kairos-field-label"), "Width", style)
+        FieldLabel::new(Id::unique("kairos-field-label"), "Width", style)
             .draggable(true)
             .interact(ui, label_rect())
     }
@@ -110,17 +110,17 @@ mod tests {
         let style = style();
         let start = label_rect().center();
 
-        let _ = ctx.run_ui(input(), |ui| {
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| {
             draw(&style, ui);
         });
         let mut press = input();
         press.events = vec![button(start, true)];
-        let _ = ctx.run_ui(press, |ui| {
+        let _ = crate::test_util::run_ui(&ctx, press, |ui| {
             draw(&style, ui);
         });
         let mut moved = input();
         moved.events = vec![Event::PointerMoved(start + egui::vec2(20.0, 0.0))];
-        let _ = ctx.run_ui(moved, |ui| {
+        let _ = crate::test_util::run_ui(&ctx, moved, |ui| {
             let label = draw(&style, ui);
             assert_eq!(label.scrub().map(|scrub| scrub.delta), Some(20.0));
         });
@@ -132,12 +132,12 @@ mod tests {
     fn hovering_a_draggable_name_shows_the_scrub_cursor() {
         let ctx = Context::default();
         let style = style();
-        let _ = ctx.run_ui(input(), |ui| {
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| {
             draw(&style, ui);
         });
         let mut hover = input();
         hover.events = vec![egui::Event::PointerMoved(label_rect().center())];
-        let output = ctx.run_ui(hover, |ui| {
+        let output = crate::test_util::run_ui(&ctx, hover, |ui| {
             draw(&style, ui);
         });
 
@@ -151,8 +151,8 @@ mod tests {
     fn a_plain_name_has_no_scrub() {
         let ctx = Context::default();
         let style = style();
-        let _ = ctx.run_ui(input(), |ui| {
-            let widget = FieldLabel::new(Id::new("kairos-field-label-plain"), "Visible", &style);
+        let _ = crate::test_util::run_ui(&ctx, input(), |ui| {
+            let widget = FieldLabel::new(Id::unique("kairos-field-label-plain"), "Visible", &style);
             let label = widget.interact(ui, label_rect());
             assert!(label.scrub().is_none());
             widget.paint(ui, label_rect(), true);

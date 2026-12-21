@@ -155,8 +155,8 @@ impl TextureInspector {
         let Some(meta) = tex_mgr.meta(texture_id) else {
             return;
         };
-        let tex_w = meta.size[0] as f32;
-        let tex_h = meta.size[1] as f32;
+        let tex_w = meta.resolution[0] as f32;
+        let tex_h = meta.resolution[1] as f32;
 
         let mut display_size = available_size;
         let aspect = tex_w / tex_h;

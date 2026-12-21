@@ -1,6 +1,6 @@
 //! The boolean field: Unity's square checkbox.
 
-use egui::{Id, Rect, Sense, Ui, WidgetType, pos2, vec2};
+use egui::{Id, Rect, Sense, Ui, Role, pos2, vec2};
 
 use super::FieldOutcome;
 use super::paint::{paint_box, paint_check, paint_outline};
@@ -54,7 +54,7 @@ impl<'a> ToggleField<'a> {
             vec2(side, side),
         );
         let mut response = ui.interact(box_rect, id, Sense::click());
-        labelled_widget_info(&response, WidgetType::Checkbox, label, Some(on));
+        labelled_widget_info(&response, Role::CheckBox, label, Some(on));
 
         let active = selected || ui.memory(|memory| memory.has_focus(id));
         paint_box(ui, style, box_rect, style.fill);
@@ -90,7 +90,7 @@ mod tests {
     fn a_checkbox_toggles_on_click() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-field-toggle");
+        let id = Id::unique("kairos-field-toggle");
         let mut value = false;
 
         let mut draw = |ui: &mut Ui| {
@@ -98,7 +98,7 @@ mod tests {
                 .label("Visible")
                 .show(ui, rect());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(
             &ctx,
             pos2(rect().left() + 7.0, rect().center().y),

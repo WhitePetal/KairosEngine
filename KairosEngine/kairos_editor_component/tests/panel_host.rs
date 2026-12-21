@@ -62,7 +62,7 @@ fn draw_with(
     {
         let frame = Frame::new(state, host_resources, shared_styles);
         let mut viewer = host.viewer(&mut out, frame);
-        let _ = ctx.run_ui(input, |ui| {
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
             for id in ids {
                 let _ = viewer.title(*id);
                 viewer.ui(ui, *id);
@@ -400,7 +400,7 @@ fn the_ask_chooser_is_reachable_from_outside_the_crate() {
     input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)));
     let frame = Frame::new(&state, &NoHost, &shared_styles);
 
-    let output = ctx.run_ui(input, |ui| {
+    let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
         kairos_editor_component::panels::external_launchers::ask::show(ui.ctx(), &frame, &mut out);
     });
 

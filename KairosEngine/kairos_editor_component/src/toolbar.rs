@@ -159,7 +159,7 @@ mod tests {
         let frame = Frame::new(&state, &host, &shared_styles);
         let mut out = UiOut::new();
 
-        let output = ctx.run_ui(raw_input(), |ui| toolbar.ui(ui, &frame, &mut out));
+        let output = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| toolbar.ui(ui, &frame, &mut out));
 
         // The bar paints at least the menu buttons' labels and the engine logo.
         assert!(!output.shapes.is_empty());
@@ -228,7 +228,7 @@ mod tests {
                 ..
             } = self;
             let frame = Frame::new(state, &EmptyHost, shared_styles);
-            ctx.run_ui(input, |ui| toolbar.ui(ui, &frame, out))
+            kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| toolbar.ui(ui, &frame, out))
         }
 
         fn actions(&mut self, events: Vec<Event>) -> Vec<Action> {

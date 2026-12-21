@@ -78,7 +78,7 @@ impl ContentPanel {
 
         let bg_response = ui.interact(
             panel_rect,
-            ui.id().with("content_panel_bg"),
+            ui.scope_id().with("content_panel_bg"),
             egui::Sense::all(),
         );
 

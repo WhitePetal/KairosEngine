@@ -122,7 +122,7 @@ mod tests {
 
         let ctx = Context::default();
         config.install(&ctx).expect("install fonts");
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let _ = crate::test_util::run_ui(&ctx, Default::default(), |ui| {
             let names: Vec<String> = ui
                 .ctx()
                 .fonts(|fonts| fonts.definitions().font_data.keys().cloned().collect());

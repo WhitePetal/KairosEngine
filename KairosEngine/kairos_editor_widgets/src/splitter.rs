@@ -331,8 +331,8 @@ mod tests {
     /// One pass; returns the output and whether the boundary moved.
     fn draw(ctx: &Context, size: &mut f32, total: f32, events: Vec<Event>) -> (FullOutput, bool) {
         let mut changed = false;
-        let output = ctx.run_ui(input(events), |ui| {
-            changed = splitter().show(ui, Id::new("split"), size, total).changed();
+        let output = crate::test_util::run_ui(&ctx, input(events), |ui| {
+            changed = splitter().show(ui, Id::unique("split"), size, total).changed();
         });
         (output, changed)
     }
@@ -465,11 +465,11 @@ mod tests {
         let mut size = 100.0;
         let draw = |size: &mut f32, events: Vec<Event>| {
             let mut changed = false;
-            let output = ctx.run_ui(input(events), |ui| {
+            let output = crate::test_util::run_ui(&ctx, input(events), |ui| {
                 changed = Splitter::horizontal()
                     .colors(IDLE, HOVER, DRAGGED)
                     .limits(20.0, 20.0)
-                    .show_in(ui, Id::new("overlay"), strip, size, 200.0)
+                    .show_in(ui, Id::unique("overlay"), strip, size, 200.0)
                     .changed();
             });
             (output, changed)
@@ -573,11 +573,11 @@ mod tests {
         let strip = Rect::from_min_size(Pos2::ZERO, vec2(5.0, 300.0));
         let draw = |size: &mut f32, events: Vec<Event>| {
             let mut changed = false;
-            let output = ctx.run_ui(input(events), |ui| {
+            let output = crate::test_util::run_ui(&ctx, input(events), |ui| {
                 changed = Splitter::vertical()
                     .colors(IDLE, HOVER, DRAGGED)
                     .limits(50.0, 80.0)
-                    .show_in(ui, Id::new("vsplit"), strip, size, 300.0)
+                    .show_in(ui, Id::unique("vsplit"), strip, size, 300.0)
                     .changed();
             });
             (output, changed)

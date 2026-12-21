@@ -11,7 +11,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)
 
 [dependencies]
 duplicate = "2.0.1"
-egui = "0.35.0"
+egui = { version = "0.38.1", features = ["default_fonts"] }
 paste = "1.0.15"
 kairos_editor_widgets = { path = "../kairos_editor_widgets" }
 kairos_log = { path = "../kairos_log" }

@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use egui::{
     Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
-    WidgetType, pos2, vec2,
+    Role, pos2, vec2,
 };
 
 use super::style::FieldStyle;
@@ -678,7 +678,7 @@ fn draw_header(
         .interact(label_rect, list_header_id(id), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| {
-        egui::WidgetInfo::selected(WidgetType::SelectableLabel, true, !state.collapsed, title)
+        egui::WidgetInfo::selected(Role::Button, true, !state.collapsed, title)
     });
     paint_arrow(
         ui.painter(),
@@ -756,8 +756,8 @@ fn draw_footer(
             Sense::hover()
         },
     );
-    labelled_widget_info(&add, WidgetType::Button, "Add list entry", None);
-    labelled_widget_info(&remove, WidgetType::Button, "Remove list entry", None);
+    labelled_widget_info(&add, Role::Button, "Add list entry", None);
+    labelled_widget_info(&remove, Role::Button, "Remove list entry", None);
     paint_footer_group(
         ui,
         chrome,
@@ -868,7 +868,7 @@ fn draw_item_band(
         chrome.container_border,
     );
 
-    labelled_widget_info(&select, WidgetType::SelectableLabel, label, Some(active));
+    labelled_widget_info(&select, Role::Button, label, Some(active));
 
     let ink = if active {
         chrome.band_text_selected.text_color()
@@ -1383,7 +1383,7 @@ impl ListChrome {
         let response = ui
             .interact(label_rect, ids.header, Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        labelled_widget_info(&response, WidgetType::SelectableLabel, label, Some(!folded));
+        labelled_widget_info(&response, Role::Button, label, Some(!folded));
 
         let mut len_value = len;
         let mut edit = if state.count_list == Some(list) {
@@ -1527,7 +1527,7 @@ impl ListChrome {
             style.container_border,
         );
 
-        labelled_widget_info(&select, WidgetType::SelectableLabel, label, Some(active));
+        labelled_widget_info(&select, Role::Button, label, Some(active));
 
         let ink = if active {
             style.band_text_selected.text_color()
@@ -1628,8 +1628,8 @@ impl ListChrome {
                 Sense::hover()
             },
         );
-        labelled_widget_info(&add, WidgetType::Button, "Add list entry", None);
-        labelled_widget_info(&remove, WidgetType::Button, "Remove list entry", None);
+        labelled_widget_info(&add, Role::Button, "Add list entry", None);
+        labelled_widget_info(&remove, Role::Button, "Remove list entry", None);
         paint_footer_group(
             ui,
             style,
@@ -1877,7 +1877,7 @@ fn paint_element_ghost(
         .ctx()
         .layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
-            Id::new(("kairos.list.ghost", list)),
+            Id::unique(("kairos.list.ghost", list)),
         ))
         // The tooltip layer ignores the parent's clip. Clip the band to itself
         // (plus its drop shadow), not to the scroll viewport: an element that
@@ -2111,7 +2111,7 @@ mod tests {
     fn add_appends_a_factory_entry_and_selects_it() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-add");
+        let id = Id::unique("kairos-list-add");
         let mut items = vec![Item { value: 0 }, Item { value: 1 }];
         let mut state = ListState::default();
 
@@ -2120,7 +2120,7 @@ mod tests {
                 .label("Items")
                 .show(ui, &mut state, |_, _, _| ListItemOutcome::default());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(
             &ctx,
             ctx.read_response(list_add_id(id)).unwrap().rect.center(),
@@ -2136,7 +2136,7 @@ mod tests {
     fn remove_takes_the_selected_entry_not_always_the_last() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-remove");
+        let id = Id::unique("kairos-list-remove");
         let mut items = vec![Item { value: 0 }, Item { value: 1 }, Item { value: 2 }];
         let mut state = ListState::default();
 
@@ -2147,7 +2147,7 @@ mod tests {
                 |_, _, _| ListItemOutcome::default(),
             );
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(
             &ctx,
             ctx.read_response(list_item_id(id, 1))
@@ -2170,7 +2170,7 @@ mod tests {
     fn the_count_box_resizes_the_vector_through_the_factory() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-count");
+        let id = Id::unique("kairos-list-count");
         let mut items = vec![Item { value: 0 }, Item { value: 1 }];
         let mut state = ListState::default();
 
@@ -2181,17 +2181,17 @@ mod tests {
                 |_, _, _| ListItemOutcome::default(),
             );
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(
             &ctx,
             ctx.read_response(list_count_id(id)).unwrap().rect.center(),
             &mut draw,
         );
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
 
         let mut typed = input();
         typed.events = vec![Event::Text("4".to_owned()), enter()];
-        let _ = ctx.run_ui(typed, &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, typed, &mut draw);
 
         let _ = draw;
         assert_eq!(values(&items), vec![0, 1, 7, 7]);
@@ -2201,7 +2201,7 @@ mod tests {
     fn a_maximum_stops_the_add_button() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-max");
+        let id = Id::unique("kairos-list-max");
         let mut items = vec![Item { value: 0 }];
         let mut state = ListState::default();
 
@@ -2210,7 +2210,7 @@ mod tests {
                 .max(1)
                 .show(ui, &mut state, |_, _, _| ListItemOutcome::default());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(
             &ctx,
             ctx.read_response(list_add_id(id)).unwrap().rect.center(),
@@ -2227,7 +2227,7 @@ mod tests {
     fn the_list_chrome_matches_unitys_shape() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-chrome");
+        let id = Id::unique("kairos-list-chrome");
         let mut items = vec![Item { value: 0 }, Item { value: 1 }];
         let mut state = ListState::default();
 
@@ -2238,7 +2238,7 @@ mod tests {
                 |_, _, _| ListItemOutcome::default(),
             );
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
 
         let header = ctx.read_response(list_header_id(id)).unwrap().rect;
         let count = ctx.read_response(list_count_id(id)).unwrap().rect;
@@ -2302,7 +2302,7 @@ mod tests {
     fn the_item_label_callback_names_each_band() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-item-label");
+        let id = Id::unique("kairos-list-item-label");
         let mut items = vec![Item { value: 4 }, Item { value: 5 }];
         let mut state = ListState::default();
 
@@ -2311,7 +2311,7 @@ mod tests {
                 .item_label(|item, index| format!("Bone {index}: {}", item.value))
                 .show(ui, &mut state, |_, _, _| ListItemOutcome::default());
         };
-        let output = ctx.run_ui(input(), &mut draw);
+        let output = crate::test_util::run_ui(&ctx, input(), &mut draw);
         let text = painted_text(&output);
         assert!(text.iter().any(|run| run == "Bone 0: 4"), "{text:?}");
         assert!(text.iter().any(|run| run == "Bone 1: 5"), "{text:?}");
@@ -2322,7 +2322,7 @@ mod tests {
     fn dragging_a_handle_moves_the_entry_and_selection_with_it() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-move");
+        let id = Id::unique("kairos-list-move");
         let mut items = vec![Item { value: 0 }, Item { value: 1 }, Item { value: 2 }];
         let mut state = ListState::default();
 
@@ -2333,7 +2333,7 @@ mod tests {
                 |_, _, _| ListItemOutcome::default(),
             );
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(
             &ctx,
             ctx.read_response(list_item_id(id, 0))
@@ -2395,7 +2395,7 @@ mod tests {
     fn holding_a_drag_opens_a_gap_before_the_release() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-gap");
+        let id = Id::unique("kairos-list-gap");
         let items = RefCell::new(vec![
             Item { value: 0 },
             Item { value: 1 },
@@ -2411,7 +2411,7 @@ mod tests {
                 |_, _, _| ListItemOutcome::default(),
             );
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         let start = ctx
             .read_response(list_handle_id(id, 0))
             .unwrap()
@@ -2421,10 +2421,10 @@ mod tests {
 
         let mut hover = input();
         hover.events = vec![Event::PointerMoved(start)];
-        let _ = ctx.run_ui(hover, &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, hover, &mut draw);
         let mut press = input();
         press.events = vec![button(start, true)];
-        let _ = ctx.run_ui(press, &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, press, &mut draw);
         let target = ctx
             .read_response(list_item_id(id, 1))
             .unwrap()
@@ -2433,7 +2433,7 @@ mod tests {
             - 2.0;
         let mut moved = input();
         moved.events = vec![Event::PointerMoved(pos2(start.x, target))];
-        let _ = ctx.run_ui(moved, &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, moved, &mut draw);
 
         assert_eq!(
             values(&items.borrow()),
@@ -2443,8 +2443,8 @@ mod tests {
 
         // The shift is applied on the pass after the target changes;
         // read_response is one pass behind, so run two still frames.
-        let _ = ctx.run_ui(input(), &mut draw);
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         let after = ctx.read_response(list_item_id(id, 1)).unwrap().rect.top();
         assert!(
             after < before,
@@ -2453,7 +2453,7 @@ mod tests {
 
         let mut release = input();
         release.events = vec![button(pos2(start.x, target), false)];
-        let _ = ctx.run_ui(release, &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, release, &mut draw);
         let _ = draw;
         assert_eq!(values(&items.borrow()), vec![1, 0, 2]);
         assert_eq!(
@@ -2466,26 +2466,26 @@ mod tests {
     fn drag(ctx: &Context, from: Pos2, to: Pos2, draw: &mut impl FnMut(&mut Ui)) {
         let mut hover = input();
         hover.events = vec![Event::PointerMoved(from)];
-        let _ = ctx.run_ui(hover, &mut *draw);
+        let _ = crate::test_util::run_ui(&ctx, hover, &mut *draw);
 
         let mut press = input();
         press.events = vec![button(from, true)];
-        let _ = ctx.run_ui(press, &mut *draw);
+        let _ = crate::test_util::run_ui(&ctx, press, &mut *draw);
 
         let mut moved = input();
         moved.events = vec![Event::PointerMoved(to)];
-        let _ = ctx.run_ui(moved, &mut *draw);
+        let _ = crate::test_util::run_ui(&ctx, moved, &mut *draw);
 
         let mut release = input();
         release.events = vec![button(to, false)];
-        let _ = ctx.run_ui(release, &mut *draw);
+        let _ = crate::test_util::run_ui(&ctx, release, &mut *draw);
     }
 
     #[test]
     fn folding_the_list_keeps_the_header_and_drops_the_bands() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-fold");
+        let id = Id::unique("kairos-list-fold");
         let mut items = vec![Item { value: 0 }, Item { value: 1 }];
         let mut state = ListState::default();
 
@@ -2494,14 +2494,14 @@ mod tests {
                 .label("Items")
                 .show(ui, &mut state, |_, _, _| ListItemOutcome::default());
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(
             &ctx,
             ctx.read_response(list_header_id(id)).unwrap().rect.center(),
             &mut draw,
         );
 
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         assert!(
             ctx.read_response(list_item_id(id, 0)).is_none(),
             "no element band is laid out while folded"
@@ -2518,7 +2518,7 @@ mod tests {
     fn folding_one_element_skips_only_its_row() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-element-fold");
+        let id = Id::unique("kairos-list-element-fold");
         let mut items = vec![Item { value: 0 }, Item { value: 1 }];
         let mut state = ListState::default();
         let seen = RefCell::new(Vec::new());
@@ -2534,7 +2534,7 @@ mod tests {
                 },
             );
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         assert_eq!(*seen.borrow(), vec![0, 1]);
 
         click(
@@ -2545,7 +2545,7 @@ mod tests {
                 .center(),
             &mut draw,
         );
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         let _ = draw;
         assert!(!state.is_open(0));
         assert_eq!(
@@ -2559,7 +2559,7 @@ mod tests {
     fn a_click_inside_an_element_selects_that_element() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-body-click");
+        let id = Id::unique("kairos-list-body-click");
         let mut items = vec![Item { value: 0 }, Item { value: 1 }];
         let mut state = ListState::default();
         let body = Cell::new(Rect::NOTHING);
@@ -2581,7 +2581,7 @@ mod tests {
                 },
             );
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         click(&ctx, body.get().center(), &mut draw);
         let _ = draw;
 
@@ -2592,7 +2592,7 @@ mod tests {
     fn state_normalizes_after_the_vector_shrinks() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-normalize");
+        let id = Id::unique("kairos-list-normalize");
         let mut items = vec![Item { value: 0 }, Item { value: 1 }];
         let mut state = ListState {
             selected: Some(1),
@@ -2608,7 +2608,7 @@ mod tests {
                     |_, _, _| ListItemOutcome::default(),
                 );
             };
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         }
         items.pop();
         {
@@ -2619,7 +2619,7 @@ mod tests {
                     |_, _, _| ListItemOutcome::default(),
                 );
             };
-            let _ = ctx.run_ui(input(), &mut draw);
+            let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         }
 
         assert_eq!(state.selected(), None);
@@ -2630,7 +2630,7 @@ mod tests {
     fn clear_drops_every_interaction() {
         let ctx = Context::default();
         let style = style();
-        let id = Id::new("kairos-list-clear");
+        let id = Id::unique("kairos-list-clear");
         let mut items = vec![Item { value: 0 }];
         let mut state = ListState::default();
 
@@ -2641,7 +2641,7 @@ mod tests {
                 |_, _, _| ListItemOutcome::default(),
             );
         };
-        let _ = ctx.run_ui(input(), &mut draw);
+        let _ = crate::test_util::run_ui(&ctx, input(), &mut draw);
         let _ = draw;
         state.selected = Some(0);
         state.collapsed = true;

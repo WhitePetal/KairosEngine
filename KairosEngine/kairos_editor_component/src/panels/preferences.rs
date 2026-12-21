@@ -73,11 +73,11 @@ use self::style::PreferencesPanelStyle;
 
 
 fn nav_id(page: impl Into<SkinId>) -> Id {
-    Id::new(("kairos.preferences.nav", page.into()))
+    Id::unique(("kairos.preferences.nav", page.into()))
 }
 
 fn reset_id(page: impl Into<SkinId>) -> Id {
-    Id::new(("kairos.preferences.reset", page.into()))
+    Id::unique(("kairos.preferences.reset", page.into()))
 }
 
 /// The page being edited: the owner's style, copied, plus the bookkeeping that
@@ -494,7 +494,7 @@ fn page_body(
 /// The widget id seed of one typed page: every row id derives from it, so focus
 /// and the selection survive page changes.
 fn form_seed(key: SkinId) -> Id {
-    Id::new(("kairos.preferences.form", key))
+    Id::unique(("kairos.preferences.form", key))
 }
 
 /// A whole-style write for the page's owner. The page drew its copy, so the
@@ -875,7 +875,7 @@ mod tests {
             list.extend(shared.pages());
             let frame = Frame::new(state, &host, shared).with_pages(&list);
             let mut out = UiOut::new();
-            let output = ctx.run_ui(input, |ui| {
+            let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
                 if *screen == size {
                     panel.ui(ui, &frame, &mut out);
                 } else {

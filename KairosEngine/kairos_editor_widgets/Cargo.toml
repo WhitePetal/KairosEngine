@@ -10,7 +10,7 @@ description = "kairos editor's widgets"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
 
 [dependencies]
-egui = "0.35.0"
+egui = { version = "0.38.1", features = ["default_fonts"] }
 # Shared, UI-agnostic color value used by style structs; this crate owns the
 # editor-side egui bridge (`color::ColorExt`). It is a leaf value crate, not a
 # domain type, so it does not violate the "widgets know no domain types" rule.

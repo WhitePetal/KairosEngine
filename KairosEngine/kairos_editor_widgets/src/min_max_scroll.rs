@@ -421,10 +421,10 @@ mod tests {
     /// One pass of the bar; returns whether it reported a changed window.
     fn draw(ctx: &Context, window: &mut ScrollWindow, resizable: bool, events: Vec<Event>) -> bool {
         let mut changed = false;
-        let _ = ctx.run_ui(input(events), |ui| {
+        let _ = crate::test_util::run_ui(&ctx, input(events), |ui| {
             changed = MinMaxScroll::horizontal(&STYLE)
                 .resizable(resizable)
-                .show(ui, Id::new("bar"), bar(), window)
+                .show(ui, Id::unique("bar"), bar(), window)
                 .changed();
         });
         changed
@@ -588,11 +588,11 @@ mod tests {
         let mut window = ScrollWindow::new(0.0, 0.25, (0.0, 1.0)).with_min_span(0.25);
         let bar = Rect::from_min_size(pos2(10.0, 10.0), vec2(13.0, 200.0));
         let mut changed = false;
-        let _ = ctx.run_ui(input(Vec::new()), |ui| {
-            let _ = MinMaxScroll::vertical(&STYLE).show(ui, Id::new("vbar"), bar, &mut window);
+        let _ = crate::test_util::run_ui(&ctx, input(Vec::new()), |ui| {
+            let _ = MinMaxScroll::vertical(&STYLE).show(ui, Id::unique("vbar"), bar, &mut window);
         });
         // 25 % of the bar is the thumb at the top: y = 10..60.
-        let _ = ctx.run_ui(
+        let _ = crate::test_util::run_ui(&ctx, 
             input(vec![
                 Event::PointerMoved(pos2(16.5, 30.0)),
                 Event::PointerButton {
@@ -604,13 +604,13 @@ mod tests {
             ]),
             |ui| {
                 changed = MinMaxScroll::vertical(&STYLE)
-                    .show(ui, Id::new("vbar"), bar, &mut window)
+                    .show(ui, Id::unique("vbar"), bar, &mut window)
                     .changed();
             },
         );
         assert!(!changed, "the press alone does not move the window");
-        let _ = ctx.run_ui(input(vec![Event::PointerMoved(pos2(16.5, 110.0))]), |ui| {
-            let _ = MinMaxScroll::vertical(&STYLE).show(ui, Id::new("vbar"), bar, &mut window);
+        let _ = crate::test_util::run_ui(&ctx, input(vec![Event::PointerMoved(pos2(16.5, 110.0))]), |ui| {
+            let _ = MinMaxScroll::vertical(&STYLE).show(ui, Id::unique("vbar"), bar, &mut window);
         });
         // 80 pt down on a 200 pt range is 40 % of the range.
         assert_close(window.value, 0.4);

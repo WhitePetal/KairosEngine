@@ -171,7 +171,7 @@ mod tests {
         let ctx = Context::default();
         let mut rect = Rect::NOTHING;
         let mut available = 0.0;
-        let output = ctx.run_ui(input(), |ui| {
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             available = ui.available_width();
             rect = ui
                 .add(Divider::horizontal().thickness(2.0).color(LINE))
@@ -187,7 +187,7 @@ mod tests {
     fn a_vertical_divider_uses_its_explicit_length() {
         let ctx = Context::default();
         let mut rect = Rect::NOTHING;
-        let output = ctx.run_ui(input(), |ui| {
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             ui.horizontal(|ui| {
                 rect = ui.add(Divider::vertical().length(12.0).color(LINE)).rect;
             });
@@ -201,7 +201,7 @@ mod tests {
     fn inset_trims_both_ends_without_moving_the_strip() {
         let ctx = Context::default();
         let mut strip = Rect::NOTHING;
-        let output = ctx.run_ui(input(), |ui| {
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             strip = ui
                 .add(Divider::horizontal().length(100.0).inset(4.0).color(LINE))
                 .rect;
@@ -219,7 +219,7 @@ mod tests {
     fn paint_in_draws_into_a_measured_strip() {
         let ctx = Context::default();
         let strip = Rect::from_min_size(egui::pos2(10.0, 12.0), vec2(1.0, 20.0));
-        let output = ctx.run_ui(input(), |ui| {
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             Divider::vertical()
                 .thickness(1.0)
                 .color(LINE)
@@ -234,7 +234,7 @@ mod tests {
         let ctx = Context::default();
         let mut theme_line = Color32::BLACK;
         let mut rect = Rect::NOTHING;
-        let output = ctx.run_ui(input(), |ui| {
+        let output = crate::test_util::run_ui(&ctx, input(), |ui| {
             theme_line = ui.visuals().widgets.noninteractive.bg_stroke.color;
             rect = ui.add(Divider::horizontal().length(32.0)).rect;
         });

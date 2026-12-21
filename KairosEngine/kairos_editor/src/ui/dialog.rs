@@ -40,7 +40,7 @@ where
     V: FnOnce() -> (),
 {
     fn draw(&self, ui: &egui::Ui, messager: &mut Messager) -> DialogState {
-        egui::Modal::new(ui.id().with(&self.model.title))
+        egui::Modal::new(ui.scope_id().with(&self.model.title))
             .show(ui.ctx(), |ui| {
                 ui.label(self.model.content.as_ref());
                 ui.horizontal(|ui| {

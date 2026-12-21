@@ -224,6 +224,7 @@ impl RenderPipeline {
                 power_preference: PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
                 compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
             })
             .await?;
 
@@ -254,6 +255,7 @@ impl RenderPipeline {
         let surface_config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
             present_mode: PresentMode::Fifo,
@@ -452,7 +454,7 @@ impl RenderPipeline {
                     store: StoreOp::Store,
                 }),
                 stencil_ops: Some(Operations {
-                    load: LoadOp::DontCare(LoadOpDontCare::default()),
+                    load: LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() }),
                     store: StoreOp::Store,
                 }),
             };
@@ -575,7 +577,7 @@ impl RenderPipeline {
         // Must be called before present() on Windows for vsync to work correctly.
         // Tells DWM to prepare for the upcoming frame presentation.
         self.window.pre_present_notify();
-        output.present();
+        self.queue.present(output);
 
         if let Some(egui_free_textures) = egui_free_textures {
             for id in &egui_free_textures {
@@ -623,7 +625,7 @@ impl RenderPipeline {
                         // built above with this attachment's own clear color.
                     }
                     super::attachment::AttachmentLoadAction::DontCare => {
-                        attachment.ops.load = LoadOp::DontCare(LoadOpDontCare::default());
+                        attachment.ops.load = LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() });
                     }
                 }
                 match bind.store_action {
@@ -652,7 +654,7 @@ impl RenderPipeline {
                                     LoadOp::Clear(1.0)
                                 }
                                 super::attachment::AttachmentLoadAction::DontCare => {
-                                    LoadOp::DontCare(LoadOpDontCare::default())
+                                    LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() })
                                 }
                             };
                             let store = match store_action {
@@ -673,7 +675,7 @@ impl RenderPipeline {
                                     LoadOp::Clear(0)
                                 }
                                 super::attachment::AttachmentLoadAction::DontCare => {
-                                    LoadOp::DontCare(LoadOpDontCare::default())
+                                    LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() })
                                 }
                             };
                             let store = match store_action {
@@ -1242,7 +1244,10 @@ impl RenderPipeline {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: PipelineCompilationOptions::default(),
-                buffers: &[vertex_buffer_layout, instancing_vertex_buffer_layout],
+                buffers: &[
+                    Some(vertex_buffer_layout),
+                    Some(instancing_vertex_buffer_layout),
+                ],
             },
             primitive: PrimitiveState {
                 topology: render_state.topology.into(),

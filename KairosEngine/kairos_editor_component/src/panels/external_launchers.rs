@@ -81,23 +81,23 @@ const RESET_BUTTONS: [ModalButton<'static>; 2] = [
 
 /// Stable id of the Detect button; tests click the real widget through it.
 fn detect_button_id() -> Id {
-    Id::new("kairos.external-launchers.detect")
+    Id::unique("kairos.external-launchers.detect")
 }
 
 /// Stable id of the Reset all button.
 fn reset_all_button_id() -> Id {
-    Id::new("kairos.external-launchers.reset-all")
+    Id::unique("kairos.external-launchers.reset-all")
 }
 
 /// Stable id of one row's target trigger; the id doubles as the menu's anchor
 /// lookup in tests.
 fn target_button_id(key: &LauncherKey) -> Id {
-    Id::new(("kairos.external-launchers.target", key))
+    Id::unique(("kairos.external-launchers.target", key))
 }
 
 /// Stable id of one row's argv text box.
 fn args_edit_id(key: &LauncherKey) -> Id {
-    Id::new(("kairos.external-launchers.args", key))
+    Id::unique(("kairos.external-launchers.args", key))
 }
 
 /// The row menu: the row it targets, where it opened and whether it is still up.
@@ -922,7 +922,7 @@ mod tests {
                 ..
             } = self;
             let frame = Frame::new(state, &EmptyHost, shared_styles);
-            ctx.run_ui(input, |ui| panel.ui(ui, &frame, out))
+            kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| panel.ui(ui, &frame, out))
         }
 
         /// One frame's actions.

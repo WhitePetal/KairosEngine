@@ -13,8 +13,8 @@
 use std::path::{Path, PathBuf};
 
 use kairos_editor_core::project::{
-    CreateKind, FsOutcome, IgnoreRules, ProjectError, ProjectView, RelPath, ScanEntry, ScanPolicy,
-    ScanReason, ScanState, SelectMode,
+    CreateKind, FsOutcome, IgnoreRules, NodeKind, ProjectError, ProjectView, RelPath, ScanEntry,
+    ScanPolicy, ScanReason, ScanState, SelectMode,
 };
 use kairos_editor_core::{
     Action, EditorState, Effect, ExternalLaunchersAction, LauncherKey, LauncherProgram,
@@ -30,14 +30,14 @@ fn rel(path: impl AsRef<str>) -> RelPath {
 fn dir(path: &str) -> ScanEntry {
     ScanEntry {
         path: rel(path),
-        is_dir: true,
+        kind: NodeKind::Folder,
     }
 }
 
 fn file(path: &str) -> ScanEntry {
     ScanEntry {
         path: rel(path),
-        is_dir: false,
+        kind: NodeKind::File,
     }
 }
 

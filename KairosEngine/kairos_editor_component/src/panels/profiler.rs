@@ -725,7 +725,7 @@ impl ProfilerPanel {
             .reset_to(self.module_default_height())
             .show(
                 ui,
-                ui.id().with("profiler.splitter"),
+                ui.scope_id().with("profiler.splitter"),
                 &mut self.module_height,
                 splitter_total,
             );
@@ -1002,7 +1002,7 @@ impl ProfilerPanel {
 
         let body_response = ui.interact(
             layout.body,
-            ui.id().with("profiler.timeline.tracks"),
+            ui.scope_id().with("profiler.timeline.tracks"),
             Sense::click_and_drag(),
         );
         self.navigate(ui, &layout, &body_response, duration_ns);
@@ -1278,7 +1278,7 @@ impl ProfilerPanel {
         let scrolled = MinMaxScroll::vertical(&style)
             .show(
                 ui,
-                ui.id().with("profiler.timeline.vscroll"),
+                ui.scope_id().with("profiler.timeline.vscroll"),
                 layout.vertical_bar,
                 &mut window,
             )
@@ -1297,7 +1297,7 @@ impl ProfilerPanel {
             .resizable(true)
             .show(
                 ui,
-                ui.id().with("profiler.timeline.hscroll"),
+                ui.scope_id().with("profiler.timeline.hscroll"),
                 layout.horizontal_bar,
                 &mut window,
             )
@@ -1761,7 +1761,7 @@ impl ProfilerPanel {
         // are added after it, so they win the hit test.
         let _ = ui.interact(
             box_rect,
-            ui.id().with("profiler.selection.box"),
+            ui.scope_id().with("profiler.selection.box"),
             Sense::click(),
         );
 
@@ -1819,7 +1819,7 @@ impl ProfilerPanel {
     ) -> Response {
         let response = ui.interact(
             rect,
-            ui.id().with(("profiler.selection.button", label)),
+            ui.scope_id().with(("profiler.selection.button", label)),
             Sense::click(),
         );
         let fill = if response.is_pointer_button_down_on() {
@@ -2543,7 +2543,7 @@ mod probe {
         let mut input = egui::RawInput::default();
         input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), size));
         input.events = events;
-        ctx.run_ui(input, |ui| {
+        kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
             panel.ui(ui, &Frame::new(&state, host, &shared_styles), &mut out);
         })
     }
@@ -2607,6 +2607,7 @@ mod probe {
         vec![
             egui::Event::PointerMoved(pos),
             egui::Event::MouseWheel {
+source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Point,
                 delta,
                 phase: egui::TouchPhase::Move,
@@ -2814,7 +2815,7 @@ mod probe {
             pos2(0.0, 0.0),
             egui::vec2(900.0, 640.0),
         ));
-        ctx.run_ui(input, |ui| {
+        kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
             panel.ui(ui, &Frame::new(&state, host, &shared_styles), &mut out);
         })
     }
@@ -2933,7 +2934,7 @@ mod probe {
             pos2(0.0, 0.0),
             egui::vec2(400.0, 300.0),
         ));
-        let output = ctx.run_ui(input, |ui| {
+        let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
             panel.ui(ui, &Frame::new(&state, &host, &shared_styles), &mut out);
         });
 
@@ -3135,7 +3136,7 @@ mod probe {
 
         // The first pass lays the panel out; the click in the second pass hits
         // the row rect the first pass registered.
-        let first = ctx.run_ui(input.clone(), |ui| {
+        let first = kairos_editor_widgets::test_util::run_ui(&ctx, input.clone(), |ui| {
             panel.ui(ui, &Frame::new(&state, &host, &shared_styles), &mut out);
         });
         let label = first
@@ -3163,7 +3164,7 @@ mod probe {
                 modifiers: egui::Modifiers::default(),
             },
         ];
-        let _ = ctx.run_ui(input, |ui| {
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
             panel.ui(ui, &Frame::new(&state, &host, &shared_styles), &mut out);
         });
 

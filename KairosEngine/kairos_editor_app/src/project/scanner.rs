@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use kairos_editor_core::project::{RelPath, ScanEntry, ScanPolicy};
+use kairos_editor_core::project::{NodeKind, RelPath, ScanEntry, ScanPolicy};
 
 /// The walk's answer, ready to become a `ProjectAction::Scanned`.
 pub(crate) struct ScanResult {
@@ -127,7 +127,11 @@ pub(crate) fn scan(
             }
             entries.push(ScanEntry {
                 path: child.clone(),
-                is_dir,
+                kind: if is_dir {
+                    NodeKind::Folder
+                } else {
+                    NodeKind::File
+                },
             });
             if in_system {
                 library_nodes += 1;

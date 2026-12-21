@@ -231,6 +231,19 @@ pub enum NodeKind {
     File,
 }
 
+impl NodeKind {
+    /// Whether this kind is a folder: expandable, and sorted before files.
+    ///
+    /// An exhaustive match on purpose: a new kind must say which side it is on
+    /// rather than inheriting the file branch by accident.
+    pub fn is_folder(self) -> bool {
+        match self {
+            Self::Folder => true,
+            Self::File => false,
+        }
+    }
+}
+
 /// One row of the snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
@@ -240,10 +253,6 @@ pub struct Node {
     pub parent: Option<NodeId>,
     /// Already ordered: folders first, then by case-insensitive name.
     pub children: Vec<NodeId>,
-    /// `FNV-1a(path)`, computed once when the tree is built: egui row ids need
-    /// to be stable across passes, and hashing a path per row per frame would
-    /// cost more than the row.
-    pub row_id: u64,
 }
 
 impl Node {
@@ -254,7 +263,7 @@ impl Node {
     }
 
     pub fn is_folder(&self) -> bool {
-        self.kind == NodeKind::Folder
+        self.kind.is_folder()
     }
 }
 
@@ -297,7 +306,6 @@ impl Default for ProjectTree {
     fn default() -> Self {
         let root = RelPath::default();
         let node = Node {
-            row_id: row_id(&root),
             path: root.clone(),
             kind: NodeKind::Folder,
             parent: None,
@@ -453,7 +461,6 @@ impl ProjectTree {
 
         let root = RelPath::default();
         self.nodes.push(Node {
-            row_id: row_id(&root),
             path: root.clone(),
             kind: NodeKind::Folder,
             parent: None,
@@ -493,13 +500,8 @@ impl ProjectTree {
                 continue;
             }
             let id = NodeId::from_index(self.nodes.len());
-            let kind = if entry.is_dir {
-                NodeKind::Folder
-            } else {
-                NodeKind::File
-            };
+            let kind = entry.kind;
             self.nodes.push(Node {
-                row_id: row_id(path),
                 path: path.clone(),
                 kind,
                 parent: Some(parent),
@@ -508,7 +510,7 @@ impl ProjectTree {
             self.nodes[parent.index()].children.push(id);
             self.by_path.insert(path.clone(), id);
             if parent == self.root()
-                && kind == NodeKind::Folder
+                && kind.is_folder()
                 && system_dirs
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(path.name()))
@@ -568,16 +570,6 @@ struct SortKey {
     file: bool,
     lower: String,
     name: String,
-}
-
-/// `FNV-1a` over the path's UTF-8 bytes.
-fn row_id(path: &RelPath) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in path.as_str().as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 #[cfg(test)]

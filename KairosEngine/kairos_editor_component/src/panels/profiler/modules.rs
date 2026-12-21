@@ -142,7 +142,7 @@ impl ProfilerPanel {
                 .resizable(true)
                 .show(
                     ui,
-                    ui.id().with("profiler.modules.hscroll"),
+                    ui.scope_id().with("profiler.modules.hscroll"),
                     bar,
                     &mut window,
                 )
@@ -297,7 +297,7 @@ impl ProfilerPanel {
             );
             let response = ui.interact(
                 ruler_track,
-                ui.id().with("profiler.modules.ruler"),
+                ui.scope_id().with("profiler.modules.ruler"),
                 Sense::click_and_drag(),
             );
             if response.double_clicked() {
@@ -338,7 +338,7 @@ impl ProfilerPanel {
         );
         let _ = MinMaxScroll::vertical(&self.scroll_style()).show(
             ui,
-            ui.id().with("profiler.modules.scroll"),
+            ui.scope_id().with("profiler.modules.scroll"),
             bar,
             &mut window,
         );

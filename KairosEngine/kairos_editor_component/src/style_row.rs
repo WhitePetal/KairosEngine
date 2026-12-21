@@ -267,10 +267,10 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 620.0))),
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| {
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
             let mut rows = FormRows::new(
                 ui,
-                Id::new("kairos.style-page.test"),
+                Id::unique("kairos.style-page.test"),
                 &form,
                 &field,
                 &chrome,

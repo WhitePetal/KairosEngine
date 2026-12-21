@@ -40,22 +40,22 @@ use crate::frame::{Frame, UiOut};
 
 /// The chooser's area id.
 fn modal_id() -> Id {
-    Id::new("kairos.external-launchers.ask")
+    Id::unique("kairos.external-launchers.ask")
 }
 
 /// Stable id of one candidate button: `ask_candidates` order.
 fn candidate_id(index: usize) -> Id {
-    Id::new(("kairos.external-launchers.ask.candidate", index))
+    Id::unique(("kairos.external-launchers.ask.candidate", index))
 }
 
 /// Stable id of the `Choose program…` entry.
 fn browse_id() -> Id {
-    Id::new("kairos.external-launchers.ask.browse")
+    Id::unique("kairos.external-launchers.ask.browse")
 }
 
 /// Stable id of the Cancel entry.
 fn cancel_id() -> Id {
-    Id::new("kairos.external-launchers.ask.cancel")
+    Id::unique("kairos.external-launchers.ask.cancel")
 }
 
 /// Draw the chooser when a file open is waiting on one; otherwise draw nothing.
@@ -294,7 +294,7 @@ mod tests {
                 ..
             } = self;
             let frame = Frame::new(state, &EmptyHost, shared_styles);
-            ctx.run_ui(input, |ui| show(ui.ctx(), &frame, out))
+            kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| show(ui.ctx(), &frame, out))
         }
 
         fn actions(&mut self, events: Vec<Event>) -> Vec<Action> {

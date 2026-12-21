@@ -57,8 +57,8 @@ pub(super) fn enter() -> Event {
 pub(super) fn click(ctx: &Context, at: Pos2, mut draw: impl FnMut(&mut Ui)) {
     let mut press = input();
     press.events = vec![button(at, true)];
-    let _ = ctx.run_ui(press, &mut draw);
+    let _ = crate::test_util::run_ui(&ctx, press, &mut draw);
     let mut release = input();
     release.events = vec![button(at, false)];
-    let _ = ctx.run_ui(release, &mut draw);
+    let _ = crate::test_util::run_ui(&ctx, release, &mut draw);
 }
