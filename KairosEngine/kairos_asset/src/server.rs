@@ -123,6 +123,12 @@ pub enum PathRebaseError {
     /// At least one asset at the old path still has a load task in flight.
     #[error("an asset at `{0}` is still loading")]
     Loading(AssetPath<'static>),
+    /// A rebase path named a labeled sub-asset instead of a base asset.
+    ///
+    /// A label is part of the base asset's load product: rebase the base path,
+    /// and its labeled sub-assets move with it.
+    #[error("`{0}` names a labeled sub-asset; rebase its base asset path instead")]
+    LabeledPath(AssetPath<'static>),
 }
 
 impl AssetServer {
@@ -289,13 +295,20 @@ impl AssetServer {
     /// Existing handles' [`Handle::path`](crate::Handle::path) still reports the
     /// path the value was originally loaded from; ask the server for the current
     /// path with [`AssetServer::get_path`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PathRebaseError::LabeledPath`] when either path carries a
+    /// label, [`PathRebaseError::SourceNotFound`] when nothing is loaded below
+    /// `old`, [`PathRebaseError::TargetInUse`] when `new` is occupied, and
+    /// [`PathRebaseError::Loading`] when a load at `old` is in flight.
     pub fn rebase_path(
         &self,
         old: &AssetPath<'_>,
         new: &AssetPath<'_>,
     ) -> Result<(), PathRebaseError> {
-        if old.label().is_some() || new.label().is_some() {
-            return Err(PathRebaseError::SourceNotFound(old.clone_owned()));
+        if let Some(labeled) = [old, new].into_iter().find(|path| path.label().is_some()) {
+            return Err(PathRebaseError::LabeledPath(labeled.clone_owned()));
         }
         self.write_infos()
             .rebase_path(&old.clone_owned(), &new.clone_owned())
@@ -336,7 +349,7 @@ impl AssetServer {
     /// Pre-registers a loader that will later be added.
     ///
     /// A load whose path resolves to the placeholder blocks until a loader named
-    /// [`loader_name::<L>()`](crate::meta::loader_name) is registered with
+    /// [`crate::loader::AssetLoader::loader_name`] is registered with
     /// [`AssetServer::register_loader`].
     pub fn preregister_loader<L: crate::AssetLoader>(&self, extensions: &[&str]) {
         self.write_loaders().reserve::<L>(extensions);

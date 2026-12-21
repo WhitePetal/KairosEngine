@@ -7,8 +7,8 @@
 //! [`AssetTransformer`], and an [`AssetSaver`].
 //!
 //! [`ErasedProcessor`] erases the concrete processor so the registry can store
-//! and resolve it by [`processor_name`](crate::meta::processor_name). It is also
-//! what deserializes and produces an asset's `.meta`.
+//! and resolve it by [`Process::processor_name`]. It is also what deserializes
+//! and produces an asset's `.meta`.
 
 use core::marker::PhantomData;
 
@@ -24,7 +24,7 @@ use crate::io::{
 use crate::loader::{AssetLoader, ErasedLoadedAsset};
 use crate::meta::{
     AssetAction, AssetMeta, AssetMetaDyn, DeserializeMetaError, ProcessDependencyInfo,
-    ProcessedInfo, Settings, loader_name, processor_name,
+    ProcessedInfo, Settings,
 };
 use crate::path::AssetPath;
 use crate::server::{AssetLoadError, AssetServer};
@@ -59,6 +59,16 @@ pub trait Process: Send + Sync + Sized + 'static {
     ) -> impl ConditionalSendFuture<
         Output = Result<<Self::OutputLoader as AssetLoader>::Settings, ProcessError>,
     >;
+
+    /// The name this processor is recorded under in a `.meta` sidecar.
+    ///
+    /// Like [`AssetLoader::loader_name`], kairos has no `TypePath`, so the
+    /// sidecar stores the fully-qualified [`std::any::type_name`]. A processor
+    /// may alternatively be addressed by its short name — the final path
+    /// segment of this value — when that is unambiguous.
+    fn processor_name() -> &'static str {
+        core::any::type_name::<Self>()
+    }
 }
 
 /// A flexible [`Process`] implementation: load the source asset with the `L`
@@ -291,7 +301,7 @@ impl<P: Process> ErasedProcessor for P {
             let loader_settings = <P as Process>::process(self, context, settings, writer).await?;
             let output_meta: Box<dyn AssetMetaDyn> =
                 Box::new(AssetMeta::<P::OutputLoader, ()>::new(AssetAction::Load {
-                    loader: loader_name::<P::OutputLoader>().to_string(),
+                    loader: P::OutputLoader::loader_name().to_string(),
                     settings: loader_settings,
                 }));
             Ok(output_meta)
@@ -304,11 +314,11 @@ impl<P: Process> ErasedProcessor for P {
     }
 
     fn type_path(&self) -> &'static str {
-        processor_name::<P>()
+        P::processor_name()
     }
 
     fn short_type_path(&self) -> &'static str {
-        short_type_name(processor_name::<P>())
+        short_type_name(P::processor_name())
     }
 
     fn default_meta(&self, processor_path_kind: MetaTypePathKind) -> Box<dyn AssetMetaDyn> {
@@ -369,7 +379,7 @@ impl<'a> ProcessContext<'a> {
         let server = self.server;
         let path = self.path;
         let loader = server
-            .get_asset_loader_with_type_name(loader_name::<L>())
+            .get_asset_loader_with_type_name(L::loader_name())
             .await?;
         let loaded_asset = server
             .load_with_settings_loader_and_reader(

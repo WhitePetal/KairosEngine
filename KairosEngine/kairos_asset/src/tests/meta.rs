@@ -5,7 +5,7 @@ use crate::loader::{AssetLoader, LoadContext};
 use crate::meta::{
     AssetAction, AssetActionMinimal, AssetHash, AssetMeta, AssetMetaCheck, AssetMetaDyn,
     AssetMetaMinimal, META_FORMAT_VERSION, Settings, get_asset_hash, get_full_asset_hash,
-    loader_name, loader_settings_meta_transform,
+    loader_settings_meta_transform,
 };
 use crate::path::AssetPath;
 use crate::processor::{Process, ProcessContext, ProcessError};
@@ -64,7 +64,7 @@ impl Process for TestProcessor {
 
 fn load_meta(settings: TestSettings) -> AssetMeta<TestLoader, ()> {
     AssetMeta::new(AssetAction::Load {
-        loader: loader_name::<TestSettings>().to_string(),
+        loader: TestLoader::loader_name().to_string(),
         settings,
     })
 }
@@ -87,7 +87,7 @@ fn typed_meta_round_trips_through_ron() {
     assert_eq!(parsed.meta_format_version, META_FORMAT_VERSION);
     match parsed.asset {
         AssetAction::Load { loader, settings } => {
-            assert_eq!(loader, loader_name::<TestSettings>());
+            assert_eq!(loader, TestLoader::loader_name());
             assert_eq!(settings, TestSettings { value: 42 });
         }
         _ => panic!("expected a Load action"),
@@ -126,7 +126,7 @@ fn minimal_meta_names_the_loader_without_settings() {
     let minimal = AssetMetaMinimal::deserialize(&bytes).unwrap();
     match minimal.asset {
         AssetActionMinimal::Load { loader } => {
-            assert_eq!(loader, loader_name::<TestSettings>());
+            assert_eq!(loader, TestLoader::loader_name());
         }
         _ => panic!("expected a Load action"),
     }
@@ -152,10 +152,19 @@ fn project_record_and_loader_action_share_one_meta() {
 #[test]
 fn loader_name_is_the_fully_qualified_type_name() {
     assert_eq!(
-        loader_name::<TestSettings>(),
-        core::any::type_name::<TestSettings>()
+        TestLoader::loader_name(),
+        core::any::type_name::<TestLoader>()
     );
-    assert!(loader_name::<TestSettings>().contains("TestSettings"));
+    assert!(TestLoader::loader_name().contains("TestLoader"));
+}
+
+#[test]
+fn processor_name_is_the_fully_qualified_type_name() {
+    assert_eq!(
+        TestProcessor::processor_name(),
+        core::any::type_name::<TestProcessor>()
+    );
+    assert!(TestProcessor::processor_name().contains("TestProcessor"));
 }
 
 #[test]

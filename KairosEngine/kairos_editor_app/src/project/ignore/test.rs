@@ -19,7 +19,10 @@ fn the_seed_text_and_the_built_in_fallback_agree() {
     assert!(rejected.is_empty());
     assert_eq!(rules, IgnoreRules::defaults());
     assert_eq!(rules.len(), DEFAULT_IGNORE_LINES.len());
-    assert!(seed_text().starts_with('#'), "the seam is documented in the file");
+    assert!(
+        seed_text().starts_with('#'),
+        "the seam is documented in the file"
+    );
 }
 
 /// A fresh checkout has no ignore file; opening the project writes one in place,
@@ -46,7 +49,10 @@ fn an_existing_file_is_read_and_left_alone() {
 
     let rules = load_or_seed(dir.path());
 
-    assert_eq!(fs::read_to_string(&path).expect("unchanged"), "# mine\nbuild\n");
+    assert_eq!(
+        fs::read_to_string(&path).expect("unchanged"),
+        "# mine\nbuild\n"
+    );
     assert!(ignored(&rules, "build"));
     assert!(!ignored(&rules, "target"), "the defaults are not merged in");
 }

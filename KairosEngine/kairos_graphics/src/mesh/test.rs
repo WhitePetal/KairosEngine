@@ -6,7 +6,7 @@ use kairos_asset::project::{
     project_record_path,
 };
 use kairos_asset::{
-    AssetAction, AssetMeta, AssetMetaDyn, AssetOptions, AssetServer, Assets, install,
+    AssetAction, AssetLoader, AssetMeta, AssetMetaDyn, AssetOptions, AssetServer, Assets, install,
 };
 use kairos_ecs::schedule::ScheduleLabel;
 use kairos_ecs::world::World;
@@ -48,7 +48,7 @@ fn canonical_mesh_loads_by_guid() {
         .join("res/models/Cube.Cube.001.mesh");
     std::fs::copy(&committed, &asset_path).expect("copy a canonical mesh document");
     let meta = AssetMeta::<MeshLoader, ()>::new(AssetAction::Load {
-        loader: kairos_asset::loader_name::<MeshLoader>().to_owned(),
+        loader: MeshLoader::loader_name().to_owned(),
         settings: (),
     })
     .with_project_record(ProjectRecord::for_asset(guid, AssetTypeId::new("mesh")));
@@ -233,7 +233,7 @@ fn mesh_loads_through_the_core() {
     .expect("write the mesh product");
 
     let meta = AssetMeta::<ProcessedMeshLoader, ()>::new(AssetAction::Load {
-        loader: kairos_asset::loader_name::<ProcessedMeshLoader>().to_string(),
+        loader: ProcessedMeshLoader::loader_name().to_string(),
         settings: (),
     });
     std::fs::write(

@@ -2502,6 +2502,7 @@ dependencies = [
  "kairos_collections",
  "kairos_ecs",
  "kairos_ecs_macros",
+ "kairos_paths",
  "kairos_tasks",
  "notify-debouncer-full",
  "ron",
@@ -2628,6 +2629,7 @@ dependencies = [
  "kairos_collections",
  "kairos_ecs",
  "kairos_engine",
+ "kairos_paths",
  "kairos_profile",
  "kairos_tasks",
  "kairos_transform",
@@ -2671,6 +2673,7 @@ dependencies = [
  "kairos_editor_widgets",
  "kairos_engine",
  "kairos_log",
+ "kairos_paths",
  "kairos_profile",
  "notify-debouncer-full",
  "objc2 0.6.5",
@@ -2724,6 +2727,7 @@ name = "kairos_editor_core"
 version = "0.2.0"
 dependencies = [
  "kairos_color",
+ "kairos_paths",
 ]
 
 [[package]]
@@ -2761,6 +2765,7 @@ dependencies = [
  "kairos_ecs",
  "kairos_graphics",
  "kairos_math",
+ "kairos_paths",
  "kairos_physics",
  "kairos_profile",
  "kairos_tasks",
@@ -2844,6 +2849,10 @@ dependencies = [
  "serde",
  "thiserror 2.0.20",
 ]
+
+[[package]]
+name = "kairos_paths"
+version = "0.2.0"
 
 [[package]]
 name = "kairos_physics"

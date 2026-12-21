@@ -10,7 +10,7 @@
 //! space: where a node places it is the `Model` asset's business, not the
 //! mesh's. A mesh that a scene instance references is still one mesh asset.
 //!
-//! The other direction is [`export_meshes`]: it writes edited mesh documents
+//! The other direction is [`export_meshes`]: it writes edited mesh values
 //! back into a GLB while leaving the rest of the document (materials,
 //! animations, extras, unknown extension data) untouched. The export is
 //! limited to the fields this value actually owns: the primitive's geometry
@@ -29,31 +29,31 @@ use crate::mesh::Mesh;
 
 /// The canonical value of an imported glTF-derived asset.
 ///
-/// These are authoring values (the editable document), not the runtime values
+/// These are authoring values (the editable asset value), not the runtime values
 /// the graphics pipeline consumes. A runtime representation is produced from
 /// this value by a loader; it is not a second asset and does not get its own
 /// GUID.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum AssetValue {
+pub enum GltfAssetValue {
     /// A mesh: one or more primitives, in the mesh's local space.
-    Mesh(MeshDocument),
+    Mesh(MeshValue),
     /// A skin's joint hierarchy.
-    Skeleton(SkeletonDocument),
+    Skeleton(SkeletonValue),
     /// An animation clip: channels targeting glTF nodes.
-    AnimationClip(AnimationClipDocument),
+    AnimationClip(AnimationClipValue),
     /// A material: PBR factors and texture references.
-    Material(MaterialDocument),
+    Material(MaterialValue),
     /// A scene: its node hierarchy and transforms, referencing meshes/skins.
-    Model(ModelDocument),
+    Model(ModelValue),
     /// A decoded image.
-    Texture(TextureDocument),
+    Texture(TextureValue),
     /// A camera projection.
-    Camera(CameraDocument),
+    Camera(CameraValue),
     /// A KHR_lights_punctual light.
-    Light(LightDocument),
+    Light(LightValue),
 }
 
-impl AssetValue {
+impl GltfAssetValue {
     /// The kind of asset this value is.
     pub fn kind(&self) -> AssetKind {
         match self {
@@ -69,6 +69,16 @@ impl AssetValue {
     }
 }
 
+/// Fingerprints an asset value together with its display name.
+///
+/// The name is part of the compared content because a source-side rename is a
+/// source change. It is not part of an asset file's path — the file name is
+/// only where the asset currently lives.
+pub fn asset_fingerprint(name: &str, value: &GltfAssetValue) -> Fingerprint {
+    let bytes = serde_json::to_vec(&(name, value)).expect("an asset value is serializable");
+    Fingerprint::new(&bytes)
+}
+
 /// One primitive of a glTF mesh: local-space geometry plus the glTF material
 /// index it names.
 ///
@@ -76,7 +86,7 @@ impl AssetValue {
 /// material asset's [`AssetGuid`](kairos_asset::import::AssetGuid) is the
 /// importer's job once every produced asset has its identity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MeshPrimitiveDocument {
+pub struct MeshPrimitive {
     /// The primitive's geometry, not transformed by any node.
     pub mesh: Mesh,
     /// The glTF material index this primitive names, if any.
@@ -85,19 +95,19 @@ pub struct MeshPrimitiveDocument {
 
 /// The editable value of a `Mesh` asset extracted from a glTF mesh.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MeshDocument {
+pub struct MeshValue {
     /// One entry per triangle primitive; the mesh's submeshes.
-    pub primitives: Vec<MeshPrimitiveDocument>,
+    pub primitives: Vec<MeshPrimitive>,
 }
 
-impl MeshDocument {
+impl MeshValue {
     /// The content fingerprint of the extracted value.
     ///
     /// It hashes the canonical JSON of the value, so it changes when geometry
     /// or a material reference changes and stays the same when only the
     /// source's formatting/reordering did.
     pub fn fingerprint(&self) -> Fingerprint {
-        let bytes = serde_json::to_vec(self).expect("a mesh document is serializable");
+        let bytes = serde_json::to_vec(self).expect("a mesh value is serializable");
         Fingerprint::new(&bytes)
     }
 }
@@ -111,7 +121,7 @@ pub struct ExtractedMesh {
     /// The source name, or the same fallback `inventory` gives it.
     pub name: String,
     /// The extracted value.
-    pub value: MeshDocument,
+    pub value: MeshValue,
     /// The value's fingerprint — the base after a successful import.
     pub fingerprint: Fingerprint,
 }
@@ -137,10 +147,10 @@ pub fn extract_meshes_from_document(
                 .filter_map(|primitive| {
                     let material = primitive.material().index();
                     let mesh = crate::mesh::load_mesh_from_primitive(primitive, None, buffers)?;
-                    Some(MeshPrimitiveDocument { mesh, material })
+                    Some(MeshPrimitive { mesh, material })
                 })
                 .collect();
-            let value = MeshDocument { primitives };
+            let value = MeshValue { primitives };
             let fingerprint = value.fingerprint();
             ExtractedMesh {
                 mesh: gltf_mesh.index(),
@@ -157,12 +167,12 @@ pub fn extract_meshes_from_document(
 
 /// One joint of a glTF skin, kept as the skeleton asset's value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct JointDocument {
+pub struct Joint {
     /// The glTF node index this joint is.
     pub node: usize,
     /// The joint's display name (from the node).
     pub name: String,
-    /// Index into [`SkeletonDocument::joints`] of the parent joint.
+    /// Index into [`SkeletonValue::joints`] of the parent joint.
     pub parent: Option<usize>,
     /// The joint's inverse bind matrix, when the skin has them.
     pub inverse_bind: Option<[[f32; 4]; 4]>,
@@ -170,15 +180,15 @@ pub struct JointDocument {
 
 /// The editable value of a `Skeleton` asset: one glTF skin's joint hierarchy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SkeletonDocument {
+pub struct SkeletonValue {
     /// The joints, in the glTF skin's joint order.
-    pub joints: Vec<JointDocument>,
+    pub joints: Vec<Joint>,
 }
 
-impl SkeletonDocument {
+impl SkeletonValue {
     /// The content fingerprint of the skeleton value.
     pub fn fingerprint(&self) -> Fingerprint {
-        let bytes = serde_json::to_vec(self).expect("a skeleton document is serializable");
+        let bytes = serde_json::to_vec(self).expect("a skeleton value is serializable");
         Fingerprint::new(&bytes)
     }
 }
@@ -191,7 +201,7 @@ pub struct ExtractedSkeleton {
     /// The source name, or a kind-indexed fallback.
     pub name: String,
     /// The extracted value.
-    pub value: SkeletonDocument,
+    pub value: SkeletonValue,
     /// The value's fingerprint.
     pub fingerprint: Fingerprint,
 }
@@ -233,7 +243,7 @@ pub fn extract_skeletons_from_document(
             let joints = joint_nodes
                 .iter()
                 .enumerate()
-                .map(|(index, node)| JointDocument {
+                .map(|(index, node)| Joint {
                     node: node.index(),
                     name: node
                         .name()
@@ -246,7 +256,7 @@ pub fn extract_skeletons_from_document(
                     inverse_bind: inverse.get(index).copied(),
                 })
                 .collect();
-            let value = SkeletonDocument { joints };
+            let value = SkeletonValue { joints };
             let fingerprint = value.fingerprint();
             ExtractedSkeleton {
                 skin: skin.index(),
@@ -319,15 +329,15 @@ pub struct AnimationChannel {
 
 /// The editable value of an `AnimationClip` asset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AnimationClipDocument {
+pub struct AnimationClipValue {
     /// The clip's channels.
     pub channels: Vec<AnimationChannel>,
 }
 
-impl AnimationClipDocument {
+impl AnimationClipValue {
     /// The content fingerprint of the clip value.
     pub fn fingerprint(&self) -> Fingerprint {
-        let bytes = serde_json::to_vec(self).expect("an animation document is serializable");
+        let bytes = serde_json::to_vec(self).expect("an animation value is serializable");
         Fingerprint::new(&bytes)
     }
 }
@@ -341,7 +351,7 @@ pub struct ExtractedAnimationClip {
     /// The source name, or a kind-indexed fallback.
     pub name: String,
     /// The extracted value.
-    pub value: AnimationClipDocument,
+    pub value: AnimationClipValue,
     /// The value's fingerprint.
     pub fingerprint: Fingerprint,
 }
@@ -408,7 +418,7 @@ pub fn extract_animation_clips_from_document(
                     })
                 })
                 .collect();
-            let value = AnimationClipDocument { channels };
+            let value = AnimationClipValue { channels };
             let fingerprint = value.fingerprint();
             ExtractedAnimationClip {
                 animation: animation.index(),
@@ -423,7 +433,7 @@ pub fn extract_animation_clips_from_document(
         .collect()
 }
 
-/// The decoded pixel layout of a [`TextureDocument`].
+/// The decoded pixel layout of a [`TextureValue`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextureFormat {
@@ -451,24 +461,24 @@ pub enum TextureFormat {
 
 /// The editable value of a `Texture` asset: the decoded image.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TextureDocument {
+pub struct TextureValue {
     /// Image width in pixels.
     pub width: u32,
     /// Image height in pixels.
     pub height: u32,
     /// Pixel layout.
     pub format: TextureFormat,
-    /// Pixel bytes in [`TextureDocument::format`]'s layout.
+    /// Pixel bytes in [`TextureValue::format`]'s layout.
     pub pixels: Vec<u8>,
 }
 
-impl TextureDocument {
+impl TextureValue {
     /// The content fingerprint of the texture value.
     ///
     /// It covers the decoded pixels (not the file bytes): re-encoding a PNG
     /// without changing its pixels must not look like an edit.
     pub fn fingerprint(&self) -> Fingerprint {
-        let bytes = serde_json::to_vec(self).expect("a texture document is serializable");
+        let bytes = serde_json::to_vec(self).expect("a texture value is serializable");
         Fingerprint::new(&bytes)
     }
 }
@@ -481,7 +491,7 @@ pub struct ExtractedTexture {
     /// The source name, or a kind-indexed fallback.
     pub name: String,
     /// The extracted value.
-    pub value: TextureDocument,
+    pub value: TextureValue,
     /// The value's fingerprint.
     pub fingerprint: Fingerprint,
 }
@@ -513,7 +523,7 @@ pub fn extract_textures(bytes: &[u8]) -> Result<Vec<ExtractedTexture>, gltf::Err
                 gltf::image::Format::R32G32B32FLOAT => TextureFormat::R32G32B32Float,
                 gltf::image::Format::R32G32B32A32FLOAT => TextureFormat::R32G32B32A32Float,
             };
-            let value = TextureDocument {
+            let value = TextureValue {
                 width: data.width,
                 height: data.height,
                 format,
@@ -533,10 +543,10 @@ pub fn extract_textures(bytes: &[u8]) -> Result<Vec<ExtractedTexture>, gltf::Err
         .collect())
 }
 
-/// The projection of a [`CameraDocument`].
+/// The projection of a [`CameraValue`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CameraProjectionDocument {
+pub enum CameraProjection {
     /// A perspective frustum.
     Perspective {
         /// Aspect ratio; `None` means the aspect is decided by the viewport.
@@ -563,15 +573,15 @@ pub enum CameraProjectionDocument {
 
 /// The editable value of a `Camera` asset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CameraDocument {
+pub struct CameraValue {
     /// The camera's projection.
-    pub projection: CameraProjectionDocument,
+    pub projection: CameraProjection,
 }
 
-impl CameraDocument {
+impl CameraValue {
     /// The content fingerprint of the camera value.
     pub fn fingerprint(&self) -> Fingerprint {
-        let bytes = serde_json::to_vec(self).expect("a camera document is serializable");
+        let bytes = serde_json::to_vec(self).expect("a camera value is serializable");
         Fingerprint::new(&bytes)
     }
 }
@@ -584,7 +594,7 @@ pub struct ExtractedCamera {
     /// The source name, or a kind-indexed fallback.
     pub name: String,
     /// The extracted value.
-    pub value: CameraDocument,
+    pub value: CameraValue,
     /// The value's fingerprint.
     pub fingerprint: Fingerprint,
 }
@@ -602,7 +612,7 @@ pub fn extract_cameras_from_document(document: &gltf::Document) -> Vec<Extracted
         .map(|camera| {
             let projection = match camera.projection() {
                 gltf::camera::Projection::Perspective(perspective) => {
-                    CameraProjectionDocument::Perspective {
+                    CameraProjection::Perspective {
                         aspect_ratio: perspective.aspect_ratio(),
                         yfov: perspective.yfov(),
                         zfar: perspective.zfar(),
@@ -610,7 +620,7 @@ pub fn extract_cameras_from_document(document: &gltf::Document) -> Vec<Extracted
                     }
                 }
                 gltf::camera::Projection::Orthographic(orthographic) => {
-                    CameraProjectionDocument::Orthographic {
+                    CameraProjection::Orthographic {
                         xmag: orthographic.xmag(),
                         ymag: orthographic.ymag(),
                         zfar: orthographic.zfar(),
@@ -618,7 +628,7 @@ pub fn extract_cameras_from_document(document: &gltf::Document) -> Vec<Extracted
                     }
                 }
             };
-            let value = CameraDocument { projection };
+            let value = CameraValue { projection };
             let fingerprint = value.fingerprint();
             ExtractedCamera {
                 camera: camera.index(),
@@ -647,7 +657,7 @@ pub enum LightKind {
 
 /// The editable value of a `Light` asset (KHR_lights_punctual).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LightDocument {
+pub struct LightValue {
     /// Directional, point or spot.
     pub kind: LightKind,
     /// Light colour (RGB).
@@ -662,10 +672,10 @@ pub struct LightDocument {
     pub outer_cone_angle: Option<f32>,
 }
 
-impl LightDocument {
+impl LightValue {
     /// The content fingerprint of the light value.
     pub fn fingerprint(&self) -> Fingerprint {
-        let bytes = serde_json::to_vec(self).expect("a light document is serializable");
+        let bytes = serde_json::to_vec(self).expect("a light value is serializable");
         Fingerprint::new(&bytes)
     }
 }
@@ -679,7 +689,7 @@ pub struct ExtractedLight {
     /// The source name, or a kind-indexed fallback.
     pub name: String,
     /// The extracted value.
-    pub value: LightDocument,
+    pub value: LightValue,
     /// The value's fingerprint.
     pub fingerprint: Fingerprint,
 }
@@ -719,7 +729,7 @@ pub fn extract_lights_from_document(document: &gltf::Document) -> Vec<ExtractedL
                 Checked::Valid(JsonLightType::Spot) => LightKind::Spot,
                 Checked::Invalid => return None,
             };
-            let value = LightDocument {
+            let value = LightValue {
                 kind,
                 color: light.color,
                 intensity: light.intensity,
@@ -743,12 +753,12 @@ pub fn extract_lights_from_document(document: &gltf::Document) -> Vec<ExtractedL
 
 /// One node of a glTF scene, as a Model asset's value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ModelNodeDocument {
+pub struct ModelNode {
     /// The node's display name (the node's own, or a `Node <index>` fallback).
     pub name: String,
     /// The node's local transform as a column-major 4x4 matrix.
     pub transform: [[f32; 4]; 4],
-    /// Child nodes, as indices into [`ModelDocument::nodes`].
+    /// Child nodes, as indices into [`ModelValue::nodes`].
     pub children: Vec<usize>,
     /// The glTF mesh index this node instantiates, if any.
     pub mesh: Option<usize>,
@@ -760,17 +770,17 @@ pub struct ModelNodeDocument {
 
 /// The editable value of a `Model` asset: a glTF scene's node hierarchy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ModelDocument {
-    /// Root nodes, as indices into [`ModelDocument::nodes`].
+pub struct ModelValue {
+    /// Root nodes, as indices into [`ModelValue::nodes`].
     pub roots: Vec<usize>,
     /// The reachable nodes, in traversal order.
-    pub nodes: Vec<ModelNodeDocument>,
+    pub nodes: Vec<ModelNode>,
 }
 
-impl ModelDocument {
+impl ModelValue {
     /// The content fingerprint of the model value.
     pub fn fingerprint(&self) -> Fingerprint {
-        let bytes = serde_json::to_vec(self).expect("a model document is serializable");
+        let bytes = serde_json::to_vec(self).expect("a model value is serializable");
         Fingerprint::new(&bytes)
     }
 }
@@ -783,7 +793,7 @@ pub struct ExtractedModel {
     /// The source name, or a kind-indexed fallback.
     pub name: String,
     /// The extracted value.
-    pub value: ModelDocument,
+    pub value: ModelValue,
     /// The value's fingerprint.
     pub fingerprint: Fingerprint,
 }
@@ -824,7 +834,7 @@ pub fn extract_models_from_document(document: &gltf::Document) -> Vec<ExtractedM
 
             let nodes = order
                 .iter()
-                .map(|node| ModelNodeDocument {
+                .map(|node| ModelNode {
                     name: node
                         .name()
                         .map(str::to_owned)
@@ -839,7 +849,7 @@ pub fn extract_models_from_document(document: &gltf::Document) -> Vec<ExtractedM
                     camera: node.camera().map(|camera| camera.index()),
                 })
                 .collect();
-            let value = ModelDocument { roots, nodes };
+            let value = ModelValue { roots, nodes };
             let fingerprint = value.fingerprint();
             ExtractedModel {
                 scene: scene.index(),
@@ -872,7 +882,7 @@ pub enum MaterialAlphaMode {
 /// primitive's `material`; resolving them to texture assets' guids is the
 /// importer's job once every produced asset has its identity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MaterialDocument {
+pub struct MaterialValue {
     /// Base colour factor (RGBA).
     pub base_color_factor: [f32; 4],
     /// Base colour texture index.
@@ -897,10 +907,10 @@ pub struct MaterialDocument {
     pub double_sided: bool,
 }
 
-impl MaterialDocument {
+impl MaterialValue {
     /// The content fingerprint of the material value.
     pub fn fingerprint(&self) -> Fingerprint {
-        let bytes = serde_json::to_vec(self).expect("a material document is serializable");
+        let bytes = serde_json::to_vec(self).expect("a material value is serializable");
         Fingerprint::new(&bytes)
     }
 }
@@ -914,7 +924,7 @@ pub struct ExtractedMaterial {
     /// The source name, or a kind-indexed fallback.
     pub name: String,
     /// The extracted value.
-    pub value: MaterialDocument,
+    pub value: MaterialValue,
     /// The value's fingerprint.
     pub fingerprint: Fingerprint,
 }
@@ -931,7 +941,7 @@ pub fn extract_materials_from_document(document: &gltf::Document) -> Vec<Extract
         .materials()
         .map(|material| {
             let pbr = material.pbr_metallic_roughness();
-            let value = MaterialDocument {
+            let value = MaterialValue {
                 base_color_factor: pbr.base_color_factor(),
                 base_color_texture: pbr.base_color_texture().map(|info| info.texture().index()),
                 metallic_factor: pbr.metallic_factor(),
@@ -976,7 +986,7 @@ pub struct MeshEdit<'a> {
     /// The mesh's display name.
     pub name: &'a str,
     /// The edited value.
-    pub value: &'a MeshDocument,
+    pub value: &'a MeshValue,
     /// When set, the asset's guid is written to the mesh's `extras` so a later
     /// import can find the same asset after a rename or a reorder.
     pub guid: Option<AssetGuid>,
@@ -1018,7 +1028,7 @@ impl From<serde_json::Error> for MeshExportError {
 const JSON_CHUNK: u32 = 0x4E4F_534A;
 const BIN_CHUNK: u32 = 0x004E_4942;
 
-/// Writes edited mesh documents back into a GLB.
+/// Writes edited mesh values back into a GLB.
 ///
 /// Only the primitives' geometry (`POSITION`, `NORMAL`, `TANGENT`,
 /// `TEXCOORD_0`, `COLOR_0`, `indices`) and the mesh's
@@ -1116,7 +1126,7 @@ fn rewrite_primitive(
     root: &mut Value,
     bin: &mut Vec<u8>,
     primitive: &mut Value,
-    value: &MeshPrimitiveDocument,
+    value: &MeshPrimitive,
 ) -> Result<(), MeshExportError> {
     let object = primitive.as_object_mut().ok_or_else(|| {
         MeshExportError::Unsupported("a primitive that is not an object".to_owned())
@@ -1387,7 +1397,7 @@ mod tests {
         let mut value = extract_meshes(&sample("Ball.glb")).unwrap().remove(0).value;
         let before = value.fingerprint();
         let json = serde_json::to_string(&value).unwrap();
-        let round_trip: MeshDocument = serde_json::from_str(&json).unwrap();
+        let round_trip: MeshValue = serde_json::from_str(&json).unwrap();
         assert_eq!(round_trip.fingerprint(), before);
 
         let position = &mut value.primitives[0].mesh.vertices[0].position;
@@ -1678,7 +1688,7 @@ mod tests {
         assert_eq!(cameras[0].name, "Eye");
         assert_eq!(
             cameras[0].value.projection,
-            CameraProjectionDocument::Perspective {
+            CameraProjection::Perspective {
                 aspect_ratio: None,
                 yfov: 0.8,
                 zfar: Some(100.0),

@@ -16,12 +16,32 @@
 //! address the loader invents for one load, not an asset's identity. Identity
 //! lives in [`AssetGuid`]; a source locator is only a hint for matching a
 //! reimported source back to the same asset.
+//!
+//! The module also carries the format-agnostic source import driver: a
+//! [`SourceFormat`] reads a source's assets and writes edited values back;
+//! [`import_source`] materialises them as their own asset files, [`plan_reimport`]
+//! and [`apply_reimport`] reconcile a fresh source with its record and local
+//! files, and [`export_source`] writes local edits back. [`LocalAsset`] is the
+//! read model for one local asset file and [`LocalAssetIndex`] the rebuilt
+//! index of them.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::str::FromStr;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::loader::AssetLoader;
+use crate::meta::AssetMetaMinimal;
+use crate::processor::Process;
+use crate::project::{
+    AssetCatalog, AssetTypeId, ProjectAssetType, ProjectRecord, project_record_path,
+};
+use crate::{AssetAction, AssetMeta, AssetMetaDyn};
 
 /// The persistent identity of an asset, independent of its path or its source.
 ///
@@ -206,23 +226,6 @@ impl fmt::Display for Fingerprint {
             write!(f, "{byte:02x}")?;
         }
         Ok(())
-    }
-}
-
-impl FromStr for Fingerprint {
-    type Err = ParseFingerprintError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let bytes = s.as_bytes();
-        if bytes.len() != 64 {
-            return Err(ParseFingerprintError);
-        }
-        let mut digest = [0u8; 32];
-        for (index, pair) in bytes.chunks_exact(2).enumerate() {
-            let pair = std::str::from_utf8(pair).map_err(|_| ParseFingerprintError)?;
-            digest[index] = u8::from_str_radix(pair, 16).map_err(|_| ParseFingerprintError)?;
-        }
-        Ok(Self(digest))
     }
 }
 
@@ -574,9 +577,1085 @@ pub fn classify(base: Fingerprint, source: Fingerprint, local: Fingerprint) -> S
     }
 }
 
+/// One source format's adapter into the project-asset import model.
+///
+/// The import ledger and its comparison rules are format-agnostic. A format
+/// only knows how to read its own source bytes into [`SourceAsset`]s and how
+/// to write edited values back into a copy of the source.
+pub trait SourceFormat {
+    /// The canonical authoring value this format extracts.
+    ///
+    /// There is no engine-wide value union here: every source format keeps its
+    /// own typed value, so two formats' representations cannot silently mix.
+    type Value: Clone + PartialEq + Serialize + DeserializeOwned + 'static;
+
+    /// The processor a legacy `Process` action in this format's source `.meta`
+    /// names. Formats without one use `()`.
+    type Processor: Process;
+
+    /// The source-file extensions this format owns, without the leading dot.
+    fn extensions(&self) -> &'static [&'static str];
+
+    /// Reads the whole source, yielding every asset this build can materialize.
+    ///
+    /// Each result pairs the source's identity hints (kind, current name,
+    /// locator, optional guid) with the value extracted for it. Kinds this
+    /// format does not materialize are omitted.
+    fn read(&self, bytes: &[u8]) -> Result<Vec<SourceAsset<Self::Value>>, String>;
+
+    /// Writes edited values back into a copy of the source and returns the new
+    /// source bytes.
+    fn export(&self, bytes: &[u8], edits: &[SourceEdit<Self::Value>]) -> Result<Vec<u8>, String>;
+
+    /// The materialized kinds this format can produce.
+    fn kind_specs(&self) -> Vec<AssetKindSpec>;
+
+    /// The materialization facts for one kind, if this format produces it.
+    fn kind_spec(&self, kind: AssetKind) -> Option<AssetKindSpec> {
+        self.kind_specs().into_iter().find(|spec| spec.kind == kind)
+    }
+
+    /// The kind of a value this format produced.
+    fn value_kind(&self, value: &Self::Value) -> AssetKind;
+
+    /// The semantic content fingerprint of one asset: its display name plus
+    /// the canonical form of its value.
+    fn fingerprint(&self, name: &str, value: &Self::Value) -> Fingerprint;
+}
+
+/// One asset a source currently offers: the identity hints the source carries
+/// and the value extracted for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceAsset<V> {
+    /// The source's candidate record: kind, current display name, source
+    /// locator and the optional guid hint.
+    pub candidate: ImportCandidate,
+    /// The extracted canonical value.
+    pub value: V,
+}
+
+/// One local value to write back into its source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceEdit<V> {
+    /// The durable identity of the asset the edit belongs to.
+    pub guid: AssetGuid,
+    /// The display name to write with the value.
+    pub name: String,
+    /// Where the asset lives inside the source.
+    pub locator: SourceLocator,
+    /// The edited value.
+    pub value: V,
+}
+
+/// The runtime view of a materialized project-asset kind: what the import
+/// driver needs to name its file, write its `.meta`, and find its loader.
+///
+/// Build it from a [`MaterialisedAsset`] implementation with
+/// [`AssetKindSpec::of`], so every field comes from the type that owns the
+/// asset; do not fill them with ad-hoc literals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssetKindSpec {
+    /// The semantic kind this spec describes.
+    pub kind: AssetKind,
+    /// The extension of its standalone asset file, without the leading dot.
+    pub extension: &'static str,
+    /// The stable project-asset type (`ProjectAssetType::PROJECT_ASSET_TYPE`).
+    pub project_type: &'static str,
+    /// The loader name recorded in the `.meta` `Load` action.
+    pub loader_name: &'static str,
+}
+
+impl AssetKindSpec {
+    /// The spec of a runtime asset type's materialized kind.
+    pub fn of<A: MaterialisedAsset>() -> Self {
+        Self {
+            kind: A::KIND,
+            extension: A::EXTENSION,
+            project_type: <A as ProjectAssetType>::PROJECT_ASSET_TYPE,
+            loader_name: <A::Loader as AssetLoader>::loader_name(),
+        }
+    }
+}
+
+/// A runtime asset type the import workflow can materialize from a source.
+///
+/// It ties the compile-time facts together: the semantic kind, its asset file
+/// extension, its canonical authoring value, and the loader that reads that
+/// value back. `ProjectAssetType` supplies the stable project-type name.
+pub trait MaterialisedAsset: ProjectAssetType {
+    /// The semantic kind of this asset.
+    const KIND: AssetKind;
+    /// The extension of its standalone asset file, without the leading dot.
+    const EXTENSION: &'static str;
+    /// The canonical authoring value stored in that file.
+    type Value: Clone + PartialEq + Serialize + DeserializeOwned + 'static;
+    /// The loader that reads that value back into `Self`.
+    type Loader: AssetLoader<Settings = (), Asset = Self>;
+}
+
+/// One local asset file read through its project record.
+///
+/// This is the import driver's read model, not the runtime [`Asset`](crate::Asset)
+/// trait and not the on-disk format: the value lives in the asset file, the guid
+/// in its `.meta`, and the path is where that file is now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalAsset<V> {
+    /// The asset's persistent identity, read from its project record.
+    pub guid: AssetGuid,
+    /// Project-relative path of the asset file.
+    pub path: String,
+    /// What the asset is, semantically.
+    pub kind: AssetKind,
+    /// The value read from the asset file.
+    pub value: V,
+}
+
+impl<V> LocalAsset<V> {
+    /// What the asset is, semantically.
+    #[allow(dead_code)]
+    pub fn kind(&self) -> AssetKind {
+        self.kind
+    }
+}
+
+/// Every asset file the format can read, rebuilt from the project records.
+///
+/// The index is rebuilt from the filesystem on every load. It is a cache, not a
+/// source of truth — the project records inside the `.meta` files are.
+#[derive(Clone, Debug, Default)]
+pub struct LocalAssetIndex<V> {
+    assets: Vec<LocalAsset<V>>,
+}
+
+impl<V> LocalAssetIndex<V> {
+    /// Rebuilds the index from project asset records whose type belongs to
+    /// `format`'s materialized kinds.
+    ///
+    /// The shared [`AssetCatalog`] performs the identity/type checks before this
+    /// index reads the values. Duplicate guids and records whose asset file
+    /// vanished are therefore errors, not a choice of the first file in scan
+    /// order.
+    pub fn load<F>(format: &F, root: &Path) -> Result<Self, String>
+    where
+        F: SourceFormat<Value = V>,
+    {
+        let catalog = AssetCatalog::load(root).map_err(|error| error.to_string())?;
+        let specs = format.kind_specs();
+        let mut assets = Vec::new();
+        for project_asset in catalog.assets() {
+            let Some(spec) = specs
+                .iter()
+                .find(|spec| spec.project_type == project_asset.asset_type.as_str())
+            else {
+                continue;
+            };
+            let path = project_asset
+                .path
+                .to_str()
+                .ok_or_else(|| format!("{}: non-UTF-8 asset path", project_asset.path.display()))?;
+            assets.push(read_asset(format, root, path, *spec)?);
+        }
+        assets.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(Self { assets })
+    }
+
+    /// Every asset, in the scan's path order.
+    #[allow(dead_code)]
+    pub fn assets(&self) -> &[LocalAsset<V>] {
+        &self.assets
+    }
+
+    /// The asset with this identity, wherever its file currently is.
+    pub fn get(&self, guid: AssetGuid) -> Option<&LocalAsset<V>> {
+        self.assets.iter().find(|asset| asset.guid == guid)
+    }
+}
+
+/// The result of a first import: the asset files just written and the record
+/// that links them to their source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedSource<V> {
+    /// The assets this import created.
+    pub assets: Vec<LocalAsset<V>>,
+    /// The import record now in the source's `.meta` project record.
+    pub record: ImportRecord,
+}
+
+fn read_project_record(root: &Path, asset: &str) -> Result<Option<ProjectRecord>, String> {
+    let path = root.join(project_record_path(asset));
+    match fs::read(&path) {
+        Ok(bytes) => AssetMetaMinimal::deserialize(&bytes)
+            .map(|meta| meta.project)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn default_source_meta<F: SourceFormat>() -> AssetMeta<(), F::Processor> {
+    // A source file is not an asset. New imports do not opt into the retired
+    // path-based processor pipeline; old files that still carry Process remain
+    // readable through the typed compatibility action.
+    AssetMeta::new(AssetAction::Ignore)
+}
+
+fn read_source_meta<F: SourceFormat>(
+    root: &Path,
+    source: &str,
+) -> Result<AssetMeta<(), F::Processor>, String> {
+    let path = root.join(project_record_path(source));
+    match fs::read(&path) {
+        Ok(bytes) => AssetMeta::<(), F::Processor>::deserialize(&bytes)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(default_source_meta::<F>())
+        }
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn write_source_meta<F: SourceFormat>(
+    root: &Path,
+    source: &str,
+    meta: &AssetMeta<(), F::Processor>,
+) -> Result<(), String> {
+    write_atomic(
+        &root.join(project_record_path(source)),
+        &AssetMetaDyn::serialize(meta),
+    )
+}
+
+/// The source's import record, or `None` before its first successful import.
+pub fn read_import_record(root: &Path, source: &str) -> Result<Option<ImportRecord>, String> {
+    Ok(read_project_record(root, source)?.and_then(|record| record.import_record))
+}
+
+fn save_import_record<F: SourceFormat>(
+    root: &Path,
+    source: &str,
+    record: &ImportRecord,
+) -> Result<(), String> {
+    let mut meta = read_source_meta::<F>(root, source)?;
+    let mut project_record;
+    if let Some(existing) = meta.project.take() {
+        project_record = existing;
+    } else {
+        project_record = ProjectRecord::for_source(record.clone());
+    }
+    project_record.import_record = Some(record.clone());
+    meta.project = Some(project_record);
+    write_source_meta::<F>(root, source, &meta)
+}
+
+/// Reads the value of one asset file and the identity from its project record.
+fn read_asset<F: SourceFormat>(
+    format: &F,
+    root: &Path,
+    relative: &str,
+    spec: AssetKindSpec,
+) -> Result<LocalAsset<F::Value>, String> {
+    let path = root.join(relative);
+    let record = read_project_record(root, relative)?
+        .ok_or_else(|| format!("{}: the asset has no project record", path.display()))?;
+    let identity = record.asset.ok_or_else(|| {
+        format!(
+            "{}: the project record has no asset identity",
+            path.display()
+        )
+    })?;
+    if identity.asset_type.as_str() != spec.project_type {
+        return Err(format!(
+            "{}: expected asset type `{}`, found `{}`",
+            path.display(),
+            spec.project_type,
+            identity.asset_type
+        ));
+    }
+    let guid = identity.guid;
+    let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let value: F::Value =
+        ron::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let actual = format.value_kind(&value);
+    if actual != spec.kind {
+        return Err(format!(
+            "{}: asset value is {:?}, expected {:?}",
+            path.display(),
+            actual,
+            spec.kind
+        ));
+    }
+    Ok(LocalAsset {
+        guid,
+        path: relative.to_owned(),
+        kind: spec.kind,
+        value,
+    })
+}
+
+/// Writes one asset file and its project record.
+fn write_asset_file<F: SourceFormat>(
+    format: &F,
+    root: &Path,
+    relative: &str,
+    guid: AssetGuid,
+    kind: AssetKind,
+    value: &F::Value,
+) -> Result<(), String> {
+    let spec = format
+        .kind_spec(kind)
+        .ok_or_else(|| format!("asset kind {kind:?} is not materialized by this format"))?;
+    let path = root.join(relative);
+    let text = ron::ser::to_string_pretty(value, ron::ser::PrettyConfig::default())
+        .map_err(|error| error.to_string())?;
+    write_atomic(&path, text.as_bytes())?;
+
+    let mut meta = AssetMeta::<(), ()>::new(AssetAction::Load {
+        loader: spec.loader_name.to_owned(),
+        settings: (),
+    });
+    meta.project = Some(ProjectRecord::for_asset(
+        guid,
+        AssetTypeId::new(spec.project_type),
+    ));
+    write_atomic(
+        &root.join(project_record_path(relative)),
+        &AssetMetaDyn::serialize(&meta),
+    )
+}
+
+/// Rewrites only the value of an existing asset file; its record and loader
+/// metadata stay put.
+pub fn write_asset_value<V: serde::Serialize>(
+    root: &Path,
+    relative: &str,
+    value: &V,
+) -> Result<(), String> {
+    let text = ron::ser::to_string_pretty(value, ron::ser::PrettyConfig::default())
+        .map_err(|error| error.to_string())?;
+    write_atomic(&root.join(relative), text.as_bytes())
+}
+
+/// Copies one asset value and its metadata while assigning a fresh GUID.
+///
+/// This is the primitive a future "Duplicate asset" action should call.
+/// Copying the two files by hand would carry the same GUID and make the
+/// catalog reject the project; a copy has its own identity. Loader settings
+/// remain untouched, the source import ledger is never copied (a copy is not
+/// another output of the old source), and references in other files still
+/// point at the original asset.
+#[allow(dead_code)] // the primitive lands before the project-panel Duplicate command
+pub fn duplicate_asset_file(
+    root: &Path,
+    source: &str,
+    destination: &str,
+) -> Result<AssetGuid, String> {
+    if source == destination {
+        return Err("cannot duplicate an asset onto itself".to_owned());
+    }
+
+    let source_path = root.join(source);
+    if !source_path.is_file() {
+        return Err(format!("{}: asset file not found", source_path.display()));
+    }
+    let destination_path = root.join(destination);
+    let destination_meta = root.join(project_record_path(destination));
+    if destination_path.exists() || destination_meta.exists() {
+        return Err(format!(
+            "{}: the copy target already exists",
+            destination_path.display()
+        ));
+    }
+
+    let source_meta_path = root.join(project_record_path(source));
+    let bytes = fs::read(&source_meta_path)
+        .map_err(|error| format!("{}: {error}", source_meta_path.display()))?;
+    let minimal = AssetMetaMinimal::deserialize(&bytes)
+        .map_err(|error| format!("{}: {error}", source_meta_path.display()))?;
+    let project = minimal
+        .project
+        .ok_or_else(|| format!("{}: no project record", source_meta_path.display()))?;
+    let identity = project
+        .asset
+        .as_ref()
+        .ok_or_else(|| format!("{}: source file is not an asset", source_path.display()))?;
+    if project.import_record.is_some() {
+        return Err(format!(
+            "{}: a source ledger cannot be copied with an asset",
+            source_meta_path.display()
+        ));
+    }
+
+    let catalog = AssetCatalog::load(root).map_err(|error| error.to_string())?;
+    let mut new_guid = AssetGuid::new();
+    while catalog.get(new_guid).is_some() {
+        new_guid = AssetGuid::new();
+    }
+
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("{}: {error}", source_meta_path.display()))?;
+    let old_guid = identity.guid;
+    let needle = format!("guid: \"{old_guid}\"");
+    if text.matches(&needle).count() != 1 {
+        return Err(format!(
+            "{}: expected exactly one asset guid field to rewrite",
+            source_meta_path.display()
+        ));
+    }
+    let updated = text.replacen(&needle, &format!("guid: \"{new_guid}\""), 1);
+    let reparsed = AssetMetaMinimal::deserialize(updated.as_bytes())
+        .map_err(|error| format!("{}: {error}", source_meta_path.display()))?;
+    let new_identity = reparsed
+        .project
+        .and_then(|record| record.asset)
+        .ok_or_else(|| "the copied metadata lost its asset identity".to_owned())?;
+    if new_identity.guid != new_guid || new_identity.asset_type != identity.asset_type {
+        return Err(format!(
+            "{}: could not rewrite the asset identity",
+            source_meta_path.display()
+        ));
+    }
+
+    fs::copy(&source_path, &destination_path)
+        .map_err(|error| format!("{}: {error}", destination_path.display()))?;
+    if let Err(error) = write_atomic(&destination_meta, updated.as_bytes()) {
+        let _ = fs::remove_file(&destination_path);
+        return Err(error);
+    }
+
+    Ok(new_guid)
+}
+
+/// Makes a source-side entity name safe to use as one file name.
+fn safe_file_part(name: &str) -> String {
+    let mut cleaned = String::with_capacity(name.len());
+    for character in name.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(character);
+        }
+    }
+    let trimmed = cleaned.trim().trim_end_matches('.').trim();
+    if trimmed.is_empty() {
+        "Asset".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// A fresh path next to the source for a newly materialised asset.
+///
+/// The name is `source-stem.asset-name.<kind>` (for example
+/// `Ball.Sphere.<extension>`), with a numeric suffix if that path already exists.
+fn new_asset_path(root: &Path, source: &str, name: &str, extension: &str) -> String {
+    let source_path = Path::new(source);
+    let directory = source_path
+        .parent()
+        .map(|parent| parent.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let stem = source_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Asset".to_owned());
+    let base = format!("{stem}.{}", safe_file_part(name));
+    let mut suffix = 0u32;
+    loop {
+        let file = if suffix == 0 {
+            format!("{base}.{extension}")
+        } else {
+            format!("{base}.{suffix}.{extension}")
+        };
+        let relative = if directory.is_empty() && !source.starts_with('/') {
+            file
+        } else if directory == "." {
+            file
+        } else {
+            format!("{directory}/{file}")
+        };
+        let absolute = root.join(&relative);
+        if !absolute.exists() && !root.join(project_record_path(&relative)).exists() {
+            return relative;
+        }
+        suffix += 1;
+    }
+}
+
+/// First-imports a source's materializable assets as real asset files.
+///
+/// Each asset the format offers becomes its own asset file plus a `.meta`
+/// carrying its identity. The source's `.meta` receives the [`ImportRecord`]
+/// that references those guids.
+pub fn import_source<F: SourceFormat>(
+    format: &F,
+    root: &Path,
+    source: &str,
+    bytes: &[u8],
+) -> Result<ImportedSource<F::Value>, String> {
+    if read_import_record(root, source)?.is_some() {
+        return Err(format!(
+            "`{source}` already has an import record; use reimport instead"
+        ));
+    }
+
+    let extracted = format.read(bytes)?;
+    if extracted.is_empty() {
+        return Err(format!("`{source}` produces no assets"));
+    }
+
+    let mut assets = Vec::with_capacity(extracted.len());
+    let mut entries = Vec::with_capacity(extracted.len());
+    for asset in extracted {
+        let SourceAsset { candidate, value } = asset;
+        let kind = candidate.kind;
+        let guid = candidate.guid.unwrap_or_else(AssetGuid::new);
+        let spec = format
+            .kind_spec(kind)
+            .ok_or_else(|| format!("asset kind {kind:?} is not materialized by this format"))?;
+        let path = new_asset_path(root, source, &candidate.name, spec.extension);
+        write_asset_file(format, root, &path, guid, kind, &value)?;
+        let base = format.fingerprint(&candidate.name, &value);
+        entries.push(ImportEntry {
+            guid,
+            kind,
+            name: candidate.name,
+            locator: candidate.locator,
+            base,
+            source_lost: false,
+        });
+        assets.push(LocalAsset {
+            guid,
+            path,
+            kind,
+            value,
+        });
+    }
+
+    let record = ImportRecord {
+        source_fingerprint: Fingerprint::new(bytes),
+        entries,
+    };
+    save_import_record::<F>(root, source, &record)?;
+
+    Ok(ImportedSource { assets, record })
+}
+
+/// One planned reimport: what today's source, the asset and the base say about
+/// one imported asset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReimportItem {
+    /// The existing asset identity, when there is one. A `New` candidate only
+    /// has whatever guid hint the source carried.
+    pub guid: Option<AssetGuid>,
+    /// The asset's semantic kind.
+    pub kind: AssetKind,
+    /// The current source-side (or, for `Missing`, recorded) display name.
+    pub name: String,
+    /// The source slot the item occupies (or used to occupy).
+    pub locator: SourceLocator,
+    /// What the comparison decided.
+    pub disposition: ReimportDisposition,
+}
+
+/// The outcome of comparing one asset's base, its current source value and its
+/// local asset file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReimportDisposition {
+    /// Source, local and base all agree.
+    Unchanged,
+    /// Only the source changed: re-reading the source can update this asset.
+    SourceChanged,
+    /// Only the local asset changed: reimport must leave it alone (it needs an
+    /// export).
+    LocalChanged,
+    /// Both sides reached the same value; only the base needs rebasing.
+    Converged,
+    /// Both sides changed differently: show the three values and ask the user.
+    Conflict {
+        /// Fingerprint at the last successful sync.
+        base: Fingerprint,
+        /// The value the source now offers.
+        source: Fingerprint,
+        /// The current local asset's value.
+        local: Fingerprint,
+    },
+    /// The source offers an asset with no recorded identity: a new asset.
+    New,
+    /// A recorded asset the source no longer offers: keep the asset, mark the
+    /// source link lost.
+    Missing,
+    /// The source's identity claims disagree with the record — never guess.
+    IdentityConflict(MatchConflictReason),
+    /// The record names an asset whose asset file is gone.
+    LocalMissing,
+}
+
+/// A reimport plan: a pure comparison of a fresh source file against its
+/// import record and the current asset files. It mutates nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReimportPlan {
+    /// Project-relative source path.
+    pub source: String,
+    /// Fingerprint of the source bytes the plan was computed from.
+    pub source_fingerprint: Fingerprint,
+    /// Whether the source bytes differ from the record's last synced source.
+    pub source_changed: bool,
+    /// One item per candidate the source offers plus one per missing record
+    /// entry, in source order then missing order.
+    pub items: Vec<ReimportItem>,
+}
+
+impl ReimportPlan {
+    /// Whether any item needs the user before anything may be applied.
+    pub fn has_blocking_issues(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item.disposition,
+                ReimportDisposition::Conflict { .. }
+                    | ReimportDisposition::IdentityConflict(_)
+                    | ReimportDisposition::LocalMissing
+            )
+        })
+    }
+}
+
+/// Compares a fresh source file with its import record and the local asset
+/// files (looked up by guid in `assets`).
+pub fn plan_reimport<F: SourceFormat>(
+    format: &F,
+    assets: &LocalAssetIndex<F::Value>,
+    record: &ImportRecord,
+    source: &str,
+    bytes: &[u8],
+) -> Result<ReimportPlan, String> {
+    let extracted = format.read(bytes)?;
+    let candidates: Vec<ImportCandidate> = extracted
+        .iter()
+        .map(|asset| asset.candidate.clone())
+        .collect();
+    let source_fingerprints: Vec<Fingerprint> = extracted
+        .iter()
+        .map(|asset| format.fingerprint(&asset.candidate.name, &asset.value))
+        .collect();
+
+    let matched = record.match_candidates(&candidates);
+    let mut items = Vec::with_capacity(matched.candidates.len() + matched.missing.len());
+
+    for (index, outcome) in matched.candidates.iter().enumerate() {
+        let candidate = &candidates[index];
+        let source_fingerprint = source_fingerprints[index];
+        let mut item = ReimportItem {
+            guid: None,
+            kind: candidate.kind,
+            name: candidate.name.clone(),
+            locator: candidate.locator.clone(),
+            disposition: ReimportDisposition::New,
+        };
+        match outcome {
+            CandidateMatch::Existing(guid) => {
+                item.guid = Some(*guid);
+                let entry = record
+                    .entry(*guid)
+                    .expect("a matched candidate always has a record entry");
+                let local = assets
+                    .get(*guid)
+                    .map(|asset| format.fingerprint(&entry.name, &asset.value));
+                item.disposition = match local {
+                    None => ReimportDisposition::LocalMissing,
+                    Some(local) => match classify(entry.base, source_fingerprint, local) {
+                        SyncState::Synced => ReimportDisposition::Unchanged,
+                        SyncState::SourceChanged => ReimportDisposition::SourceChanged,
+                        SyncState::LocalChanged => ReimportDisposition::LocalChanged,
+                        SyncState::Converged => ReimportDisposition::Converged,
+                        SyncState::Conflict => ReimportDisposition::Conflict {
+                            base: entry.base,
+                            source: source_fingerprint,
+                            local,
+                        },
+                    },
+                };
+            }
+            CandidateMatch::New => {
+                item.guid = candidate.guid;
+            }
+            CandidateMatch::Conflict(reason) => {
+                item.disposition = ReimportDisposition::IdentityConflict(reason.reason.clone());
+            }
+        }
+        items.push(item);
+    }
+
+    for guid in &matched.missing {
+        let entry = record
+            .entry(*guid)
+            .expect("a missing guid always has a record entry");
+        items.push(ReimportItem {
+            guid: Some(*guid),
+            kind: entry.kind,
+            name: entry.name.clone(),
+            locator: entry.locator.clone(),
+            disposition: ReimportDisposition::Missing,
+        });
+    }
+
+    Ok(ReimportPlan {
+        source: source.to_owned(),
+        source_fingerprint: Fingerprint::new(bytes),
+        source_changed: Fingerprint::new(bytes) != record.source_fingerprint,
+        items,
+    })
+}
+
+/// What a clean reimport applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReimportApplied {
+    /// Assets whose value was taken from the source and whose base moved to
+    /// the new value.
+    pub updated: Vec<AssetGuid>,
+    /// Assets created for source entries that were new.
+    pub added: Vec<AssetGuid>,
+    /// Assets the source no longer offers; kept, marked source-lost.
+    pub missing: Vec<AssetGuid>,
+    /// Assets whose local file changed only; left alone for export.
+    pub local_changed: Vec<AssetGuid>,
+    /// Assets that already agreed with the source.
+    pub unchanged: usize,
+}
+
+/// Applies a reimport when the plan has no blocking issue.
+pub fn apply_reimport<F: SourceFormat>(
+    format: &F,
+    root: &Path,
+    assets: &LocalAssetIndex<F::Value>,
+    source: &str,
+    bytes: &[u8],
+) -> Result<ReimportApplied, String> {
+    let record = read_import_record(root, source)?
+        .ok_or_else(|| format!("`{source}` has no import record"))?;
+    let plan = plan_reimport(format, assets, &record, source, bytes)?;
+    if plan.has_blocking_issues() {
+        return Err(format!(
+            "`{source}` needs a decision before reimport can apply"
+        ));
+    }
+
+    let extracted = format.read(bytes)?;
+    let by_locator: HashMap<String, &SourceAsset<F::Value>> = extracted
+        .iter()
+        .map(|asset| (asset.candidate.locator.as_str().to_owned(), asset))
+        .collect();
+
+    let mut record = record;
+    let old_record = record.clone();
+    let mut applied = ReimportApplied::default();
+    let mut staged_updates: Vec<(String, F::Value)> = Vec::new();
+    let mut staged_files: Vec<(String, AssetGuid, AssetKind, F::Value)> = Vec::new();
+    let mut rollback_values: Vec<(String, F::Value)> = Vec::new();
+    let mut created_paths: Vec<String> = Vec::new();
+
+    for item in &plan.items {
+        if item.disposition == ReimportDisposition::New {
+            let asset = by_locator.get(item.locator.as_str()).ok_or_else(|| {
+                format!(
+                    "`{source}` planned a new asset at `{}` that extraction did not find",
+                    item.locator
+                )
+            })?;
+            let new_guid = item.guid.unwrap_or_else(AssetGuid::new);
+            if record.entry(new_guid).is_some() || assets.get(new_guid).is_some() {
+                return Err(format!("asset guid {new_guid} is already in use"));
+            }
+            let kind = asset.candidate.kind;
+            let spec = format
+                .kind_spec(kind)
+                .ok_or_else(|| format!("asset kind {kind:?} is not materialized by this format"))?;
+            let path = new_asset_path(root, source, &asset.candidate.name, spec.extension);
+            record.entries.push(ImportEntry {
+                guid: new_guid,
+                kind,
+                name: asset.candidate.name.clone(),
+                locator: item.locator.clone(),
+                base: format.fingerprint(&asset.candidate.name, &asset.value),
+                source_lost: false,
+            });
+            created_paths.push(path.clone());
+            staged_files.push((path, new_guid, kind, asset.value.clone()));
+            applied.added.push(new_guid);
+            continue;
+        }
+        let Some(guid) = item.guid else {
+            continue;
+        };
+
+        match &item.disposition {
+            ReimportDisposition::Unchanged => {
+                applied.unchanged += 1;
+                if let Some(entry) = record.entries.iter_mut().find(|entry| entry.guid == guid) {
+                    entry.source_lost = false;
+                }
+            }
+            ReimportDisposition::LocalChanged => {
+                applied.local_changed.push(guid);
+            }
+            ReimportDisposition::SourceChanged | ReimportDisposition::Converged => {
+                let asset = by_locator.get(item.locator.as_str()).ok_or_else(|| {
+                    format!(
+                        "`{source}` planned a changed asset at `{}` that extraction did not find",
+                        item.locator
+                    )
+                })?;
+                let local = assets
+                    .get(guid)
+                    .ok_or_else(|| format!("asset {guid} has no asset file"))?;
+                rollback_values.push((local.path.clone(), local.value.clone()));
+                staged_updates.push((local.path.clone(), asset.value.clone()));
+
+                if let Some(entry) = record.entries.iter_mut().find(|entry| entry.guid == guid) {
+                    entry.name = asset.candidate.name.clone();
+                    entry.base = format.fingerprint(&asset.candidate.name, &asset.value);
+                    entry.source_lost = false;
+                }
+                applied.updated.push(guid);
+            }
+            ReimportDisposition::Missing => {
+                if let Some(entry) = record.entries.iter_mut().find(|entry| entry.guid == guid) {
+                    entry.source_lost = true;
+                }
+                applied.missing.push(guid);
+            }
+            ReimportDisposition::New
+            | ReimportDisposition::Conflict { .. }
+            | ReimportDisposition::IdentityConflict(_)
+            | ReimportDisposition::LocalMissing => {
+                unreachable!("a blocking disposition was rejected above")
+            }
+        }
+    }
+
+    record.source_fingerprint = plan.source_fingerprint;
+
+    let commit = (|| -> Result<(), String> {
+        for (path, value) in &staged_updates {
+            write_asset_value(root, path, value)?;
+        }
+        for (path, guid, kind, value) in &staged_files {
+            write_asset_file(format, root, path, *guid, *kind, value)?;
+        }
+        save_import_record::<F>(root, source, &record)
+    })();
+    if let Err(error) = commit {
+        for (path, value) in &rollback_values {
+            let _ = write_asset_value(root, path, value);
+        }
+        for path in &created_paths {
+            let abs = root.join(path);
+            let _ = fs::remove_file(&abs);
+            let _ = fs::remove_file(root.join(project_record_path(path)));
+        }
+        let _ = save_import_record::<F>(root, source, &old_record);
+        return Err(error);
+    }
+
+    Ok(applied)
+}
+
+/// The user's answer to a content conflict: take the source's value, or keep
+/// the local value (which leaves a local-only change for export).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictDecision {
+    /// Adopt the source's value and move the base to it.
+    UseSource,
+    /// Keep the local value. Move the base to the source value, so the next
+    /// plan sees a `LocalChanged` item that an export can push.
+    KeepLocal,
+}
+
+/// Resolves one `Conflict` item in a reimport plan according to the user's
+/// decision.
+pub fn resolve_conflict<F: SourceFormat>(
+    format: &F,
+    root: &Path,
+    assets: &LocalAssetIndex<F::Value>,
+    source: &str,
+    bytes: &[u8],
+    guid: AssetGuid,
+    decision: ConflictDecision,
+) -> Result<(), String> {
+    let mut record = read_import_record(root, source)?
+        .ok_or_else(|| format!("`{source}` has no import record"))?;
+    let plan = plan_reimport(format, assets, &record, source, bytes)?;
+    let item = plan
+        .items
+        .iter()
+        .find(|item| item.guid == Some(guid))
+        .ok_or_else(|| format!("`{source}` has no plan item for asset {guid}"))?;
+    if !matches!(item.disposition, ReimportDisposition::Conflict { .. }) {
+        return Err(format!(
+            "asset {guid} is not a content conflict (it is {:?})",
+            item.disposition
+        ));
+    }
+
+    let extracted = format.read(bytes)?;
+    let asset = extracted
+        .iter()
+        .find(|asset| asset.candidate.locator == item.locator)
+        .ok_or_else(|| format!("source no longer has the value at `{}`", item.locator))?;
+    let entry = record
+        .entries
+        .iter_mut()
+        .find(|entry| entry.guid == guid)
+        .ok_or_else(|| format!("`{source}` has no record entry for asset {guid}"))?;
+
+    match decision {
+        ConflictDecision::UseSource => {
+            let local = assets
+                .get(guid)
+                .ok_or_else(|| format!("asset {guid} has no asset file"))?;
+            write_asset_value(root, &local.path, &asset.value)?;
+            entry.name = asset.candidate.name.clone();
+            entry.base = format.fingerprint(&asset.candidate.name, &asset.value);
+            entry.source_lost = false;
+        }
+        ConflictDecision::KeepLocal => {
+            entry.base = format.fingerprint(&asset.candidate.name, &asset.value);
+        }
+    }
+    record.source_fingerprint = plan.source_fingerprint;
+    save_import_record::<F>(root, source, &record)?;
+    Ok(())
+}
+
+/// The result of a successful export: the new source bytes and the assets whose
+/// base moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportedSource {
+    /// The rewritten source bytes.
+    pub bytes: Vec<u8>,
+    /// The assets that were written back.
+    pub exported: Vec<AssetGuid>,
+}
+
+/// Exports local-only changes of a source back into the source file.
+pub fn export_source<F: SourceFormat>(
+    format: &F,
+    root: &Path,
+    assets: &LocalAssetIndex<F::Value>,
+    source: &str,
+    bytes: &[u8],
+) -> Result<ExportedSource, String> {
+    let mut record = read_import_record(root, source)?
+        .ok_or_else(|| format!("`{source}` has no import record"))?;
+    let plan = plan_reimport(format, assets, &record, source, bytes)?;
+    if plan.has_blocking_issues() {
+        return Err(format!(
+            "`{source}` needs a decision before export can apply"
+        ));
+    }
+
+    let mut pending: Vec<(AssetGuid, SourceLocator, &LocalAsset<F::Value>)> = Vec::new();
+    for item in &plan.items {
+        match item.disposition {
+            ReimportDisposition::Unchanged => {}
+            ReimportDisposition::LocalChanged => {
+                let guid = item
+                    .guid
+                    .ok_or_else(|| format!("`{source}` has a local change without a guid"))?;
+                let local = assets
+                    .get(guid)
+                    .ok_or_else(|| format!("asset {guid} has no asset file"))?;
+                pending.push((guid, item.locator.clone(), local));
+            }
+            _ => {
+                return Err(format!(
+                    "`{source}` has an unresolved source-side change before export"
+                ));
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return Ok(ExportedSource {
+            bytes: bytes.to_vec(),
+            exported: Vec::new(),
+        });
+    }
+
+    let mut edits = Vec::with_capacity(pending.len());
+    for (guid, locator, asset) in &pending {
+        let name = record
+            .entry(*guid)
+            .map(|entry| entry.name.clone())
+            .unwrap_or_default();
+        edits.push(SourceEdit {
+            guid: *guid,
+            name,
+            locator: locator.clone(),
+            value: asset.value.clone(),
+        });
+    }
+    let new_bytes = format.export(bytes, &edits)?;
+
+    for (guid, _, asset) in &pending {
+        if let Some(entry) = record.entries.iter_mut().find(|entry| entry.guid == *guid) {
+            let base = format.fingerprint(&entry.name, &asset.value);
+            entry.base = base;
+            entry.source_lost = false;
+        }
+    }
+    record.source_fingerprint = Fingerprint::new(&new_bytes);
+    save_import_record::<F>(root, source, &record)?;
+
+    Ok(ExportedSource {
+        bytes: new_bytes,
+        exported: pending.into_iter().map(|(guid, _, _)| guid).collect(),
+    })
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("{} has no file name", path.display()))?;
+    let temp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    fs::write(&temp, bytes).map_err(|error| format!("{}: {error}", temp.display()))?;
+    fs::rename(&temp, path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!("{}: {error}", path.display())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl FromStr for Fingerprint {
+        type Err = ParseFingerprintError;
+
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            let bytes = s.as_bytes();
+            if bytes.len() != 64 {
+                return Err(ParseFingerprintError);
+            }
+            let mut digest = [0u8; 32];
+            for (index, pair) in bytes.chunks_exact(2).enumerate() {
+                let pair = std::str::from_utf8(pair).map_err(|_| ParseFingerprintError)?;
+                if !pair.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(ParseFingerprintError);
+                }
+                digest[index] = u8::from_str_radix(pair, 16).map_err(|_| ParseFingerprintError)?;
+            }
+            Ok(Self(digest))
+        }
+    }
 
     fn fingerprint(seed: &[u8]) -> Fingerprint {
         Fingerprint::new(seed)
@@ -846,5 +1925,118 @@ mod tests {
         let report = record.match_candidates(&[]);
         assert!(report.candidates.is_empty());
         assert_eq!(report.missing, [guid]);
+    }
+}
+
+#[cfg(test)]
+mod source_import_tests {
+    use super::*;
+
+    /// A source format that shares nothing with glTF: one u32 value per file.
+    #[derive(Clone, Copy, Debug)]
+    struct FakeFormat;
+
+    const FAKE: FakeFormat = FakeFormat;
+
+    impl SourceFormat for FakeFormat {
+        type Value = u32;
+        type Processor = ();
+
+        fn extensions(&self) -> &'static [&'static str] {
+            &["fake"]
+        }
+
+        fn read(&self, bytes: &[u8]) -> Result<Vec<SourceAsset<u32>>, String> {
+            let value = std::str::from_utf8(bytes)
+                .map_err(|error| error.to_string())?
+                .trim()
+                .parse::<u32>()
+                .map_err(|error| error.to_string())?;
+            Ok(vec![SourceAsset {
+                candidate: ImportCandidate {
+                    kind: AssetKind::Mesh,
+                    name: "Fake".to_owned(),
+                    locator: SourceLocator::new("fake/0"),
+                    guid: None,
+                },
+                value,
+            }])
+        }
+
+        fn export(&self, _bytes: &[u8], edits: &[SourceEdit<u32>]) -> Result<Vec<u8>, String> {
+            let value = edits.last().map(|edit| edit.value).unwrap_or_default();
+            Ok(value.to_string().into_bytes())
+        }
+
+        fn kind_specs(&self) -> Vec<AssetKindSpec> {
+            vec![AssetKindSpec {
+                kind: AssetKind::Mesh,
+                extension: "fake",
+                project_type: "mesh",
+                loader_name: "fake_loader",
+            }]
+        }
+
+        fn value_kind(&self, _value: &u32) -> AssetKind {
+            AssetKind::Mesh
+        }
+
+        fn fingerprint(&self, name: &str, value: &u32) -> Fingerprint {
+            Fingerprint::new(format!("{name}:{value}").as_bytes())
+        }
+    }
+
+    #[test]
+    fn the_import_driver_runs_without_gltf() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = "res/fake.fake";
+        let imported = import_source(&FAKE, root, source, b"1").unwrap();
+        assert_eq!(imported.assets[0].value, 1);
+        let asset_path = imported.assets[0].path.clone();
+        let guid = imported.assets[0].guid;
+
+        let index = LocalAssetIndex::load(&FAKE, root).unwrap();
+        assert_eq!(index.get(guid).unwrap().value, 1);
+
+        write_asset_value(root, &asset_path, &7u32).unwrap();
+        let index = LocalAssetIndex::load(&FAKE, root).unwrap();
+        let record = read_import_record(root, source).unwrap().unwrap();
+        let conflict = plan_reimport(&FAKE, &index, &record, source, b"2").unwrap();
+        assert!(matches!(
+            conflict.items[0].disposition,
+            ReimportDisposition::Conflict { .. }
+        ));
+
+        resolve_conflict(
+            &FAKE,
+            root,
+            &index,
+            source,
+            b"2",
+            guid,
+            ConflictDecision::UseSource,
+        )
+        .unwrap();
+        assert_eq!(
+            LocalAssetIndex::load(&FAKE, root)
+                .unwrap()
+                .get(guid)
+                .unwrap()
+                .value,
+            2
+        );
+
+        write_asset_value(root, &asset_path, &9u32).unwrap();
+        let index = LocalAssetIndex::load(&FAKE, root).unwrap();
+        let record = read_import_record(root, source).unwrap().unwrap();
+        let plan = plan_reimport(&FAKE, &index, &record, source, b"2").unwrap();
+        assert!(matches!(
+            plan.items[0].disposition,
+            ReimportDisposition::LocalChanged
+        ));
+        let exported = export_source(&FAKE, root, &index, source, b"2").unwrap();
+        assert_eq!(exported.bytes, b"9");
+        assert_eq!(exported.exported, vec![guid]);
     }
 }

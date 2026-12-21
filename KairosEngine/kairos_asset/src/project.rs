@@ -27,6 +27,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use kairos_paths::{LIBRARY_DIR, TARGET_DIR};
+
 use crate::asset::Asset;
 use crate::import::{AssetGuid, ImportRecord};
 use crate::meta::AssetMetaMinimal;
@@ -643,9 +645,10 @@ fn project_meta_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
             let relative = relative_dir.join(&name);
 
             if file_type.is_dir() {
-                let is_top_level_library = relative.components().count() == 1 && name == "Library";
+                let is_top_level_library =
+                    relative.components().count() == 1 && name == LIBRARY_DIR;
                 let is_hidden = name.to_string_lossy().starts_with('.');
-                if is_top_level_library || name == "target" || is_hidden {
+                if is_top_level_library || name == TARGET_DIR || is_hidden {
                     continue;
                 }
                 pending.push(relative);

@@ -679,7 +679,7 @@ fn processed_mode_with_a_processor_wires_layout_2() {
         block_on(
             processor
                 .server()
-                .get_asset_loader_with_type_name(crate::meta::loader_name::<ByteLoader>())
+                .get_asset_loader_with_type_name(ByteLoader::loader_name())
         )
         .is_ok(),
         "layout ② shares the loader registry between both servers"
@@ -736,7 +736,7 @@ fn preregister_asset_loader_registers_through_the_world() {
     let server = world.resource::<AssetServer>().clone();
     let loader = block_on(server.get_asset_loader_with_extension("bytes"))
         .expect("a loader preregistered and registered through the world resolves");
-    assert_eq!(loader.type_name(), crate::meta::loader_name::<ByteLoader>());
+    assert_eq!(loader.type_name(), ByteLoader::loader_name());
 }
 
 #[test]

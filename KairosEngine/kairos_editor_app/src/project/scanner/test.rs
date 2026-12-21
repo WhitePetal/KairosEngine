@@ -90,17 +90,17 @@ fn an_ignored_directory_is_not_in_the_snapshot() {
 fn system_dirs_survive_a_rule_that_matches_everything() {
     let dir = project();
     let mut policy = ScanPolicy::default();
-    policy.ignore = kairos_editor_core::project::IgnoreRules::parse(
-        [String::from("*")],
-    )
-    .0;
+    policy.ignore = kairos_editor_core::project::IgnoreRules::parse([String::from("*")]).0;
 
     let result = scan(dir.path(), &policy, 1, &AtomicBool::new(false));
     let paths = paths(&result);
 
     assert!(paths.contains(&String::from("Library")));
     assert!(paths.contains(&String::from("Library/Logs/run.log")));
-    assert!(!paths.contains(&String::from("res")), "ordinary dirs are ignored");
+    assert!(
+        !paths.contains(&String::from("res")),
+        "ordinary dirs are ignored"
+    );
 }
 
 #[test]
@@ -145,7 +145,10 @@ fn the_depth_limit_stops_descending() {
 
     assert!(result.truncated);
     assert!(paths.contains(&String::from("res")));
-    assert!(paths.contains(&String::from("res/models")), "the folder is still a row");
+    assert!(
+        paths.contains(&String::from("res/models")),
+        "the folder is still a row"
+    );
     assert!(!paths.contains(&String::from("res/models/Suzanne.glb")));
 }
 

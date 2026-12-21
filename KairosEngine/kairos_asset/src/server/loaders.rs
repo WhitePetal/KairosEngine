@@ -2,12 +2,10 @@
 //! by name, asset type, and file extension.
 //!
 //! This is a deliberately small port of `bevy_asset`'s `AssetLoaders`: kairos
-//! has no `TypePath` (a loader is named by [`loader_name`]). A loader slot can
-//! be *pre-registered* through [`AssetLoaders::reserve`], which installs a
-//! [`MaybeAssetLoader::Pending`] placeholder whose lookups block until the real
-//! loader is [`pushed`](AssetLoaders::push).
-//!
-//! [`loader_name`]: crate::meta::loader_name
+//! has no `TypePath` (a loader is named by [`AssetLoader::loader_name`]). A
+//! loader slot can be *pre-registered* through [`AssetLoaders::reserve`], which
+//! installs a [`MaybeAssetLoader::Pending`] placeholder whose lookups block
+//! until the real loader is [`pushed`](AssetLoaders::push).
 
 use core::any::TypeId;
 use std::sync::Arc;
@@ -16,7 +14,6 @@ use kairos_collections::FixedHashMap as HashMap;
 use thiserror::Error;
 
 use crate::loader::{AssetLoader, ErasedAssetLoader};
-use crate::meta::loader_name;
 use crate::path::AssetPath;
 
 use super::io_task_pool;
@@ -46,7 +43,7 @@ impl AssetLoaders {
     /// [`reserve`d](AssetLoaders::reserve) fills its placeholder slot in place
     /// and wakes any lookup waiting on it.
     pub(crate) fn push<L: AssetLoader>(&mut self, loader: L) {
-        let type_name = loader_name::<L>();
+        let type_name = L::loader_name();
         let loader: Arc<dyn ErasedAssetLoader> = Arc::new(loader);
 
         let (index, is_new) =
@@ -97,9 +94,9 @@ impl AssetLoaders {
     /// Pre-registers a loader slot for `extensions` and `L`'s asset type.
     ///
     /// Lookups that resolve to the placeholder block until a loader named
-    /// [`loader_name::<L>()`](crate::meta::loader_name) is registered.
+    /// [`AssetLoader::loader_name`] is registered.
     pub(crate) fn reserve<L: AssetLoader>(&mut self, extensions: &[&str]) {
-        let type_name = loader_name::<L>();
+        let type_name = L::loader_name();
         let index = self.loaders.len();
 
         self.name_to_preregistered_loader.insert(type_name, index);
@@ -316,7 +313,7 @@ mod tests {
 
         let path = AssetPath::from("thing.a");
 
-        assert!(block_on(loaders.get_by_name(loader_name::<LoaderA>()).unwrap().get()).is_ok());
+        assert!(block_on(loaders.get_by_name(LoaderA::loader_name()).unwrap().get()).is_ok());
 
         let a = block_on(loaders.get_by_type(TypeId::of::<AssetA>()).unwrap().get()).unwrap();
         assert_eq!(a.extensions(), &["a"]);

@@ -17,7 +17,8 @@
 //! - `Ignore`: the asset is skipped.
 //!
 //! The loader is named by its fully-qualified `std::any::type_name`, because
-//! kairos dropped the `TypePath` bound from `Asset` (see [`loader_name`]).
+//! kairos dropped the `TypePath` bound from `Asset` (see
+//! [`AssetLoader::loader_name`]).
 //!
 //! Sidecars are **RON**: [`AssetAction`] is a tagged enum, which RON expresses
 //! natively where TOML would need a workaround (ADR 0002). The per-asset-type
@@ -134,26 +135,6 @@ impl dyn Settings {
     }
 }
 
-/// The name a loader is recorded under in a `.meta` sidecar.
-///
-/// kairos's assets and loaders carry no `TypePath`, so the sidecar stores the
-/// fully-qualified [`std::any::type_name`]. That value is not stable across
-/// compiler versions, which is acceptable for a sidecar written and read by
-/// the same build.
-pub fn loader_name<L>() -> &'static str {
-    core::any::type_name::<L>()
-}
-
-/// The name a processor is recorded under in a `.meta` sidecar.
-///
-/// Like [`loader_name`], kairos has no `TypePath`, so the sidecar stores the
-/// fully-qualified [`std::any::type_name`]. A processor may alternatively be
-/// addressed by its short name — the final path segment of this value — when
-/// that is unambiguous.
-pub fn processor_name<P>() -> &'static str {
-    core::any::type_name::<P>()
-}
-
 /// How the asset system should handle one asset file.
 ///
 /// The generic parameters are the loader's and processor's settings types; both
@@ -163,7 +144,7 @@ pub fn processor_name<P>() -> &'static str {
 pub enum AssetAction<LoaderSettings, ProcessSettings> {
     /// Load the asset with the named loader and these settings.
     Load {
-        /// The loader's [`loader_name`].
+        /// The loader's [`AssetLoader::loader_name`].
         loader: String,
         /// Settings handed to the loader.
         settings: LoaderSettings,
@@ -318,55 +299,6 @@ impl<L: AssetLoader, P: Process> AssetMetaDyn for AssetMeta<L, P> {
     }
 }
 
-// The unit type is the "no loader" / "no processor" placeholder the meta format
-// needs, so `AssetMeta<(), ()>` and its one-sided forms are expressible. The
-// impls should never be called: bevy does the same.
-
-impl Asset for () {}
-
-impl VisitAssetDependencies for () {
-    fn visit_dependencies(&self, _visit: &mut impl FnMut(UntypedAssetId)) {
-        unreachable!("the unit asset has no dependencies")
-    }
-}
-
-/// The `()` loader should never be called. This implementation exists to make the
-/// meta format nicer to work with.
-impl AssetLoader for () {
-    type Asset = ();
-    type Settings = ();
-    type Error = std::io::Error;
-
-    fn load(
-        &self,
-        _reader: &mut dyn Reader,
-        _settings: &Self::Settings,
-        _load_context: &mut LoadContext,
-    ) -> impl ConditionalSendFuture<Output = Result<Self::Asset, Self::Error>> {
-        async { unreachable!("the unit loader has no formats") }
-    }
-
-    fn extensions(&self) -> &[&str] {
-        unreachable!("the unit loader has no formats")
-    }
-}
-
-/// The `()` processor should never be called. This implementation exists to make
-/// the meta format nicer to work with.
-impl Process for () {
-    type Settings = ();
-    type OutputLoader = ();
-
-    fn process(
-        &self,
-        _context: &mut ProcessContext,
-        _settings: &Self::Settings,
-        _writer: &mut Writer,
-    ) -> impl ConditionalSendFuture<Output = Result<(), ProcessError>> {
-        async { unreachable!("the unit processor has no action") }
-    }
-}
-
 /// A leaner [`AssetMeta`] that can be parsed before the loader's settings type
 /// is known.
 #[derive(Serialize, Deserialize)]
@@ -396,7 +328,7 @@ impl AssetMetaMinimal {
 pub enum AssetActionMinimal {
     /// The asset is loaded by the named loader.
     Load {
-        /// The loader's [`loader_name`].
+        /// The loader's [`AssetLoader::loader_name`].
         loader: String,
     },
     /// The asset is processed by the named processor.
@@ -501,4 +433,53 @@ pub fn loader_settings_meta_transform<S: Settings>(
     settings: impl Fn(&mut S) + Send + Sync + 'static,
 ) -> MetaTransform {
     Box::new(move |meta| meta_transform_settings(meta, &settings))
+}
+
+// The unit type is the "no loader" / "no processor" placeholder the meta format
+// needs, so `AssetMeta<(), ()>` and its one-sided forms are expressible. The
+// impls should never be called: bevy does the same.
+
+impl Asset for () {}
+
+impl VisitAssetDependencies for () {
+    fn visit_dependencies(&self, _visit: &mut impl FnMut(UntypedAssetId)) {
+        unreachable!("the unit asset has no dependencies")
+    }
+}
+
+/// The `()` loader should never be called. This implementation exists to make the
+/// meta format nicer to work with.
+impl AssetLoader for () {
+    type Asset = ();
+    type Settings = ();
+    type Error = std::io::Error;
+
+    fn load(
+        &self,
+        _reader: &mut dyn Reader,
+        _settings: &Self::Settings,
+        _load_context: &mut LoadContext,
+    ) -> impl ConditionalSendFuture<Output = Result<Self::Asset, Self::Error>> {
+        async { unreachable!("the unit loader has no formats") }
+    }
+
+    fn extensions(&self) -> &[&str] {
+        unreachable!("the unit loader has no formats")
+    }
+}
+
+/// The `()` processor should never be called. This implementation exists to make
+/// the meta format nicer to work with.
+impl Process for () {
+    type Settings = ();
+    type OutputLoader = ();
+
+    fn process(
+        &self,
+        _context: &mut ProcessContext,
+        _settings: &Self::Settings,
+        _writer: &mut Writer,
+    ) -> impl ConditionalSendFuture<Output = Result<(), ProcessError>> {
+        async { unreachable!("the unit processor has no action") }
+    }
 }

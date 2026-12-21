@@ -45,7 +45,7 @@ fn write_loader_meta<L: AssetLoader>(
     settings: L::Settings,
 ) {
     let meta = AssetMeta::<L, ()>::new(AssetAction::Load {
-        loader: kairos_asset::loader_name::<L>().to_owned(),
+        loader: L::loader_name().to_owned(),
         settings,
     })
     .with_project_record(ProjectRecord::for_asset(guid, AssetTypeId::new(asset_type)));

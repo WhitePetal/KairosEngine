@@ -396,8 +396,7 @@ pub trait AssetWorldExt {
     fn register_asset_loader<L: AssetLoader>(&mut self, loader: L) -> &mut Self;
 
     /// Pre-registers a loader for `extensions`, blocking loads of those formats
-    /// until a real loader named [`loader_name::<L>()`](crate::meta::loader_name)
-    /// is registered.
+    /// until a real loader named [`AssetLoader::loader_name`] is registered.
     fn preregister_asset_loader<L: AssetLoader>(&mut self, extensions: &[&str]) -> &mut Self;
 
     /// Builds a loader through [`FromWorld`] and registers it.

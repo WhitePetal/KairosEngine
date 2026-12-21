@@ -32,6 +32,7 @@ kairos_profile = { path = "../kairos_profile" }
 # Path crates the editor uses directly.
 kairos_collections = { path = "../kairos_collections" }
 kairos_ecs = { path = "../kairos_ecs" }
+kairos_paths = { path = "../kairos_paths" }
 kairos_tasks = { path = "../kairos_tasks" }
 kairos_transform = { path = "../kairos_transform" }
 

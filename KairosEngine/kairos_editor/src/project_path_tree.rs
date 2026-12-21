@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use kairos_paths::{LIBRARY_DIR, TARGET_DIR};
 use petgraph::{
     Directed, Graph,
     graph::{Edges, NodeIndex},
@@ -221,7 +222,7 @@ impl ProjectPathGraph {
             return true;
         }
         // 跳过 target 构建目录和 Library 引擎内部目录
-        if matches!(name, "target" | "Library") {
+        if name == TARGET_DIR || name == LIBRARY_DIR {
             return true;
         }
         // 只跳过源根下顶层的成品目录（如 `imported_assets`）：其内部文件不展示。

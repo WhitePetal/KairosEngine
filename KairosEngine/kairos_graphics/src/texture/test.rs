@@ -6,8 +6,8 @@ use futures_lite::future::block_on;
 use kairos_asset::io::{AssetSourceBuilder, AssetSourceBuilders, AssetSourceId};
 use kairos_asset::meta::{AssetAction, AssetMeta};
 use kairos_asset::{
-    AssetEvent, AssetLoadFailedEvent, AssetProcessor, Assets, FileTransactionLogFactory,
-    UntypedAssetLoadFailedEvent, handle_internal_asset_events,
+    AssetEvent, AssetLoadFailedEvent, AssetLoader, AssetProcessor, Assets,
+    FileTransactionLogFactory, UntypedAssetLoadFailedEvent, handle_internal_asset_events,
 };
 use kairos_ecs::message::Messages;
 use kairos_ecs::world::World;
@@ -101,7 +101,7 @@ fn committed_white_texture_uses_the_direct_loader() {
     let meta = AssetMeta::<TextureAssetLoader, ()>::deserialize(&bytes).unwrap();
     match &meta.asset {
         AssetAction::Load { loader, settings } => {
-            assert_eq!(loader, kairos_asset::loader_name::<TextureAssetLoader>());
+            assert_eq!(loader, TextureAssetLoader::loader_name());
             assert_eq!((settings.width, settings.height), (2, 2));
             assert_eq!(settings.format, TextureFormat::Rgba8Unorm);
         }

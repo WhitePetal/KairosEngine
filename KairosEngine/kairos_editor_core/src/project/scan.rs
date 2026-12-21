@@ -9,6 +9,7 @@
 
 use super::ignore::IgnoreRules;
 use super::{NodeKind, RelPath};
+use kairos_paths::LIBRARY_DIR;
 
 /// One directory entry as the scanner saw it.
 ///
@@ -85,7 +86,7 @@ impl Default for ScanPolicy {
     fn default() -> Self {
         Self {
             ignore: IgnoreRules::defaults(),
-            system_dirs: vec![String::from("Library")],
+            system_dirs: vec![String::from(LIBRARY_DIR)],
             system_dir_budget: 20_000,
             max_nodes: 200_000,
             max_depth: 64,

@@ -100,7 +100,11 @@ pub(crate) fn scan(
             // links the editor did not create.
             let followable = !file_type.is_symlink() || policy.follow_dir_symlinks;
             let is_dir = if file_type.is_symlink() {
-                entry.path().metadata().map(|meta| meta.is_dir()).unwrap_or(false)
+                entry
+                    .path()
+                    .metadata()
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(false)
             } else {
                 file_type.is_dir()
             };

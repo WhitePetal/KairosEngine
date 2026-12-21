@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use kairos_asset::io::{AssetSourceBuilder, AssetSourceBuilders, AssetSourceId, get_meta_path};
 use kairos_asset::{
     AssetAction, AssetMeta, AssetMetaDyn, AssetProcessor, FileTransactionLogFactory,
-    LoadTransformAndSaveSettings, loader_name,
+    LoadTransformAndSaveSettings, Process,
 };
 use kairos_graphics::mesh::MeshProcessor;
 
@@ -39,7 +39,7 @@ fn staged_source(name: &str) -> (tempfile::TempDir, AssetSourceBuilders) {
     let mut meta = AssetMeta::<(), MeshProcessor>::deserialize(&std::fs::read(&meta_path).unwrap())
         .expect("the staged meta parses");
     meta.asset = AssetAction::Process {
-        processor: loader_name::<MeshProcessor>().to_owned(),
+        processor: MeshProcessor::processor_name().to_owned(),
         settings: LoadTransformAndSaveSettings::default(),
     };
     std::fs::write(&meta_path, AssetMetaDyn::serialize(&meta)).unwrap();

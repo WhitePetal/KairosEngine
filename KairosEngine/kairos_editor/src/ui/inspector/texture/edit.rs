@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use kairos_engine::asset::io::get_meta_path;
-use kairos_engine::asset::{Asset, AssetAction, AssetMeta, VisitAssetDependencies};
+use kairos_engine::asset::{Asset, AssetAction, AssetMeta, Process, VisitAssetDependencies};
 
 use kairos_engine::graphics::texture::{PixelDatas, Texture, TextureSettings};
 
@@ -110,10 +110,8 @@ pub(super) fn write_settings_meta(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let meta = AssetMeta::<(), kairos_engine::graphics::texture::TextureProcessor>::new(
         AssetAction::Process {
-            processor: kairos_engine::asset::meta::processor_name::<
-                kairos_engine::graphics::texture::TextureProcessor,
-            >()
-            .to_string(),
+            processor: kairos_engine::graphics::texture::TextureProcessor::processor_name()
+                .to_string(),
             settings: settings.clone(),
         },
     );

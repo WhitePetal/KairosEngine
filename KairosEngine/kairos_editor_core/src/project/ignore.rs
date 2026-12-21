@@ -21,13 +21,14 @@
 //! a rescan").
 
 use super::RelPath;
+use kairos_paths::TARGET_DIR;
 
 /// The rules that apply when a project has no `.kairosignore`: every dot entry
 /// and the Cargo build directory.
 ///
 /// The app seeds the file with exactly these lines on first open, so writing the
 /// file changes nothing until the user edits it.
-pub const DEFAULT_IGNORE_LINES: &[&str] = &[".*", "target"];
+pub const DEFAULT_IGNORE_LINES: &[&str] = &[".*", TARGET_DIR];
 
 /// The parsed rules; see the module docs for the grammar.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -56,7 +56,7 @@
 - `kairos_engine::KairosGame` 的材质、音频、Ball 网格都通过 `AssetRef` 加载；
   `.audio` 通过 `AssetRef` 指向 `audio_source`（原始 `.ogg`/`.wav`），不再存
   `source_path`。旧 `source_path` 文档仍可由 loader 读取，作兼容。
-- `kairos_editor_app::source_assets` 使用 `.meta` 的 `project` 读写导入账本；
+- `kairos_asset::import` 使用 `.meta` 的 `project` 读写导入账本；
   `AssetIndex` 建在 `AssetCatalog` 上。`.meta` 是编辑器伴生文件，移动/改名/删除随文件走。
 - 现有 `res/` 的 53 个资产（4 mesh、10 texture、17 material、11 shader、2 audio、
   9 audio_source）都有 `.meta` 的 GUID 与稳定类型；4 个 `.glb` 只有源账本。

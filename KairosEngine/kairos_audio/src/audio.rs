@@ -331,7 +331,7 @@ mod test {
         AssetCatalog, AssetRef, AssetTypeId, MissingAsset, ProjectAssetResolver, ProjectRecord,
         project_record_path,
     };
-    use kairos_asset::{AssetOptions, AssetServer, Assets, install};
+    use kairos_asset::{AssetLoader, AssetOptions, AssetServer, Assets, install};
     use kairos_ecs::schedule::ScheduleLabel;
     use kairos_ecs::world::World;
 
@@ -450,7 +450,7 @@ mod test {
         std::fs::write(&source_path, wav_bytes(&[0.0, 0.5, -0.5, 0.0], 44100)).unwrap();
         let source_guid = AssetGuid::new();
         let source_meta = AssetMeta::<AudioSourceLoader, ()>::new(AssetAction::Load {
-            loader: kairos_asset::loader_name::<AudioSourceLoader>().to_owned(),
+            loader: AudioSourceLoader::loader_name().to_owned(),
             settings: (),
         })
         .with_project_record(ProjectRecord::for_asset(
@@ -466,7 +466,7 @@ mod test {
         let descriptor_path = dir.path().join("Probe.audio");
         let descriptor_guid = AssetGuid::new();
         let descriptor_meta = AssetMeta::<AudioAssetLoader, ()>::new(AssetAction::Load {
-            loader: kairos_asset::loader_name::<AudioAssetLoader>().to_owned(),
+            loader: AudioAssetLoader::loader_name().to_owned(),
             settings: (),
         })
         .with_project_record(ProjectRecord::for_asset(

@@ -37,6 +37,7 @@ pub mod graphics_graph;
 pub mod drawer;
 pub mod extract;
 pub mod gltf_extract;
+pub mod gltf_import;
 pub mod gltf_source;
 pub mod lod_mesh_component;
 pub mod material_component;

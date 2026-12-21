@@ -16,8 +16,8 @@
 //!
 //! Unlike `bevy_asset`, neither [`AssetLoader`] nor the values it produces
 //! carry `TypePath` reflection; a loader names itself with
-//! [`std::any::type_name`]. A loader's error type only has to convert into
-//! [`KairosError`].
+//! [`AssetLoader::loader_name`] (its fully-qualified `std::any::type_name`).
+//! A loader's error type only has to convert into [`KairosError`].
 //!
 //! Nested loading is expressed through [`LoadContext::load_builder`], which
 //! returns a [`NestedLoadBuilder`]: its deferred `load*` methods declare handle
@@ -52,7 +52,7 @@ use crate::io::{
 use crate::loader_builders::NestedLoadBuilder;
 use crate::meta::{
     AssetAction, AssetHash, AssetMeta, AssetMetaDyn, DeserializeMetaError, ProcessedInfo,
-    ProcessedInfoMinimal, Settings, loader_name,
+    ProcessedInfoMinimal, Settings,
 };
 use crate::path::AssetPath;
 use crate::project::{AssetRef, AssetTypeId, ProjectAssetType, ResolveAssetRefError};
@@ -89,6 +89,16 @@ pub trait AssetLoader: Send + Sync + 'static {
     /// listed here.
     fn extensions(&self) -> &[&str] {
         &[]
+    }
+
+    /// The name this loader is recorded under in a `.meta` sidecar.
+    ///
+    /// kairos's assets and loaders carry no `TypePath`, so the sidecar stores
+    /// the fully-qualified [`std::any::type_name`]. That value is not stable
+    /// across compiler versions, which is acceptable for a sidecar written and
+    /// read by the same build.
+    fn loader_name() -> &'static str {
+        core::any::type_name::<Self>()
     }
 }
 
@@ -156,13 +166,13 @@ impl<L: AssetLoader> ErasedAssetLoader for L {
 
     fn default_meta(&self) -> Box<dyn AssetMetaDyn> {
         Box::new(AssetMeta::<L, ()>::new(AssetAction::Load {
-            loader: loader_name::<L>().to_string(),
+            loader: L::loader_name().to_string(),
             settings: L::Settings::default(),
         }))
     }
 
     fn type_name(&self) -> &'static str {
-        loader_name::<L>()
+        L::loader_name()
     }
 
     fn type_id(&self) -> TypeId {

@@ -1,10 +1,12 @@
 //! Host side of source-asset import and conflict prompts.
 //!
-//! The pure source-file → asset logic lives in [`crate::source_assets`]. This
-//! module is the bridge the reducer talks to: it finds unrecorded `.glb`
-//! sources, imports them, reads the per-source import records and turns a
-//! blocking plan into the dialog data core owns.
+//! The pure source-file → asset logic lives in `kairos_engine::asset::import`.
+//! This
+//! module is the bridge the reducer talks to: it finds unrecorded source files
+//! whose extension a known format owns, imports them, reads the per-source
+//! import records and turns a blocking plan into the dialog data core owns.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -14,50 +16,93 @@ use kairos_editor_core::{
     Action, SourceConflict, SourceConflictDetail, SourceSyncAction, SourceSyncChoice,
     SourceSyncDialog,
 };
-use kairos_engine::asset::import::MatchConflictReason;
-
-use crate::source_assets::{
-    AssetIndex, ConflictDecision, ReimportDisposition, ReimportPlan, apply_reimport,
-    export_source_meshes, import_source, plan_reimport, read_import_record, resolve_conflict,
-    source_records,
+use kairos_engine::asset::import::{
+    ConflictDecision, ImportRecord, LocalAssetIndex, MatchConflictReason, ReimportDisposition,
+    ReimportPlan, SourceFormat, apply_reimport, export_source, import_source, plan_reimport,
+    read_import_record, resolve_conflict,
 };
+use kairos_engine::asset::project::PROJECT_RECORD_SUFFIX;
+use kairos_engine::graphics::gltf_import::GltfFormat;
+use kairos_paths::LIBRARY_DIR;
 
-/// The `.glb` files below `root` (ignored and system directories excluded).
-fn glb_sources(root: &Path) -> Vec<String> {
+/// The source format this editor build imports.
+const GLTF: GltfFormat = GltfFormat;
+
+/// Every file below `root` according to the project's scan policy, sorted.
+/// `.kairosignore` and the `Library` system root are honoured by that scan.
+fn project_files(root: &Path) -> Vec<String> {
     let policy = ScanPolicy {
         ignore: crate::project::ignore::load_or_seed(root),
         ..ScanPolicy::default()
     };
     let cancel = AtomicBool::new(false);
     let scan = crate::project::scanner::scan(root, &policy, 0, &cancel);
-    let mut sources: Vec<String> = scan
+    let mut files: Vec<String> = scan
         .entries
         .into_iter()
-        .filter(|entry| matches!(entry.kind, NodeKind::File))
-        .map(|entry| entry.path.as_str().to_owned())
-        .filter(|path| !path.starts_with("Library/") && path.to_ascii_lowercase().ends_with(".glb"))
+        .filter_map(|entry| match entry.kind {
+            NodeKind::File => Some(entry.path.as_str().to_owned()),
+            _ => None,
+        })
         .collect();
-    sources.sort();
-    sources
+    files.sort();
+    files
 }
 
-/// First import: every `.glb` without an import record gets its Mesh asset files
+/// The source files below `root` whose extension a known format owns.
+fn source_files(root: &Path) -> Vec<String> {
+    project_files(root)
+        .into_iter()
+        .filter(|path| {
+            !path.starts_with("Library/")
+                && Path::new(path)
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        GLTF.extensions()
+                            .iter()
+                            .any(|known| known.eq_ignore_ascii_case(extension))
+                    })
+        })
+        .collect()
+}
+
+/// Every source project record with an import record, keyed by the project-relative
+/// source path. This is a projection of the project records, not an independent
+/// ledger.
+pub(crate) fn source_records(root: &Path) -> Result<BTreeMap<String, ImportRecord>, String> {
+    let mut records = BTreeMap::new();
+    for record_path in project_files(root) {
+        if Path::new(record_path.as_str()).starts_with(LIBRARY_DIR) {
+            continue;
+        }
+        let Some(source) = record_path.strip_suffix(PROJECT_RECORD_SUFFIX) else {
+            continue;
+        };
+        if let Some(record) = read_import_record(root, source)? {
+            records.insert(source.to_owned(), record);
+        }
+    }
+    Ok(records)
+}
+
+/// First import: every source file without an import record gets its asset files
 /// and record now. There is no separate "first import" UI step.
 ///
 /// Returns whether anything was imported, so the caller can ask for a project
-/// rescan: the new `.mesh` files are ordinary project files.
+/// rescan: the new asset files are ordinary project files.
 fn ensure_imported(root: &Path) -> Result<bool, String> {
     let mut imported = false;
-    for source in glb_sources(root) {
+    for source in source_files(root) {
         if read_import_record(root, &source)?.is_some() {
             continue;
         }
         let bytes = fs::read(root.join(&source))
             .map_err(|error| format!("{source}: reading the source failed: {error}"))?;
-        let result = import_source(root, &source, &bytes)?;
+        let result = import_source(&GLTF, root, &source, &bytes)?;
         kairos_log::info!(
             target: "kairos_editor",
-            "source import: {source} -> {} Mesh assets",
+            "source import: {source} -> {} assets",
             result.assets.len()
         );
         imported = true;
@@ -67,7 +112,7 @@ fn ensure_imported(root: &Path) -> Result<bool, String> {
 
 /// After an import created files under the project root, the Project Tree must
 /// scan again to show them. This is a normal filesystem rescan, not a tree hook:
-/// `.mesh` files are ordinary files.
+/// the new asset files are ordinary files.
 fn rescan_after_import(imported: bool, mut actions: Vec<Action>) -> Vec<Action> {
     if imported {
         actions.push(Action::Project(ProjectAction::ScanRequested {
@@ -92,7 +137,7 @@ fn check_inner(root: &Path) -> Vec<Action> {
         Ok(records) => records,
         Err(error) => return failed(error),
     };
-    let index = match AssetIndex::load(root) {
+    let index = match LocalAssetIndex::load(&GLTF, root) {
         Ok(index) => index,
         Err(error) => return failed(error),
     };
@@ -102,7 +147,7 @@ fn check_inner(root: &Path) -> Vec<Action> {
             Ok(bytes) => bytes,
             Err(error) => return failed(format!("{source}: reading the source failed: {error}")),
         };
-        match plan_reimport(&index, record, source, &bytes) {
+        match plan_reimport(&GLTF, &index, record, source, &bytes) {
             Ok(plan) if plan.has_blocking_issues() => {
                 return vec![Action::SourceSync(SourceSyncAction::Prompt(dialog_for(
                     &plan,
@@ -134,11 +179,11 @@ fn reimport_all_inner(root: &Path) -> Vec<Action> {
             Ok(bytes) => bytes,
             Err(error) => return failed(format!("{source}: reading the source failed: {error}")),
         };
-        let index = match AssetIndex::load(root) {
+        let index = match LocalAssetIndex::load(&GLTF, root) {
             Ok(index) => index,
             Err(error) => return failed(error),
         };
-        let plan = match plan_reimport(&index, record, source, &bytes) {
+        let plan = match plan_reimport(&GLTF, &index, record, source, &bytes) {
             Ok(plan) => plan,
             Err(error) => return failed(error),
         };
@@ -147,7 +192,7 @@ fn reimport_all_inner(root: &Path) -> Vec<Action> {
                 &plan,
             )))];
         }
-        if let Err(error) = apply_reimport(root, &index, source, &bytes) {
+        if let Err(error) = apply_reimport(&GLTF, root, &index, source, &bytes) {
             return failed(error);
         }
     }
@@ -172,11 +217,11 @@ fn export_all_inner(root: &Path) -> Vec<Action> {
             Ok(bytes) => bytes,
             Err(error) => return failed(format!("{source}: reading the source failed: {error}")),
         };
-        let index = match AssetIndex::load(root) {
+        let index = match LocalAssetIndex::load(&GLTF, root) {
             Ok(index) => index,
             Err(error) => return failed(error),
         };
-        let plan = match plan_reimport(&index, record, source, &bytes) {
+        let plan = match plan_reimport(&GLTF, &index, record, source, &bytes) {
             Ok(plan) => plan,
             Err(error) => return failed(error),
         };
@@ -192,7 +237,7 @@ fn export_all_inner(root: &Path) -> Vec<Action> {
         {
             continue;
         }
-        let exported = match export_source_meshes(root, &index, source, &bytes) {
+        let exported = match export_source(&GLTF, root, &index, source, &bytes) {
             Ok(exported) => exported,
             Err(error) => return failed(error),
         };
@@ -236,11 +281,11 @@ fn resolve_inner(root: &Path, source: &str, choice: SourceSyncChoice) -> Vec<Act
         Ok(None) => return failed(format!("`{source}` has no import record")),
         Err(error) => return failed(error),
     };
-    let index = match AssetIndex::load(root) {
+    let index = match LocalAssetIndex::load(&GLTF, root) {
         Ok(index) => index,
         Err(error) => return failed(error),
     };
-    let plan = match plan_reimport(&index, &record, source, &bytes) {
+    let plan = match plan_reimport(&GLTF, &index, &record, source, &bytes) {
         Ok(plan) => plan,
         Err(error) => return failed(error),
     };
@@ -254,18 +299,20 @@ fn resolve_inner(root: &Path, source: &str, choice: SourceSyncChoice) -> Vec<Act
             if let Some(guid) = item.guid {
                 // `resolve_conflict` re-plans and writes, so re-read the index
                 // after each answer rather than reusing an already-stale one.
-                let index = match AssetIndex::load(root) {
+                let index = match LocalAssetIndex::load(&GLTF, root) {
                     Ok(index) => index,
                     Err(error) => return failed(error),
                 };
-                if let Err(error) = resolve_conflict(root, &index, source, &bytes, guid, decision) {
+                if let Err(error) =
+                    resolve_conflict(&GLTF, root, &index, source, &bytes, guid, decision)
+                {
                     return failed(error);
                 }
             }
         }
     }
 
-    let index = match AssetIndex::load(root) {
+    let index = match LocalAssetIndex::load(&GLTF, root) {
         Ok(index) => index,
         Err(error) => return failed(error),
     };
@@ -274,7 +321,7 @@ fn resolve_inner(root: &Path, source: &str, choice: SourceSyncChoice) -> Vec<Act
         Ok(None) => return failed(format!("`{source}` has no import record")),
         Err(error) => return failed(error),
     };
-    let plan = match plan_reimport(&index, &record, source, &bytes) {
+    let plan = match plan_reimport(&GLTF, &index, &record, source, &bytes) {
         Ok(plan) => plan,
         Err(error) => return failed(error),
     };
@@ -283,7 +330,7 @@ fn resolve_inner(root: &Path, source: &str, choice: SourceSyncChoice) -> Vec<Act
             &plan,
         )))];
     }
-    if let Err(error) = apply_reimport(root, &index, source, &bytes) {
+    if let Err(error) = apply_reimport(&GLTF, root, &index, source, &bytes) {
         return failed(error);
     }
     check_inner(root)
@@ -360,10 +407,10 @@ fn identity_reason(reason: &MatchConflictReason) -> String {
 mod tests {
     use super::*;
     use kairos_editor_core::SourceSyncAction;
-    use kairos_engine::asset::import::{AssetGuid, AssetKind};
-    use kairos_engine::graphics::gltf_extract::extract_meshes;
-
-    use crate::source_assets::{AssetValue, ReimportDisposition, import_source, plan_reimport};
+    use kairos_engine::asset::import::{
+        AssetGuid, AssetKind, ReimportDisposition, import_source, plan_reimport,
+    };
+    use kairos_engine::graphics::gltf_extract::{GltfAssetValue, extract_meshes};
 
     const SOURCE: &str = "res/models/Ball.glb";
 
@@ -413,15 +460,15 @@ mod tests {
 
     /// Change the first vertex of the one local Mesh asset (a local value edit).
     fn edit_local_vertex(root: &Path, guid: AssetGuid) {
-        let index = AssetIndex::load(root).unwrap();
+        let index = LocalAssetIndex::load(&GLTF, root).unwrap();
         let asset = index.get(guid).unwrap();
         let text = std::fs::read_to_string(root.join(&asset.path)).unwrap();
-        let mut value: AssetValue = ron::from_str(&text).unwrap();
-        let AssetValue::Mesh(mesh) = &mut value else {
+        let mut value: GltfAssetValue = ron::from_str(&text).unwrap();
+        let GltfAssetValue::Mesh(mesh) = &mut value else {
             panic!("mesh")
         };
         mesh.primitives[0].mesh.vertices[0].position[0] += 0.25;
-        crate::source_assets::write_asset_value(root, &asset.path, &value).unwrap();
+        kairos_engine::asset::import::write_asset_value(root, &asset.path, &value).unwrap();
     }
 
     /// A project whose only source has a content conflict: the source mesh was
@@ -430,7 +477,7 @@ mod tests {
         let dir = make_root();
         let root = dir.path();
         write_source(root, &sample());
-        let imported = import_source(root, SOURCE, &sample()).unwrap();
+        let imported = import_source(&GLTF, root, SOURCE, &sample()).unwrap();
         let guid = imported.assets[0].guid;
         edit_local_vertex(root, guid);
         write_source(root, &rename_mesh(&sample(), "From Source"));
@@ -463,10 +510,10 @@ mod tests {
             actions.is_empty(),
             "no further prompt expected: {actions:?}"
         );
-        let index = AssetIndex::load(dir.path()).unwrap();
+        let index = LocalAssetIndex::load(&GLTF, dir.path()).unwrap();
         let asset = index.get(guid).unwrap();
         let source = extract_meshes(&sample()).unwrap();
-        assert_eq!(asset.value, AssetValue::Mesh(source[0].value.clone()));
+        assert_eq!(asset.value, GltfAssetValue::Mesh(source[0].value.clone()));
     }
 
     #[test]
@@ -477,10 +524,10 @@ mod tests {
             actions.is_empty(),
             "no further prompt expected: {actions:?}"
         );
-        let index = AssetIndex::load(dir.path()).unwrap();
+        let index = LocalAssetIndex::load(&GLTF, dir.path()).unwrap();
         let record = read_import_record(dir.path(), SOURCE).unwrap().unwrap();
         let bytes = std::fs::read(dir.path().join(SOURCE)).unwrap();
-        let plan = plan_reimport(&index, &record, SOURCE, &bytes).unwrap();
+        let plan = plan_reimport(&GLTF, &index, &record, SOURCE, &bytes).unwrap();
         assert_eq!(plan.items[0].disposition, ReimportDisposition::LocalChanged);
         assert_eq!(extract_meshes(&bytes).unwrap().len(), 1);
     }
@@ -502,7 +549,7 @@ mod tests {
         let root = dir.path();
         let bytes = sample();
         write_source(root, &bytes);
-        let imported = import_source(root, SOURCE, &bytes).unwrap();
+        let imported = import_source(&GLTF, root, SOURCE, &bytes).unwrap();
         let guid = imported.assets[0].guid;
         edit_local_vertex(root, guid);
 
@@ -510,9 +557,9 @@ mod tests {
         assert!(actions.is_empty(), "export reported: {actions:?}");
         let written = std::fs::read(root.join(SOURCE)).unwrap();
         assert_ne!(written, bytes);
-        let index = AssetIndex::load(root).unwrap();
+        let index = LocalAssetIndex::load(&GLTF, root).unwrap();
         let record = read_import_record(root, SOURCE).unwrap().unwrap();
-        let after = plan_reimport(&index, &record, SOURCE, &written).unwrap();
+        let after = plan_reimport(&GLTF, &index, &record, SOURCE, &written).unwrap();
         assert!(
             after
                 .items
@@ -545,7 +592,7 @@ mod tests {
         let root = dir.path();
         let bytes = sample();
         write_source(root, &bytes);
-        let imported = import_source(root, SOURCE, &bytes).unwrap();
+        let imported = import_source(&GLTF, root, SOURCE, &bytes).unwrap();
         let guid = imported.assets[0].guid;
         write_source(root, &rename_mesh(&bytes, "From Source"));
         (dir, guid)
@@ -556,7 +603,7 @@ mod tests {
         let (dir, guid) = clean_change();
         let actions = reimport_all(dir.path());
         assert!(actions.is_empty(), "a clean source is applied: {actions:?}");
-        let index = AssetIndex::load(dir.path()).unwrap();
+        let index = LocalAssetIndex::load(&GLTF, dir.path()).unwrap();
         let record = read_import_record(dir.path(), SOURCE).unwrap().unwrap();
         assert_eq!(record.entry(guid).unwrap().name, "From Source");
         assert_eq!(index.get(guid).unwrap().kind(), AssetKind::Mesh);
@@ -570,7 +617,7 @@ mod tests {
             actions.as_slice(),
             [Action::SourceSync(SourceSyncAction::Prompt(_))]
         ));
-        let index = AssetIndex::load(dir.path()).unwrap();
+        let index = LocalAssetIndex::load(&GLTF, dir.path()).unwrap();
         assert!(index.get(guid).is_some());
     }
 

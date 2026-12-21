@@ -16,10 +16,14 @@ pub mod math;
 pub mod log;
 
 pub mod kairos_game;
-pub mod kairos_paths;
 pub mod kairos_settings;
 pub mod kairos_ui;
 pub mod project_assets;
+
+// Project-layout path constants live in the leaf `kairos_paths` crate so the
+// asset layer and the editor core can share them. Re-exported under the path
+// engine and editor code already uses.
+pub use kairos_paths;
 
 // The asset core is its own crate (`kairos_asset`); re-export it under the name
 // engine code uses, so `crate::asset::…` resolves like `crate::graphics` /

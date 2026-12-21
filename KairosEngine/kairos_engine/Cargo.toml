@@ -44,6 +44,7 @@ kairos_color = { path = "../kairos_color" }
 kairos_audio = { path = "../kairos_audio" }
 kairos_graphics = { path = "../kairos_graphics" }
 kairos_math = { path = "../kairos_math", features = ["rkyv"] }
+kairos_paths = { path = "../kairos_paths" }
 kairos_physics = { path = "../kairos_physics" }
 # Runtime profiling is part of the game frame, not an editor feature: the engine
 # owns the recorder and opens the frame in `Engine::update`.

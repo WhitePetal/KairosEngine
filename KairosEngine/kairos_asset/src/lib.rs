@@ -114,7 +114,7 @@ pub use loader_builders::NestedLoadBuilder;
 pub use meta::{
     AssetAction, AssetActionMinimal, AssetHash, AssetMeta, AssetMetaCheck, AssetMetaDyn,
     AssetMetaMinimal, DeserializeMetaError, META_FORMAT_VERSION, MetaTransform, Settings,
-    loader_name, loader_settings_meta_transform, meta_transform_settings,
+    loader_settings_meta_transform, meta_transform_settings,
 };
 pub use path::{AssetPath, ParseAssetPathError};
 pub use server::{

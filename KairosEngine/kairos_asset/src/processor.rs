@@ -28,9 +28,9 @@
 //! processed asset waits on the gated reader, which does not consult these
 //! hashes.
 //!
-//! Processor names follow the [`processor_name`](crate::meta::processor_name)
-//! convention (`std::any::type_name`), matching loaders; kairos deliberately has
-//! no `TypePath`.
+//! Processor names follow the [`Process::processor_name`] convention
+//! (`std::any::type_name`), matching loaders; kairos deliberately has no
+//! `TypePath`.
 
 mod asset_processor;
 mod info;

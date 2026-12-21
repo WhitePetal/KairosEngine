@@ -25,9 +25,9 @@ use crate::meta::{AssetActionMinimal, AssetMetaMinimal, ProcessedInfo, Processed
 use crate::{
     Asset, AssetEvent, AssetId, AssetLoadError, AssetLoadFailedEvent, AssetLoader, AssetMetaCheck,
     AssetPath, AssetServer, AssetServerMode, Assets, Handle, HandleTemplate, LoadContext,
-    LoadState, LoadedFolder, LoadedUntypedAsset, ReadAssetBytesError, UntypedAssetId,
-    UntypedAssetLoadFailedEvent, VisitAssetDependencies, WaitForAssetError, WriteDefaultMetaError,
-    handle_internal_asset_events,
+    LoadState, LoadedFolder, LoadedUntypedAsset, PathRebaseError, ReadAssetBytesError,
+    UntypedAssetId, UntypedAssetLoadFailedEvent, VisitAssetDependencies, WaitForAssetError,
+    WriteDefaultMetaError, handle_internal_asset_events,
 };
 
 /// An asset whose value is the bytes it was loaded from.
@@ -471,6 +471,30 @@ fn rebasing_a_path_keeps_the_loaded_id_and_value() {
 
     let again = server.load::<ByteAsset>("new.bytes");
     assert_eq!(again.id(), id, "a path rebind must not create a new slot");
+}
+
+#[test]
+fn rebasing_rejects_labeled_paths() {
+    let server = server_with_files(&[("old.labeled", b"ignored")]);
+    server.register_loader(LabeledLoader);
+
+    let old = AssetPath::from("old.labeled");
+    let old_labeled = AssetPath::from("old.labeled#sub");
+    let new = AssetPath::from("new.labeled");
+    let new_labeled = AssetPath::from("new.labeled#sub");
+
+    assert_eq!(
+        server.rebase_path(&old_labeled, &new),
+        Err(PathRebaseError::LabeledPath(old_labeled.clone_owned()))
+    );
+    assert_eq!(
+        server.rebase_path(&old, &new_labeled),
+        Err(PathRebaseError::LabeledPath(new_labeled.clone_owned()))
+    );
+    assert_eq!(
+        server.rebase_path(&old_labeled, &new_labeled),
+        Err(PathRebaseError::LabeledPath(old_labeled.clone_owned()))
+    );
 }
 
 #[test]
@@ -1525,7 +1549,7 @@ fn write_default_loader_meta_file_writes_an_idempotent_sidecar() {
     let AssetActionMinimal::Load { loader } = minimal.asset else {
         panic!("a default loader meta is a load action");
     };
-    assert_eq!(loader, crate::meta::loader_name::<ByteLoader>());
+    assert_eq!(loader, ByteLoader::loader_name());
 
     // A second write refuses to clobber the existing sidecar.
     let error = futures_lite::future::block_on(

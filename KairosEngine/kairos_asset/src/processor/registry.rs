@@ -2,11 +2,10 @@
 //! knows about, indexed by full name, short name, and default file extension.
 //!
 //! This is a deliberately small port of `bevy_asset`'s `Processors`. kairos has
-//! no `TypePath`, so a processor is named by
-//! [`processor_name`](crate::meta::processor_name) and its short name is the
-//! final path segment of that name (generic arguments dropped). A short name
-//! that collides with another processor's is recorded as ambiguous and only
-//! resolvable by the fully-qualified name.
+//! no `TypePath`, so a processor is named by [`Process::processor_name`] and
+//! its short name is the final path segment of that name (generic arguments
+//! dropped). A short name that collides with another processor's is recorded
+//! as ambiguous and only resolvable by the fully-qualified name.
 //!
 //! The registry is the registration surface: `register_processor`,
 //! `set_default_processor`, and the two lookups. The `AssetProcessor` (a later
@@ -45,7 +44,7 @@ pub(crate) fn short_type_name(full_type_name: &str) -> &str {
 /// Every processor registered with the processor.
 #[derive(Default)]
 pub struct Processors {
-    /// The processors, indexed by their full [`processor_name`](crate::meta::processor_name).
+    /// The processors, indexed by their full [`Process::processor_name`].
     type_name_to_processor: HashMap<&'static str, Arc<dyn ErasedProcessor>>,
     /// Which processor answers to each short name.
     short_name_to_processor: HashMap<&'static str, ShortNameProcessorEntry>,
@@ -101,7 +100,7 @@ impl Processors {
     /// under the same name for the lookup to resolve it.
     pub fn set_default_processor<P: Process>(&mut self, extension: &str) {
         self.extension_to_default_processor
-            .insert(extension.into(), crate::meta::processor_name::<P>());
+            .insert(extension.into(), P::processor_name());
     }
 
     /// The default processor for `extension`, if one is registered.

@@ -15,7 +15,7 @@ use kairos_math::{self as math, AABB, float2, float3, float4, float4x4, quaterni
 use kairos_tasks::ConditionalSendFuture;
 
 use crate::consts::MESH_ASSETS_CAPACITY;
-use crate::gltf_extract::AssetValue;
+use crate::gltf_extract::GltfAssetValue;
 use crate::vertex::Vertex;
 
 #[cfg(test)]
@@ -30,6 +30,9 @@ pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u16>,
 }
+
+/// The file extension of a canonical `.mesh` project asset.
+pub const MESH_EXTENSION: &str = "mesh";
 
 impl Asset for Mesh {}
 impl ProjectAssetType for Mesh {
@@ -76,7 +79,7 @@ impl AssetLoader for ProcessedMeshLoader {
 
 /// Loads a canonical `.mesh` project asset into the runtime [`Mesh`].
 ///
-/// The file holds an authoring value (`AssetValue::Mesh`) and its sibling
+/// The file holds an authoring value (`GltfAssetValue::Mesh`) and its sibling
 /// `.meta` holds the project identity. The loader produces the runtime geometry
 /// view; it never creates or writes an identity.
 #[derive(Debug)]
@@ -98,11 +101,11 @@ impl AssetLoader for MeshLoader {
             reader.read_to_end(&mut bytes).await?;
             let text =
                 String::from_utf8(bytes).map_err(|error| KairosError::error(error.to_string()))?;
-            let value: AssetValue = ron::from_str(&text)
+            let value: GltfAssetValue = ron::from_str(&text)
                 .map_err(|error| KairosError::error(format!("invalid .mesh asset: {error}")))?;
-            let AssetValue::Mesh(document) = value else {
+            let GltfAssetValue::Mesh(document) = value else {
                 return Err(KairosError::error(format!(
-                    "asset type mesh expected an AssetValue::Mesh, found {:?}",
+                    "asset type mesh expected an GltfAssetValue::Mesh, found {:?}",
                     value.kind()
                 )));
             };
@@ -120,7 +123,7 @@ impl AssetLoader for MeshLoader {
     }
 
     fn extensions(&self) -> &[&str] {
-        &["mesh"]
+        &[MESH_EXTENSION]
     }
 }
 

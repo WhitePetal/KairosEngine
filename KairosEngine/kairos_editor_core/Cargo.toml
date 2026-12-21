@@ -11,3 +11,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)
 
 [dependencies]
 kairos_color = { path = "../kairos_color" }
+kairos_paths = { path = "../kairos_paths" }

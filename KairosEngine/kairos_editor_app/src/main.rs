@@ -24,8 +24,10 @@ mod host;
 mod layout;
 mod paths;
 mod project;
-mod source_assets;
 mod source_sync;
+
+#[cfg(test)]
+mod source_import_tests;
 
 use kairos_engine::{
     Engine,
