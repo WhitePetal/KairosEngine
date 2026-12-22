@@ -18,8 +18,9 @@ Project 面板（`kairos_editor_component/src/panels/project`）左树的行图�
 
 M2 的 5 张是通用行图标；M3 起文件行按扩展名分成家族，各用一张自己的图标
 （`kairos_editor_core/src/project/file_type.rs` 的 `FileType::icon` 指向它们）。
-除 `script` 外的 9 个家族取自本机 **Tuanjie 2022.3.62t6** 的编辑器资源包（9 个家族 dark + light 实测都有），
-Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`script` 是项目原创（见下）：
+除 `script` 与 `toml` 外的 9 个家族取自本机 **Tuanjie 2022.3.62t6** 的编辑器资源包（9 个家族 dark + light 实测都有），
+Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`script` 是项目原创、`toml` 沿用旧引擎的
+图标（见下）：
 
 | 家族 | 落点（light 版在同级 `light/`） | dark 源名 | light 源名 |
 |---|---|---|---|
@@ -32,6 +33,7 @@ Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`sc
 | script | `types/script.png` | 项目原创（页面轮廓取自 `d_cs Script Icon`，见下） | 项目原创（页面轮廓取自 `cs Script Icon`，见下） |
 | document | `types/document.png` | `d_TextAsset Icon` | `TextAsset Icon` |
 | font | `types/font.png` | `d_Font Icon` | `Font Icon` |
+| toml | `types/toml.png` | 旧引擎 `Preferences/Textures/toml_icon.png`（见下） | 同一张（旧引擎只有一张） |
 
 - **原生 Mesh 资产**（`FileType` id `mesh_asset`，后缀 `.mesh`）另用
   `types/mesh_asset.png` / `types/light/mesh_asset.png`，来源是 Tuanjie 资源包的
@@ -42,14 +44,14 @@ Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`sc
   `d_AudioMixerController Icon` / `AudioMixerController Icon`（滑杆，表示它的播放设置）；
   `.ogg` / `.wav` 是 `types/audio_source.png` / `types/light/audio_source.png`，来源
   `d_AudioClip Icon` / `AudioClip Icon`（音符）。两者不是同一个文件家族，不能共用图标。
-- **dark 源名带 `d_` 前缀，light 版就是去掉前缀的同一名字**，9 个家族全部对得上；
-  这是编辑器资源包的命名规律，不是本项目另起的名字。`script` 已不取自资源包（见下）。
+- **dark 源名带 `d_` 前缀，light 版就是去掉前缀的同一名字**，9 个取自资源包的家族全部对得上；
+  这是编辑器资源包的命名规律，不是本项目另起的名字。`script` 与 `toml` 不取自资源包（见下）。
 - `document` 用 `d_TextAsset Icon`：`.md`/`.txt`/`.json` 在 Unity 里就是 TextAsset，
   资源包里没有 `d_Document Icon`。`mesh` 用 `d_PrefabModel Icon`（Project 窗口显示的
   模型图标），`d_Mesh Icon` 是 Inspector 用的另一个。
 - 当前主题钉死 Dark（`kairos_editor_app/src/app.rs`），**light 版本先提交、暂未消费**，
   换主题时不用再抽。
-- 重新生成用同一个脚本，一次写出通用行图标 + 其余 9 个类型家族图标（`script` 不重生成）：
+- 重新生成用同一个脚本，一次写出通用行图标 + 其余 9 个 Tuanjie 类型家族图标（`script` / `toml` 不重生成）：
 
 ```sh
 python scripts/extract_tuanjie_icons.py --editor "D:/UnityInstalls/2022.3.62t6"
@@ -77,6 +79,54 @@ R 墨迹面积约为 `#` 的 0.92×；18 px 行内仍可辨认（dark/light 两�
 **重跑注意**：`scripts/extract_tuanjie_icons.py` 已删除 `d_cs Script Icon` /
 `cs Script Icon` 两条，重跑**不会覆盖**这两张 PNG；它们没有自动生成来源，改图请直接替换文件。
 
+### toml：沿用旧引擎的页面 + 齿轮图标
+
+`types/toml.png` / `types/light/toml.png` 对应 TOML 家族（`.toml`），不是 Tuanjie 资源包里的图，而是
+**沿用旧引擎的 `Preferences/Textures/toml_icon.png`**（旧 `Preferences/Styles/GlobalStyles.toml` 的
+`[project_node_icons] toml` 一直在用）：灰色页面（`#7F7F7F`，透明圆角 + 右上折角）上叠一枚白色齿轮，
+源图 2048×2048 RGBA（16-bit PNG）。旧引擎只有这一张、没有 dark/light 之分，所以新面板两个皮肤都用
+它缩出的同一张图，两张 PNG 逐字节相同。
+
+- 尺寸：由 2048² **Lanczos 缩到 64×64 RGBA**（与其余类型图标一致；不能直接引用 2048² 原图，见下节）。
+  圆角/折角轮廓与透明边保留，没有裁切或重画。
+- **预乘 alpha**：旧图的 RGB 是预乘的（透明边缘 `RGB = alpha / 255 × 127`），而新面板的 `egui_extras`
+  按 `from_rgba_unmultiplied` 读 PNG。若直接对 RGBA 做 `Image.resize`，Pillow 会再乘一次 alpha，边缘会
+  留下一圈暗边；因此先在预乘空间分别对 RGB / alpha 做 Lanczos 下采样，再解预乘，输出与其余类型图标
+  一样的直通 alpha。64 px 下齿轮与页面圆角清楚，18 px 行内仍可辨认。
+- **重跑注意**：`scripts/extract_tuanjie_icons.py` 的 `ICONS` 没有 toml 条目，重跑**不会生成也不会覆盖**
+  这两张 PNG；改图请直接替换文件。需要重生成时在仓库根目录跑（依赖 Pillow + numpy）：
+
+```sh
+python3 - <<'PY'
+from PIL import Image
+import numpy as np
+
+# 旧图 RGB 是预乘 alpha（边缘 RGB = alpha/255 × 页灰 127）：在预乘空间 Lanczos 缩到 64² 后再解预乘。
+src = np.asarray(Image.open("Preferences/Textures/toml_icon.png").convert("RGBA")).astype(np.float32)
+
+def lanczos(channel):
+    return np.asarray(
+        Image.fromarray(channel, mode="F").resize((64, 64), Image.Resampling.LANCZOS),
+        dtype=np.float32,
+    )
+
+r, g, b, a = (lanczos(src[..., i]) for i in range(4))
+alpha = np.clip(a + 0.5, 0, 255).astype(np.uint8)
+mask = alpha > 0
+rgb = np.zeros((64, 64, 3), np.float32)
+for i, ch in enumerate((r, g, b)):
+    rgb[..., i][mask] = np.clip(ch[mask] * 255.0 / a[mask] + 0.5, 0, 255)
+out = Image.fromarray(np.dstack([rgb, alpha]).astype(np.uint8), "RGBA")
+for path in (
+    "Preferences/Textures/project/types/toml.png",
+    "Preferences/Textures/project/types/light/toml.png",
+):
+    out.save(path, optimize=True)
+PY
+```
+
+旧图 `Preferences/Textures/toml_icon.png` 本身留在原处不动（旧样式仍引用它）。
+
 ## 为什么是 64×64 / 32×32
 
 编辑器资源包里的原图是 256×256–2048×2048，而 `egui_extras` 0.35 的图片加载器**忽略 size hint**
@@ -93,7 +143,9 @@ python scripts/extract_tuanjie_icons.py --editor "D:/UnityInstalls/2022.3.62t6"
 
 脚本会读取 `<editor>/Editor/Data/Resources/tuanjie editor resources`
 （Unity 安装里是 `unity editor resources`），按名字取出 Texture2D，Lanczos 缩到 64² 写出。
-`types/script.png` 与 `types/light/script.png` 不在脚本输出里，重跑不会覆盖它们（见下节）。
+`types/script.png` / `types/light/script.png` 与 `types/toml.png` / `types/light/toml.png` 不在脚本输出里，
+重跑不会覆盖它们（见上文）。
 
-**provenance**：除 `types/script.png` / `types/light/script.png`（项目原创 Rust 图标）外，
-这些图像是 Unity/Tuanjie 编辑器自带素材，不是本项目原创。
+**provenance**：`types/script.png` / `types/light/script.png` 是项目原创 Rust 图标；
+`types/toml.png` / `types/light/toml.png` 沿用旧引擎的 `Preferences/Textures/toml_icon.png`（缩到 64²）；
+其余图像是 Unity/Tuanjie 编辑器自带素材，不是本项目原创。

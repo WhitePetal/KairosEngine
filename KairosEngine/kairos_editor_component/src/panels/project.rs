@@ -36,9 +36,9 @@ use egui::{
 };
 use kairos_editor_core::project::search::{SearchQuery, SearchScope};
 use kairos_editor_core::project::{
-    CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateEntry, CreateKind,
-    FileTypeRegistry, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath, SelectMode,
-    name_collides, validate_name,
+    CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateEntry, CreateKind, Node,
+    NodeId, ProjectState, ProjectTree, ProjectView, RelPath, SelectMode, name_collides,
+    validate_name,
 };
 use kairos_editor_core::{Action, ProjectAction};
 use kairos_editor_widgets::button::{Button, ButtonStyle};
@@ -97,16 +97,29 @@ struct DeleteDialog {
     offset: Vec2,
 }
 
-/// A tree drag in flight: the entries being moved, the pointer, and the
+/// Which pane's drop target the pointer is on while a drag is in flight.
+///
+/// The tree and the content grid both report the item under the pointer; the
+/// panel resolves the one that is actually under the pointer to a folder and
+/// highlights it in that pane only. A content folder is a target directly; a
+/// tree row targets the nearest folder owning it ([`drop_directory`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragSurface {
+    Tree,
+    Content,
+}
+
+/// A project drag in flight: the entries being moved, the pointer, and the
 /// directory the pointer would drop them into (validated against the tree).
 ///
-/// The widget reports the interaction (start, target row, release); the payload,
-/// the ghost and the move rules are the panel's, because the widget has no
-/// domain types (T2).
+/// It can start on a tree row or on a content cell; either way the payload, the
+/// ghost and the move rules are the panel's, because the widgets have no domain
+/// types (T2). `target_surface` says which pane owns the highlighted target.
 struct DragMove {
     sources: Vec<RelPath>,
     pos: Pos2,
     target: Option<RelPath>,
+    target_surface: Option<DragSurface>,
     /// What the ghost shows: the single entry's display name, or the count.
     label: String,
 }
@@ -385,6 +398,17 @@ impl Panel for ProjectPanel {
         let search_focused_before = ui.memory(|memory| memory.has_focus(search_id));
         let search_was_active = search.is_active();
 
+        // Escape abandons a project drag in flight: forget the payload now so
+        // the release cannot turn into a move. The widget sessions still end on
+        // the release (or are reset the next time they draw); the panel ignores
+        // their dragging / drop_target while `drag` is None, and the ghost goes
+        // away immediately. Escape does not also clear the search or selection
+        // in the same press — the next press does.
+        let drag_cancelled = esc_pressed && drag.is_some() && !modal_owner;
+        if drag_cancelled {
+            *drag = None;
+        }
+
         // The Create menu is drawn with the toolbar; its command is applied
         // after the bar returns so the popup closure never mutates panel state.
         let mut toolbar_command = None;
@@ -427,11 +451,12 @@ impl Panel for ProjectPanel {
         // once the search is gone, reaches them and clears the selection.
         let search_focused_after = ui.memory(|memory| memory.has_focus(search_id));
         let field_has_focus = search_focused_before || search_focused_after;
-        if esc_pressed && !modal_owner && search_was_active && !field_has_focus {
+        if esc_pressed && !modal_owner && !drag_cancelled && search_was_active && !field_has_focus {
             search.clear();
             search.sync();
         }
-        let escape_handled = esc_pressed && !modal_owner && (field_has_focus || search_was_active);
+        let escape_handled =
+            esc_pressed && !modal_owner && (field_has_focus || search_was_active || drag_cancelled);
 
         let body = Rect::from_min_max(pos2(ui.max_rect().left(), bar.bottom()), ui.max_rect().max);
         let status_height = style.status_height.min(body.height() * 0.5).max(0.0);
@@ -608,11 +633,18 @@ impl Panel for ProjectPanel {
             .filter(|edit| !edit.in_content)
             .and_then(|edit| project.tree.find(&edit.path));
         // The drop highlight is the panel's decision (the target is validated),
-        // so the widget only paints the row it is told about.
+        // so the widget only paints the row it is told about. Only the pane
+        // that owns the current target highlights it: a content folder that
+        // also happens to be an expanded tree row must not light up both.
         let highlight_id = drag
             .as_ref()
+            .filter(|state| state.target_surface == Some(DragSurface::Tree))
             .and_then(|state| state.target.as_ref())
             .and_then(|path| project.tree.find(path));
+        // A drag started in the tree is already known to the content pane on
+        // its start frame; one started in the content pane becomes visible to
+        // the tree on the next pass (the panel owns the session).
+        let drag_in_flight = drag.is_some();
         let mut tree_output = TreeOutput::default();
         ui.scope_builder(egui::UiBuilder::new().max_rect(tree_rect), |ui| {
             let mut view = TreeView::new("project-tree", row_ids, &tree_style, |id| {
@@ -626,6 +658,7 @@ impl Panel for ProjectPanel {
                 )
                 .unwrap_or_else(rows::missing_row)
             });
+            view = view.drag_active(drag_in_flight);
             if let Some(id) = scroll_to_id {
                 view = view.scroll_to(id);
             }
@@ -645,10 +678,19 @@ impl Panel for ProjectPanel {
             row_actions(project, &output, modifiers, menu, search, out);
             tree_output = output;
         });
-        // The drag is advanced after the pass that reported it: the payload is
-        // captured on the start frame, the target follows the pointer, and the
-        // release becomes one move action or the blocked dialog (T7).
-        drag_actions(ui, project, &tree_output, drag, move_blocked, out);
+        let content_drag_active = drag_in_flight || tree_output.dragging;
+        let content_highlight_id = drag
+            .as_ref()
+            .filter(|state| state.target_surface == Some(DragSurface::Content))
+            .and_then(|state| state.target.as_ref())
+            .and_then(|path| {
+                content_items.iter().copied().find(|id| {
+                    project
+                        .tree
+                        .node(*id)
+                        .is_some_and(|node| &node.path == path)
+                })
+            });
 
         // --- right pane ---
         let mut content_output = ContentOutput::default();
@@ -665,6 +707,8 @@ impl Panel for ProjectPanel {
                 content_scroll_id,
                 reset_scroll,
                 rename,
+                content_drag_active,
+                content_highlight_id,
             );
         });
         *content_focused = content_output.focused;
@@ -691,6 +735,19 @@ impl Panel for ProjectPanel {
             modifiers,
             menu,
             search,
+            out,
+        );
+        // The drag is advanced after both panes reported: the payload is
+        // captured on the start frame (whichever pane owns it), the target
+        // follows the pointer across panes, and the release becomes one move
+        // action or the blocked dialog (T7).
+        drag_actions(
+            ui,
+            project,
+            &tree_output,
+            &content_output,
+            drag,
+            move_blocked,
             out,
         );
 
@@ -1357,11 +1414,7 @@ fn apply_menu_command(
         }
         MenuCommand::Rename { path } => {
             if let Some(node) = project.tree.get(&path) {
-                *rename = Some(rename_edit(
-                    node,
-                    source == MenuSource::Content,
-                    &project.file_types,
-                ));
+                *rename = Some(rename_edit(node, source == MenuSource::Content));
             }
         }
         // The panel does not own the OS clipboard: it asks egui to put a string
@@ -1454,7 +1507,7 @@ fn pending_create_ready(
         return;
     }
     if let Some(node) = project.tree.get(&create.path) {
-        *rename = Some(rename_edit(node, create.in_content, &project.file_types));
+        *rename = Some(rename_edit(node, create.in_content));
         *pending = None;
         return;
     }
@@ -1468,22 +1521,13 @@ fn pending_create_ready(
 
 /// The rename editor for one node.
 ///
-/// The buffer is the name the row shows, not the entry's whole name: a file's
-/// extension is its type, shown in the suffix column, and must not be editable
-/// through a rename. The suffix is put back when the commit becomes an action.
-fn rename_edit(node: &Node, in_content: bool, file_types: &FileTypeRegistry) -> RenameEdit {
-    // The editor starts from exactly what the cell/row displays. A registered
-    // file shows its stem (the extension is put back on commit); a folder and a
-    // content-grid unregistered file show their whole name (and commit it
-    // verbatim). A tree row of an unregistered file still shows the stem,
-    // because the tree has a suffix column.
-    let full_name_in_content =
-        in_content && !node.is_folder() && file_types.lookup(node.name()).is_none();
-    let buffer = if full_name_in_content {
-        node.name().to_owned()
-    } else {
-        rows::display_name(node.name(), node.is_folder()).to_owned()
-    };
+/// The buffer is the name the row/cell shows, not the entry's whole name: a
+/// file's extension is its type, shown in the suffix column, and must not be
+/// editable through a rename. The suffix is put back when the commit becomes
+/// an action. The tree and the content pane edit the same text now, so a file
+/// cannot be renamed one way in the grid and another way in the tree.
+fn rename_edit(node: &Node, in_content: bool) -> RenameEdit {
+    let buffer = rows::display_name(node.name(), node.is_folder()).to_owned();
     RenameEdit {
         path: node.path.clone(),
         buffer,
@@ -1522,11 +1566,6 @@ fn edit_actions(
     }
     let path = edit.path.clone();
     let buffer = edit.buffer.clone();
-    // A content-grid unregistered file is displayed (and edited) by its whole
-    // name, while a registered file's editor holds only the stem and commits by
-    // appending the original extension. Folders are whole-name in both panes.
-    let edits_full_name =
-        edit.in_content && !node.is_folder() && project.file_types.lookup(node.name()).is_none();
     // The buffer is the name without its extension, so it is validated as a name
     // on its own: an empty buffer would otherwise build ".png", which is a valid
     // hidden file name rather than the error the user made.
@@ -1536,11 +1575,10 @@ fn edit_actions(
         }
         return;
     }
-    // Put the original extension back when the editor only held the stem: it
-    // never showed the extension, so a rename cannot drop or change a file's
-    // type. An unregistered content-grid file carried its whole name instead.
+    // Put the original extension back: the editor only held the stem, so a
+    // rename cannot drop or change a file's type. Both panes follow this rule.
     let name = match (node.is_folder(), rows::suffix(node.name())) {
-        (false, Some(extension)) if !edits_full_name => format!("{buffer}.{extension}"),
+        (false, Some(extension)) => format!("{buffer}.{extension}"),
         _ => buffer,
     };
     let unchanged = node.name() == name;
@@ -1663,7 +1701,7 @@ fn keyboard(
             if let Some(path) = rename_target(project, view.anchor.as_ref())
                 && let Some(node) = tree.get(&path)
             {
-                *rename = Some(rename_edit(node, false, &project.file_types));
+                *rename = Some(rename_edit(node, false));
             }
         } else if input.key_pressed(Key::Delete) {
             let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
@@ -1938,7 +1976,7 @@ fn content_keyboard(
             if let Some(path) = rename_target(project, view.anchor.as_ref())
                 && let Some(node) = tree.get(&path)
             {
-                *rename = Some(rename_edit(node, true, &project.file_types));
+                *rename = Some(rename_edit(node, true));
             }
         } else if input.key_pressed(Key::Delete) {
             let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
@@ -2022,43 +2060,41 @@ fn content_keyboard(
     }
 }
 
-/// Advance the tree drag: capture the payload on the start frame, follow the
-/// pointer, and turn the release into one move action or the blocked dialog.
+/// Advance a project drag, whichever pane it started in: capture the payload
+/// on the start frame, follow the pointer across both panes, and turn the
+/// release into one move action or the blocked dialog.
 ///
-/// The widget reports drag_started / dragging / drop_target / drag_stopped; the
+/// The widgets report drag_started / dragging / drop_target / drag_stopped; the
 /// payload, the ghost and the rules (a directory, not inside the moved entry,
-/// not the same parent, no name collision) are the panel's (T2/T7).
+/// not the same parent, no name collision) are the panel's (T2/T7). A tree row
+/// resolves to the nearest folder owning it ([`drop_directory`]); a content item
+/// is a target only when it is itself a folder ([`content_drop_directory`]).
+/// Either pane can be the source or the target, so a content item can be
+/// dropped on a tree folder and a tree row on a content folder.
 fn drag_actions(
     ui: &Ui,
     project: &ProjectState,
-    output: &TreeOutput<NodeId>,
+    tree_output: &TreeOutput<NodeId>,
+    content_output: &ContentOutput,
     drag: &mut Option<DragMove>,
     move_blocked: &mut Option<MoveBlockedDialog>,
     out: &mut UiOut,
 ) {
-    if let Some(id) = output.drag_started
-        && let Some(node) = project.tree.node(id)
+    // The widget that owns the drag may not be drawn this pass (the content
+    // list went empty under the gesture) or the release may have landed outside
+    // every widget. If the button is up and neither pane reported a drag end,
+    // abandon the payload: a stale ghost must not revive and turn the next
+    // release into a move.
+    if !ui.input(|input| input.pointer.primary_down())
+        && drag.is_some()
+        && !tree_output.drag_stopped
+        && !content_output.drag_stopped
     {
-        let sources = if project.view.selection.contains(&node.path) {
-            let selected: Vec<RelPath> = project.view.selection.iter().cloned().collect();
-            top_level_paths(&project.tree, selected)
-        } else {
-            vec![node.path.clone()]
-        };
-        let label = match sources.as_slice() {
-            [only] => project
-                .tree
-                .get(only)
-                .map(|node| rows::display_name(node.name(), node.is_folder()).to_owned())
-                .unwrap_or_else(|| only.name().to_owned()),
-            sources => format!("{} items", sources.len()),
-        };
-        *drag = Some(DragMove {
-            sources,
-            pos: pointer_position(ui).unwrap_or_else(|| ui.max_rect().center()),
-            target: None,
-            label,
-        });
+        *drag = None;
+    }
+
+    if let Some(id) = tree_output.drag_started.or(content_output.drag_started) {
+        *drag = begin_drag(ui, project, id);
     }
 
     if let Some(state) = drag.as_mut() {
@@ -2066,20 +2102,41 @@ fn drag_actions(
             state.pos = pos;
         }
         // The release frame reports where the drag ended, so it has to be
-        // resolved as well: otherwise the move would use the row the pointer
-        // was over one frame earlier.
-        if output.dragging || output.drag_stopped {
-            state.target = output
-                .drop_target
-                .and_then(|id| drop_directory(&project.tree, &state.sources, id));
-        }
+        // resolved as well: otherwise the move would use the target the pointer
+        // was over one frame earlier. Both widgets report drop_target only while
+        // a drag is in flight (their own, or one the panel told them is active),
+        // so the pointer's pane is the one that supplies a target. A content
+        // cell is a target only if it is a folder; a tree row resolves to its
+        // nearest folder.
+        let content_target = content_output
+            .drop_target
+            .and_then(|id| content_drop_directory(&project.tree, &state.sources, id))
+            .map(|path| (path, DragSurface::Content));
+        let tree_target = tree_output
+            .drop_target
+            .and_then(|id| drop_directory(&project.tree, &state.sources, id))
+            .map(|path| (path, DragSurface::Tree));
+        let target = content_target.or(tree_target);
+        state.target = target.as_ref().map(|(path, _)| path.clone());
+        state.target_surface = target.map(|(_, surface)| surface);
     }
 
-    if output.drag_stopped
+    if (tree_output.drag_stopped || content_output.drag_stopped)
         && let Some(state) = drag.take()
         && let Some(target) = state.target
     {
-        if let Some(path) = move_conflict(&project.tree, &state.sources, &target) {
+        // Entries that already sit directly in the target are no-ops within a
+        // mixed selection (search results make this reachable); dropping them
+        // before the collision check keeps them from blocking the real moves.
+        let sources: Vec<RelPath> = state
+            .sources
+            .into_iter()
+            .filter(|source| source.parent().as_ref() != Some(&target))
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        if let Some(path) = move_conflict(&project.tree, &sources, &target) {
             // T7: a name that already exists in the target is a blocking dialog,
             // not a half-done move; the reducer repeats the check for a stale
             // snapshot, but the panel must not ask it to.
@@ -2090,11 +2147,41 @@ fn drag_actions(
             });
         } else {
             out.push(Action::Project(ProjectAction::MoveRequested {
-                paths: state.sources,
+                paths: sources,
                 target,
             }));
         }
     }
+}
+
+/// Capture the payload of a drag that just started on `id`, from either pane.
+///
+/// A selected source drags the whole selection (top-level entries only); an
+/// unselected source drags just itself. The label is the one entry's display
+/// name — the same stem the row/cell shows — or `N items` for a multi-selection.
+fn begin_drag(ui: &Ui, project: &ProjectState, id: NodeId) -> Option<DragMove> {
+    let node = project.tree.node(id)?;
+    let sources = if project.view.selection.contains(&node.path) {
+        let selected: Vec<RelPath> = project.view.selection.iter().cloned().collect();
+        top_level_paths(&project.tree, selected)
+    } else {
+        vec![node.path.clone()]
+    };
+    let label = match sources.as_slice() {
+        [only] => project
+            .tree
+            .get(only)
+            .map(|node| rows::display_name(node.name(), node.is_folder()).to_owned())
+            .unwrap_or_else(|| only.name().to_owned()),
+        sources => format!("{} items", sources.len()),
+    };
+    Some(DragMove {
+        sources,
+        pos: pointer_position(ui).unwrap_or_else(|| ui.max_rect().center()),
+        target: None,
+        target_surface: None,
+        label,
+    })
 }
 
 /// The pointer position in screen points while a drag is in flight.
@@ -2135,22 +2222,51 @@ fn drop_directory(tree: &ProjectTree, sources: &[RelPath], hovered: NodeId) -> O
     while let Some(id) = cursor {
         let node = tree.node(id)?;
         if node.is_folder() {
-            // `is_under` is inclusive: this also rejects dropping a folder on
-            // itself or on one of its own children.
-            if sources.iter().any(|source| node.path.is_under(source)) {
-                return None;
-            }
-            if sources
-                .iter()
-                .all(|source| source.parent().as_ref() == Some(&node.path))
-            {
-                return None;
-            }
-            return Some(node.path.clone());
+            return drop_into_folder(sources, node);
         }
         cursor = node.parent;
     }
     None
+}
+
+/// The folder a content cell accepts a drop into, or `None`.
+///
+/// Unlike a tree row, a content cell is its own folder or nothing: pointing at
+/// a file does not mean "its parent directory" here, because in the normal
+/// directory view that parent is the folder every dragged entry already lives
+/// in. In search results the same rule keeps a file from becoming a surprise
+/// drop target for its parent folder.
+fn content_drop_directory(
+    tree: &ProjectTree,
+    sources: &[RelPath],
+    hovered: NodeId,
+) -> Option<RelPath> {
+    let node = tree.node(hovered)?;
+    if node.is_folder() {
+        drop_into_folder(sources, node)
+    } else {
+        None
+    }
+}
+
+/// Validate one folder as a drop target, or `None` when the drop is not a move.
+///
+/// Rejected here, before anything is highlighted: the dragged entry itself or
+/// a descendant of one (that would destroy it), and the directory every entry
+/// already lives in (a no-op).
+fn drop_into_folder(sources: &[RelPath], folder: &Node) -> Option<RelPath> {
+    // `is_under` is inclusive: this also rejects dropping a folder on itself or
+    // on one of its own children.
+    if sources.iter().any(|source| folder.path.is_under(source)) {
+        return None;
+    }
+    if sources
+        .iter()
+        .all(|source| source.parent().as_ref() == Some(&folder.path))
+    {
+        return None;
+    }
+    Some(folder.path.clone())
 }
 
 /// The first dragged entry whose name is already taken in the target directory,
@@ -4750,6 +4866,506 @@ mod tests {
                 .unwrap_or_else(|| panic!("{label:?} is not painted in the content pane"));
             self.click(rect.center())
         }
+
+        /// Drag the content cell whose label is `from_label` onto the cell whose
+        /// label is `to_label` (both in the content pane).
+        fn content_drag_labels(&mut self, from_label: &str, to_label: &str) -> Vec<Action> {
+            let from = self
+                .content_text_rect(from_label)
+                .unwrap_or_else(|| panic!("{from_label:?} is not painted in the content pane"))
+                .center();
+            let to = self
+                .content_text_rect(to_label)
+                .unwrap_or_else(|| panic!("{to_label:?} is not painted in the content pane"))
+                .center();
+            self.drag(from, to)
+        }
+    }
+
+    /// Content items drag like tree rows: holding a cell and releasing it on a
+    /// folder tile is one `MoveRequested`, and the payload is the cell's path.
+    #[test]
+    fn dragging_a_content_cell_onto_a_folder_cell_asks_to_move_it() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+
+        let actions = harness.content_drag_labels("readme", "models");
+
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::MoveRequested {
+                    paths: vec![rel("res/readme.md")],
+                    target: rel("res/models"),
+                }
+            ),
+            "the content drop must become one move action: {actions:?}"
+        );
+        assert!(harness.panel.move_blocked.is_none());
+    }
+
+    /// The same gesture in the one-per-row list mode: the row is a drag source
+    /// and a folder row is a drop target, like the tree's rows.
+    #[test]
+    fn dragging_a_content_list_row_onto_a_folder_row_asks_to_move_it() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        harness.state.project.view.content_icon_size = 0.0;
+
+        let actions = harness.content_drag_labels("readme", "models");
+
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::MoveRequested {
+                    paths: vec![rel("res/readme.md")],
+                    target: rel("res/models"),
+                }
+            ),
+            "a list row drags the same as a grid tile: {actions:?}"
+        );
+    }
+
+    /// A drag crosses the pane boundary: a content item can be dropped on a
+    /// visible folder row in the tree, where the target is the nearest folder
+    /// owning the row (the tree's usual drop rule).
+    #[test]
+    fn dragging_a_content_item_onto_a_tree_folder_asks_to_move_it() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let from = harness
+            .content_text_rect("readme")
+            .expect("readme is painted in the content pane")
+            .center();
+
+        // Root rows with nothing expanded: res (0), Library (1).
+        let actions = harness.drag(from, row_center(1));
+
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::MoveRequested {
+                    paths: vec![rel("res/readme.md")],
+                    target: rel("Library"),
+                }
+            ),
+            "dropping a content item on a tree folder is a move: {actions:?}"
+        );
+    }
+
+    /// The reverse direction works too: a tree row dragged onto a content
+    /// folder tile targets that folder. Both panes feed the same drag session.
+    #[test]
+    fn dragging_a_tree_row_onto_a_content_folder_asks_to_move_it() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let to = harness
+            .content_text_rect("empty")
+            .expect("empty is painted in the content pane")
+            .center();
+
+        // Root rows: res (0), Library (1). Drag Library onto res/empty.
+        let actions = harness.drag(row_center(1), to);
+
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::MoveRequested {
+                    paths: vec![rel("Library")],
+                    target: rel("res/empty"),
+                }
+            ),
+            "dropping a tree row on a content folder is a move: {actions:?}"
+        );
+    }
+
+    /// While a content drag is held, the ghost names the multi-selection and
+    /// the accepted folder tile is the only thing that gets the drop wash and
+    /// outline; the release then moves the whole top-level selection.
+    #[test]
+    fn the_content_drag_paints_its_ghost_and_tile_highlight() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(rel("res/materials"));
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(rel("res/readme.md"));
+        let from = harness
+            .content_text_rect("readme")
+            .expect("readme is painted")
+            .center();
+        let to = harness
+            .content_text_rect("empty")
+            .expect("empty is painted")
+            .center();
+
+        let _ = harness.actions(press(from));
+        let _ = harness.actions(vec![Event::PointerMoved(to)]);
+        let output = harness.frame_output(Vec::new());
+        let texts = painted_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "2 items"),
+            "the ghost shows how many entries are moving: {texts:?}"
+        );
+        let style = ProjectStyle::dark();
+        let drop_stroke = egui::Stroke::new(style.drop_stroke_width, style.drop_stroke.to_egui());
+        let mut painted = Vec::new();
+        for clipped in &output.shapes {
+            flatten(&clipped.shape, &mut painted);
+        }
+        let wash = painted
+            .iter()
+            .find(|painted| painted.fill == style.drop_fill.to_egui())
+            .unwrap_or_else(|| panic!("the accepted content tile is washed: {painted:?}"));
+        assert!(
+            wash.rect.contains(to),
+            "the drop wash is the folder tile the pointer is on: {:?} vs {to:?}",
+            wash.rect
+        );
+        let outline = painted
+            .iter()
+            .find(|painted| painted.stroke == drop_stroke)
+            .unwrap_or_else(|| panic!("the accepted content tile is outlined: {painted:?}"));
+        assert_eq!(
+            outline.rect, wash.rect,
+            "the outline and the wash cover the same tile"
+        );
+
+        let actions = harness.actions(release(to));
+        let moved = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Project(ProjectAction::MoveRequested { paths, target }) => {
+                    Some((paths.clone(), target.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the release is one move action: {actions:?}"));
+        assert_eq!(moved.1, rel("res/empty"));
+        assert_eq!(moved.0.len(), 2, "both selected entries move: {moved:?}");
+        assert!(moved.0.contains(&rel("res/materials")));
+        assert!(moved.0.contains(&rel("res/readme.md")));
+    }
+
+    /// A content drop on a target that already has one of the names is blocked
+    /// with the same dialog as a tree move; nothing is sent to the reducer.
+    #[test]
+    fn a_content_move_onto_a_taken_name_is_blocked_with_a_dialog() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state.project.tree.assemble(
+            &[
+                entry("res", NodeKind::Folder),
+                entry("res/a", NodeKind::Folder),
+                entry("res/b", NodeKind::Folder),
+                entry("res/b/a", NodeKind::Folder),
+            ],
+            &[],
+            false,
+        );
+        harness.state.project.view.active = Some(rel("res"));
+
+        let actions = harness.content_drag_labels("a", "b");
+
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::MoveRequested { .. })
+            )),
+            "a blocked content move must not reach the reducer: {actions:?}"
+        );
+        let dialog = harness
+            .panel
+            .move_blocked
+            .as_ref()
+            .unwrap_or_else(|| panic!("the blocking dialog is open; actions {actions:?}"));
+        assert_eq!(dialog.path, rel("res/a"));
+        assert_eq!(dialog.target, rel("res/b"));
+    }
+
+    /// Searching flattens the tree into the content pane, so both a folder and
+    /// its descendant can be on screen. Dropping the folder onto its own
+    /// descendant is not a move and must not highlight or emit anything.
+    #[test]
+    fn a_search_result_drag_rejects_a_folder_into_its_own_subtree() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state.project.tree.assemble(
+            &[
+                entry("drag", NodeKind::Folder),
+                entry("drag/drag_inner", NodeKind::Folder),
+                entry("drag/drag_inner/drag_deep", NodeKind::Folder),
+                entry("drag/drag_note.md", NodeKind::File),
+            ],
+            &[],
+            false,
+        );
+        let _ = harness.type_search("drag");
+        let from = harness
+            .content_text_rect("drag")
+            .expect("the root drag folder is a result")
+            .center();
+        let to = harness
+            .content_text_rect("drag_inner")
+            .expect("its child folder is a result")
+            .center();
+
+        let _ = harness.actions(press(from));
+        let _ = harness.actions(vec![Event::PointerMoved(to)]);
+        assert!(
+            harness
+                .panel
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.target.is_none() && drag.target_surface.is_none()),
+            "a folder cannot be dropped inside itself: {:?}",
+            harness.panel.drag.as_ref().map(|drag| &drag.target)
+        );
+        let actions = harness.actions(release(to));
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::MoveRequested { .. })
+            )),
+            "self-nesting is not a move: {actions:?}"
+        );
+        assert!(harness.panel.move_blocked.is_none());
+    }
+
+    /// In the content pane only a folder accepts a drop; pointing a file drag
+    /// at another file is not a move, and no tile is highlighted.
+    #[test]
+    fn a_content_file_is_not_a_drop_target() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state.project.tree.assemble(
+            &[
+                entry("res", NodeKind::Folder),
+                entry("res/one.md", NodeKind::File),
+                entry("res/two.md", NodeKind::File),
+            ],
+            &[],
+            false,
+        );
+        harness.state.project.view.active = Some(rel("res"));
+        let from = harness
+            .content_text_rect("one")
+            .expect("one is painted")
+            .center();
+        let to = harness
+            .content_text_rect("two")
+            .expect("two is painted")
+            .center();
+
+        let _ = harness.actions(press(from));
+        let _ = harness.actions(vec![Event::PointerMoved(to)]);
+        let style = ProjectStyle::dark();
+        let output = harness.frame_output(Vec::new());
+        let mut painted = Vec::new();
+        for clipped in &output.shapes {
+            flatten(&clipped.shape, &mut painted);
+        }
+        assert!(
+            !painted
+                .iter()
+                .any(|painted| painted.fill == style.drop_fill.to_egui()),
+            "a file is not a folder drop target, so nothing is washed: {painted:?}"
+        );
+        let actions = harness.actions(release(to));
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::MoveRequested { .. })
+            )),
+            "releasing on a file does nothing: {actions:?}"
+        );
+    }
+
+    /// Escape abandons a content drag in flight: the ghost and target go away,
+    /// the selection is left alone, and the release cannot become a move.
+    #[test]
+    fn escape_cancels_a_content_drag_without_moving() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(rel("res/materials"));
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(rel("res/readme.md"));
+        let from = harness
+            .content_text_rect("readme")
+            .expect("readme is painted")
+            .center();
+        let to = harness
+            .content_text_rect("models")
+            .expect("models is painted")
+            .center();
+
+        let _ = harness.actions(press(from));
+        let _ = harness.actions(vec![Event::PointerMoved(to)]);
+        assert!(harness.panel.drag.is_some(), "the drag is in flight");
+
+        let _ = harness.actions(key(egui::Key::Escape));
+        assert!(
+            harness.panel.drag.is_none(),
+            "Escape abandons the drag payload"
+        );
+        assert!(
+            harness
+                .state
+                .project
+                .view
+                .selection
+                .contains(&rel("res/readme.md")),
+            "Escape cancels the drag, not the selection"
+        );
+        assert!(
+            !harness.texts().iter().any(|text| text == "2 items"),
+            "the drag ghost is gone after Escape"
+        );
+
+        let actions = harness.actions(release(to));
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::MoveRequested { .. })
+            )),
+            "releasing after Escape must not move anything: {actions:?}"
+        );
+        assert!(harness.panel.move_blocked.is_none());
+        assert!(
+            harness.panel.drag.is_none(),
+            "the finished widget session cannot revive the drag"
+        );
+    }
+
+    /// The tree drag gets the same Escape cancellation (it previously kept the
+    /// payload and moved on release too).
+    #[test]
+    fn escape_cancels_a_tree_drag_without_moving() {
+        let mut harness = ProjectHarness::new(&[]);
+        let _ = harness.actions(press(row_center(0)));
+        let _ = harness.actions(vec![Event::PointerMoved(row_center(1))]);
+        assert!(harness.panel.drag.is_some());
+
+        let _ = harness.actions(key(egui::Key::Escape));
+        assert!(harness.panel.drag.is_none());
+        let actions = harness.actions(release(row_center(1)));
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::MoveRequested { .. })
+            )),
+            "releasing after Escape must not move the tree row: {actions:?}"
+        );
+    }
+
+    /// A drag whose content list disappears mid-gesture (here: the search was
+    /// cleared while the active folder is empty) has no widget left to report
+    /// the release. The panel must drop the payload from the pointer state
+    /// instead of keeping a ghost that revives when a list appears again.
+    #[test]
+    fn a_drag_whose_content_list_disappears_does_not_move_on_release() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res/empty"));
+        let _ = harness.type_search("readme");
+        let from = harness
+            .content_text_rect("readme")
+            .expect("the search result is painted")
+            .center();
+        let moved = from + vec2(20.0, 0.0);
+
+        let _ = harness.actions(press(from));
+        let _ = harness.actions(vec![Event::PointerMoved(moved)]);
+        assert!(
+            harness.panel.drag.is_some(),
+            "the search-result drag is in flight"
+        );
+
+        // The query goes away without Escape (e.g. a host/rescan change): the
+        // active folder is empty, so the grid is not drawn this pass.
+        harness.panel.search.clear();
+        let _ = harness.frame_output(Vec::new());
+        assert!(
+            harness.panel.drag.is_some(),
+            "no drawn widget reported the release yet"
+        );
+
+        let actions = harness.actions(release(moved));
+        assert!(
+            harness.panel.drag.is_none(),
+            "a release with no owning widget drops the stale payload"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::MoveRequested { .. })
+            )),
+            "a vanished list must not turn the release into a move: {actions:?}"
+        );
+        assert!(harness.panel.move_blocked.is_none());
+    }
+
+    /// Search results can put a direct child of the target and an entry from
+    /// outside it into one selection. The child is already in place; it must be
+    /// a no-op rather than a self-collision that blocks the real move.
+    #[test]
+    fn a_mixed_content_selection_skips_entries_already_in_the_target() {
+        let mut state = EditorState::default();
+        state.project = ProjectState::at("D:/project");
+        state.project.tree.assemble(
+            &[
+                entry("res", NodeKind::Folder),
+                entry("res/move-dest", NodeKind::Folder),
+                entry("res/move-dest/move-a.md", NodeKind::File),
+                entry("res/move-b.md", NodeKind::File),
+            ],
+            &[],
+            false,
+        );
+        let mut harness = ProjectHarness::from_state(state);
+        let _ = harness.type_search("move");
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(rel("res/move-b.md"));
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(rel("res/move-dest/move-a.md"));
+
+        let actions = harness.content_drag_labels("move-b", "move-dest");
+
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::MoveRequested {
+                    paths: vec![rel("res/move-b.md")],
+                    target: rel("res/move-dest"),
+                }
+            ),
+            "the target's own child is skipped; the other entry moves: {actions:?}"
+        );
+        assert!(
+            harness.panel.move_blocked.is_none(),
+            "the target child must not block the move as a self-collision"
+        );
     }
 
     fn search_texts(query: &str) -> Vec<String> {
@@ -5940,16 +6556,17 @@ mod tests {
         }
     }
 
-    /// The content grid edits what it shows: registered files edit the stem and
-    /// keep their extension on commit, while an unregistered file has its whole
-    /// name in the cell and commits that whole name unchanged.
+    /// The content grid edits what it shows, with the tree's rule: a file's
+    /// cell shows the stem, so the editor starts from the stem and puts the
+    /// original extension back on commit. A TOML file is not special any more.
     #[test]
-    fn content_grid_renames_unregistered_files_by_their_full_name() {
+    fn content_grid_renames_files_by_their_stem_and_keeps_the_extension() {
         let mut harness = ProjectHarness::new(&[]);
         harness.state.project.tree.assemble(
             &[
                 entry("res", NodeKind::Folder),
                 entry("res/Cargo.toml", NodeKind::File),
+                entry("res/notes.xyz", NodeKind::File),
             ],
             &[],
             false,
@@ -5960,19 +6577,19 @@ mod tests {
             .get(&rel("res/Cargo.toml"))
             .expect("Cargo.toml");
 
-        let content_edit = rename_edit(node, true, &project.file_types);
+        let content_edit = rename_edit(node, true);
         assert_eq!(
-            content_edit.buffer, "Cargo.toml",
-            "the editor starts from the full label the cell showed"
+            content_edit.buffer, "Cargo",
+            "the editor starts from the stem the cell showed"
         );
-        let tree_edit = rename_edit(node, false, &project.file_types);
+        let tree_edit = rename_edit(node, false);
         assert_eq!(
             tree_edit.buffer, "Cargo",
-            "a tree row shows the stem next to its suffix column"
+            "the tree and the content grid edit the same stem"
         );
 
         let mut rename = Some(RenameEdit {
-            buffer: String::from("Cargo2.toml"),
+            buffer: String::from("Cargo2"),
             ..content_edit
         });
         let mut out = UiOut::new();
@@ -5985,7 +6602,30 @@ mod tests {
                     name: String::from("Cargo2.toml"),
                 }
             ),
-            "the whole name is committed without appending the extension twice: {out:?}"
+            "the original extension is put back on commit: {out:?}"
+        );
+
+        // The same rule applies to a file no family claims: its cell shows the
+        // stem, the editor edits that stem, and the bare extension is restored.
+        // (`Cargo.toml` above is a registered family; this one is not.)
+        let notes = project.tree.get(&rel("res/notes.xyz")).expect("notes.xyz");
+        let notes_edit = rename_edit(notes, true);
+        assert_eq!(notes_edit.buffer, "notes");
+        let mut rename = Some(RenameEdit {
+            buffer: String::from("notes2"),
+            ..notes_edit
+        });
+        let mut out = UiOut::new();
+        edit_actions(project, true, false, &mut rename, &mut out);
+        assert!(
+            has(
+                out.as_slice(),
+                &ProjectAction::RenameRequested {
+                    path: rel("res/notes.xyz"),
+                    name: String::from("notes2.xyz"),
+                }
+            ),
+            "an unregistered file keeps its extension on rename too: {out:?}"
         );
     }
 }

@@ -28,18 +28,28 @@
 //!   `ContentGridStyle::column_gap` horizontally and `row_gap` below, so
 //!   neighbouring tiles (and their hover/selection fills) never touch.
 //! - **The grid, not a cell, is the keyboard focus unit.** Cells sense clicks
-//!   but never take keyboard focus themselves; the grid claims one focusable
-//!   rect under the rows, requests focus on any primary click (a cell or empty
-//!   space) and reports [`ContentGridOutput::focused`] so the panel owns arrow
-//!   keys, Home/End, Enter, F2, Delete and Ctrl/Cmd+A. The arrow keys are locked
-//!   to the grid (like the tree) so egui's focus walk cannot steal them. The
-//!   widget reports [`ContentGridOutput::columns`] so the panel can move
+//!   and drags but never take keyboard focus themselves; the grid claims one
+//!   focusable rect under the rows, requests focus on any primary click (a cell
+//!   or empty space) and reports [`ContentGridOutput::focused`] so the panel owns
+//!   arrow keys, Home/End, Enter, F2, Delete and Ctrl/Cmd+A. The arrow keys are
+//!   locked to the grid (like the tree) so egui's focus walk cannot steal them.
+//!   The widget reports [`ContentGridOutput::columns`] so the panel can move
 //!   `columns` items per row without repeating the scrollbar-width math.
 //! - **Double clicks report both channels.** egui reports the second press of
 //!   a double click as a click too; like [`crate::tree::TreeView`], the grid
 //!   sets both [`ContentGridOutput::clicked`] and
 //!   [`ContentGridOutput::double_clicked`] on that frame and leaves precedence
 //!   to the caller ("double click wins" in the panel).
+//! - **A cell drag is a grid-level session.** A primary drag past egui's
+//!   threshold reports [`ContentGridOutput::drag_started`] on its source cell
+//!   and [`ContentGridOutput::dragging`] until the button is released, which
+//!   reports [`ContentGridOutput::drag_stopped`] even if the source cell has
+//!   scrolled out of view. While a drag is in flight — or the panel reports one
+//!   from another pane through [`ContentGrid::drag_active`] — the grid reports
+//!   the cell under the pointer as [`ContentGridOutput::drop_target`] and
+//!   auto-scrolls near its vertical edges. The widget holds no payload, paints
+//!   no ghost and never decides whether a drop is allowed: the panel applies
+//!   the move rules and calls [`ContentGrid::highlight`] on the accepted cell.
 //! - **Inline rename lives in the label rect.** [`ContentGrid::editing`] paints
 //!   a `TextEdit` over the cell's private label rect and reports Enter / lost
 //!   focus as [`ContentGridOutput::edit_committed`], Escape as
@@ -55,8 +65,9 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use egui::{
-    Align2, Color32, CornerRadius, EventFilter, FocusDirection, FontId, Key, Layout, Margin, Pos2,
-    Rect, ScrollArea, Sense, Stroke, TextEdit, TextureId, Ui, UiBuilder, pos2,
+    Align2, Color32, CornerRadius, EventFilter, FocusDirection, FontId, Key, Layout, Margin,
+    PointerButton, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureId, Ui,
+    UiBuilder, pos2,
     text::{LayoutJob, TextFormat, TextWrapping},
     vec2,
 };
@@ -72,6 +83,25 @@ const EDITING_ITEM_MEMORY: &str = "editing-item";
 /// of this frame *or* the previous one"), so an editor the panel keeps open
 /// would otherwise commit twice for one blur.
 const EDITING_COMMIT_MEMORY: &str = "editing-commit";
+/// Memory key for a cell drag in flight.
+///
+/// The dragged cell can scroll out of the visible range while the button is
+/// held (the pointer sits on an edge cell and the grid auto-scrolls): its
+/// response no longer exists, so the release would never be reported. The
+/// session flag keeps the drag alive until the button is released, whatever
+/// happened to the cell.
+const DRAG_SESSION_MEMORY: &str = "drag-session";
+/// Distance from the viewport edge at which a drag starts scrolling it, in
+/// points.
+const AUTO_SCROLL_EDGE: f32 = 30.0;
+/// Fastest auto-scroll, in points per second, reached at the edge itself.
+///
+/// It is deliberately slow, like the tree's: the point is to let the user stop
+/// on the cell they want, not to slam the viewport to the end. The speed is
+/// scaled by the square of how deep the pointer is in the edge band, so the
+/// first pixels creep and only holding at the very edge moves at this rate
+/// (about 4 px/frame at 60 Hz).
+const AUTO_SCROLL_SPEED: f32 = 260.0;
 
 /// Arrow keys and Escape belong to the grid while it is focused.
 ///
@@ -169,6 +199,16 @@ pub struct ContentGridStyle {
     pub selected_radius: u8,
     /// Cell/row under the pointer (when not selected).
     pub hover_bg: Color32,
+    /// Fill of the cell under the pointer while a drag is in progress.
+    ///
+    /// The panel chooses the drop-target cell (the widget only reports where the
+    /// pointer is); this is the wash that says "a drop here would be accepted".
+    pub drop_fill: Color32,
+    /// Outline of the drop-target cell, usually 1 px.
+    ///
+    /// A [`Stroke`] rather than a colour so a skin can drop the outline
+    /// entirely by setting its width to zero.
+    pub drop_stroke: Stroke,
     /// Background behind the whole grid. Transparent lets an outer frame show
     /// through; the widget only paints it when it has alpha.
     pub bg: Color32,
@@ -201,6 +241,8 @@ impl ContentGridStyle {
             selected_bg: Color32::from_rgb(0x3C, 0x4B, 0x64),
             selected_radius: 4,
             hover_bg: Color32::from_rgb(0x3A, 0x3A, 0x3A),
+            drop_fill: Color32::from_rgba_unmultiplied(0x2C, 0x5D, 0x87, 0x80),
+            drop_stroke: Stroke::new(1.0, Color32::from_rgb(0x5A, 0x9B, 0xE0)),
             bg: Color32::from_rgb(0x31, 0x31, 0x31),
         }
     }
@@ -213,6 +255,8 @@ impl ContentGridStyle {
             suffix: Color32::from_rgb(0x6B, 0x6B, 0x6B),
             selected_bg: Color32::from_rgb(0x3B, 0x6E, 0xA5),
             hover_bg: Color32::from_rgb(0xE4, 0xE4, 0xE4),
+            drop_fill: Color32::from_rgba_unmultiplied(0x2C, 0x5D, 0x87, 0x59),
+            drop_stroke: Stroke::new(1.0, Color32::from_rgb(0x2C, 0x5D, 0x87)),
             bg: Color32::from_rgb(0xEC, 0xEC, 0xEC),
             ..Self::dark()
         }
@@ -332,6 +376,39 @@ pub struct ContentGridOutput<Id> {
     /// right-clicked this frame.
     pub secondary_pos: Option<Pos2>,
 
+    /// Cell a drag started on this frame: the drag source, and the panel's
+    /// hook for capturing the drag payload.
+    ///
+    /// Primary button only, and only once the pointer has moved past egui's
+    /// drag threshold — a click that wobbles a pixel is still a click.
+    pub drag_started: Option<Id>,
+    /// A cell drag is in progress: set on the start frame, cleared on the frame
+    /// the button is released.
+    ///
+    /// The flag is a grid-level session, not one cell's response: the source
+    /// cell may scroll out of the visible range while the pointer holds at an
+    /// edge, and the drag must survive that. The panel uses this to show its
+    /// drag ghost and to treat [`Self::drop_target`] as meaningful. Only
+    /// describes a drag that started in this grid: a drag reported through
+    /// [`ContentGrid::drag_active`] never sets it.
+    pub dragging: bool,
+    /// Cell under the pointer while [`Self::dragging`], on the release frame,
+    /// or while the panel reports a drag with [`ContentGrid::drag_active`].
+    ///
+    /// Includes the dragged cell itself; `None` when the pointer is on empty
+    /// space or outside the grid. The widget never decides whether the cell
+    /// accepts the drop — the panel applies the move rules and, when it
+    /// accepts, calls [`ContentGrid::highlight`] on this cell.
+    pub drop_target: Option<Id>,
+    /// The button was released this frame after a drag: the panel finishes or
+    /// cancels the move.
+    ///
+    /// `true` whether or not the pointer is over a cell (the release must end
+    /// a drag whose source cell has scrolled away); on that frame
+    /// [`Self::dragging`] is already `false`. Only a drag that started in this
+    /// grid sets it, never one reported through [`ContentGrid::drag_active`].
+    pub drag_stopped: bool,
+
     /// The inline editor ([`ContentGrid::editing`]) committed this frame: Enter,
     /// or the editor lost keyboard focus.
     ///
@@ -361,6 +438,10 @@ impl<Id> Default for ContentGridOutput<Id> {
             background_clicked: false,
             secondary_clicked: None,
             secondary_pos: None,
+            drag_started: None,
+            dragging: false,
+            drop_target: None,
+            drag_stopped: false,
             edit_committed: false,
             edit_cancelled: false,
             columns: 1,
@@ -371,6 +452,7 @@ impl<Id> Default for ContentGridOutput<Id> {
 /// An item list plus the style and callbacks needed to paint it, virtualized.
 ///
 /// Construct one per frame; see [`ContentGrid::new`], [`ContentGrid::scroll_to`],
+/// [`ContentGrid::highlight`], [`ContentGrid::drag_active`],
 /// [`ContentGrid::reset_scroll`], [`ContentGrid::editing`] and
 /// [`ContentGrid::show`]. The builder is cheap: one small box for the item
 /// closure and a few borrows.
@@ -383,6 +465,8 @@ pub struct ContentGrid<'a, Id> {
     style: &'a ContentGridStyle,
     item: Box<dyn Fn(Id) -> ContentGridItem<'a> + 'a>,
     scroll_to: Option<Id>,
+    highlight: Option<Id>,
+    drag_active: bool,
     reset_scroll: bool,
     editing: Option<(Id, &'a mut String)>,
 }
@@ -413,6 +497,8 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
             style,
             item: Box::new(item),
             scroll_to: None,
+            highlight: None,
+            drag_active: false,
             reset_scroll: false,
             editing: None,
         }
@@ -426,6 +512,32 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
     /// target does not require a response for an unrendered cell.
     pub fn scroll_to(mut self, id: Id) -> Self {
         self.scroll_to = Some(id);
+        self
+    }
+
+    /// Paint `id` as the drop-target cell: a rounded `drop_fill` wash plus the
+    /// `drop_stroke` outline.
+    ///
+    /// The panel decides which cell accepts the drag — the widget only reports
+    /// [`ContentGridOutput::drop_target`] and holds none of the move rules — so
+    /// this is how it asks for the highlight.
+    pub fn highlight(mut self, id: Id) -> Self {
+        self.highlight = Some(id);
+        self
+    }
+
+    /// Tell the grid that a drag is in flight somewhere in the panel, including
+    /// one that started in another pane (such as the Project Tree).
+    ///
+    /// While `active`, the grid reports the cell under the pointer as
+    /// [`ContentGridOutput::drop_target`] and auto-scrolls near its vertical
+    /// edges even though it has no drag session of its own:
+    /// [`ContentGridOutput::drag_started`], [`ContentGridOutput::dragging`] and
+    /// [`ContentGridOutput::drag_stopped`] keep describing only a drag that
+    /// started in this grid. The panel passes `true` while its drag payload is
+    /// live and `false` otherwise.
+    pub fn drag_active(mut self, active: bool) -> Self {
+        self.drag_active = active;
         self
     }
 
@@ -468,6 +580,8 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
             style,
             item,
             scroll_to,
+            highlight,
+            drag_active,
             reset_scroll,
             mut editing,
         } = self;
@@ -499,6 +613,19 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
             .memory(|memory| memory.data.get_temp::<Option<u64>>(commit_memory_id))
             .flatten();
         let mut drawn_editor_commit = None;
+
+        // Drag state of the whole grid, filled in as the cells are hit-tested and
+        // reported after the loop: the cell under the pointer may come before or
+        // after the cell being dragged.
+        let mut drag_started = None;
+        let mut pointer_cell = None;
+        // A drag is a grid-level session, not a cell response: the source cell can
+        // scroll out of the visible range while the pointer holds at an edge, and
+        // the release must still end the move. See DRAG_SESSION_MEMORY.
+        let drag_memory_id = grid_id.with(DRAG_SESSION_MEMORY);
+        let mut drag_session = ui
+            .memory(|memory| memory.data.get_temp::<bool>(drag_memory_id))
+            .unwrap_or(false);
 
         // A context-menu press must not cost the grid its keyboard focus: egui
         // surrenders focus on any press that is not on the hovered widget, and
@@ -589,10 +716,18 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
                         let egui_item_id = item_id(grid_id, id);
                         let editing_this_item = editing_item_id == Some(id);
 
-                        // A cell is one click target; the editor inside it is a
-                        // second response registered after the cell so a click
-                        // inside the editor edits text instead of selecting.
-                        let response = ui.interact(cell_rect, egui_item_id, Sense::CLICK);
+                        // A cell is one click target and one drag source; the
+                        // editor inside it is a second response registered after
+                        // the cell so a click inside the editor edits text instead
+                        // of selecting.
+                        //
+                        // `CLICK | DRAG` rather than egui's `Sense::click_and_drag()`:
+                        // that constructor also sets `FOCUSABLE`, which would make
+                        // every cell a Tab stop. Cells are mouse targets only (the
+                        // grid is the keyboard focus unit) — a focused cell would
+                        // also turn Enter into a fake click.
+                        let response =
+                            ui.interact(cell_rect, egui_item_id, Sense::CLICK | Sense::DRAG);
                         let hovered = response.hovered();
                         let layout = cell_layout(cell_rect, style, icon_size, metrics.list);
                         paint_cell(
@@ -602,6 +737,7 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
                             &data,
                             &layout,
                             hovered,
+                            highlight == Some(id),
                             editing_this_item,
                         );
 
@@ -644,7 +780,28 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
                         if hovered {
                             output.hovered = Some(id);
                         }
+
+                        // Primary only: a right-button press also arms egui's
+                        // drag machinery, but the panel's move is a left drag.
+                        if response.drag_started_by(PointerButton::Primary) {
+                            drag_started = Some(id);
+                            drag_session = true;
+                        }
+                        // contains_pointer (not hovered): during a drag nothing is
+                        // "hovered", but a drop target still has to be found.
+                        if response.contains_pointer() {
+                            pointer_cell = Some(id);
+                        }
                     }
+                }
+
+                // While a drag holds at an edge the grid scrolls itself; egui's
+                // scroll area ignores the wheel during a widget drag, so the
+                // grid also translates it here. `drag_active` lets an external
+                // drag (from the tree) scroll this pane too — drag_scroll keeps
+                // that inside the pane's own columns.
+                if drag_session || drag_active {
+                    drag_scroll(ui, grid_rect);
                 }
 
                 if let Some(index) = scroll_to_index {
@@ -668,6 +825,29 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
                 }
             });
         });
+
+        // The session ends on the primary release, whether or not the cell that
+        // started it is still drawn: that is what lets a drag finish after the
+        // grid scrolled its source away.
+        // Not `button_released`: a lost release event (the pointer left the
+        // window) would otherwise keep the session and the panel's ghost alive
+        // forever. The button state is the truth the next frame sees.
+        let released = !ui.input(|input| input.pointer.primary_down());
+        let dragging = drag_session && !released;
+        let drag_stopped = drag_session && released;
+        drag_session = dragging;
+        ui.memory_mut(|memory| memory.data.insert_temp(drag_memory_id, drag_session));
+
+        // The drop target is only meaningful while the move is in flight (or on
+        // its release frame): a plain hover is not a drag, and `drag_active`
+        // reports a drag that started in another pane. The release frame still
+        // says where it ended (the widget reports empty space as None).
+        output.drag_started = drag_started;
+        output.dragging = dragging;
+        output.drag_stopped = drag_stopped;
+        if dragging || drag_stopped || drag_active {
+            output.drop_target = pointer_cell;
+        }
 
         ui.memory_mut(|memory| {
             memory.data.insert_temp(editing_memory_id, drawn_editor);
@@ -697,6 +877,62 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
             ui.memory_mut(|memory| memory.move_focus(FocusDirection::None));
         }
         output
+    }
+}
+
+/// Scroll the enclosing grid while a cell drag holds near the top or bottom
+/// edge, and translate the wheel while a drag is in flight.
+///
+/// Two workarounds in one function, both because egui's `ScrollArea` only acts
+/// on the wheel when `Context::dragged_id` is `None`: a grid drag would
+/// otherwise freeze the viewport exactly when the user needs to reach a cell
+/// outside it. The delta is handed to the parent scroll area through
+/// `Ui::scroll_with_delta_animation` (positive y moves the content down, the
+/// same convention as the wheel), and the wheel input is consumed so no other
+/// scroll area sees it too.
+///
+/// Unlike the tree, a drag can be in flight in the *other* pane too
+/// ([`ContentGrid::drag_active`]): both panes see the same pointer, so the grid
+/// only scrolls while the pointer is horizontally inside its own `grid_rect`.
+/// That keeps a drag held at the tree's edge from scrolling the content pane as
+/// well.
+fn drag_scroll(ui: &Ui, grid_rect: Rect) {
+    let viewport = ui.clip_rect();
+    let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) else {
+        return;
+    };
+    // Horizontal guard: an external drag is seen by both panes, so only the
+    // pane whose columns the pointer is actually over may scroll. The grid's
+    // own rect, not `ui.clip_rect()`: a vertical scroll area only clamps the
+    // clip rect's y axis to the viewport and inherits x from the enclosing pane,
+    // which spans both the tree and the content.
+    if pointer.x < grid_rect.left() || pointer.x > grid_rect.right() {
+        return;
+    }
+
+    let mut delta = ui.input(|input| input.smooth_scroll_delta.y);
+    if delta != 0.0 {
+        ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+    }
+
+    // Points per second, scaled by the frame time so the speed is the same at
+    // 60 Hz and 144 Hz, and by the squared depth into the band so the first
+    // pixels creep and the edge itself scrolls fastest.
+    let seconds = ui.input(|input| input.stable_dt).min(0.05);
+    if pointer.y < viewport.top() + AUTO_SCROLL_EDGE {
+        let t =
+            ((viewport.top() + AUTO_SCROLL_EDGE - pointer.y) / AUTO_SCROLL_EDGE).clamp(0.0, 1.0);
+        delta += t * t * AUTO_SCROLL_SPEED * seconds;
+        ui.ctx().request_repaint();
+    } else if pointer.y > viewport.bottom() - AUTO_SCROLL_EDGE {
+        let t = ((pointer.y - (viewport.bottom() - AUTO_SCROLL_EDGE)) / AUTO_SCROLL_EDGE)
+            .clamp(0.0, 1.0);
+        delta -= t * t * AUTO_SCROLL_SPEED * seconds;
+        ui.ctx().request_repaint();
+    }
+
+    if delta != 0.0 {
+        ui.scroll_with_delta_animation(vec2(0.0, delta), egui::style::ScrollAnimation::none());
     }
 }
 
@@ -783,8 +1019,10 @@ fn cell_layout(cell: Rect, style: &ContentGridStyle, icon_size: f32, list: bool)
 /// Paint the background, icon/thumbnail and text of one cell.
 ///
 /// `hovered` is the cell's own response: hovering any part of the cell
-/// highlights the whole cell. `editing` means the inline editor owns the label,
-/// so the text is left to it.
+/// highlights the whole cell. `highlighted` is the drop target the panel
+/// accepted: a `drop_fill` wash and `drop_stroke` outline go over the selection
+/// fill and under the icon and text, like the tree's `paint_row`. `editing`
+/// means the inline editor owns the label, so the text is left to it.
 fn paint_cell(
     ui: &Ui,
     cell: Rect,
@@ -792,6 +1030,7 @@ fn paint_cell(
     data: &ContentGridItem<'_>,
     layout: &CellLayout,
     hovered: bool,
+    highlighted: bool,
     editing: bool,
 ) {
     let radius = CornerRadius::same(style.selected_radius);
@@ -799,6 +1038,16 @@ fn paint_cell(
         ui.painter().rect_filled(cell, radius, style.selected_bg);
     } else if hovered && style.hover_bg.a() > 0 {
         ui.painter().rect_filled(cell, radius, style.hover_bg);
+    }
+
+    if highlighted {
+        // The panel chose this cell as the drop target (the widget only reports
+        // where the pointer is); the wash goes over the selection so it wins.
+        if style.drop_fill.a() > 0 {
+            ui.painter().rect_filled(cell, radius, style.drop_fill);
+        }
+        ui.painter()
+            .rect_stroke(cell, radius, style.drop_stroke, StrokeKind::Inside);
     }
 
     if let Some(texture) = data.thumbnail {
@@ -1110,6 +1359,59 @@ mod tests {
         ]
     }
 
+    /// Press the primary button and keep it down: a drag needs later frames.
+    fn press(pos: Pos2) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// Move to `pos` and release the primary button in the same frame.
+    fn release(pos: Pos2) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// Press the secondary button and keep it down: a right-button drag needs
+    /// later frames.
+    fn secondary_press(pos: Pos2) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// Move to `pos` and release the secondary button in the same frame.
+    fn secondary_release(pos: Pos2) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
     fn key(key: Key) -> Vec<Event> {
         vec![Event::Key {
             key,
@@ -1124,12 +1426,18 @@ mod tests {
         vec![Event::Text(text.to_owned())]
     }
 
-    /// Extra builder state one frame may hand the grid: the scroll controls and
-    /// the inline editor, which are not part of the plain item list.
+    /// Extra builder state one frame may hand the grid: the scroll controls, the
+    /// drop highlight, an external-drag flag, a narrower viewport and the inline
+    /// editor, which are not part of the plain item list.
     #[derive(Default)]
     struct Extras<'a> {
         scroll_to: Option<usize>,
         reset_scroll: bool,
+        highlight: Option<usize>,
+        drag_active: bool,
+        /// Narrow the root ui to this width, for the horizontal auto-scroll
+        /// guard (a grid narrower than the test viewport).
+        max_width: Option<f32>,
         editing: Option<(usize, &'a mut String)>,
     }
 
@@ -1148,11 +1456,17 @@ mod tests {
         let Extras {
             scroll_to,
             reset_scroll,
+            highlight,
+            drag_active,
+            max_width,
             editing,
         } = extras;
         let mut editing = editing;
         let mut output: Option<ContentGridOutput<usize>> = None;
         let full = crate::test_util::run_ui(ctx, input(time, events), |ui| {
+            if let Some(width) = max_width {
+                ui.set_width(width);
+            }
             let mut grid = ContentGrid::new("content-grid-tests", items, icon_size, style, |id| {
                 let spec = describe(id);
                 ContentGridItem {
@@ -1165,6 +1479,12 @@ mod tests {
             });
             if let Some(id) = scroll_to {
                 grid = grid.scroll_to(id);
+            }
+            if let Some(id) = highlight {
+                grid = grid.highlight(id);
+            }
+            if drag_active {
+                grid = grid.drag_active(true);
             }
             if reset_scroll {
                 grid = grid.reset_scroll();
@@ -1216,6 +1536,18 @@ mod tests {
             .iter()
             .filter_map(|clipped| match &clipped.shape {
                 Shape::Rect(shape) => Some((shape.rect, shape.fill)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every rect a frame outlined with the drop stroke.
+    fn outlined_rects(output: &FullOutput, style: &ContentGridStyle) -> Vec<Rect> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Rect(shape) if shape.stroke == style.drop_stroke => Some(shape.rect),
                 _ => None,
             })
             .collect()
@@ -1935,6 +2267,920 @@ mod tests {
             Vec::new(),
         );
         assert!(after.focused, "focus gained on empty space also survives");
+    }
+
+    // ------------------------------------------------------------------
+    // Drag and drop
+    // ------------------------------------------------------------------
+
+    /// The drag lifecycle, frame by frame: pressing arms the drag, moving past
+    /// egui's threshold starts it, and releasing still reports the cell under the
+    /// pointer so the panel can finish the move.
+    #[test]
+    fn a_cell_drag_reports_start_progress_and_drop_target() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(6);
+        let describe = |_id: usize| ItemSpec::default();
+        let from = pos2(47.0, 38.0); // cell 0
+        let to = pos2(125.0, 110.0); // cell 4
+
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+
+        // Frame 1: press on cell 0. A press alone is not a drag yet.
+        let (_, pressed) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            press(from),
+        );
+        assert_eq!(pressed.drag_started, None);
+        assert!(!pressed.dragging);
+        assert!(!pressed.drag_stopped);
+        assert_eq!(pressed.drop_target, None);
+        assert_eq!(pressed.clicked, None);
+
+        // Frame 2: still held, pointer moved over cell 4. This is the start frame.
+        let (_, started) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.2,
+            Extras::default(),
+            hover(to),
+        );
+        assert_eq!(started.drag_started, Some(0));
+        assert!(started.dragging);
+        assert!(!started.drag_stopped);
+        assert_eq!(started.drop_target, Some(4));
+        assert_eq!(started.clicked, None, "a drag is not a click");
+
+        // Frame 3: release over cell 4. The drag is over, but the drop is still
+        // reported so the panel can finish the move.
+        let (_, released) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.3,
+            Extras::default(),
+            release(to),
+        );
+        assert_eq!(released.drag_started, None);
+        assert!(!released.dragging);
+        assert!(released.drag_stopped);
+        assert_eq!(released.drop_target, Some(4));
+        assert_eq!(released.clicked, None, "a drag is not a click");
+        assert_eq!(released.double_clicked, None);
+        assert!(!released.background_clicked);
+
+        // Frame 4: the session is over; a plain hover is not a drop target.
+        let (_, after) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.4,
+            Extras::default(),
+            Vec::new(),
+        );
+        assert_eq!(after.drag_started, None);
+        assert!(!after.dragging);
+        assert!(!after.drag_stopped);
+        assert_eq!(after.drop_target, None);
+        assert_eq!(after.clicked, None);
+    }
+
+    /// The dragged cell itself is a drop target: the panel's move rules decide
+    /// whether dropping onto the source means anything, not the widget.
+    #[test]
+    fn the_dragged_cell_is_also_a_drop_target() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(3);
+        let describe = |_id: usize| ItemSpec::default();
+
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            press(pos2(47.0, 38.0)),
+        );
+        // 23 px sideways, still inside cell 0: past the 6 px drag threshold,
+        // still the dragged cell under the pointer.
+        let (_, out) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.2,
+            Extras::default(),
+            hover(pos2(70.0, 38.0)),
+        );
+        assert_eq!(out.drag_started, Some(0));
+        assert!(out.dragging);
+        assert_eq!(out.drop_target, Some(0));
+    }
+
+    /// A pointer wobble below egui's drag threshold stays a click: none of the
+    /// drag channels fire.
+    #[test]
+    fn a_sub_threshold_move_still_uses_the_click_channel() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(3);
+        let describe = |_id: usize| ItemSpec::default();
+
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let (_, pressed) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            press(pos2(47.0, 38.0)),
+        );
+        assert_eq!(pressed.drag_started, None);
+
+        let (_, out) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.2,
+            Extras::default(),
+            release(pos2(49.0, 38.0)),
+        );
+
+        assert_eq!(out.drag_started, None, "a 2 px move is not a drag");
+        assert!(!out.dragging);
+        assert!(!out.drag_stopped);
+        assert_eq!(out.drop_target, None);
+        assert_eq!(
+            out.clicked,
+            Some(0),
+            "a sub-threshold move is still a click"
+        );
+    }
+
+    /// Only the primary button drags a cell: a right-button press and move is
+    /// not a move, even though it arms egui's drag machinery.
+    #[test]
+    fn a_secondary_button_drag_does_not_start_a_cell_drag() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(6);
+        let describe = |_id: usize| ItemSpec::default();
+        let from = pos2(47.0, 38.0);
+        let to = pos2(125.0, 110.0);
+
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            secondary_press(from),
+        );
+        let (_, moved) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.2,
+            Extras::default(),
+            hover(to),
+        );
+        assert_eq!(
+            moved.drag_started, None,
+            "a right-button drag is not a cell drag"
+        );
+        assert!(!moved.dragging);
+        assert!(!moved.drag_stopped);
+        assert_eq!(moved.drop_target, None);
+
+        let (_, released) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.3,
+            Extras::default(),
+            secondary_release(to),
+        );
+        assert_eq!(released.drag_started, None);
+        assert!(!released.dragging);
+        assert!(!released.drag_stopped);
+        assert_eq!(released.drop_target, None);
+        assert_eq!(released.clicked, None);
+    }
+
+    /// Releasing over empty space still stops the drag, but there is no drop
+    /// target.
+    #[test]
+    fn a_drag_over_empty_space_has_no_drop_target() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(3);
+        let describe = |_id: usize| ItemSpec::default();
+        let below_rows = pos2(120.0, 190.0);
+
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            press(pos2(47.0, 38.0)),
+        );
+        let (_, moved) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.2,
+            Extras::default(),
+            hover(below_rows),
+        );
+        assert!(moved.dragging);
+        assert_eq!(moved.drop_target, None);
+
+        let (_, released) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.3,
+            Extras::default(),
+            release(below_rows),
+        );
+        assert!(released.drag_stopped);
+        assert!(!released.dragging);
+        assert_eq!(released.drop_target, None);
+        assert_eq!(released.clicked, None);
+        assert!(!released.background_clicked);
+    }
+
+    /// The drop-target highlight is a rounded fill plus an outline over exactly
+    /// the highlighted cell, painted over the selection fill and under the
+    /// label, and never over a neighbour.
+    #[test]
+    fn a_highlighted_cell_paints_the_drop_target_fill_and_outline() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(6);
+        let describe = |id: usize| ItemSpec {
+            selected: id == 1,
+            ..ItemSpec::default()
+        };
+
+        let (output, out) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras {
+                highlight: Some(1),
+                ..Extras::default()
+            },
+            Vec::new(),
+        );
+
+        assert_eq!(out.clicked, None);
+        assert_eq!(out.drop_target, None, "a highlight alone is not a drag");
+
+        let cell = grid_cell(1, &style, 48.0);
+        let washed: Vec<Rect> = filled_rects(&output)
+            .into_iter()
+            .filter(|(_, fill)| *fill == style.drop_fill)
+            .map(|(rect, _)| rect)
+            .collect();
+        assert_eq!(
+            washed,
+            vec![cell],
+            "only the highlighted cell gets the drop fill"
+        );
+        assert_eq!(
+            outlined_rects(&output, &style),
+            vec![cell],
+            "the outline sits on the same cell as the fill"
+        );
+
+        // Paint order: the wash goes over the selected fill, and the label is
+        // still painted after the drop highlight.
+        let selected_at = output
+            .shapes
+            .iter()
+            .position(|clipped| {
+                matches!(&clipped.shape, Shape::Rect(shape) if shape.fill == style.selected_bg)
+            })
+            .expect("the selected cell is filled");
+        let wash_at = output
+            .shapes
+            .iter()
+            .position(|clipped| {
+                matches!(&clipped.shape, Shape::Rect(shape) if shape.fill == style.drop_fill)
+            })
+            .expect("the highlighted cell is washed");
+        // The first label globally belongs to cell 0, so look for the label
+        // painted after the wash: that is the highlighted cell's own label.
+        let text_at = output
+            .shapes
+            .iter()
+            .enumerate()
+            .skip(wash_at + 1)
+            .find(|(_, clipped)| matches!(&clipped.shape, Shape::Text(_)))
+            .map(|(index, _)| index)
+            .expect("the highlighted cell paints its label after the drop wash");
+        assert!(
+            selected_at < wash_at && wash_at < text_at,
+            "selected fill {selected_at}, drop wash {wash_at}, label {text_at}"
+        );
+
+        // The drop tokens are the tree's, so grid and tree highlights agree.
+        assert_eq!(style.drop_fill, crate::tree::TreeStyle::dark().drop_fill);
+        assert_eq!(
+            style.drop_stroke,
+            crate::tree::TreeStyle::dark().drop_stroke
+        );
+        let light = ContentGridStyle::light();
+        let tree_light = crate::tree::TreeStyle::light();
+        assert_eq!(light.drop_fill, tree_light.drop_fill);
+        assert_eq!(light.drop_stroke, tree_light.drop_stroke);
+    }
+
+    /// A drag in another pane (the panel passes `drag_active`) is reported as a
+    /// drop target only: it never sets this grid's own drag channels, and the
+    /// release of a drag this grid did not start is not its `drag_stopped`.
+    #[test]
+    fn an_external_drag_reports_a_drop_target_without_owning_the_session() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(6);
+        let describe = |_id: usize| ItemSpec::default();
+        let active = || Extras {
+            drag_active: true,
+            ..Extras::default()
+        };
+
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+
+        // While the panel says a drag is in flight, the cell under the pointer
+        // is reported even though this grid has no session of its own.
+        let (_, over_cell) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.1,
+            active(),
+            hover(pos2(125.0, 38.0)),
+        );
+        assert_eq!(over_cell.drop_target, Some(1));
+        assert_eq!(over_cell.drag_started, None);
+        assert!(!over_cell.dragging);
+        assert!(!over_cell.drag_stopped);
+        assert_eq!(over_cell.clicked, None);
+        assert!(!over_cell.background_clicked);
+
+        // Empty space has no drop target, even during an external drag.
+        let (_, empty) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.2,
+            active(),
+            hover(pos2(300.0, 180.0)),
+        );
+        assert_eq!(empty.drop_target, None);
+        assert_eq!(empty.drag_started, None);
+        assert!(!empty.dragging);
+        assert!(!empty.drag_stopped);
+
+        // Without `drag_active`, a plain hover is not a drop target: the drop
+        // channel only exists while a drag is in flight.
+        let (_, idle) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.3,
+            Extras::default(),
+            hover(pos2(125.0, 38.0)),
+        );
+        assert_eq!(idle.drop_target, None);
+
+        // An external drag ending never reports `drag_stopped` from this grid.
+        let (_, ended) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.4,
+            Extras::default(),
+            release(pos2(125.0, 38.0)),
+        );
+        assert_eq!(ended.drop_target, None);
+        assert_eq!(ended.drag_started, None);
+        assert!(!ended.dragging);
+        assert!(!ended.drag_stopped);
+    }
+
+    /// The one-per-row list is a drag surface too: rows report the same
+    /// lifecycle as grid cells.
+    #[test]
+    fn list_rows_drag_with_the_same_lifecycle() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(6);
+        let describe = |_id: usize| ItemSpec::default();
+        let from = pos2(100.0, 30.0); // list row 1
+        let to = pos2(100.0, 90.0); // list row 4
+
+        let _ = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let (_, pressed) = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            press(from),
+        );
+        assert_eq!(pressed.drag_started, None);
+
+        let (_, started) = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.2,
+            Extras::default(),
+            hover(to),
+        );
+        assert_eq!(started.drag_started, Some(1));
+        assert!(started.dragging);
+        assert_eq!(started.drop_target, Some(4));
+
+        let (_, released) = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.3,
+            Extras::default(),
+            release(to),
+        );
+        assert_eq!(released.drag_started, None);
+        assert!(!released.dragging);
+        assert!(released.drag_stopped);
+        assert_eq!(released.drop_target, Some(4));
+        assert_eq!(released.clicked, None);
+    }
+
+    /// A cell drag that has auto-scrolled its own source cell away still ends on
+    /// the release: the drag is a grid session, not the source cell's response.
+    #[test]
+    fn a_drag_finishes_after_auto_scrolling_hides_its_source_cell() {
+        const LABELS: [&str; 20] = [
+            "g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9", "g10", "g11", "g12", "g13",
+            "g14", "g15", "g16", "g17", "g18", "g19",
+        ];
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(20);
+        let describe = |id: usize| ItemSpec {
+            label: LABELS[id],
+            ..ItemSpec::default()
+        };
+        let edge = pos2(100.0, VIEW.y - 5.0);
+
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            press(pos2(47.0, 38.0)),
+        );
+        // Move to the bottom edge: the drag starts and the grid auto-scrolls.
+        let (_, started) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.2,
+            Extras::default(),
+            hover(edge),
+        );
+        assert_eq!(started.drag_started, Some(0));
+        assert!(started.dragging);
+        assert_eq!(started.drop_target, Some(7));
+
+        // Hold still: dragging at the edge scrolls the grid by itself until the
+        // source cell is outside the visible range.
+        let mut last = None;
+        for frame in 0..40 {
+            let (output, out) = draw(
+                &ctx,
+                &items,
+                48.0,
+                &style,
+                &describe,
+                0.3 + f64::from(frame) * 0.016,
+                Extras::default(),
+                Vec::new(),
+            );
+            assert!(out.dragging, "the drag must stay in flight while held");
+            last = Some((output, out));
+        }
+        let (output, _) = last.expect("frames ran");
+        let painted: Vec<String> = text_rects(&output)
+            .into_iter()
+            .map(|(text, ..)| text)
+            .collect();
+        assert!(
+            !painted.iter().any(|text| text == "g0"),
+            "the source cell scrolled away: {painted:?}"
+        );
+
+        let (_, released) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            1.0,
+            Extras::default(),
+            release(edge),
+        );
+        assert!(
+            released.drag_stopped,
+            "the release still ends a drag whose source cell is gone"
+        );
+        assert!(!released.dragging);
+        assert_eq!(released.drag_started, None);
+        assert_eq!(released.clicked, None);
+        assert!(
+            released.drop_target.is_some(),
+            "the pointer is still over a visible cell after the scroll"
+        );
+    }
+
+    /// An external drag (`drag_active`) auto-scrolls the grid only while the
+    /// pointer is horizontally inside the grid's own columns: a drag held over
+    /// the tree must not scroll the content pane as well.
+    #[test]
+    fn an_external_drag_auto_scrolls_only_inside_the_grids_columns() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(40);
+        let first = AtomicUsize::new(usize::MAX);
+        let describe = |id: usize| {
+            first.fetch_min(id, Ordering::Relaxed);
+            ItemSpec::default()
+        };
+        let view = || Extras {
+            max_width: Some(180.0),
+            ..Extras::default()
+        };
+        let active = || Extras {
+            drag_active: true,
+            max_width: Some(180.0),
+            ..Extras::default()
+        };
+
+        let _ = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.0,
+            view(),
+            Vec::new(),
+        );
+        assert_eq!(first.load(Ordering::Relaxed), 0);
+
+        // The pointer sits inside the grid's bottom edge band: an external drag
+        // scrolls the list without owning a session in it.
+        let inside_edge = pos2(90.0, VIEW.y - 5.0);
+        let (_, started) = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.1,
+            active(),
+            hover(inside_edge),
+        );
+        assert_eq!(started.drop_target, Some(9));
+        assert_eq!(started.drag_started, None);
+        assert!(!started.dragging);
+        assert!(!started.drag_stopped);
+
+        let mut inside_first = 0;
+        for frame in 0..30 {
+            first.store(usize::MAX, Ordering::Relaxed);
+            let (_, out) = draw(
+                &ctx,
+                &items,
+                0.0,
+                &style,
+                &describe,
+                0.2 + f64::from(frame) * 0.016,
+                active(),
+                Vec::new(),
+            );
+            assert_eq!(out.drag_started, None);
+            assert!(!out.dragging, "an external drag never sets `dragging`");
+            assert!(!out.drag_stopped);
+            inside_first = first.load(Ordering::Relaxed);
+        }
+        assert!(
+            inside_first >= 2,
+            "an external drag inside the grid's columns auto-scrolls: first visible row {inside_first}"
+        );
+
+        // Move the pointer outside the grid's columns, as if over the tree. The
+        // same drag must stop scrolling the content pane. egui's scroll area
+        // consumes a delta queued by the last inside frame a pass or two later,
+        // so let the visible range settle before asserting that it holds.
+        first.store(usize::MAX, Ordering::Relaxed);
+        let (_, moved_out) = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.8,
+            active(),
+            hover(pos2(220.0, VIEW.y - 5.0)),
+        );
+        assert_eq!(moved_out.drop_target, None);
+        assert!(!moved_out.dragging);
+
+        let mut outside_frames = Vec::new();
+        for frame in 0..20 {
+            first.store(usize::MAX, Ordering::Relaxed);
+            let (_, out) = draw(
+                &ctx,
+                &items,
+                0.0,
+                &style,
+                &describe,
+                0.816 + f64::from(frame) * 0.016,
+                active(),
+                Vec::new(),
+            );
+            assert_eq!(out.drop_target, None);
+            outside_frames.push(first.load(Ordering::Relaxed));
+        }
+        let last_change = outside_frames
+            .windows(2)
+            .rposition(|pair| pair[0] != pair[1]);
+        let stable_from = last_change.map_or(0, |index| index + 1);
+        assert!(
+            outside_frames.len() - stable_from >= 10,
+            "the pane must stop scrolling once the pointer is outside its columns: {outside_frames:?}"
+        );
+        let outside_first = *outside_frames.last().expect("frames ran");
+
+        // Back inside the columns, the same external drag scrolls it again.
+        let mut resumed_first = outside_first;
+        for frame in 0..20 {
+            first.store(usize::MAX, Ordering::Relaxed);
+            let _ = draw(
+                &ctx,
+                &items,
+                0.0,
+                &style,
+                &describe,
+                1.2 + f64::from(frame) * 0.016,
+                active(),
+                if frame == 0 {
+                    hover(inside_edge)
+                } else {
+                    Vec::new()
+                },
+            );
+            resumed_first = first.load(Ordering::Relaxed);
+        }
+        assert!(
+            resumed_first > outside_first,
+            "moving back inside the columns resumes auto-scroll: {outside_first} -> {resumed_first}"
+        );
+    }
+
+    /// The wheel scrolls the grid while a cell drag is held: egui's scroll area
+    /// ignores the wheel during a widget drag, so the grid translates it itself.
+    #[test]
+    fn the_wheel_scrolls_the_grid_while_a_cell_drag_is_held() {
+        const LABELS: [&str; 15] = [
+            "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10", "w11", "w12", "w13",
+            "w14",
+        ];
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(15);
+        let describe = |id: usize| ItemSpec {
+            label: LABELS[id],
+            ..ItemSpec::default()
+        };
+
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            press(pos2(47.0, 38.0)),
+        );
+        let (_, started) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.2,
+            Extras::default(),
+            hover(pos2(125.0, 38.0)),
+        );
+        assert!(started.dragging);
+
+        // Wheel down while the button is still held.
+        let (_, wheel) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.3,
+            Extras::default(),
+            vec![Event::MouseWheel {
+                source: egui::MouseWheelSource::Wheel,
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -240.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(wheel.dragging, "the drag survives the wheel");
+
+        // The scroll is applied at the end of the wheel frame; the following
+        // frames paint cells that were below the viewport before.
+        let mut painted = Vec::new();
+        for frame in 0..3 {
+            let (output, out) = draw(
+                &ctx,
+                &items,
+                48.0,
+                &style,
+                &describe,
+                0.4 + f64::from(frame) * 0.016,
+                Extras::default(),
+                Vec::new(),
+            );
+            assert!(out.dragging);
+            painted = text_rects(&output)
+                .into_iter()
+                .map(|(text, ..)| text)
+                .collect();
+        }
+        assert!(
+            !painted.iter().any(|text| text == "w0"),
+            "the wheel must scroll the dragged grid: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|text| text == "w14"),
+            "the viewport reached the cells that were off screen: {painted:?}"
+        );
     }
 
     // ------------------------------------------------------------------

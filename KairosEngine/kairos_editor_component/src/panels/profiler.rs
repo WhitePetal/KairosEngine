@@ -2607,7 +2607,7 @@ mod probe {
         vec![
             egui::Event::PointerMoved(pos),
             egui::Event::MouseWheel {
-source: egui::MouseWheelSource::Wheel,
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Point,
                 delta,
                 phase: egui::TouchPhase::Move,
@@ -3849,11 +3849,19 @@ source: egui::MouseWheelSource::Wheel,
     fn timeline_blocks_are_named_and_coloured_by_category() {
         let _guard = lock_profiler_tests();
         let profiler = Profiler::new();
+        // The profiler sink is process-global: the other tests running in
+        // parallel emit egui scopes too. Put this test's thread lane first so
+        // its marker is the one that stays on screen, like the other fixtures.
+        register_test_thread_lane(&profiler);
         profiler.set_recording(true);
         profiler.begin_frame();
         {
             kairos_profile::scope!(Category::Vsync, "Surface::get_current_texture");
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            // 10 ms rather than 1 ms: the timeline only paints a block's label
+            // when its bar is at least 34 px wide, and tests running in
+            // parallel can stretch the frame enough that a 1 ms block loses its
+            // label. `repeated_marker_profiler` makes the same accommodation.
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         {
             kairos_profile::scope!(
@@ -3861,7 +3869,7 @@ source: egui::MouseWheelSource::Wheel,
                 "Kairos.System",
                 "Physics/kairos_physics::physics_step_system"
             );
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         profiler.end_frame(true);
         profiler.begin_frame();

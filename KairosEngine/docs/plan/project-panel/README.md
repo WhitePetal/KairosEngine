@@ -2,6 +2,7 @@
 
 > **状态**：已拍板（D1–D15 全部落定，见 [§7](#7-决策记录已拍板) 与 §7.2）。**M0 / M0.5 / M1 / M2 已落地**（M1 分 M1a core + M1b app 两刀，M2 分 M2a core+widget / M2b 面板两刀）。M1 开工前对方案做了一次复核，补上了 5 处会现场发明的设计空白、3 处自相矛盾，结论已并入 §2.2 / §2.3 / §2.5 与 §3 的 M1 一节。每个里程碑的实测与已知行为记在对应小节末尾。M2 已按「开工前复核定稿」定稿并开工（M2a/M2b 两刀，见 M2 一节），交付后又按真机验收反馈做了 7 条修正（见 M2 一节末尾的「M2 验收修正」）。**M3 已复核并对齐定稿（T1–T16，含弹窗/类型表/图标三处分界），拆 M3a core+app+widget / M3b 面板两刀，M3a 四层已落地（画面几乎不变）、M3b 面板功能已落地（右键菜单 / 行内重命名 / 删除确认 / 多选与键盘 / 拖拽移动 / 类型图标），并已按真机验收第二轮反馈做了 7 条修正（弹窗背板 / 文件夹区域落点 / 拖拽自滚动 / 多选保持 / 幽灵 / 纹理缩略图 / 多选 anchor）、第三轮反馈做了 3 条修正（离线文件夹的区域框 / 自动滚手感 / 弹窗标题条改用项目共享的红色圆圈关闭按钮），**M3 已收口（2026-11-22）**（见 M3 一节）。**M4 已重定义为「编辑器布局持久化」**（2026-11-25 用户拍板 D13：布局落盘、面板会话态不落盘，原 M4 方案从计划删除），开工前复核定稿见 M4 一节；**实现已落地（2026-11-25），待真机验收**（见 M4 落地状态）。 **新需求（2026-11-25，用户提出）**：`Edit ▸ External Tools` 面板与 Rust 脚本图标已插入本计划——面板见 §2.14（P1–P3 已拍板），图标见 §2.15（已交付）；M5 相应拆为 M5a/M5b（见 M5 一节）。
 > **新需求（2026-12-22，已交付）**：ProjectPanel 的 **Content / Toolbar / 搜索** 按 Unity/Tuanjie 对齐——Content 网格（最小缩放为列表 + 底部选中路径与缩放滑条）、Toolbar 搜索栏（四档范围 + `t:`/`p:`/`-` 语法）、移除顶部四个非 Unity 按钮（能力移入主菜单 `Assets`）。**第二轮视觉修订（同日，用户反馈）**：Create 改为 46×24 带边框 `+ ▾` 菜单按钮；搜索框 380 px 居中；Content header 下加 8 px 顶部间距；scope 选项改成分段按钮并加竖线分割。**第三轮视觉修订（同日傍晚，用户反馈）**：Create 改成 Unity/Tuanjie 的扁平 `+ ▾`（18 px 加号 + 9×6 caret，无边框）；搜索框左缘移到中线右 16 px、右缘顶到眼睛前竖线；scope 改成 Profiler 式无边框满高分段 + 3 条满高深色竖线；网格 tile 间加 8 px gutter；`t:audio` 增加 `audio` 别名，与 `t:mesh` 一样同时命中资产与源文件。组件/widget 契约、交互决策、验收与修订见 [content-toolbar.md](./content-toolbar.md)，决策记录见 §7.3。
+> **第四轮（2026-12-22 晚，用户反馈，已交付）**：**Content 元素可拖拽**——网格 tile / 列表行与 Project Tree 同一套拖拽语义，落点支持 Content 内文件夹（仅文件夹本身）与左树可见文件夹行，Content ↔ Tree 双向；幽灵 / 高亮 / 区域框 / 自滚动 / 同名冲突弹窗全部复用。**`.toml` 升级为 `FileType` 家族**（旧引擎齿轮页图标，dark/light 64²），Content 文件名规则与 Tree 完全对齐（所有文件显示 stem，列表显示 suffix；改名只编辑 stem、提交补回扩展名）。见 [content-toolbar.md](./content-toolbar.md) §9。
 > **范围**：`kairos_editor_core`（项目领域）/ `kairos_editor_app`（扫描、监听、文件操作、持久化、打开方式探测与启动）/ `kairos_editor_component`（面板）/ `kairos_editor_widgets`（树控件）；旧 `kairos_editor` 只冻结，最后退役
 > **配套**：[ADR 0008](../../adr/0008-editor-ui-architecture.md)、[ADR 0009](../../adr/0009-editor-panel-host-and-viewport.md)、[rewrite-plan](../editor-ui-architecture/rewrite-plan.md)（Phase 0.5 写明「只迁 ProjectPanel 一页」）、[panel-viewport-design](../editor-ui-architecture/panel-viewport-design.md) §2.6 状态归属、§6.2 P1、[widget-layer](../editor-ui-architecture/widget-layer.md) §2.2/§5
 > **可抄的形状**：`prototypes/editor-ui/crates/editor-components/src/project_panel.rs`（派生函数 + 行渲染 + action 映射）、`prototypes/editor-ui/crates/editor-core/src/reduce/project.rs`（data-in / effects-out）
@@ -658,7 +659,7 @@ impl FileTypeRegistry {
 }
 ```
 
-- 默认表 = 现存的 8 个家族（png / glb / mat / audio / wgsl / rs / md / ttf+otf）+ `meta` 伴生 + fallback；
+- 默认表 = 现有家族（png / glb / mesh / mat / audio / ogg+wav / wgsl / rs / md / toml / ttf+otf）+ `meta` 伴生 + fallback；`.toml` 家族是 2026-12-22 第四轮按用户反馈补回的（旧引擎 `toml_icon.png` 齿轮页图标，D21）；
 - 图标走 T16 的类型图标表（`FileType.icon` 文件名 + 皮肤给根目录）；旧 `Preferences/Textures/*_icon.png` 不再作为行图标来源；脚本（`.rs`）的 Rust 图标是项目自绘，见 §2.15；
 - 加一个类型的代价 = 表里一行 + 一个打开处理器 + 测试。**验收方式**：用测试替身注册一个假类型，断言树、行、打开分发都不需要改 —— 如果改了三处，说明 seam 没做对；
 - 引擎侧的 loader 注册表（`AssetLoader::extensions`）是未来的第二真相源，v1 不接（core 不能依赖 `kairos_asset`，要接就经 app 注入）；
@@ -1322,7 +1323,7 @@ kind = "system_default"
 > | **T12** | **测试补 widget / component 两层**：右键只报 `secondary_clicked`、拖拽生命周期、行内编辑三种结局（提交/取消/校验失败）、Ctrl/Shift 三种 `Select`、确认框 → `DeleteRequested`；harness 补 modifier / 右键 / 拖拽事件构造（现在 `press/release/key` 把 `Modifiers::NONE` 写死） | M3 最危险的代码原本没有一条测试 |
 > | **T13** | **弹窗 = 新窗口件 + shell 共享皮肤 + 面板本地状态**：`widgets::modal` 包装 `egui::Modal`（不自绘背板/焦点陷阱；**标题条用共享的 `window_controls` 红色圆圈关闭按钮，和 Esc 是同一个 Dismissed，点背板不关**，M3b 验收修正 #1 + 第三轮关闭按钮）；`Preferences/Styles/Modal.ron` 经 `Frame::modal_style()` 下发（Preferences 页面自动出现）；对话框状态是**面板本地数据枚举**；**不引入 `core::ModalState`**（那是将来「退出确认 / 保存失败」的 app 级模态，届时复用同一个 widget） | 0.2.0 还没有任何弹窗设施；架构文档已规定做法（`editor-ui/README.md:235,295-324`、`widget-layer.md:132,137`：「modal 用 egui::Modal，只做样式/数据包装」）。M3 做掉其中可复用的那一半，不重写基础设施 |
 > | **T14** | **`FileTypeRegistry` 数据表提前到 M3**：字段 `id / label / extensions / icon / companion / thumbnail / delete_confirm`（`open` 留 M5、`referenceable` 留 M7）；`ProjectState.file_types`；`visible_rows(tree, view, types)` 接管伴生隐藏（删掉 `tree::is_hidden_name`）；表里含 9 个家族 + 2 条 CreateEntry | M3 需要它的三个答案（成簇判据 / 删除确认 / 新建模板）；提前 = 消掉 3 处占位，并顺带解掉 M5 的「不动 tree.rs」与 `is_hidden_name` 位置的矛盾 |
-> | **T15** | **Create 模型 = 意图表 + 类型表**：`CreateEntry { menu, label, default_stem, target: Folder \| File { extension, contents } }`；M3 只有两行：`Create ▸ Folder`（New Folder）、`Create ▸ Document ▸ Markdown`（New Document，内容 `"# "`）；**`.toml` 不建类型行、无创建入口**，未知类型走 fallback（泛型 file 图标 + 裸扩展名） | 用户拍板「先做 Folder 和 Markdown」；格式 ≠ 类型（`.mat` 也是 TOML），所以菜单挂在意图上，将来加类型只加一行数据 |
+> | **T15** | **Create 模型 = 意图表 + 类型表**：`CreateEntry { menu, label, default_stem, target: Folder \| File { extension, contents } }`；M3 只有两行：`Create ▸ Folder`（New Folder）、`Create ▸ Document ▸ Markdown`（New Document，内容 `"# "`）；**`.toml` 不建类型行、无创建入口**，未知类型走 fallback（泛型 file 图标 + 裸扩展名）。**2026-12-22 第四轮已改**：`.toml` 升为 `FileType` 家族（D21，仍无创建入口） | 用户拍板「先做 Folder 和 Markdown」；格式 ≠ 类型（`.mat` 也是 TOML），所以菜单挂在意图上，将来加类型只加一行数据 |
 > | **T16** | **类型图标用本机 Tuanjie 内置资源**（实测 8/8 全有，dark + light；M3b 验收修正 #6：纹理行不再用纹理族图标，改为宿主缩略图缓存画纹理本身），按现有 `scripts/extract_tuanjie_icons.py` 抽到 `Preferences/Textures/project/types/{,light/}`；`document` 用 `d_TextAsset Icon`（**没有** `d_Document Icon`）、texture 用 `d_Texture Icon`（棋盘格）；**不手绘** | 用户拍板「先看 Tuanjie，没有才自己做」；实测全部命中（见下表） |
 >
 > **M3 定稿补充 1 — 弹窗的视觉与交互（已用真实 egui 输出做对照评审，选定 C）**
@@ -1677,8 +1678,10 @@ kind = "system_default"
 | **D17** | **Toolbar 只留 Create(+) + 搜索框 + 隐藏文件眼睛；四个旧按钮移入主菜单 `Assets`** | Collapse all / Refresh / Sync Sources / Export Changes 不属于 Unity 的 Project 顶栏；功能不丢，放到 Assets 菜单 | `panels/project.rs::toolbar`、`toolbar.rs` 的 `Assets` 菜单 |
 | **D18** | **搜索结果显示在 Content，不过滤左树；范围 = All / In Assets / In Library / Selected folder（默认 In Assets）** | 与 Unity/Tuanjie 一致；`t:`/`p:`/`-` 是 Unity 过滤语法；`Selected folder` 跟随 `view.active` | `core::project::search`、Content header scope tabs、`ContentState` 缓存 |
 | **D19** | **Content 选中走 `SelectContent`（不改 `active`）；缩放/搜索是视图意图，不落盘（D13 不变）** | 单击网格文件夹不能导航进它，否则 `Selected folder` 范围和视图漂移；D13 只持久化布局 | `ProjectAction::SelectContent`、`SelectContent`/`SetContentIconSize` reducer；`SearchState` 是面板状态 |
+| **D20** | **Content 拖拽 = Tree 拖拽同一套语义，并支持 Content ↔ Tree 跨栏落点**：拖动格子/列表行（选中则带 top-level 选区）；Content 落点只认文件夹本身，Tree 落点沿「最近祖先文件夹 + 整棵可见子树区域框」；幽灵 / 高亮 / 自滚动 / 同名冲突弹窗复用 | 用户要求「像 Project Tree 那样可以拖拽」；只做 Content 内部的话树里那些不在当前目录的文件夹够不着，反之树行拖到内容文件夹也应成立 | `ContentGridOutput::{drag_started,dragging,drop_target,drag_stopped}`、`ContentGrid::{highlight,drag_active}`、`TreeView::drag_active`、`panels/project.rs::drag_actions`；见 content-toolbar.md §9 |
+| **D21** | **`.toml` 升级为 `FileType` 家族（`id/label = toml`，`icon = toml.png`，旧引擎齿轮页图 Lanczos 到 64²，dark/light 各一张）；Content 文件命名统一跟 Tree：所有文件显示 stem，列表显示 suffix，改名编辑 stem 并补回原扩展名** | 用户反馈 Tree 不显示 `.toml` 而 Content 显示，且 `.toml` 应像老引擎一样有专属图标；此前的「未注册类型保留完整文件名」特例导致两个 pane 不一致，删除该特例 | `core::project::file_type` 的 `toml` 行、`panels/project/rows.rs::content_item`、`rename_edit` / `edit_actions`；图标见 `Preferences/Textures/project/README.md`；见 content-toolbar.md §9 |
 
-> D16–D19 的完整组件/接口契约与验收清单见 [content-toolbar.md](./content-toolbar.md)。`SearchScope::All` 取代 D2 里「只能 In Assets / In Library」的两档说法，`In Assets` 仍是默认。
+> D16–D21 的完整组件/接口契约与验收清单见 [content-toolbar.md](./content-toolbar.md)。`SearchScope::All` 取代 D2 里「只能 In Assets / In Library」的两档说法，`In Assets` 仍是默认。
 
 ---
 

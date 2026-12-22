@@ -140,11 +140,13 @@ pub(crate) fn row<'a>(
 
 /// Widget props for one item of the content pane's grid / list.
 ///
-/// The same naming and icon rules as the tree (a file shows its stem and its
-/// type's icon or thumbnail), with two content-pane differences: folders always
-/// draw the closed folder icon (the content pane never expands folders in
-/// place), and a selected item is flagged from the shared [`ProjectView`]
-/// selection so tree and grid always highlight the same set.
+/// The same naming and icon rules as the tree: a file shows its stem and the
+/// extension moves to the list's singleton suffix column; folders always draw
+/// the closed folder icon (the content pane never expands folders in place).
+/// A selected item is flagged from the shared [`ProjectView`] selection so tree
+/// and grid always highlight the same set. Registered families add their icon;
+/// a file no family claims still keeps the generic icon and its bare extension
+/// suffix.
 pub(crate) fn content_item<'a>(
     tree: &'a ProjectTree,
     view: &'a ProjectView,
@@ -158,21 +160,15 @@ pub(crate) fn content_item<'a>(
     let name = node.name();
     let is_folder = node.is_folder();
     let (icon, thumbnail) = node_icon(types, icons, root, path, name, is_folder, icons.folder);
-    // A registered family hides its extension (like the tree) and carries it in
-    // the list's suffix column. An unregistered file has no family label to put
-    // there, so the content pane shows its whole name in both layouts and never
-    // adds a suffix: `Cargo.toml` must not collapse to "Cargo" in the grid, nor
-    // read "Cargo.toml  toml" in the list. The rename editor starts from the
-    // same label, so what is edited is what is on screen.
-    let registered = !is_folder && types.lookup(name).is_some();
-    let label = if is_folder || registered {
-        display_name(name, is_folder)
-    } else {
-        name
-    };
+    // The content pane and the tree agree on every name: the label is the
+    // stem, and every file carries its extension in the list's suffix column.
+    // Unknown extensions therefore look exactly like they do in the tree
+    // (`Cargo.lock` is "Cargo" + "lock"), instead of only some families
+    // dropping the extension in the grid.
+    let label = display_name(name, is_folder);
     Some(ContentGridItem {
         label,
-        suffix: if registered { suffix(name) } else { None },
+        suffix: if is_folder { None } else { suffix(name) },
         icon,
         thumbnail,
         selected: view.selection.contains(path),
@@ -296,7 +292,7 @@ mod tests {
     /// The same three generic files plus one resolved type icon, for the tests
     /// that care which family drawn.
     const TYPE_ICONS: Icons<'static> = Icons {
-        types: &[("texture", "types/texture.png")],
+        types: &[("texture", "types/texture.png"), ("toml", "types/toml.png")],
         ..ICONS
     };
 
@@ -631,12 +627,12 @@ mod tests {
         );
     }
 
-    /// The content grid uses the same icon/selection projection as the tree,
-    /// keeps the closed folder glyph (the grid does not expand folders), and
-    /// disambiguates unregistered files by keeping their full name — the grid
-    /// has no suffix column where the extension could live.
+    /// The content grid uses the same name, suffix, icon and selection projection
+    /// as the tree: known and unknown files alike show their stem in the grid
+    /// and their extension in the list's suffix column, and a TOML file draws
+    /// the family's own icon rather than the generic file.
     #[test]
-    fn content_cells_have_stems_for_known_types_and_full_names_for_unknown_files() {
+    fn content_cells_follow_the_trees_stem_and_suffix_naming() {
         let mut project = ProjectState::at("D:/project");
         project.tree.assemble(
             &[
@@ -663,12 +659,19 @@ mod tests {
             .expect("content cell")
         };
 
-        assert_eq!(cell("Cargo.toml").label, "Cargo.toml");
-        assert_eq!(cell("Cargo.lock").label, "Cargo.lock");
+        assert_eq!(cell("Cargo.toml").label, "Cargo");
+        assert_eq!(cell("Cargo.lock").label, "Cargo");
+        assert_eq!(cell("Cargo.lock").suffix, Some("lock"));
         assert_eq!(
             cell("Cargo.toml").suffix,
-            None,
-            "an unregistered file's whole name is its label; no duplicate suffix"
+            Some("toml"),
+            "a file's extension moves to the list suffix, like the tree's"
+        );
+        assert_eq!(cell("Cargo.toml").icon, Some("types/toml.png"));
+        assert_eq!(
+            cell("Cargo.lock").icon,
+            Some("file.png"),
+            "an unknown extension still keeps the generic file icon"
         );
         assert_eq!(cell("readme.md").label, "readme");
         assert_eq!(cell("readme.md").suffix, Some("md"));

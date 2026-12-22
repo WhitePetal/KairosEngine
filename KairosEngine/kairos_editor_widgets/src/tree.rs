@@ -306,7 +306,10 @@ pub struct TreeOutput<Id> {
     /// and the drag must survive that. The panel uses this to show its drag
     /// ghost and to treat [`Self::drop_target`] as meaningful.
     pub dragging: bool,
-    /// Row under the pointer while [`Self::dragging`], or on the release frame.
+    /// Row under the pointer while a drag is in flight — this tree's own
+    /// ([`Self::dragging`]) or one the panel reported with
+    /// [`TreeView::drag_active`] (a drag that started in the content pane) — or
+    /// on the release frame.
     ///
     /// Includes the dragged row itself; `None` when the pointer is on empty
     /// space below the rows or outside the tree. The widget never decides
@@ -371,6 +374,11 @@ pub struct TreeView<'a, Id> {
     scroll_to: Option<Id>,
     highlight: Option<Id>,
     highlight_region: Option<Id>,
+    /// The panel reports that a project drag is in flight somewhere in the
+    /// Project panel, possibly started in the content pane. The tree then keeps
+    /// reporting [`TreeOutput::drop_target`] under the pointer and auto-scrolls
+    /// at its edges even though it does not own the drag session.
+    drag_active: bool,
     editing: Option<(Id, &'a mut String)>,
 }
 
@@ -398,6 +406,7 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
             scroll_to: None,
             highlight: None,
             highlight_region: None,
+            drag_active: false,
             editing: None,
         }
     }
@@ -437,6 +446,19 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
         self
     }
 
+    /// Tell the tree that a project drag is in flight, even if it started in
+    /// the content pane.
+    ///
+    /// With this set the tree reports [`TreeOutput::drop_target`] for the row
+    /// under the pointer and scrolls at its viewport edges, exactly as it does
+    /// for a drag that started on one of its own rows. `drag_started`,
+    /// `dragging` and `drag_stopped` still describe only the tree's own
+    /// session; the content grid gets the same signal for a tree-started drag.
+    pub fn drag_active(mut self, active: bool) -> Self {
+        self.drag_active = active;
+        self
+    }
+
     /// Draw the inline rename editor in `id`'s label area, editing `buffer`.
     ///
     /// The panel owns the buffer, its validation and any error text; the widget
@@ -464,6 +486,7 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
             scroll_to,
             highlight,
             highlight_region,
+            drag_active,
             mut editing,
         } = self;
         let tree_id = ui.make_persistent_id(tree_salt);
@@ -701,8 +724,8 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
                     // While a drag holds at an edge the tree scrolls itself;
                     // egui's scroll area ignores the wheel during a widget drag,
                     // so the tree also translates it here.
-                    if drag_session {
-                        drag_scroll(ui);
+                    if drag_session || drag_active {
+                        drag_scroll(ui, tree_rect);
                     }
 
                     // The drop region's box goes over the rows: outline only, so
@@ -761,7 +784,7 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
         output.drag_started = drag_started;
         output.dragging = dragging;
         output.drag_stopped = drag_stopped;
-        if dragging || drag_stopped {
+        if dragging || drag_stopped || drag_active {
             output.drop_target = pointer_row;
         }
         ui.memory_mut(|memory| {
@@ -811,11 +834,20 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
 /// The delta is handed to the parent scroll area through `Ui::scroll_with_delta`
 /// (positive y moves the content down, the same convention as the wheel), and
 /// the wheel input is consumed so no other scroll area sees it too.
-fn drag_scroll(ui: &Ui) {
+fn drag_scroll(ui: &Ui, tree_rect: Rect) {
     let viewport = ui.clip_rect();
     let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) else {
         return;
     };
+    // A project drag can be over the other pane: only the pane the pointer is
+    // actually inside may auto-scroll. Without this both panes would scroll in
+    // step whenever the pointer visited the top or bottom band. Compare against
+    // the tree's own rect, not `ui.clip_rect()`: a vertical ScrollArea only
+    // clamps the clip's y axis and inherits x from the enclosing pane, which in
+    // the Project panel spans both the tree and the content.
+    if pointer.x < tree_rect.left() || pointer.x > tree_rect.right() {
+        return;
+    }
 
     let mut delta = ui.input(|input| input.smooth_scroll_delta.y);
     if delta != 0.0 {
@@ -1279,6 +1311,10 @@ mod tests {
         highlight: Option<usize>,
         highlight_region: Option<usize>,
         editing: Option<(usize, &'a mut String)>,
+        drag_active: bool,
+        /// Narrow the root ui to this width, for the horizontal auto-scroll
+        /// guard (a tree narrower than the test viewport).
+        max_width: Option<f32>,
     }
 
     /// Run one headless frame of the tree under test.
@@ -1326,6 +1362,8 @@ mod tests {
                 highlight: None,
                 highlight_region: None,
                 editing: Some((edit_row, buffer)),
+                drag_active: false,
+                max_width: None,
             },
             events,
         )
@@ -1347,10 +1385,15 @@ mod tests {
             highlight,
             highlight_region,
             editing,
+            drag_active,
+            max_width,
         } = extras;
         let mut editing = editing;
         let mut output: Option<TreeOutput<usize>> = None;
         let full = crate::test_util::run_ui(&ctx, input(time, events), |ui| {
+            if let Some(width) = max_width {
+                ui.set_width(width);
+            }
             let mut view = TreeView::new("tree-tests", rows, style, |id| {
                 let spec = describe(id);
                 TreeRow {
@@ -1373,6 +1416,7 @@ mod tests {
             if let Some(id) = highlight_region {
                 view = view.highlight_region(id);
             }
+            view = view.drag_active(drag_active);
             if let Some((edit_row, buffer)) = editing.take() {
                 view = view.editing(edit_row, buffer);
             }
@@ -1811,6 +1855,8 @@ mod tests {
                 highlight: Some(1),
                 highlight_region: None,
                 editing: None,
+                drag_active: false,
+                max_width: None,
             },
             Vec::new(),
         );
@@ -2196,6 +2242,214 @@ mod tests {
         assert!(!released.dragging);
         assert_eq!(released.drop_target, None);
     }
+
+    /// A drag that started in the content pane still finds tree rows: the
+    /// panel's `drag_active` flag makes the tree report the row under the
+    /// pointer without claiming the drag session itself. Once the flag is
+    /// gone, an ordinary hover reports no drop target.
+    #[test]
+    fn an_external_drag_reports_the_row_under_the_pointer() {
+        let ctx = Context::default();
+        let style = style();
+        let rows = ids(3);
+        let describe = |_id: usize| RowSpec::default();
+
+        let _ = draw(&ctx, &rows, &style, &describe, 0.0, None, Vec::new());
+        let active = ViewExtras {
+            drag_active: true,
+            ..ViewExtras::default()
+        };
+        let (_, row) = draw_view(
+            &ctx,
+            &rows,
+            &style,
+            &describe,
+            0.1,
+            None,
+            active,
+            hover(pos2(120.0, 25.0)),
+        );
+        assert_eq!(
+            row.drop_target,
+            Some(1),
+            "an external drag over row 1 reports it as the drop target"
+        );
+        assert_eq!(row.drag_started, None, "the tree did not start this drag");
+        assert!(!row.dragging, "the tree does not own the drag session");
+        assert!(!row.drag_stopped);
+
+        let (_, empty) = draw_view(
+            &ctx,
+            &rows,
+            &style,
+            &describe,
+            0.2,
+            None,
+            ViewExtras {
+                drag_active: true,
+                ..ViewExtras::default()
+            },
+            hover(pos2(120.0, 190.0)),
+        );
+        assert_eq!(
+            empty.drop_target, None,
+            "empty space below the rows is not a target"
+        );
+
+        let (_, plain) = draw(
+            &ctx,
+            &rows,
+            &style,
+            &describe,
+            0.3,
+            None,
+            hover(pos2(120.0, 25.0)),
+        );
+        assert_eq!(
+            plain.drop_target, None,
+            "without a drag or drag_active a hover is not a drop target"
+        );
+    }
+
+    /// An external drag (a content cell drag reported through `drag_active`)
+    /// auto-scrolls the tree only while the pointer is horizontally inside the
+    /// tree's own columns. A drag held over the content pane must not scroll the
+    /// tree as well: the tree's clip rect inherits the enclosing pane's x axis,
+    /// so the guard has to use the tree rect, not `ui.clip_rect()`.
+    #[test]
+    fn an_external_drag_auto_scrolls_only_inside_the_trees_columns() {
+        let ctx = Context::default();
+        let style = style();
+        let rows = ids(40);
+        let first = AtomicUsize::new(usize::MAX);
+        let describe = |id: usize| {
+            first.fetch_min(id, Ordering::Relaxed);
+            RowSpec::default()
+        };
+        let narrow = |drag_active: bool| ViewExtras {
+            drag_active,
+            max_width: Some(120.0),
+            ..ViewExtras::default()
+        };
+
+        let _ = draw_view(
+            &ctx,
+            &rows,
+            &style,
+            &describe,
+            0.0,
+            None,
+            narrow(false),
+            Vec::new(),
+        );
+        assert_eq!(first.load(Ordering::Relaxed), 0);
+
+        // Pointer inside the tree's bottom edge band: the external drag scrolls
+        // the list without the tree owning a session.
+        let inside_edge = pos2(60.0, VIEW.y - 5.0);
+        let (_, started) = draw_view(
+            &ctx,
+            &rows,
+            &style,
+            &describe,
+            0.1,
+            None,
+            narrow(true),
+            hover(inside_edge),
+        );
+        assert_eq!(started.drop_target, Some(9));
+        assert_eq!(started.drag_started, None);
+        assert!(!started.dragging);
+        assert!(!started.drag_stopped);
+
+        let mut inside_first = 0;
+        for frame in 0..30 {
+            first.store(usize::MAX, Ordering::Relaxed);
+            let (_, out) = draw_view(
+                &ctx,
+                &rows,
+                &style,
+                &describe,
+                0.2 + f64::from(frame) * 0.016,
+                None,
+                narrow(true),
+                Vec::new(),
+            );
+            assert_eq!(out.drag_started, None);
+            assert!(!out.dragging, "an external drag never sets `dragging`");
+            assert!(!out.drag_stopped);
+            inside_first = first.load(Ordering::Relaxed);
+        }
+        assert!(
+            inside_first >= 2,
+            "an external drag inside the tree columns auto-scrolls: first visible row {inside_first}"
+        );
+
+        // Move the pointer out to the right (over the content pane), holding the
+        // same external drag: the tree must settle and then stop scrolling.
+        first.store(usize::MAX, Ordering::Relaxed);
+        let (_, moved_out) = draw_view(
+            &ctx,
+            &rows,
+            &style,
+            &describe,
+            0.8,
+            None,
+            narrow(true),
+            hover(pos2(200.0, VIEW.y - 5.0)),
+        );
+        assert_eq!(moved_out.drop_target, None);
+        assert!(!moved_out.dragging);
+
+        let mut outside_frames = Vec::new();
+        for frame in 0..20 {
+            first.store(usize::MAX, Ordering::Relaxed);
+            let (_, out) = draw_view(
+                &ctx,
+                &rows,
+                &style,
+                &describe,
+                0.816 + f64::from(frame) * 0.016,
+                None,
+                narrow(true),
+                Vec::new(),
+            );
+            assert_eq!(out.drop_target, None);
+            outside_frames.push(first.load(Ordering::Relaxed));
+        }
+        let tail = &outside_frames[outside_frames.len() - 10..];
+        assert!(
+            tail.iter().all(|first| *first == tail[0]),
+            "the tree must stop scrolling once the pointer is outside its columns: {outside_frames:?}"
+        );
+
+        // Back inside the columns, the same external drag scrolls it again.
+        let outside_first = outside_frames[outside_frames.len() - 1];
+        let mut resumed_first = outside_first;
+        for frame in 0..20 {
+            first.store(usize::MAX, Ordering::Relaxed);
+            let _ = draw_view(
+                &ctx,
+                &rows,
+                &style,
+                &describe,
+                1.2 + f64::from(frame) * 0.016,
+                None,
+                narrow(true),
+                if frame == 0 {
+                    hover(inside_edge)
+                } else {
+                    Vec::new()
+                },
+            );
+            resumed_first = resumed_first.max(first.load(Ordering::Relaxed));
+        }
+        assert!(
+            resumed_first > outside_first,
+            "moving back inside the tree columns resumes auto-scroll: {outside_first} -> {resumed_first}"
+        );
+    }
+
     /// Every text run a frame painted.
     fn texts(output: &FullOutput) -> Vec<String> {
         fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -2237,6 +2491,8 @@ mod tests {
                 highlight: None,
                 highlight_region: Some(0),
                 editing: None,
+                drag_active: false,
+                max_width: None,
             },
             Vec::new(),
         );
@@ -2432,6 +2688,8 @@ mod tests {
                 highlight: None,
                 highlight_region: Some(0),
                 editing: None,
+                drag_active: false,
+                max_width: None,
             },
             Vec::new(),
         );
@@ -2584,6 +2842,8 @@ mod tests {
                 highlight: None,
                 highlight_region: Some(0),
                 editing: None,
+                drag_active: false,
+                max_width: None,
             },
             Vec::new(),
         );

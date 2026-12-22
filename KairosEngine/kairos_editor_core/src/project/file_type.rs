@@ -374,6 +374,17 @@ const BUILTIN_TYPES: &[FileType] = &[
         open: OpenDefault::Sniffed(OpenFallback::Ask),
     },
     FileType {
+        id: "toml",
+        label: "toml",
+        extensions: &["toml"],
+        search_aliases: &[],
+        icon: "toml.png",
+        companion: false,
+        thumbnail: false,
+        delete_confirm: true,
+        open: OpenDefault::Sniffed(OpenFallback::Ask),
+    },
+    FileType {
         id: "font",
         label: "ttf",
         extensions: &["ttf", "otf"],
@@ -527,6 +538,31 @@ mod tests {
         assert_eq!(registry.label("score.ogg"), Some("ogg"));
         assert_eq!(registry.icon("blip.audio"), Some("audio.png"));
         assert_eq!(registry.icon("score.ogg"), Some("audio_source.png"));
+    }
+
+    /// TOML is a first-class family again: the old editor's TOML assets had
+    /// their own icon and the new Project panel must show one too. The icon is
+    /// the old engine's gear-and-page artwork, stored at 64² with the other
+    /// type icons.
+    #[test]
+    fn toml_files_are_a_first_class_family_with_their_old_engine_icon() {
+        let registry = builtin();
+        assert_eq!(
+            registry.lookup("Cargo.toml").map(|kind| kind.id),
+            Some("toml")
+        );
+        assert_eq!(
+            registry.lookup("deny.TOML").map(|kind| kind.id),
+            Some("toml")
+        );
+        assert_eq!(registry.label("Cargo.toml"), Some("toml"));
+        assert_eq!(registry.icon("Cargo.toml"), Some("toml.png"));
+        assert!(!registry.thumbnail("Cargo.toml"));
+        assert!(!registry.is_companion("Cargo.toml"));
+        assert!(
+            registry.delete_confirm("Cargo.toml"),
+            "an unknown-looking config still asks before deletion"
+        );
     }
 
     /// "Longest registered extension wins": a fake tar.gz family beats gz, which

@@ -2011,6 +2011,38 @@ fn moving_entries_to_their_own_parent_is_a_no_op() {
     assert!(effects.is_empty());
 }
 
+/// A mixed selection may include an entry that already lives directly in the
+/// target (search results make this reachable). That entry is a no-op, not a
+/// self-collision: the rest of the selection still moves.
+#[test]
+fn a_mixed_move_skips_entries_already_in_the_target() {
+    let mut state = EditorState::new();
+    scan_with(
+        &mut state,
+        vec![
+            dir("res"),
+            file("res/a.png"),
+            dir("res/models"),
+            file("res/models/b.png"),
+        ],
+    );
+    let effects = view_action(
+        &mut state,
+        ProjectAction::MoveRequested {
+            paths: vec![rel("res/a.png"), rel("res/models/b.png")],
+            target: rel("res"),
+        },
+    );
+    assert_eq!(
+        fs_kind(&effects),
+        Some(&FsOpKind::Move {
+            from: vec![rel("res/models/b.png")],
+            to: rel("res"),
+        })
+    );
+    assert_eq!(state.project.error, None);
+}
+
 /// A delete asks for one operation over the top-level entries: a folder and a
 /// child selected together would otherwise be sent to the host twice, and a path
 /// the tree no longer has is not intent.

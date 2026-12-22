@@ -630,6 +630,54 @@ fn t_audio_covers_audio_assets_and_audio_sources_like_t_mesh_covers_glb_and_mesh
     );
 }
 
+/// `.toml` became a first-class family, so `t:toml` reaches it through the
+/// registry (not only through the unknown-extension fallback), and a sibling
+/// with another extension is not swept in. Case-insensitive as every `t:` term.
+#[test]
+fn t_toml_matches_the_new_family_and_not_its_neighbours() {
+    let mut tree = ProjectTree::default();
+    let report = tree.assemble(
+        &[
+            dir("res"),
+            file("res/Cargo.toml"),
+            file("res/deny.toml"),
+            file("res/Cargo.lock"),
+            file("res/readme.md"),
+        ],
+        &[],
+        false,
+    );
+    assert!(report.is_clean(), "fixture should assemble cleanly");
+    let view = ProjectView::default();
+    let types = FileTypeRegistry::builtin();
+    let found = |text: &str| {
+        paths(
+            &tree,
+            &search(
+                &tree,
+                &view,
+                &types,
+                &SearchQuery::parse(text),
+                SearchScope::Assets,
+            ),
+        )
+    };
+
+    assert_eq!(
+        found("t:toml"),
+        strings(&["res/Cargo.toml", "res/deny.toml"])
+    );
+    assert_eq!(
+        found("t:Toml"),
+        strings(&["res/Cargo.toml", "res/deny.toml"])
+    );
+    assert_eq!(
+        found("-t:toml"),
+        strings(&["res", "res/Cargo.lock", "res/readme.md"]),
+        "the family filter excludes both TOML files and nothing else"
+    );
+}
+
 /// Comma-separated alternatives are ORed; empty alternatives are ignored, so a
 /// trailing or doubled comma is harmless.
 #[test]

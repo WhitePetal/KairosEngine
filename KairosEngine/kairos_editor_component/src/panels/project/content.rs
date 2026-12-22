@@ -75,6 +75,17 @@ pub(crate) struct ContentOutput {
     /// A breadcrumb segment was clicked: the panel navigates there (and clears a
     /// running search).
     pub breadcrumb_clicked: Option<RelPath>,
+    /// A content cell drag started on this frame (the source item).
+    pub drag_started: Option<NodeId>,
+    /// A drag that started on a content cell is in flight.
+    pub dragging: bool,
+    /// Content item under the pointer while a project drag is in flight (this
+    /// grid's own or a tree-started drag the panel reported), or on the release
+    /// frame. Includes the source cell; the panel decides whether it is a valid
+    /// folder target and asks the grid to highlight it.
+    pub drop_target: Option<NodeId>,
+    /// The button was released this frame after a drag that started on a cell.
+    pub drag_stopped: bool,
 }
 
 /// The panel's content-item cache.
@@ -210,6 +221,8 @@ pub(crate) fn content(
     scroll_to: Option<NodeId>,
     reset_scroll: bool,
     rename: &mut Option<RenameEdit>,
+    drag_active: bool,
+    highlight: Option<NodeId>,
 ) -> ContentOutput {
     let pane = ui.max_rect();
     let header = Rect::from_min_size(pane.min, vec2(pane.width(), style.header_height));
@@ -303,6 +316,10 @@ pub(crate) fn content(
         {
             grid = grid.editing(id, &mut edit.buffer);
         }
+        if let Some(id) = highlight {
+            grid = grid.highlight(id);
+        }
+        grid = grid.drag_active(drag_active);
         let grid: ContentGridOutput<NodeId> = grid.show(ui);
         output.clicked = grid.clicked;
         output.double_clicked = grid.double_clicked;
@@ -313,6 +330,10 @@ pub(crate) fn content(
         output.edit_cancelled = grid.edit_cancelled;
         output.focused = grid.focused;
         output.columns = grid.columns;
+        output.drag_started = grid.drag_started;
+        output.dragging = grid.dragging;
+        output.drop_target = grid.drop_target;
+        output.drag_stopped = grid.drag_stopped;
     });
     output
 }

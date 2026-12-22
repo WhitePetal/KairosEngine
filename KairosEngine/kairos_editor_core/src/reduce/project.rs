@@ -671,12 +671,16 @@ fn move_requested(project: &mut ProjectState, paths: &[RelPath], target: RelPath
             );
         }
     }
-    // Dropping every entry into the directory it already lives in is a no-op,
-    // not a rescan request.
-    if selected
-        .iter()
-        .all(|path| path.parent().as_ref() == Some(&target))
-    {
+    // Entries already directly inside the target are no-ops in a mixed
+    // selection (search results can select a target child and an entry from
+    // elsewhere together). Drop them before the collision checks so a target
+    // child does not collide with itself and block the real moves; an entirely
+    // in-place selection then has nothing left to do.
+    let selected: Vec<RelPath> = selected
+        .into_iter()
+        .filter(|path| path.parent().as_ref() != Some(&target))
+        .collect();
+    if selected.is_empty() {
         return Vec::new();
     }
     // The panel pre-checks this and shows a blocking dialog (T7); the reducer

@@ -310,6 +310,8 @@ impl ProjectStyle {
             selected_bg: self.selected_bg.to_egui(),
             selected_radius: self.selected_radius,
             hover_bg: self.hover_bg.to_egui(),
+            drop_fill: self.drop_fill.to_egui(),
+            drop_stroke: Stroke::new(self.drop_stroke_width, self.drop_stroke.to_egui()),
             bg: self.background.to_egui(),
             ..ContentGridStyle::dark()
         }
