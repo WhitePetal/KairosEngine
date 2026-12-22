@@ -141,6 +141,9 @@ impl ToolBar {
                         menu::submenu(ui, "Analysis", |ui| {
                             window_item(ui, out, "Profiler", panels::PROFILER);
                         });
+                        menu::submenu(ui, "Asset", |ui| {
+                            window_item(ui, out, "Asset Libraries", panels::ASSET_LIBRARIES);
+                        })
                     });
                 });
             });
@@ -185,7 +188,9 @@ mod tests {
         let frame = Frame::new(&state, &host, &shared_styles);
         let mut out = UiOut::new();
 
-        let output = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| toolbar.ui(ui, &frame, &mut out));
+        let output = kairos_editor_widgets::test_util::run_ui(&ctx, raw_input(), |ui| {
+            toolbar.ui(ui, &frame, &mut out)
+        });
 
         // The bar paints at least the menu buttons' labels and the engine logo.
         assert!(!output.shapes.is_empty());
@@ -387,6 +392,16 @@ mod tests {
         assert_eq!(
             click_assets_item("Export Changes"),
             vec![Action::SourceSync(SourceSyncAction::ExportRequested)]
+        );
+    }
+
+    #[test]
+    fn assets_menu_opens_the_asset_libraries_manager() {
+        assert_eq!(
+            click_assets_item("Asset Libraries…"),
+            vec![Action::Layout(LayoutAction::ShowPanel {
+                panel: panels::ASSET_LIBRARIES,
+            })]
         );
     }
 }

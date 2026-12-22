@@ -12,6 +12,7 @@
 //! styles are separate slices because they have different owners.
 
 use crate::PanelId;
+use crate::asset_libraries::AssetLibrariesEffect;
 use crate::external_launchers::ExternalLaunchersEffect;
 use crate::project::ProjectEffect;
 use crate::source_sync::SourceSyncEffect;
@@ -37,6 +38,8 @@ pub enum Effect {
     SharedStyle(SharedStyleEffect),
     /// Source-asset sync: the host reads the store and the source files.
     SourceSync(SourceSyncEffect),
+    /// Asset Libraries: folder picker, background local scan, binding removal.
+    AssetLibraries(AssetLibrariesEffect),
 }
 
 /// Placement/focus work owned by the layout slice.

@@ -22,6 +22,8 @@ strum = { version = "0.28.0", features = ["derive"] }
 # `ColorExt` converts them to egui colors when painting.
 kairos_color = { path = "../kairos_color" }
 kairos_editor_core = { path = "../kairos_editor_core" }
+# Snapshot/entry types the Asset Libraries manager renders.
+kairos_editor_asset_library = { path = "../kairos_editor_asset_library" }
 # Console lines are structured `kairos_log` records; the buffer lives next to the
 # Console panel (see src/console.rs).
 kairos_log = { path = "../kairos_log" }

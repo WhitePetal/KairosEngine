@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::asset_libraries::AssetLibrariesState;
 use crate::external_launchers::ExternalLaunchersState;
 use crate::game::GameState;
 use crate::panel::{PanelId, PanelInstanceId};
@@ -86,6 +87,9 @@ pub struct EditorState {
     pub game: GameState,
     /// A source-asset conflict question, when the host found one.
     pub source_sync: SourceSyncState,
+    /// Asset Libraries the project is bound to and their metadata snapshots.
+    /// Editor-only discovery state: never a runtime asset source.
+    pub asset_libraries: AssetLibrariesState,
 }
 
 impl EditorState {

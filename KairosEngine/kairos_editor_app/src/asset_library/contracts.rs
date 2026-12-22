@@ -1,0 +1,253 @@
+//! The editor's built-in Asset Library type declarations.
+//!
+//! Registration is explicit: a type becomes library-safe only because its
+//! [`AssetTypeContract`] is inserted here. The v1 dependency edges cover the
+//! durable `AssetRef`s of the asset documents that exist today:
+//!
+//! * `material` → its `shader` (hard) and optional `texture`;
+//! * `audio` → its `audio_source`.
+//!
+//! `shader`, `mesh`, `texture`, `audio_source` and `font` have no durable
+//! references and declare an empty edge list. All of them still parse the
+//! `.meta` settings into their loader's typed value and serialise that action
+//! as the EntryDigest definition — the raw RON text never leaves this module.
+
+use kairos_editor_asset_library::{
+    AssetTypeContract, AssetTypeRegistry, ContractError, DependencySpec,
+};
+use kairos_engine::asset::project::{AssetRef, AssetTypeId, ProjectAssetType};
+use kairos_engine::asset::{AssetLoader, AssetMeta};
+use kairos_engine::audio::audio::{
+    AudioAssetLoader, AudioSource, AudioSourceLoader, SerializedAudioAsset,
+};
+use kairos_engine::graphics::material::{MaterialLoader, SerializedMaterial};
+use kairos_engine::graphics::mesh::MeshLoader;
+use kairos_engine::graphics::shader::{ShaderAsset, ShaderLoader};
+use kairos_engine::graphics::texture::TextureAssetLoader;
+use kairos_engine::kairos_ui::font::FontLoader;
+
+/// The editor's built-in registry of library-safe asset types.
+pub(crate) fn builtin_contracts() -> AssetTypeRegistry {
+    let mut registry = AssetTypeRegistry::new();
+
+    registry.register(SimpleContract {
+        asset_type: AssetTypeId::new("shader"),
+        definition: typed_definition::<ShaderLoader>,
+    });
+    registry.register(SimpleContract {
+        asset_type: AssetTypeId::new("mesh"),
+        definition: typed_definition::<MeshLoader>,
+    });
+    registry.register(SimpleContract {
+        asset_type: AssetTypeId::new("texture"),
+        definition: typed_definition::<TextureAssetLoader>,
+    });
+    registry.register(SimpleContract {
+        asset_type: AssetTypeId::new("audio_source"),
+        definition: typed_definition::<AudioSourceLoader>,
+    });
+    registry.register(SimpleContract {
+        asset_type: AssetTypeId::new("font"),
+        definition: typed_definition::<FontLoader>,
+    });
+    registry.register(FnContract {
+        asset_type: AssetTypeId::new("material"),
+        definition: typed_definition::<MaterialLoader>,
+        dependencies: material_dependencies,
+    });
+    registry.register(FnContract {
+        asset_type: AssetTypeId::new("audio"),
+        definition: typed_definition::<AudioAssetLoader>,
+        dependencies: audio_dependencies,
+    });
+    registry
+}
+
+/// Canonical definition bytes of a typed loader/processor action.
+///
+/// The `.meta` is deserialised into the loader's real settings type first, so
+/// comments, whitespace and field order cannot reach the digest and defaults
+/// are materialised by serde before the canonical RON serialisation.
+fn typed_definition<L: AssetLoader>(meta_bytes: &[u8]) -> Result<Vec<u8>, ContractError> {
+    let meta = AssetMeta::<L, ()>::deserialize(meta_bytes).map_err(|error| {
+        ContractError::new(format!(
+            "cannot parse the `.meta` settings as {}: {error}",
+            L::loader_name()
+        ))
+    })?;
+    let action = ron::ser::to_string(&meta.asset)
+        .map_err(|error| ContractError::new(format!("cannot serialise the definition: {error}")))?;
+    Ok(action.into_bytes())
+}
+
+fn type_id<T: ProjectAssetType>() -> AssetTypeId {
+    AssetTypeId::new(T::PROJECT_ASSET_TYPE)
+}
+
+fn asset_edge(reference: AssetRef, expected_type: AssetTypeId) -> DependencySpec {
+    DependencySpec::Asset {
+        guid: reference.guid(),
+        expected_type,
+    }
+}
+
+fn toml_value<T: serde::de::DeserializeOwned>(
+    value_bytes: &[u8],
+    asset_type: &str,
+) -> Result<T, ContractError> {
+    let text = std::str::from_utf8(value_bytes)
+        .map_err(|error| ContractError::new(format!("{asset_type} value is not UTF-8: {error}")))?;
+    toml::from_str(text).map_err(|error| {
+        ContractError::new(format!("cannot parse the {asset_type} value: {error}"))
+    })
+}
+
+fn material_dependencies(
+    value_bytes: &[u8],
+    _meta_bytes: &[u8],
+) -> Result<Vec<DependencySpec>, ContractError> {
+    let material: SerializedMaterial = toml_value(value_bytes, "material")?;
+    let mut dependencies = vec![asset_edge(material.shader, type_id::<ShaderAsset>())];
+    if let Some(texture) = material.texture {
+        dependencies.push(asset_edge(texture, AssetTypeId::new("texture")));
+    }
+    Ok(dependencies)
+}
+
+fn audio_dependencies(
+    value_bytes: &[u8],
+    _meta_bytes: &[u8],
+) -> Result<Vec<DependencySpec>, ContractError> {
+    let audio: SerializedAudioAsset = toml_value(value_bytes, "audio")?;
+    Ok(vec![asset_edge(audio.source, type_id::<AudioSource>())])
+}
+
+struct SimpleContract {
+    asset_type: AssetTypeId,
+    definition: fn(&[u8]) -> Result<Vec<u8>, ContractError>,
+}
+
+impl AssetTypeContract for SimpleContract {
+    fn asset_type(&self) -> &AssetTypeId {
+        &self.asset_type
+    }
+
+    fn definition(&self, meta_bytes: &[u8]) -> Result<Vec<u8>, ContractError> {
+        (self.definition)(meta_bytes)
+    }
+
+    fn dependencies(
+        &self,
+        _value_bytes: &[u8],
+        _meta_bytes: &[u8],
+    ) -> Result<Vec<DependencySpec>, ContractError> {
+        Ok(Vec::new())
+    }
+}
+
+struct FnContract {
+    asset_type: AssetTypeId,
+    definition: fn(&[u8]) -> Result<Vec<u8>, ContractError>,
+    dependencies: fn(&[u8], &[u8]) -> Result<Vec<DependencySpec>, ContractError>,
+}
+
+impl AssetTypeContract for FnContract {
+    fn asset_type(&self) -> &AssetTypeId {
+        &self.asset_type
+    }
+
+    fn definition(&self, meta_bytes: &[u8]) -> Result<Vec<u8>, ContractError> {
+        (self.definition)(meta_bytes)
+    }
+
+    fn dependencies(
+        &self,
+        value_bytes: &[u8],
+        meta_bytes: &[u8],
+    ) -> Result<Vec<DependencySpec>, ContractError> {
+        (self.dependencies)(value_bytes, meta_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtins_cover_the_current_project_asset_types() {
+        let registry = builtin_contracts();
+        for name in [
+            "material",
+            "texture",
+            "shader",
+            "mesh",
+            "audio",
+            "audio_source",
+            "font",
+        ] {
+            assert!(registry.contains(&AssetTypeId::new(name)), "{name}");
+        }
+        assert!(!registry.contains(&AssetTypeId::new("unknown")));
+    }
+
+    #[test]
+    fn material_definition_ignores_whitespace_and_field_order() {
+        let registry = builtin_contracts();
+        let contract = registry
+            .get(&AssetTypeId::new("material"))
+            .expect("material contract");
+        let a = r#"(
+    asset: Load(loader: "kairos_graphics::material::MaterialLoader", settings: ()),
+    meta_format_version: "1.0",
+    project: None,
+)"#;
+        // Same data, comments/whitespace and field order changed.
+        let b = r#"// a comment
+(
+  project: None,
+  meta_format_version: "1.0",
+  asset: Load(settings: (), loader: "kairos_graphics::material::MaterialLoader"),
+)"#;
+        assert_eq!(
+            contract.definition(a.as_bytes()).unwrap(),
+            contract.definition(b.as_bytes()).unwrap()
+        );
+    }
+
+    #[test]
+    fn material_dependencies_name_both_durable_references() {
+        let registry = builtin_contracts();
+        let contract = registry.get(&AssetTypeId::new("material")).unwrap();
+        let value = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../res/materials/demo_wall_green.mat"),
+        )
+        .expect("sample material");
+        let dependencies = contract.dependencies(&value, b"").unwrap();
+        assert_eq!(dependencies.len(), 2);
+        assert!(matches!(
+            &dependencies[0],
+            DependencySpec::Asset { expected_type, .. } if expected_type.as_str() == "shader"
+        ));
+        assert!(matches!(
+            &dependencies[1],
+            DependencySpec::Asset { expected_type, .. } if expected_type.as_str() == "texture"
+        ));
+    }
+
+    #[test]
+    fn definition_changes_when_loader_settings_change() {
+        // Texture settings are real typed settings: changing one changes the
+        // normalized definition (and therefore the EntryDigest).
+        let registry = builtin_contracts();
+        let contract = registry.get(&AssetTypeId::new("texture")).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../res/textures/kairos_texture.png.meta");
+        let meta = std::fs::read_to_string(path).unwrap();
+        let changed = meta.replace("width: 2048", "width: 1024");
+        assert_ne!(
+            contract.definition(meta.as_bytes()).unwrap(),
+            contract.definition(changed.as_bytes()).unwrap()
+        );
+    }
+}

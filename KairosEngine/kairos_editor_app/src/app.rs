@@ -10,9 +10,9 @@ use kairos_editor_component::{
 };
 use kairos_editor_core::project::{ScanReason, SelectMode};
 use kairos_editor_core::{
-    Action, AppAction, EditorState, Effect, ExternalLaunchersAction, GameAction, LayoutAction,
-    LayoutState, PanelId, PlayMode, ProjectAction, ProjectState, SharedStyleAction,
-    SourceSyncAction, StyleAction, reduce,
+    Action, AppAction, AssetLibrariesAction, EditorState, Effect, ExternalLaunchersAction,
+    GameAction, LayoutAction, LayoutState, PanelId, PlayMode, ProjectAction, ProjectState,
+    SharedStyleAction, SourceSyncAction, StyleAction, reduce,
 };
 use kairos_editor_docking::{
     docker::{DockState, Docker},
@@ -31,6 +31,7 @@ use kairos_engine::{
 use kairos_log::SinkHandle;
 use kairos_profile::{Category, Profiler};
 
+use crate::asset_library::AssetLibrariesService;
 use crate::consts;
 use crate::effects::EffectExecutor;
 use crate::external_launchers::ExternalLaunchersService;
@@ -267,6 +268,9 @@ pub struct EditorApp {
     /// Host side of the project slice: scanning, watching and file operations.
     /// It owns the file system so the state tree does not have to.
     project: ProjectService,
+    /// Host side of the Asset Libraries slice: binding-file IO, local-folder
+    /// scans and the folder picker. Just metadata; no imported asset lives here.
+    asset_libraries: AssetLibrariesService,
     /// Host side of the external-launchers slice: the user-level settings file,
     /// installed-application sniffing, the native picker and launch dispatch
     /// (M5a). It owns the machine's programs, not the project's files.
@@ -403,8 +407,11 @@ impl EditorApp {
         #[cfg(test)]
         let (external_launchers, launcher_actions) =
             ExternalLaunchersService::inline_boot(&state.project.file_types);
+        let (asset_libraries, library_actions) =
+            AssetLibrariesService::boot(state.project.root.clone());
         let mut inbox: VecDeque<Action> = boot_actions.into_iter().collect();
         inbox.extend(launcher_actions);
+        inbox.extend(library_actions);
         // Check once after boot: a source whose import record and local
         // documents disagree asks the user through the source-sync dialog. A
         // missing store is a no-op.
@@ -427,6 +434,7 @@ impl EditorApp {
             catalog_dirty: false,
             inbox,
             project,
+            asset_libraries,
             external_launchers,
             layout,
             pages: Vec::new(),
@@ -469,6 +477,7 @@ impl EditorApp {
         // preview: the image behind a path may be a different image now.
         let mut events = self.project.poll(now);
         events.extend(self.external_launchers.poll(now));
+        events.extend(self.asset_libraries.poll());
         let external_change = events.iter().any(|action| {
             matches!(
                 action,
@@ -600,6 +609,7 @@ impl EditorApp {
                 dock,
                 shared_styles,
                 project,
+                asset_libraries,
                 external_launchers,
                 pages,
                 ..
@@ -609,6 +619,7 @@ impl EditorApp {
                 dock,
                 shared_styles,
                 project,
+                asset_libraries,
                 external_launchers,
                 pages,
                 now,
@@ -824,6 +835,32 @@ fn describe(action: &Action) -> String {
             GameAction::Step => "game next frame".to_owned(),
             GameAction::SetViewSize { width, height } => {
                 format!("game view size: {width}x{height}")
+            }
+        },
+        Action::AssetLibraries(action) => match action {
+            AssetLibrariesAction::Loaded { bindings, .. } => {
+                format!("asset libraries loaded: {} binding(s)", bindings.len())
+            }
+            AssetLibrariesAction::AddLocalFolderRequested => {
+                "asset libraries: add local folder requested".to_owned()
+            }
+            AssetLibrariesAction::AddLocalCompleted { binding, .. } => {
+                format!("asset library added: {}", binding.id)
+            }
+            AssetLibrariesAction::Failed { message } => {
+                format!("asset libraries failed: {message}")
+            }
+            AssetLibrariesAction::RefreshRequested { library } => {
+                format!("asset library refresh requested: {library}")
+            }
+            AssetLibrariesAction::Scanned { library, .. } => {
+                format!("asset library scanned: {library}")
+            }
+            AssetLibrariesAction::RemoveRequested { library } => {
+                format!("asset library remove requested: {library}")
+            }
+            AssetLibrariesAction::Removed { library } => {
+                format!("asset library removed: {library}")
             }
         },
         Action::SourceSync(action) => match action {
@@ -1161,6 +1198,7 @@ mod tests {
         host.sync(&state.layout, &ctx);
         let dock = default_dock(&host);
         let tool_bar = ToolBar::new();
+        let (asset_libraries, _) = AssetLibrariesService::boot(state.project.root.clone());
         EditorApp {
             state,
             host,
@@ -1177,6 +1215,7 @@ mod tests {
             // Scans run on the calling thread here: the protocol is what these
             // tests assert, and a scheduler would only add timing to it.
             project: ProjectService::inline(),
+            asset_libraries,
             // Nothing is read from or written to the developer's real user
             // settings file, and no sniffing thread starts (see `with_root`).
             external_launchers: ExternalLaunchersService::inline(),
@@ -2907,5 +2946,41 @@ mod tests {
             leaf.tabs[leaf.active.0], game,
             "the Game panel is the active default tab"
         );
+    }
+
+    #[test]
+    fn a_bound_local_library_is_scanned_through_the_app_inbox() {
+        use kairos_editor_asset_library::{BindingScope, BindingsFile, LibraryBinding};
+
+        scratch_style_root();
+        let root = fresh_root("asset-libraries-boot");
+        let library = tempfile::tempdir().expect("library temp dir");
+        let id = crate::asset_library::service::tests::write_mini_library(library.path());
+        let mut file = BindingsFile::default();
+        file.upsert(LibraryBinding::local(id, library.path()));
+        crate::asset_library::bindings::write_bindings(&root, BindingScope::Local, &file)
+            .expect("write the local binding");
+
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::with_root(&ctx, root);
+        app.begin_frame(&ctx);
+        assert_eq!(app.state.asset_libraries.libraries.len(), 1);
+        assert!(app.state.asset_libraries.libraries[0].scanning);
+
+        // The scan runs on a worker; poll it through ordinary editor frames.
+        for _ in 0..500 {
+            let row = &app.state.asset_libraries.libraries[0];
+            if row.snapshot.is_some() && !row.scanning {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.begin_frame(&ctx);
+        }
+
+        let row = &app.state.asset_libraries.libraries[0];
+        let snapshot = row.snapshot.as_ref().expect("the scan completed");
+        assert_eq!(row.error, None);
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(snapshot.importable_count(), 2);
     }
 }

@@ -9,6 +9,7 @@
 //! `SelectionAction`, `ViewportAction`, ...) routed by the aggregate [`Action`],
 //! so no slice becomes a second global message bus.
 
+use crate::asset_libraries::AssetLibrariesAction;
 use crate::external_launchers::ExternalLaunchersAction;
 use crate::game::GameAction;
 use crate::panel::PanelId;
@@ -38,6 +39,8 @@ pub enum Action {
     /// Source-asset reimport questions: the host's conflict prompt and the
     /// user's answer.
     SourceSync(SourceSyncAction),
+    /// Asset Libraries: binding loading, explicit refreshes, adds and removals.
+    AssetLibraries(AssetLibrariesAction),
 }
 
 /// Intents produced by panel chrome: tab close buttons, toolbar toggles, ...

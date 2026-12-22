@@ -2658,6 +2658,7 @@ dependencies = [
 name = "kairos_editor_app"
 version = "0.2.0"
 dependencies = [
+ "blake3",
  "block2 0.6.2",
  "egui",
  "egui-wgpu",
@@ -2665,6 +2666,7 @@ dependencies = [
  "egui_extras",
  "epaint",
  "image",
+ "kairos_editor_asset_library",
  "kairos_editor_component",
  "kairos_editor_core",
  "kairos_editor_docking",
@@ -2695,12 +2697,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kairos_editor_asset_library"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "kairos_asset",
+ "ron",
+ "serde",
+ "thiserror 2.0.20",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "kairos_editor_component"
 version = "0.2.0"
 dependencies = [
  "egui",
  "inventory",
  "kairos_color",
+ "kairos_editor_asset_library",
  "kairos_editor_component_macros",
  "kairos_editor_core",
  "kairos_editor_docking",
@@ -2725,6 +2741,7 @@ name = "kairos_editor_core"
 version = "0.2.0"
 dependencies = [
  "kairos_color",
+ "kairos_editor_asset_library",
  "kairos_paths",
 ]
 

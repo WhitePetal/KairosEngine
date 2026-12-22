@@ -31,6 +31,9 @@ kairos_profile = { path = "../kairos_profile" }
 # Profiler panel borrows the engine's recorder instead of creating a second one.
 kairos_engine = { path = "../kairos_engine" }
 kairos_editor_core = { path = "../kairos_editor_core" }
+# Asset Libraries: editor-only domain types, digests and pure rules. The host
+# code in `src/asset_library` reads the file system and runs the scan.
+kairos_editor_asset_library = { path = "../kairos_editor_asset_library" }
 kairos_paths = { path = "../kairos_paths" }
 # The Game view's egui-texture bind is a one-shot channel (the graphics graph
 # sends the handle after present); the same channel type the graphics crate
@@ -65,6 +68,9 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1.2"
 ron = "0.12"
+# Streaming digest of a library file's exact bytes (EntryDigest file fallback,
+# `LibraryFile` table).
+blake3 = "1.8"
 
 [dev-dependencies]
 # Project-slice tests build real directory trees (src/project/scanner.rs,

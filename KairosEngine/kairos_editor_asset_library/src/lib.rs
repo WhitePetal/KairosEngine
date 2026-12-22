@@ -1,0 +1,51 @@
+//! Asset Libraries: the editor-only domain.
+//!
+//! An **Asset Library** is an external directory (or a Git snapshot of one)
+//! with a `kairos.library.toml` manifest. It is a read-only source for
+//! discovery, search and import — never a runtime asset source. This crate
+//! holds the pure vocabulary of that domain, its versioned digests and the
+//! deterministic rules that later plans are built from:
+//!
+//! * [`manifest`] — the library identity (`LibraryId`), the manifest and the
+//!   content-root path rules;
+//! * [`digest`] — the frozen EntryDigest v1 and SourceFamilyDigest inputs;
+//! * [`index`] — the metadata snapshot/index, its diagnostics and the
+//!   `kairos.library.index` RON format;
+//! * [`contracts`] — the editor-side per-`AssetTypeId` dependency contract and
+//!   its registry (unknown dependency kinds fail closed);
+//! * [`decisions`] — the pure import-collision matrix and the three-way
+//!   update state machine.
+//!
+//! Everything here is data and pure computation: no file system, no threads,
+//! no egui. Reading and writing live in `kairos_editor_app::asset_library`;
+//! `kairos_asset` is only read for its public, durable types and is never
+//! modified by this feature.
+
+#![forbid(unsafe_code)]
+
+pub mod binding;
+pub mod contracts;
+pub mod decisions;
+pub mod digest;
+pub mod index;
+pub mod manifest;
+
+pub use binding::{
+    BINDINGS_VERSION, BindingConflict, BindingScope, BindingsError, BindingsFile,
+    LOCAL_BINDINGS_FILE, LibraryBinding, LibrarySource, MergedBindings, SHARED_BINDINGS_FILE,
+    merge_bindings,
+};
+pub use contracts::{AssetTypeContract, AssetTypeRegistry, ContractError, DependencySpec};
+pub use decisions::{
+    ImportCollision, LocalAssetFacts, UpdateVerdict, classify_import, classify_update,
+};
+pub use digest::{ContentDigest, DigestParseError, EntryDigest, FileDigest, SourceFamilyDigest};
+pub use index::{
+    DiagnosticKind, IndexError, IndexState, LIBRARY_INDEX_FORMAT_VERSION, LibraryDiagnostic,
+    LibraryEntry, LibraryFile, LibraryIndex, LibraryRevision, LibrarySnapshot, SourceFamily,
+};
+pub use manifest::{
+    LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE, LIBRARY_MANIFEST_VERSION, LibraryId,
+    LibraryManifest, ManifestError,
+};
+pub use manifest::{LibraryPath, LibraryPathError};

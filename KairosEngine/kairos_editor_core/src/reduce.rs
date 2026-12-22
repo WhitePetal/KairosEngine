@@ -34,5 +34,6 @@ pub fn reduce(state: &mut EditorState, action: Action) -> Vec<Effect> {
         Action::SharedStyle(action) => shared_style::reduce(state, action),
         Action::Game(action) => game::reduce(state, action),
         Action::SourceSync(action) => source_sync::reduce(state, action),
+        Action::AssetLibraries(action) => crate::asset_libraries::reduce(state, action),
     }
 }

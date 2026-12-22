@@ -31,3 +31,38 @@ The resolution of one file family — user override, else the first sniffed appl
 **Sniffing**:
 The background pass that looks for known IDEs on this machine (Cursor, VS Code, Zed, JetBrains...) and offers them as launcher candidates. It only checks fixed paths and `PATH`/bin dirs; it never runs `--version`.
 *Avoid*: detection probe, IDE scan
+
+## Asset Libraries
+
+**Asset Library**:
+An external directory (or a Git snapshot of one) with a `kairos.library.toml` manifest. It is a read-only discovery, search and import source — not a runtime asset source and not the project's `Library/` directory. Its contents stay outside the project catalog until an explicit Import copies them in.
+*Avoid*: library, project, asset source, the project `Library/`
+
+**LibraryBinding**:
+"I know this library exists" — one `(LibraryId, source)` declaration in the shared `kairos.libraries.toml` or the machine-local `Library/asset_libraries.toml`. It copies no asset and creates no runtime dependency. A duplicate `LibraryId` across the two files is an error, never resolved by order. Not Blender's live Link.
+*Avoid*: library link, mount, AssetSource
+
+**LibrarySnapshot**:
+The metadata-only view of one `LibraryRevision`: manifest, `LibraryEntry` records, `EntryDigest`s, dependency edges, optional source families, file→byte-digest table and diagnostics. Stored as `kairos.library.index` (RON v1); it holds no file bytes. Search and plans read it; content is fetched separately by path and digest.
+*Avoid*: library catalog, mirror, clone
+
+**LibraryRevision**:
+The opaque version of a snapshot. A Git source will use its resolved commit (M5); a local directory derives it from the canonical manifest, the path+byte-digest of every file and the diagnostics. Never stored in an `AssetRef`.
+
+**LibraryEntry**:
+One library file carrying a `project.asset` record: identity `(LibraryId, AssetGuid)`, stable `AssetTypeId`, content-root-relative path, `EntryDigest`, dependency specs, optional source family and importability. A source file is not an entry; it can belong to a `SourceFamily`.
+
+**EntryDigest**:
+The versioned update-comparison summary of an entry: BLAKE3 over its `AssetTypeId`, content digest and canonical definition (the parsed loader/processor action). Paths, mtime, `ImportRecord` and cache data are excluded. Different versions are never compared.
+
+**LibraryOrigin**:
+The editor-only provenance ledger record for an imported asset (`kairos.library-imports.toml`), keyed by local `AssetGuid`: library, source GUID, last-synced base digest and revision. It is never written into `.meta` and `kairos_asset` does not know it.
+
+**Import**:
+Copy the selected entries and their complete hard dependency closure from a library snapshot into the project, preserving GUID and type and keeping the content-root-relative layout. A snapshot, not a subscription. (M3; not in the current slice.)
+
+**Update**:
+An explicit three-way comparison (base / local / library current) for an asset with a `LibraryOrigin`. Never automatic, never a field-level merge. (M4; not in the current slice.)
+
+**Publish**:
+Write the project asset's closure into a library, preserving GUIDs, regenerating the library index and producing a new revision. (M4; not in the current slice.)

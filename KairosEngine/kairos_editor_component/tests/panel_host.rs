@@ -85,7 +85,7 @@ fn the_catalog_declares_every_builtin_panel_once() {
         assert_eq!(panel.kind(), kind);
     }
 
-    assert_eq!(kinds.len(), 10);
+    assert_eq!(kinds.len(), 11);
     for kind in [
         panels::SCENE,
         panels::GAME,
@@ -97,6 +97,7 @@ fn the_catalog_declares_every_builtin_panel_once() {
         panels::ABOUT,
         panels::PREFERENCES,
         panels::EXTERNAL_LAUNCHERS,
+        panels::ASSET_LIBRARIES,
     ] {
         assert!(kinds.contains(&kind), "missing {kind}");
     }
@@ -148,7 +149,7 @@ fn default_layout_reconciles_with_the_host() {
     let ids: Vec<PanelInstanceId> = host.ids().collect();
     assert_eq!(ids.len(), 2);
     assert!(ids.iter().all(|id| state.layout.is_open(id.kind)));
-    assert_eq!(host.kinds().count(), 10);
+    assert_eq!(host.kinds().count(), 11);
     assert_eq!(
         host.id_of(panels::SCENE).map(|id| id.kind),
         Some(panels::SCENE)
@@ -292,11 +293,16 @@ fn the_text_only_tabs_are_named() {
         })
         .collect();
 
-    // External Launchers ships without tab artwork in v1 (plan §12); the tabs
-    // are sorted by id.
+    // External Launchers ships without tab artwork in v1 (plan §12); the
+    // Asset Libraries manager is also text-only in its minimal M1 form. The
+    // tabs are sorted by id.
     assert_eq!(
         text_only,
-        vec![panels::EXTERNAL_LAUNCHERS, panels::PREFERENCES]
+        vec![
+            panels::ASSET_LIBRARIES,
+            panels::EXTERNAL_LAUNCHERS,
+            panels::PREFERENCES
+        ]
     );
 }
 

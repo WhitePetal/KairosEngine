@@ -24,6 +24,7 @@
 //! `docs/plan/editor-ui-architecture/panel-viewport-design.md` §6.2 P1).
 
 mod about;
+mod asset_libraries;
 mod console;
 // Public because the Ask chooser is app-level UI: the app calls
 // `panels::external_launchers::ask::show` from its own pass (the rest of the
@@ -38,6 +39,7 @@ mod project;
 mod scene;
 
 pub use about::ABOUT;
+pub use asset_libraries::ASSET_LIBRARIES;
 pub use console::CONSOLE;
 // A panel's style type is part of its public surface: the app's tests build a
 // whole value to hand back, the same way the Preferences page does.
@@ -110,7 +112,7 @@ mod tests {
     #[test]
     fn every_builtin_panel_is_collected_once() {
         let catalog = catalog();
-        assert_eq!(catalog.len(), 10);
+        assert_eq!(catalog.len(), 11);
 
         let mut kinds: Vec<PanelId> = catalog.kinds().collect();
         kinds.sort_unstable();

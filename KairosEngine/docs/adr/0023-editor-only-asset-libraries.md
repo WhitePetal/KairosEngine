@@ -1,0 +1,109 @@
+---
+Status: accepted
+---
+
+# 资产库是编辑器侧领域：索引与内容分离，导入保留 GUID
+
+> 2026-12-22 与用户确认 R1–R4。设计全文见
+> [docs/plan/asset-libraries/README.md](../plan/asset-libraries/README.md)；本文记录
+> 已拍板的系统级决定及其落地边界，不重复整份提案。
+
+## 背景
+
+项目需要把本地其他项目或仓库绑定为**资产库（Asset Library）**，浏览、搜索其中的
+资产，并把它们导入当前项目；本地资产也可以发布回库。资产库横跨清单、索引、摘要、
+依赖闭包、来源账本和三方更新，容易被误做成运行时加载的一部分：把库挂成
+`AssetSource` 会让导出、cook 和离线运行都依赖库的位置，删库即断引用。另一个诱因是
+「绑定库 = 复制整库」：大库（或远端库）无法承受，而真正需要的往往只是导一个材质和
+它的几个依赖。
+
+## 决策
+
+1. **资产库是编辑器（authoring）概念。** 新增纯 domain crate
+   `kairos_editor_asset_library`；它只读使用 `kairos_asset` 已公开的 `AssetGuid`、
+   `AssetTypeId`、`ProjectRecord`、`ImportRecord` 等类型。`kairos_asset` **零修改**：
+   没有 library 类型、字段或注册项，没有 library-aware resolver。不把库挂成 named
+   `AssetSource`，不把库内容扫进项目 `AssetCatalog`。绑定、浏览、导入都不形成运行时
+   依赖；导入后的资产是普通项目资产。
+2. **索引与内容分离。** 绑定只取**元数据快照**
+   [`LibrarySnapshot`](../../kairos_editor_asset_library/src/index.rs)：清单、条目、
+   `EntryDigest`、依赖边、源文件产物组、文件→字节摘要表、诊断与
+   `LibraryRevision`，**没有文件字节**。`kairos.library.index` 是它的落盘形式（RON，
+   顶层 `format_version = 1`）；本地目录每次扫描都从 `.meta` 和文件字节重建同一份
+   索引并核对，缺索引可绑定，索引不一致或不可解析则记 `IndexStale`/`InvalidIndex`，
+   `index_state = Stale`，浏览仍可用但可导入性归零。`.meta` + 内容才是权威。
+   内容按需获取的接口留给 M3（local 目录 + Git blob 共用），本阶段不下载全库。
+3. **摘要冻结为版本化类型。** `EntryDigest` v1 是 BLAKE3 over：域串
+   `kairos.entry-digest.v1` → 长度框的 `AssetTypeId` → content 段（tag + 32 字节：
+   `Semantic` 或 `Bytes`）→ 长度框的 **canonical definition**。definition 由类型的
+   editor 侧契约从**解析后的** loader/processor action 规范化得到；`.meta` 的注释、
+   空白、字段顺序不影响它，路径、mtime、`ImportRecord`、`processed_info` 不参与。
+   摘要文本自带算法版本（`kairos.entry-digest.v1:<hex>`）；不同版本永不互相比较
+   （`UpdateVerdict::IncomparableDigestVersion`）。`SourceFamilyDigest` 覆盖源文件字节
+   与完整 `ImportRecord` 的规范化内容（不含展示名 `name`）。本地
+   `LibraryRevision` 取 BLAKE3(规范化清单 + 按路径排序的每个文件路径与字节摘要 +
+   规范化诊断)，包含无效条目与诊断，不能只汇总有效条目。golden 值锁在
+   `digest.rs` 的测试里。
+4. **导入保留 GUID，碰撞不靠猜。** 本地副本与库条目同 `AssetGuid`、同 `AssetTypeId`，
+   不重发 GUID、不改写 `AssetRef`。GUID 不是保证唯一的身份：`classify_import` 完整
+   实现 §5.2 的碰撞矩阵（同类型同摘要无来源/本库/别库、有 base 的更新/重导入、
+   无 base 的替换确认、类型冲突）；**v1 不自动分配新 GUID**。`classify_update` 实现
+   三方摘要状态机：本地未改可快进、本地也改则冲突、结构变化转 Re-import、缺失与
+   不同摘要版本各有独立结论——都不自动选边。
+5. **绑定是两层的声明，不是 lock/镜像。** 共享绑定在项目根
+   `kairos.libraries.toml`；机器本地绑定在 `Library/asset_libraries.toml`（同形
+   `version = 1` TOML，`source = { type = "local" | "git", ... }`）。同一 `LibraryId`
+   在两个文件或同一文件中重复是可见错误，两个声明都不生效，不按先后覆盖。绑定不写
+   凭据。M1 只实现**本地目录**来源：Git 声明可以读入并列出，但明确显示未启用（M5），
+   不发起网络请求。
+6. **库必须自包含，本地库必须在当前项目之外。** 每个硬依赖（`DependencySpec::Asset`
+   = GUID + expected type）必须在同一快照内恰好解析到一个条目且类型正确；未知
+   dependency kind 解码为 `DependencySpec::Unsupported` 并阻塞该条目，不能当作
+   「没有依赖」。未被类型契约声明的类型标 `not_library_safe`，不能导入/发布。
+   `AssetTypeContract` 按 `AssetTypeId` 注册，返回 canonical definition、硬边与可选的
+   语义内容摘要；v1 内置 `material`（shader + texture）、`audio`（audio_source）及
+   无硬边的 shader/mesh/texture/audio_source/font。未来 provider/script 边作为新的
+   `DependencySpec` kind 加入，不改快照或 planner 的数据形状；`ImportPlan` 落地时把
+   requirement 与文件复制清单分列为两组数据（v1 requirement 为空，不预埋空字段）。
+   本地库的规范路径不得落在当前项目根内（否则 `.meta` 会被项目 catalog 当成项目
+   资产）；`content_root` 必须解析到库根之内，扫描不跟随 symlink，遇到即记诊断并跳过。
+7. **容错扫描，不是 `AssetCatalog::load` 的别名。** 库扫描返回「条目 + 诊断 +
+   可导入性」：坏 `.meta`、重复 GUID（所有副本无效）、缺文件、缺依赖/类型不符、
+   `not_library_safe`、contract 失败、环等都不会让整个扫描失败。硬闭包用 visited 集
+   处理环，任何成员无效则所有可达条目不可导入。项目 `AssetCatalog` 仍然 fail-fast，
+   两者只共享单条记录解析和身份校验。
+8. **状态机在 core，IO 在 app，界面只读。** `kairos_editor_core::asset_libraries`
+   持有绑定、快照、扫描 generation 与显式动作；`kairos_editor_app::asset_library`
+   做文件 IO、后台扫描、原生目录选择器和加绑定事务。添加本地目录先校验并扫描成功，
+   才写入本机绑定文件（失败不留半个绑定）；每次 Refresh 重读清单并校验 `LibraryId`
+   未变。临时读不到/解析失败时保留上次成功快照并标「未更新」；只有 `LibraryId`
+   不一致才丢掉旧快照，避免它冒充另一个库。`.meta` 的 `ProjectRecord` 与来源账本格式
+   没有修改；`kairos.library-imports.toml` 与 Import/Update/Publish 的落地位于后续
+   M3/M4。
+
+## 考虑过的替代
+
+- **把库挂成 named `AssetSource` 并直接引用**：运行时、导出、cook 都会依赖库路径，
+  删除/断网即断引用；否定。
+- **绑定就 clone/镜像整库**：几十 TB 的企业库不可用；且索引与内容本来只需要分离，
+  按摘要取闭包即可。
+- **导入时重发新 GUID 并改写 `AssetRef`**：拆散谱系、更新和移动都要批量改写引用；
+  保留 GUID 才能让现有引用原样解析。碰撞按矩阵阻塞，不静默改号。
+- **用文件哈希 + mtime 做更新判断**：mtime 不可靠，纯字节也不含 loader 定义；改为
+  content + 解析后 definition 的 `EntryDigest`。
+- **直接拿 `AssetCatalog::load` 做库扫描**：它遇一个问题整次失败，无法给出条目级
+  诊断与部分浏览。新增容错扫描，不改它的 fail-fast 语义。
+
+## 后果
+
+- `Cargo.toml` 新增 workspace 成员 `kairos_editor_asset_library`；app、core、component
+  各加一个单向依赖（domain/material 既有方向不变）；没有修改 `kairos_asset`、
+  `AssetMeta`、`AssetRef`、`ProjectAssetResolver`。
+- 新管理面板 `Assets ▸ Asset Libraries…`：列出绑定、名称、来源、revision、条目/
+  可导入计数、诊断与可折叠条目；提供 `Add Local Folder…`、`Refresh`、`Remove`。
+  绑定与扫描在 boot 进入 inbox；扫描完成按 generation 合并。
+- 目前只有 M0 契约与 M1 本地库/绑定；搜索（M2）、Import（M3）、Update/Publish
+  本地库（M4）、Git 来源（M5）仍未实现。`kairos.library.index` 的生成动作
+  （Initialize as Library…）留到后续；本阶段能读、能核对，测试构造索引验证 stale。
+- ADR 0021/0022 的资产身份、`AssetRef` 与单一 `.meta` 模型保持有效；本决定只加
+  编辑器侧的发现/导入来源，不改变运行时资产模型。

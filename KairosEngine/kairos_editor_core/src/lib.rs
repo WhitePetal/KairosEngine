@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod asset_libraries;
 pub mod effect;
 pub mod external_launchers;
 pub mod game;
@@ -42,6 +43,10 @@ pub mod state;
 pub mod style;
 
 pub use action::{Action, AppAction, LayoutAction, SharedStyleAction, StyleAction};
+pub use asset_libraries::{
+    AssetLibrariesAction, AssetLibrariesEffect, AssetLibrariesState, LibraryBindingState,
+    LibraryScanFailure,
+};
 pub use effect::{AppEffect, Effect, LayoutEffect, SharedStyleEffect, StyleEffect};
 pub use external_launchers::{
     AskCandidate, BrowseTarget, DetectedApp, DetectionState, EffectiveLauncher,

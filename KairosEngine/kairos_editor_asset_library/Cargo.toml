@@ -1,0 +1,22 @@
+[package]
+name = "kairos_editor_asset_library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+description = "Asset Libraries: the editor-only domain types, digests and pure rules"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
+
+[dependencies]
+blake3 = "1.8"
+# Read-only access to the durable project-asset record types (AssetGuid,
+# AssetTypeId, ImportRecord, ...). This crate is editor-only: kairos_asset never
+# depends on it and gains no Asset Library types.
+kairos_asset = { path = "../kairos_asset", default-features = false }
+ron = "0.12"
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2.0.19"
+toml = "1.1.2"
+uuid = { version = "1", features = ["v4", "serde"] }

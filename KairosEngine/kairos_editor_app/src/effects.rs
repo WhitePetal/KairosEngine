@@ -14,11 +14,12 @@ use egui::{Context, Rect};
 use kairos_editor_component::skin::SkinId;
 use kairos_editor_component::{PageSkin, PanelHost, PanelInstanceId, shared_style::SharedStyles};
 use kairos_editor_core::{
-    Action, AppEffect, Effect, ExternalLaunchersEffect, LayoutEffect, PanelId, ProjectEffect,
-    SharedStyleEffect, SourceSyncEffect, StyleEffect,
+    Action, AppEffect, AssetLibrariesEffect, Effect, ExternalLaunchersEffect, LayoutEffect,
+    PanelId, ProjectEffect, SharedStyleEffect, SourceSyncEffect, StyleEffect,
 };
 use kairos_editor_docking::docker::DockState;
 
+use crate::asset_library::AssetLibrariesService;
 use crate::external_launchers::ExternalLaunchersService;
 use crate::project::ProjectService;
 
@@ -31,6 +32,8 @@ pub(crate) struct EffectExecutor<'a> {
     /// The file system's host side: scanning (M1), watching (M1), file
     /// operations (M3).
     project: &'a mut ProjectService,
+    /// Asset Libraries host side: binding-file IO, local-folder scans, picker.
+    asset_libraries: &'a mut AssetLibrariesService,
     /// The external-launchers host side: the machine-level settings file,
     /// sniffing, the native picker and starting programs (M5a).
     external_launchers: &'a mut ExternalLaunchersService,
@@ -50,6 +53,7 @@ impl<'a> EffectExecutor<'a> {
         dock: &'a mut DockState<PanelInstanceId>,
         shared: &'a mut SharedStyles,
         project: &'a mut ProjectService,
+        asset_libraries: &'a mut AssetLibrariesService,
         external_launchers: &'a mut ExternalLaunchersService,
         pages: &'a mut Vec<PageSkin>,
         now: Instant,
@@ -59,6 +63,7 @@ impl<'a> EffectExecutor<'a> {
             dock,
             shared,
             project,
+            asset_libraries,
             external_launchers,
             pages,
             now,
@@ -86,6 +91,7 @@ impl<'a> EffectExecutor<'a> {
                 Vec::new()
             }
             Effect::Project(effect) => self.apply_project(effect),
+            Effect::AssetLibraries(effect) => self.apply_asset_libraries(effect),
             Effect::ExternalLaunchers(effect) => self.apply_external_launchers(effect),
             Effect::Style(effect) => {
                 self.apply_style(effect, ctx);
@@ -119,6 +125,12 @@ impl<'a> EffectExecutor<'a> {
     fn apply_project(&mut self, effect: ProjectEffect) -> Vec<Action> {
         let now = self.now;
         self.project.execute(effect, now)
+    }
+
+    /// Asset Libraries work: the host owns the file system, the native picker
+    /// and the worker threads. Its answer is an ordinary action for the inbox.
+    fn apply_asset_libraries(&mut self, effect: AssetLibrariesEffect) -> Vec<Action> {
+        self.asset_libraries.execute(effect)
     }
 
     /// External-launcher work: sniffing is a worker thread, the settings file is

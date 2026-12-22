@@ -1,12 +1,19 @@
 # Asset Libraries（资产库）设计
 
-> **状态**：设计提案 v2，按第一轮反馈修订（2026-12-22）。
+> **状态**：已拍板（2026-12-22，见 ADR 0023）；设计 v2 按第一轮反馈修订。
 >
 > **本轮修订**：① 不再要求整库镜像——索引与内容分离，远端只取元数据索引，导入时按闭包
 > 取内容；② 硬依赖闭包默认完整、一键导，只有库声明的可选内容才可裁；③ 明确 GUID
 > 碰撞不能假定「不存在」，按导入冲突处理；④ 资产库域移出 `kairos_asset`，进独立的
 > editor crate，来源记录不再写 `.meta`；⑤ 为避免与 Blender Link 混淆，原 `LibraryLink`
 > 改称 `LibraryBinding`（资产库绑定），「链接资产库」一律叫「绑定资产库」。
+>
+> **进展（2026-12-22）**：R1–R4 已拍板，系统级决定见
+> [ADR 0023](../../adr/0023-editor-only-asset-libraries.md)。已落地 **M0 契约冻结**与
+> **M1 本地库与绑定**：`kairos_editor_asset_library`（摘要/依赖契约/碰撞与更新状态机）、
+> 本地目录容错扫描 + 索引核对、共享/本机绑定文件，以及最小管理器
+> （`Assets ▸ Asset Libraries…`：Add Local Folder / Refresh / Remove）。M2–M5 与
+> `Initialize as Library…` 尚未实现。
 >
 > **第三轮补充**：v1 仍不做代码模块 / Prefab 脚本组件，但把它们要用的依赖边、versioned
 > index、provider requirement 等扩展缝留在 §10.2；不预埋空实现。

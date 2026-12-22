@@ -13,6 +13,7 @@
 //! Profiler panel — there is no second recorder in this process.
 
 mod app;
+mod asset_library;
 mod branding;
 mod consts;
 mod cursor;
