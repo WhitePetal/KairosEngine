@@ -1,31 +1,216 @@
-//! The right-hand pane: a header bar carrying the breadcrumb, and — until the
-//! grid lands (M9) — an empty state.
+//! The right-hand pane: the content header (breadcrumb or search scope tabs) and
+//! the content body (an icon grid / one-per-row list, or an empty state).
 //!
-//! The header is the pane's "where am I" chrome: it has its own background (a
-//! shade darker than the body, Unity/Tuanjie's Project browser header), a 1 px
-//! rule under it, and the breadcrumb inside. Every segment is a `Navigate` and
-//! the path shown is `ProjectView::active`, which a single click on the tree also
-//! moves (M2 acceptance fix), so the pane follows the selection without needing a
-//! double click. The pane owns no state of its own — M9 replaces the empty state
-//! with the grid and keeps this header.
+//! Unity/Tuanjie's Project browser puts the active folder's children in this
+//! pane, as icons whose size the bottom-bar slider controls. At the slider's far
+//! left the grid becomes a one-per-row list. While a search is running the same
+//! body shows the flat hit list and the header swaps the breadcrumb for Unity's
+//! `Search: All | In Assets | In Library | Selected folder` scope tabs.
+//!
+//! The module is pure appearance: it owns no state and pushes no actions. The
+//! panel keeps the search state, the content-item cache and the rename editor;
+//! [`content`] reports what the pointer clicked as a [`ContentOutput`], and the
+//! panel turns that into `ProjectAction`s. That split is the same one the tree
+//! widget and the panel use.
 
-use egui::{Align, Color32, CornerRadius, Layout, Rect, RichText, Ui, UiBuilder, pos2, vec2};
-use kairos_editor_core::project::RelPath;
-use kairos_editor_core::{Action, ProjectAction};
+use egui::{
+    Align, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2,
+};
+use kairos_editor_core::project::search::{SearchQuery, SearchScope};
+use kairos_editor_core::project::{NodeId, ProjectState, RelPath};
 use kairos_editor_widgets::button::{Button, ButtonStyle};
 use kairos_editor_widgets::color::ColorExt;
+use kairos_editor_widgets::content_grid::{ContentGrid, ContentGridItem, ContentGridOutput};
+use kairos_editor_widgets::menu::{self, MenuStyle};
 use kairos_editor_widgets::text::TextStyle;
 
+use super::rows::{self, Icons};
 use super::style::ProjectStyle;
-use crate::frame::{Frame, UiOut};
+use super::{RenameEdit, SearchState};
+use crate::frame::Frame;
 
-/// Inset of the first crumb from the header's left edge.
+/// Inset of the first crumb / first scope tab from the header's left edge.
 const HEADER_LEFT_PAD: f32 = 6.0;
 /// Gap between a crumb and the "/" that follows it.
 const CRUMB_GAP: f32 = 2.0;
+/// Extra gap between the `Search:` label and the first scope button.
+const SCOPE_LABEL_GAP: f32 = 8.0;
+/// Padding inside one scope tab.
+const SCOPE_TAB_PAD: f32 = 10.0;
 
-/// Draw the pane's header and its body.
-pub(crate) fn content(ui: &mut Ui, frame: &Frame, style: &ProjectStyle, out: &mut UiOut) {
+/// The scopes the search header offers, in Unity's order and with Unity's
+/// wording. `Selected folder` tracks `ProjectView::active` (the directory of the
+/// selected file/folder, or the project root when nothing is selected).
+pub(crate) const SCOPES: [(SearchScope, &str); 4] = [
+    (SearchScope::All, "All"),
+    (SearchScope::Assets, "In Assets"),
+    (SearchScope::Library, "In Library"),
+    (SearchScope::SelectedFolder, "Selected folder"),
+];
+
+/// The label that names the search scope row.
+const SEARCH_LABEL: &str = "Search:";
+/// Below this width the four segmented buttons no longer fit; the header
+/// falls back to a single current-scope dropdown instead of clipping the
+/// trailing scopes (`Selected folder` is the first to disappear).
+const SCOPE_ROW_RIGHT_GUARD: f32 = 4.0;
+
+/// What the content pane's pointer did this pass. The panel maps every field to
+/// the same actions the tree produces, so both panes share one interaction model.
+#[derive(Default)]
+pub(crate) struct ContentOutput {
+    pub clicked: Option<NodeId>,
+    pub double_clicked: Option<NodeId>,
+    pub secondary_clicked: Option<NodeId>,
+    pub secondary_pos: Option<Pos2>,
+    pub background_clicked: bool,
+    pub edit_committed: bool,
+    pub edit_cancelled: bool,
+    pub focused: bool,
+    /// Column count the grid laid out this pass (for the panel's arrow keys).
+    pub columns: usize,
+    /// A scope tab was clicked: the panel writes the new scope into its search
+    /// state (search scope is view state, not core state).
+    pub scope_clicked: Option<SearchScope>,
+    /// A breadcrumb segment was clicked: the panel navigates there (and clears a
+    /// running search).
+    pub breadcrumb_clicked: Option<RelPath>,
+}
+
+/// The panel's content-item cache.
+///
+/// The direct children of a folder and the flat search result list share one
+/// slot: only one of them is ever on screen. The key is everything the list
+/// depends on — the tree revision and node count (the count catches test/embedder
+/// snapshots that coincidentally reuse revision 1), hidden visibility, the active
+/// folder, and (for search) the parsed query, scope and — only for
+/// `SelectedFolder` — the active directory the scope resolves against.
+#[derive(Default)]
+pub(crate) struct ContentState {
+    items: Vec<NodeId>,
+    key: Option<ContentKey>,
+    /// Set when the key changed: the grid should start at the top rather than
+    /// keep the previous directory's scroll offset.
+    reset_scroll: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ContentKey {
+    Directory {
+        revision: u64,
+        nodes: usize,
+        show_hidden: bool,
+        active: Option<RelPath>,
+    },
+    Search {
+        revision: u64,
+        nodes: usize,
+        show_hidden: bool,
+        query: SearchQuery,
+        scope: SearchScope,
+        /// Only `SelectedFolder` resolves against the active directory; the
+        /// other scopes ignore it, so their cache survives tree clicks.
+        active: Option<RelPath>,
+    },
+}
+
+impl ContentState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// This pass's items and whether the grid must reset its scroll offset.
+    ///
+    /// Rebuilt only when its key changes; the panel asks once per pass and hands
+    /// the slice to both the keyboard handler and the grid.
+    pub(crate) fn update(
+        &mut self,
+        project: &ProjectState,
+        search: &SearchState,
+    ) -> (&[NodeId], bool) {
+        let revision = project.tree.revision();
+        let nodes = project.tree.len();
+        let show_hidden = project.view.show_hidden;
+        let changed = if search.is_active() {
+            let active = (search.scope == SearchScope::SelectedFolder)
+                .then(|| project.view.active.clone())
+                .flatten();
+            let key = ContentKey::Search {
+                revision,
+                nodes,
+                show_hidden,
+                query: search.query.clone(),
+                scope: search.scope,
+                active,
+            };
+            if self.key.as_ref() != Some(&key) {
+                self.items = kairos_editor_core::project::search::search(
+                    &project.tree,
+                    &project.view,
+                    &project.file_types,
+                    &search.query,
+                    search.scope,
+                );
+                self.key = Some(key);
+                true
+            } else {
+                false
+            }
+        } else {
+            let key = ContentKey::Directory {
+                revision,
+                nodes,
+                show_hidden,
+                active: project.view.active.clone(),
+            };
+            if self.key.as_ref() != Some(&key) {
+                let directory = project
+                    .view
+                    .active
+                    .as_ref()
+                    .and_then(|path| project.tree.find(path))
+                    .unwrap_or_else(|| project.tree.root());
+                self.items = project
+                    .tree
+                    .children(directory)
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        project.tree.node(*id).is_some_and(|node| {
+                            show_hidden || !project.file_types.is_hidden(node.name())
+                        })
+                    })
+                    .collect();
+                self.key = Some(key);
+                true
+            } else {
+                false
+            }
+        };
+        self.reset_scroll = changed;
+        (&self.items, self.reset_scroll)
+    }
+}
+
+/// Draw the content header and body and report what the pointer did.
+///
+/// `items` is the list [`ContentState::update`] produced for this pass;
+/// `scroll_to` is the node a keyboard move wants revealed; `rename` is the shared
+/// inline editor (only drawn here when it was started from the content pane).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn content(
+    ui: &mut Ui,
+    frame: &Frame,
+    style: &ProjectStyle,
+    items: &[NodeId],
+    search: &SearchState,
+    root: &str,
+    icons: Icons<'_>,
+    icon_size: f32,
+    scroll_to: Option<NodeId>,
+    reset_scroll: bool,
+    rename: &mut Option<RenameEdit>,
+) -> ContentOutput {
     let pane = ui.max_rect();
     let header = Rect::from_min_size(pane.min, vec2(pane.width(), style.header_height));
     ui.painter()
@@ -41,15 +226,95 @@ pub(crate) fn content(ui: &mut Ui, frame: &Frame, style: &ProjectStyle, out: &mu
         style.separator.to_egui(),
     );
 
-    breadcrumb(ui, frame, style, out, header);
+    let mut output = ContentOutput::default();
+    if search.is_active() {
+        output.scope_clicked = scope_tabs(ui, style, search, header);
+    } else {
+        output.breadcrumb_clicked = breadcrumb(ui, frame, style, header);
+    }
 
+    // The cells start a little below the header's closing rule: icons touching
+    // the chrome read as part of the header rather than as content. The gap is
+    // outside the scroll area, so it stays put while the list scrolls.
     let body = Rect::from_min_max(
-        pos2(header.left(), header.bottom() + style.separator_width),
+        pos2(
+            header.left(),
+            (header.bottom() + style.separator_width + style.content_grid_top_pad).min(pane.max.y),
+        ),
         pane.max,
     );
+    if items.is_empty() {
+        let empty_id = ui.make_persistent_id("project-content-empty");
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            // An empty pane is still a content surface: clicking its blank area
+            // clears the selection and focuses it, so Esc can clear the
+            // selection Navigate left on an empty folder. (The grid is not
+            // drawn when there are no cells.)
+            let empty = ui.interact(body, empty_id, Sense::click());
+            if empty.clicked() {
+                output.background_clicked = true;
+                ui.memory_mut(|memory| memory.request_focus(empty_id));
+            }
+            output.focused = ui.memory(|memory| memory.has_focus(empty_id));
+            if search.is_active() {
+                empty_state(
+                    ui,
+                    style,
+                    "No results",
+                    Some("Try a different search, or widen the scope."),
+                );
+            } else {
+                empty_state(ui, style, "This folder is empty", None);
+            }
+        });
+        return output;
+    }
+
+    let project = &frame.state.project;
+    let tree = &project.tree;
+    let view = &project.view;
+    let types = &project.file_types;
+    let grid_style = style.content_grid();
+
     ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-        empty_state(ui, frame, style);
+        let mut grid = ContentGrid::new(
+            "project-content-grid",
+            items,
+            icon_size,
+            &grid_style,
+            |id| {
+                rows::content_item(tree, view, types, root, icons, id).unwrap_or(ContentGridItem {
+                    label: "",
+                    suffix: None,
+                    icon: None,
+                    thumbnail: None,
+                    selected: false,
+                })
+            },
+        );
+        if let Some(id) = scroll_to {
+            grid = grid.scroll_to(id);
+        }
+        if reset_scroll {
+            grid = grid.reset_scroll();
+        }
+        if let Some(edit) = rename.as_mut().filter(|edit| edit.in_content)
+            && let Some(id) = tree.find(&edit.path)
+        {
+            grid = grid.editing(id, &mut edit.buffer);
+        }
+        let grid: ContentGridOutput<NodeId> = grid.show(ui);
+        output.clicked = grid.clicked;
+        output.double_clicked = grid.double_clicked;
+        output.secondary_clicked = grid.secondary_clicked;
+        output.secondary_pos = grid.secondary_pos;
+        output.background_clicked = grid.background_clicked;
+        output.edit_committed = grid.edit_committed;
+        output.edit_cancelled = grid.edit_cancelled;
+        output.focused = grid.focused;
+        output.columns = grid.columns;
     });
+    output
 }
 
 /// A breadcrumb segment: transparent until hovered, then the panel's control fill.
@@ -59,7 +324,7 @@ fn crumb_style(style: &ProjectStyle) -> ButtonStyle {
         style.row_text_size,
     ))
     .fills(
-        Color32::TRANSPARENT,
+        egui::Color32::TRANSPARENT,
         style.control_hover.to_egui(),
         style.control_hover.to_egui(),
     )
@@ -70,26 +335,18 @@ fn crumb_style(style: &ProjectStyle) -> ButtonStyle {
 
 /// The project root followed by every segment of the active directory; each
 /// segment navigates to its own path (the root navigates to the project root).
-fn breadcrumb(ui: &mut Ui, frame: &Frame, style: &ProjectStyle, out: &mut UiOut, header: Rect) {
+fn breadcrumb(ui: &mut Ui, frame: &Frame, style: &ProjectStyle, header: Rect) -> Option<RelPath> {
     let project = &frame.state.project;
 
-    // (label, path) pairs, root first.
-    let mut segments: Vec<(String, RelPath)> = vec![(project.name.clone(), RelPath::default())];
-    if let Some(active) = &project.view.active {
-        let mut prefix = RelPath::default();
-        for segment in active.as_str().split('/').filter(|part| !part.is_empty()) {
-            prefix = prefix
-                .child(segment)
-                .expect("a segment of a canonical path is a name");
-            segments.push((segment.to_owned(), prefix.clone()));
-        }
-    }
+    let segments = breadcrumb_segments(&project.name, project.view.active.as_ref());
 
     let bar = Rect::from_min_size(
         pos2(header.left() + HEADER_LEFT_PAD, header.top()),
         vec2((header.width() - HEADER_LEFT_PAD).max(0.0), header.height()),
     );
+    let mut clicked = None;
     ui.scope_builder(UiBuilder::new().max_rect(bar), |ui| {
+        ui.set_clip_rect(bar);
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), style.header_height),
             Layout::left_to_right(Align::Center),
@@ -105,41 +362,346 @@ fn breadcrumb(ui: &mut Ui, frame: &Frame, style: &ProjectStyle, out: &mut UiOut,
                         );
                     }
                     if ui.add(Button::new(label, &button_style)).clicked() {
-                        out.push(Action::Project(ProjectAction::Navigate {
-                            path: target.clone(),
-                        }));
+                        clicked = Some(target.clone());
                     }
                 }
             },
         );
     });
+    clicked
 }
 
-/// The placeholder whose area M9 turns into the asset grid.
-fn empty_state(ui: &mut Ui, frame: &Frame, style: &ProjectStyle) {
-    let active = frame
-        .state
-        .project
-        .view
-        .active
-        .as_ref()
-        .map_or_else(|| String::from("the project root"), |path| path.to_string());
-    let hint = style.hint_text.to_egui();
+/// Unity's search header: `Search:` followed by the scope buttons.
+///
+/// The scopes are a flat segmented control, the same shape as the Profiler
+/// toolbar's segments: the four buttons sit edge to edge at the full height of
+/// the header, only the selected/hovered one paints a fill (no boxes or
+/// outlines), and a dark 1 px vertical rule separates neighbours. That makes
+/// the row read as four clickable choices without boxing them in. When the
+/// content pane is too narrow for all four (down to the 160 px minimum), the
+/// row becomes one current-scope dropdown menu instead of clipping
+/// `Selected folder` off the right edge.
+fn scope_tabs(
+    ui: &mut Ui,
+    style: &ProjectStyle,
+    search: &SearchState,
+    header: Rect,
+) -> Option<SearchScope> {
+    let bar = Rect::from_min_size(
+        pos2(header.left() + HEADER_LEFT_PAD, header.top()),
+        vec2((header.width() - HEADER_LEFT_PAD).max(0.0), header.height()),
+    );
+    let tab_height = style.header_height;
+    let divider_width = style.separator_width.max(1.0);
 
-    ui.allocate_ui_with_layout(ui.available_size(), Layout::top_down(Align::Center), |ui| {
-        ui.add_space(ui.available_height() * 0.38);
-        ui.label(
-            RichText::new("Asset grid lands with the type registry")
-                .size(style.row_text_size + 1.0)
-                .color(hint),
-        );
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(format!(
-                "Browsing {active}; the tree on the left is the v1 navigation."
-            ))
-            .size(style.row_text_size)
-            .color(hint),
+    // Measure first: the full segmented row needs room for the label, every
+    // button's own text + padding, and one divider between neighbours. If it
+    // does not fit, a single dropdown replaces it rather than clipping the
+    // last scope(s) off.
+    let full_width = scope_text_width(ui, style, SEARCH_LABEL)
+        + SCOPE_LABEL_GAP
+        + SCOPES
+            .iter()
+            .map(|(_, label)| scope_text_width(ui, style, label) + 2.0 * SCOPE_TAB_PAD)
+            .sum::<f32>()
+        + (SCOPES.len().saturating_sub(1)) as f32 * divider_width;
+    if full_width + SCOPE_ROW_RIGHT_GUARD > bar.width() {
+        return compact_scope_menu(ui, style, search, bar);
+    }
+
+    let button_style = scope_button_style(style);
+
+    let mut clicked = None;
+    ui.scope_builder(UiBuilder::new().max_rect(bar), |ui| {
+        ui.set_clip_rect(bar);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), style.header_height),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                // Profiler-style segments touch their rules: no gaps, no
+                // rounded boxes. The label leads the row, then the buttons run
+                // edge to edge with full-height 1 px dark dividers.
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(
+                    RichText::new(SEARCH_LABEL)
+                        .size(style.row_text_size)
+                        .color(style.hint_text.to_egui()),
+                );
+                ui.add_space(SCOPE_LABEL_GAP);
+                for (index, (scope, label)) in SCOPES.iter().enumerate() {
+                    if index > 0 {
+                        let (divider, _) =
+                            ui.allocate_exact_size(vec2(divider_width, tab_height), Sense::hover());
+                        ui.painter().rect_filled(
+                            divider,
+                            CornerRadius::ZERO,
+                            style.scope_divider.to_egui(),
+                        );
+                    }
+                    let selected = search.scope == *scope;
+                    let tooltip = match scope {
+                        SearchScope::All => "Search every directory, including Library",
+                        SearchScope::Assets => "Search project assets (everything outside Library)",
+                        SearchScope::Library => "Search only Library",
+                        SearchScope::SelectedFolder => {
+                            "Search the folder of the selected item (the active folder)"
+                        }
+                    };
+                    let response = ui.add(
+                        Button::new(label, &button_style)
+                            .selected(selected)
+                            .id(ui.scope_id().with("project-search-scope").with(label)),
+                    );
+                    let response = response.on_hover_text(tooltip);
+                    if response.clicked() {
+                        clicked = Some(*scope);
+                    }
+                }
+            },
         );
     });
+    clicked
+}
+
+/// The shared face of a scope button / the compact current-scope dropdown:
+/// flat like the Profiler toolbar's segments, with no outline or corner radius.
+/// A button is transparent at rest, lifts to `control_hover` under the pointer
+/// and uses `selected_bg` for the active scope.
+fn scope_button_style(style: &ProjectStyle) -> ButtonStyle {
+    ButtonStyle::new(TextStyle::sized(
+        style.breadcrumb_text.to_egui(),
+        style.row_text_size,
+    ))
+    .fills(
+        egui::Color32::TRANSPARENT,
+        style.control_hover.to_egui(),
+        style.selected_bg.to_egui(),
+    )
+    .corner_radius(CornerRadius::ZERO)
+    .height(style.header_height)
+    .padding(vec2(SCOPE_TAB_PAD, 0.0))
+}
+
+/// Width of one scope-row text run in the panel's row font. Measured from the
+/// same painter/font the labels use, so a style change cannot make the fit
+/// decision lie about the row it is about to draw.
+fn scope_text_width(ui: &Ui, style: &ProjectStyle, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(style.row_text_size),
+            style.breadcrumb_text.to_egui(),
+        )
+        .size()
+        .x
+}
+
+/// Narrow-pane search header: one full-width dropdown reading
+/// `Search: <current scope>` with the dropdown caret. Clicking it lists all
+/// four scopes, so every range stays reachable even at the 160 px content
+/// minimum where the segmented row would clip after `In Assets`.
+fn compact_scope_menu(
+    ui: &mut Ui,
+    style: &ProjectStyle,
+    search: &SearchState,
+    bar: Rect,
+) -> Option<SearchScope> {
+    let current = SCOPES
+        .iter()
+        .find(|(scope, _)| *scope == search.scope)
+        .map_or("In Assets", |(_, label)| *label);
+    let label = format!("{SEARCH_LABEL} {current}");
+    let button_style = scope_button_style(style);
+    let rect = Rect::from_min_size(bar.min, vec2(bar.width(), style.header_height));
+    let mut clicked = None;
+    let _ = menu::menu_button_at(
+        ui,
+        &MenuStyle::default(),
+        Button::new(&label, &button_style)
+            .caret()
+            .tooltip("Search scope"),
+        "project-search-scope-compact",
+        rect,
+        |ui| {
+            for (scope, label) in SCOPES {
+                if menu::menu_item(ui, label).clicked() {
+                    clicked = Some(scope);
+                }
+            }
+        },
+    );
+    clicked
+}
+
+/// A centred empty-state message in the content body.
+fn empty_state(ui: &mut Ui, style: &ProjectStyle, message: &str, hint: Option<&str>) {
+    let hint_color = style.hint_text.to_egui();
+    ui.allocate_ui_with_layout(ui.available_size(), Layout::top_down(Align::Center), |ui| {
+        ui.add_space(ui.available_height() * 0.30);
+        ui.label(
+            RichText::new(message)
+                .size(style.row_text_size + 1.0)
+                .color(hint_color),
+        );
+        if let Some(hint) = hint {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(hint)
+                    .size(style.row_text_size)
+                    .color(hint_color),
+            );
+        }
+    });
+}
+
+/// Split a path into its breadcrumb segments, root first: `(label, path)`.
+///
+/// Kept here (and tested) so the panel and tests agree on what a breadcrumb shows.
+pub(crate) fn breadcrumb_segments(
+    project_name: &str,
+    active: Option<&RelPath>,
+) -> Vec<(String, RelPath)> {
+    let mut segments = vec![(project_name.to_owned(), RelPath::default())];
+    if let Some(active) = active {
+        let mut prefix = RelPath::default();
+        for segment in active.as_str().split('/').filter(|part| !part.is_empty()) {
+            prefix = prefix
+                .child(segment)
+                .expect("a segment of a canonical path is a name");
+            segments.push((segment.to_owned(), prefix.clone()));
+        }
+    }
+    segments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::project::SearchState;
+    use kairos_editor_core::project::{NodeKind, ScanEntry};
+
+    fn rel(path: &str) -> RelPath {
+        RelPath::parse(path).expect("canonical test path")
+    }
+
+    fn entry(path: &str, kind: NodeKind) -> ScanEntry {
+        ScanEntry {
+            path: rel(path),
+            kind,
+        }
+    }
+
+    fn project() -> ProjectState {
+        let mut project = ProjectState::at("D:/project");
+        project.tree.assemble(
+            &[
+                entry("res", NodeKind::Folder),
+                entry("res/models", NodeKind::Folder),
+                entry("res/models/a.png", NodeKind::File),
+                entry("res/b.md", NodeKind::File),
+                entry("res/.hidden.png", NodeKind::File),
+                entry("Library", NodeKind::Folder),
+                entry("Library/Logs", NodeKind::Folder),
+            ],
+            &[String::from("Library")],
+            false,
+        );
+        project
+    }
+
+    fn names(project: &ProjectState, ids: &[NodeId]) -> Vec<String> {
+        ids.iter()
+            .filter_map(|id| project.tree.node(*id))
+            .map(|node| node.path.as_str().to_owned())
+            .collect()
+    }
+
+    /// The scope tabs are Unity's wording in Unity's order; the labels are the
+    /// contract the panel tests click by text.
+    #[test]
+    fn the_scope_tabs_are_unitys_four_in_order() {
+        let labels: Vec<&str> = SCOPES.iter().map(|(_, label)| *label).collect();
+        assert_eq!(
+            labels,
+            vec!["All", "In Assets", "In Library", "Selected folder"]
+        );
+        let scopes: Vec<SearchScope> = SCOPES.iter().map(|(scope, _)| *scope).collect();
+        assert_eq!(
+            scopes,
+            vec![
+                SearchScope::All,
+                SearchScope::Assets,
+                SearchScope::Library,
+                SearchScope::SelectedFolder
+            ]
+        );
+    }
+
+    #[test]
+    fn breadcrumb_segments_start_at_the_project_and_follow_the_active_path() {
+        assert_eq!(
+            breadcrumb_segments("Kairos", None),
+            vec![(String::from("Kairos"), RelPath::default())]
+        );
+        assert_eq!(
+            breadcrumb_segments("Kairos", Some(&rel("res/models"))),
+            vec![
+                (String::from("Kairos"), RelPath::default()),
+                (String::from("res"), rel("res")),
+                (String::from("models"), rel("res/models")),
+            ]
+        );
+    }
+
+    /// The content list is cached: a repeated pass reuses it, while hidden
+    /// visibility, the active directory and a changed search all invalidate it.
+    /// `update` reports the reset so the grid scrolls back to the top.
+    #[test]
+    fn the_content_cache_invalidates_and_reports_the_scroll_reset() {
+        let mut project = project();
+        let mut search = SearchState::default();
+        let mut content = ContentState::new();
+
+        let (items, reset) = content.update(&project, &search);
+        assert!(reset, "the first pass builds the list");
+        assert_eq!(names(&project, items), vec!["res", "Library"]);
+        let (_, reset) = content.update(&project, &search);
+        assert!(!reset, "an unchanged key reuses the cached list");
+
+        project.view.active = Some(rel("res"));
+        let (items, reset) = content.update(&project, &search);
+        assert!(reset, "moving the active directory rebuilds");
+        assert_eq!(
+            names(&project, items),
+            vec!["res/models", "res/b.md"],
+            "the dot file stays hidden"
+        );
+
+        project.view.show_hidden = true;
+        let (items, reset) = content.update(&project, &search);
+        assert!(reset);
+        assert_eq!(
+            names(&project, items),
+            vec!["res/models", "res/.hidden.png", "res/b.md"]
+        );
+
+        search.text = String::from("hidden");
+        search.sync();
+        let (items, reset) = content.update(&project, &search);
+        assert!(reset, "a query change switches to the search list");
+        assert_eq!(names(&project, items), vec!["res/.hidden.png"]);
+
+        search.text = String::from("logs");
+        search.sync();
+        let (items, reset) = content.update(&project, &search);
+        assert!(reset);
+        assert!(
+            names(&project, items).is_empty(),
+            "In Assets excludes Library"
+        );
+
+        search.set_scope(SearchScope::Library);
+        let (items, _) = content.update(&project, &search);
+        assert_eq!(names(&project, items), vec!["Library/Logs"]);
+    }
 }

@@ -14,7 +14,10 @@
 //! file only wires labels, actions and the two style projections.
 
 use egui::{Panel, Ui};
-use kairos_editor_core::{Action, AppAction, LayoutAction, PanelId};
+use kairos_editor_core::project::ScanReason;
+use kairos_editor_core::{
+    Action, AppAction, LayoutAction, PanelId, ProjectAction, SourceSyncAction,
+};
 use kairos_editor_widgets::color::ColorExt;
 use kairos_editor_widgets::menu;
 use kairos_profile::Category;
@@ -94,6 +97,29 @@ impl ToolBar {
                             out.push(Action::Layout(LayoutAction::ShowPanel {
                                 panel: panels::EXTERNAL_LAUNCHERS,
                             }));
+                        }
+                    });
+
+                    // The Project panel's four top-bar buttons live here now
+                    // (content-toolbar.md §1.1): Unity's Project browser does
+                    // not show them, but the domain actions stay reachable
+                    // from the main menu.
+                    menu::menu_button(ui, &menu_style, &button, "Assets", |ui| {
+                        if menu::menu_item(ui, "Refresh").clicked() {
+                            out.push(Action::Project(ProjectAction::ScanRequested {
+                                reason: ScanReason::Manual,
+                                focus: None,
+                            }));
+                        }
+                        if menu::menu_item(ui, "Collapse All").clicked() {
+                            out.push(Action::Project(ProjectAction::CollapseAll));
+                        }
+                        menu::menu_separator(ui);
+                        if menu::menu_item(ui, "Sync Sources").clicked() {
+                            out.push(Action::SourceSync(SourceSyncAction::ReimportRequested));
+                        }
+                        if menu::menu_item(ui, "Export Changes").clicked() {
+                            out.push(Action::SourceSync(SourceSyncAction::ExportRequested));
                         }
                     });
 
@@ -284,6 +310,83 @@ mod tests {
             vec![Action::Layout(LayoutAction::ShowPanel {
                 panel: panels::EXTERNAL_LAUNCHERS,
             })]
+        );
+    }
+
+    /// Open the `Assets` menu and click one of its entries; returns what the
+    /// toolbar emitted. Each test gets a fresh harness so one entry's popup
+    /// closing cannot leak into the next.
+    fn click_assets_item(item: &str) -> Vec<Action> {
+        let mut harness = Harness::new();
+        let assets = harness.text_rect("Assets").expect("the Assets menu label");
+        let _ = harness.click(assets.center());
+        // egui fades a popup in; jump past the fade so the item is painted.
+        harness.time += 2.0;
+        let item = harness
+            .text_rect(item)
+            .expect("the Assets menu item is painted");
+        harness.click(item.center())
+    }
+
+    /// `Assets` sits in the main bar between `Edit` and `World`, and holds the
+    /// four Project commands the panel's top bar used to show.
+    #[test]
+    fn the_assets_menu_sits_between_edit_and_world_with_the_project_commands() {
+        let mut harness = Harness::new();
+        let edit = harness.text_rect("Edit").expect("the Edit menu label");
+        let assets = harness.text_rect("Assets").expect("the Assets menu label");
+        let world = harness.text_rect("World").expect("the World menu label");
+        assert!(
+            edit.right() <= assets.left(),
+            "Assets should follow Edit: {edit:?} vs {assets:?}"
+        );
+        assert!(
+            assets.right() <= world.left(),
+            "World should follow Assets: {assets:?} vs {world:?}"
+        );
+
+        let _ = harness.click(assets.center());
+        harness.time += 2.0;
+        for label in ["Refresh", "Collapse All", "Sync Sources", "Export Changes"] {
+            assert!(
+                harness.text_rect(label).is_some(),
+                "the Assets menu should paint {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assets_refresh_requests_a_manual_scan() {
+        assert_eq!(
+            click_assets_item("Refresh"),
+            vec![Action::Project(ProjectAction::ScanRequested {
+                reason: ScanReason::Manual,
+                focus: None,
+            })]
+        );
+    }
+
+    #[test]
+    fn assets_collapse_all_collapses_the_project_tree() {
+        assert_eq!(
+            click_assets_item("Collapse All"),
+            vec![Action::Project(ProjectAction::CollapseAll)]
+        );
+    }
+
+    #[test]
+    fn assets_sync_sources_requests_a_source_reimport() {
+        assert_eq!(
+            click_assets_item("Sync Sources"),
+            vec![Action::SourceSync(SourceSyncAction::ReimportRequested)]
+        );
+    }
+
+    #[test]
+    fn assets_export_changes_requests_a_source_export() {
+        assert_eq!(
+            click_assets_item("Export Changes"),
+            vec![Action::SourceSync(SourceSyncAction::ExportRequested)]
         );
     }
 }

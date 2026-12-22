@@ -1,0 +1,356 @@
+//! Project search: query parsing and matching over the tree snapshot.
+//!
+//! The toolbar's search box parses its text into a [`SearchQuery`] once (per
+//! text change), then asks [`search`] for the matching nodes. Two rules keep
+//! this module pure and cheap:
+//!
+//! * **The tree is the index.** A search is one pre-order walk of the snapshot,
+//!   independent of `view.expanded`: a hit inside a collapsed folder is still a
+//!   result, and searching offers the user no reason to force the tree open.
+//!   There is no content search, no IO and no background work.
+//! * **Visibility is the tree's**, not the query's. Dot entries and companion
+//!   sidecars are skipped unless `view.show_hidden`; a hidden directory's whole
+//!   subtree is skipped with it — exactly the rows the tree draws.
+//!
+//! The grammar is Unity's, with the forms the content-toolbar plan pins
+//! (`docs/plan/project-panel/content-toolbar.md` §2.1):
+//!
+//! * whitespace separates terms; every term must match (AND);
+//! * a leading `-` negates a term (`-t:meta`, `-p:tmp`, `-readme`);
+//! * a bare term is a case-insensitive substring of the node's own name, or of
+//!   its project-relative path when the term contains `/`;
+//! * `t:` filters by file type: a [`FileType`](super::FileType) id, label,
+//!   extension or user-facing search alias (comma-separated alternatives are
+//!   ORed), or `folder` for directories. An unregistered extension still
+//!   matches itself. The aliases let a broad, intuitive type name cover a
+//!   family group: `t:audio` matches both `.audio` assets and `.ogg`/`.wav`
+//!   source clips, just as `t:mesh` matches both `.glb` sources and `.mesh`
+//!   assets;
+//! * `p:` filters by the directory path only — a file is matched through its
+//!   parent directory, a folder through its own path, so a file's name can
+//!   never satisfy `p:`;
+//! * `t:` and `p:` take the rest of their token, or the next whitespace-
+//!   separated token when nothing follows the colon (`t: Material`) — unless
+//!   that token starts with `-` or another `t:`/`p:` prefix (`t: -p:tmp`), which
+//!   is a new term rather than a value. An empty value (`t:`, `p:`) is ignored
+//!   rather than matched against everything.
+//!
+//! A blank query has no terms and therefore filters nothing: every visible
+//! node in the scope is returned, in the tree's display order (folders before
+//! files, names case-insensitively, system roots last at the root; pre-order
+//! DFS — the same order [`ProjectTree::visible_rows`] uses).
+
+use super::file_type::extension as file_extension;
+use super::{FileTypeRegistry, Node, NodeId, ProjectTree, ProjectView, RelPath};
+
+/// Where a search looks. The default is [`SearchScope::Assets`] (the toolbar's
+/// `In Assets`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SearchScope {
+    /// The whole project, including system directories (`Library`).
+    All,
+    /// Every non-system directory — the default (`In Assets`).
+    #[default]
+    Assets,
+    /// Only system directories (`In Library`): their roots and everything below
+    /// them. On a project with no system roots this matches nothing.
+    Library,
+    /// The subtree rooted at [`ProjectView::active`], i.e. the directory the
+    /// content pane is showing. A selected file's active directory is its
+    /// parent, so this is "the folder that holds the selected file/folder";
+    /// with no active directory — or the root as the active directory — it is
+    /// the whole tree, system directories included. The active folder itself is
+    /// part of its subtree, so it is a candidate too (the user is searching the
+    /// folder they have open, not only its children).
+    SelectedFolder,
+}
+
+/// A parsed search: the terms of the toolbar's text, in the order they were
+/// written.
+///
+/// Parse once per text change and pass the result to [`search`]. The value is
+/// comparable and hashable so the panel can use it in its result-cache key:
+/// terms are lower-cased and empty ones are dropped while parsing, so texts
+/// that differ only in case or in redundant whitespace parse equal. Term order
+/// is kept (a cache key should reflect the text the user typed), even though
+/// AND makes matching order-independent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SearchQuery {
+    terms: Vec<Term>,
+}
+
+impl SearchQuery {
+    /// Parse the toolbar's text.
+    ///
+    /// Never fails: malformed or empty terms are dropped rather than reported,
+    /// because the box filters as the user types and a half-typed `t:` must not
+    /// make the list blink empty. `t:` / `p:` (the prefix is case-insensitive)
+    /// take the rest of their token, or the next token when the colon ends the
+    /// token — that is what lets `t: Material` mean the same as `t:Material`; a
+    /// token starting with `-` or another prefix is never swallowed as a value.
+    /// See the module docs for the whole grammar.
+    pub fn parse(text: &str) -> Self {
+        let mut terms = Vec::new();
+        let mut tokens = text.split_whitespace().peekable();
+        while let Some(token) = tokens.next() {
+            let (exclude, body) = match token.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, token),
+            };
+            if body.is_empty() {
+                // A lone `-` excludes nothing; there is no term to add.
+                continue;
+            }
+            if let Some((prefix, inline)) = split_prefix(body) {
+                // `t:` / `p:` at the end of a token takes the next token as its
+                // value (`t: Material`). A prefix at the end of the input has
+                // no value and is ignored. So is a prefix followed by another
+                // term (`t: -p:tmp`, `t: p:res`): a value never starts with `-`
+                // or another `t:`/`p:` prefix, and an empty filter drops out
+                // instead of swallowing the term after it.
+                let value = if inline.is_empty() {
+                    match tokens.peek() {
+                        Some(next) if !starts_term(next) => tokens.next().unwrap_or(""),
+                        _ => "",
+                    }
+                } else {
+                    inline
+                };
+                match prefix {
+                    Prefix::Type => {
+                        // Comma-separated alternatives are ORed; empty
+                        // alternatives (`t:mat,`, `t:,,,`) contribute nothing.
+                        let any_of: Vec<String> = value
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|alternative| !alternative.is_empty())
+                            .map(str::to_lowercase)
+                            .collect();
+                        if !any_of.is_empty() {
+                            terms.push(Term {
+                                exclude,
+                                matcher: Matcher::FileType(any_of),
+                            });
+                        }
+                    }
+                    Prefix::Path => {
+                        let value = value.trim();
+                        if !value.is_empty() {
+                            terms.push(Term {
+                                exclude,
+                                matcher: Matcher::DirectoryPath(value.to_lowercase()),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            let value = body.to_lowercase();
+            let matcher = if value.contains('/') {
+                // A slash can only name a path: a row's name never contains
+                // one. The whole relative path is searched, so `res/mod` finds
+                // both the folder and everything under it.
+                Matcher::RelativePath(value)
+            } else {
+                Matcher::Name(value)
+            };
+            terms.push(Term { exclude, matcher });
+        }
+        Self { terms }
+    }
+
+    /// Whether the query carries no effective terms: it filters nothing.
+    ///
+    /// This is the "the search would return every visible item in scope"
+    /// question, not "the text is blank": `t:`, `p:` and `-` all parse to an
+    /// empty query too.
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    /// Whether every term accepts `node` (AND: an exclusion accepts what it
+    /// does not match).
+    fn matches(&self, types: &FileTypeRegistry, node: &Node) -> bool {
+        self.terms.iter().all(|term| term.matches(types, node))
+    }
+}
+
+/// `t:` and `p:`, and whether the same token already carries their value.
+enum Prefix {
+    /// `t:` — a file-type filter.
+    Type,
+    /// `p:` — a directory-path filter.
+    Path,
+}
+
+/// Recognise a `t:` or `p:` prefix at the start of a token (case-insensitively)
+/// and return the rest of the token as its inline value.
+fn split_prefix(body: &str) -> Option<(Prefix, &str)> {
+    let bytes = body.as_bytes();
+    // The first two bytes are checked as ASCII before slicing at 2, so the
+    // slice is always on a character boundary.
+    if bytes.len() < 2 || bytes[1] != b':' {
+        return None;
+    }
+    let prefix = match bytes[0] {
+        b't' | b'T' => Prefix::Type,
+        b'p' | b'P' => Prefix::Path,
+        _ => return None,
+    };
+    Some((prefix, &body[2..]))
+}
+
+/// Whether a token starts another term rather than supplying the value of an
+/// empty `t:` / `p:`: a negation (`-...`) or another `t:`/`p:` prefix.
+fn starts_term(token: &str) -> bool {
+    token.starts_with('-') || split_prefix(token).is_some()
+}
+
+/// One parsed term: a matcher plus whether it is an exclusion.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Term {
+    /// A negated term (`-t:meta`) accepts everything its matcher rejects.
+    exclude: bool,
+    matcher: Matcher,
+}
+
+impl Term {
+    fn matches(&self, types: &FileTypeRegistry, node: &Node) -> bool {
+        let matched = self.matcher.matches(types, node);
+        if self.exclude { !matched } else { matched }
+    }
+}
+
+/// What one term tests on a node. Every string is already lower-cased when the
+/// query is parsed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Matcher {
+    /// A bare term without `/`: substring of the node's own name.
+    Name(String),
+    /// A bare term with `/`: substring of the project-relative path.
+    RelativePath(String),
+    /// `p:`: substring of the directory path. A folder's own path counts; a
+    /// file is tested through its parent directory only, never its name.
+    DirectoryPath(String),
+    /// `t:`: comma-separated alternatives (ORed), each an id, label, extension,
+    /// search alias or `folder`.
+    FileType(Vec<String>),
+}
+
+impl Matcher {
+    fn matches(&self, types: &FileTypeRegistry, node: &Node) -> bool {
+        match self {
+            Self::Name(needle) => node.name().to_lowercase().contains(needle.as_str()),
+            Self::RelativePath(needle) => {
+                node.path.as_str().to_lowercase().contains(needle.as_str())
+            }
+            Self::DirectoryPath(needle) => {
+                let directory = if node.is_folder() {
+                    // A folder is a directory itself: `p:models` matches the
+                    // `models` folder, not only the entries inside it.
+                    node.path.as_str()
+                } else {
+                    // A file's directory is its parent's path. `rsplit_once`
+                    // instead of `RelPath::parent` keeps this allocation-free;
+                    // a file at the root has no `/` and an empty directory.
+                    match node.path.as_str().rsplit_once('/') {
+                        Some((directory, _)) => directory,
+                        None => "",
+                    }
+                };
+                directory.to_lowercase().contains(needle.as_str())
+            }
+            Self::FileType(any_of) => type_matches(types, node, any_of),
+        }
+    }
+}
+
+/// Whether `node` has one of the type alternatives: for a folder, the literal
+/// `folder`; for a file, the registry family's id, label, search aliases or any
+/// extension (or, for a family the table does not register, its bare
+/// extension).
+///
+/// The table lookup is what keeps `t:png` from matching `Suzanne.png.meta`: the
+/// `.meta` name belongs to the companion family, whose extensions are not
+/// png's, even though the name contains `.png`. The aliases are what keep the
+/// broad type names consistent: `t:mesh` and `t:audio` each cover both the
+/// source-format and native-asset families of their kind, while `t:mesh_asset`
+/// / `t:audio_source` remain exact selectors.
+fn type_matches(types: &FileTypeRegistry, node: &Node, any_of: &[String]) -> bool {
+    let matches = |candidate: &str| any_of.iter().any(|alt| alt.eq_ignore_ascii_case(candidate));
+    if node.is_folder() {
+        return matches("folder");
+    }
+    match types.lookup(node.name()) {
+        Some(kind) => {
+            matches(kind.id)
+                || matches(kind.label)
+                || kind.extensions.iter().any(|extension| matches(extension))
+                || kind.search_aliases.iter().any(|alias| matches(alias))
+        }
+        None => match file_extension(node.name()) {
+            Some(extension) => matches(extension),
+            None => false,
+        },
+    }
+}
+
+/// Whether `path` is a candidate under `scope`.
+///
+/// `SelectedFolder` uses [`RelPath::strip_prefix`], which treats the root as
+/// the empty prefix and includes the active folder itself: an active directory
+/// of `None` or the root therefore means the whole tree. `Assets` and `Library`
+/// split on [`ProjectTree::is_under_system`] — the same predicate the tree
+/// documents for `In Library` — so they partition the tree between them.
+fn in_scope(tree: &ProjectTree, view: &ProjectView, scope: SearchScope, path: &RelPath) -> bool {
+    match scope {
+        SearchScope::All => true,
+        SearchScope::Assets => !tree.is_under_system(path),
+        SearchScope::Library => tree.is_under_system(path),
+        SearchScope::SelectedFolder => view
+            .active
+            .as_ref()
+            .is_none_or(|active| path.strip_prefix(active).is_some()),
+    }
+}
+
+/// The nodes matching `query` in `scope`, in the tree's display order.
+///
+/// The walk is a pre-order DFS over the whole snapshot (the root is the window,
+/// never a result), ignoring `view.expanded`, so a hit inside a collapsed folder
+/// is still found and the view is never mutated. Hidden names are skipped unless
+/// `view.show_hidden`, and a hidden directory takes its whole subtree with it.
+/// An empty query filters nothing: every visible candidate in scope is returned.
+///
+/// The returned ids belong to this tree revision; callers render them through
+/// `tree.node(id)` and cache the list under `(tree.revision, query, scope, …)`.
+pub fn search(
+    tree: &ProjectTree,
+    view: &ProjectView,
+    types: &FileTypeRegistry,
+    query: &SearchQuery,
+    scope: SearchScope,
+) -> Vec<NodeId> {
+    let mut hits = Vec::new();
+    // Children are pushed reversed so they pop in display order. The explicit
+    // stack keeps a deep project from growing the call stack.
+    let mut stack: Vec<NodeId> = tree.children(tree.root()).iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        let Some(node) = tree.node(id) else {
+            continue;
+        };
+        // Visibility comes before scope and query, and `continue` runs before
+        // the children are pushed: that one branch skips a hidden directory's
+        // whole subtree, the same rule `visible_rows` follows.
+        if !view.show_hidden && types.is_hidden(node.name()) {
+            continue;
+        }
+        if in_scope(tree, view, scope, &node.path) && query.matches(types, node) {
+            hits.push(id);
+        }
+        if node.is_folder() {
+            stack.extend(node.children.iter().rev().copied());
+        }
+    }
+    hits
+}

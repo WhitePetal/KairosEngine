@@ -23,6 +23,9 @@
 use egui::Stroke;
 use kairos_color::Color;
 use kairos_editor_widgets::color::ColorExt;
+use kairos_editor_widgets::content_grid::ContentGridStyle;
+use kairos_editor_widgets::search::SearchFieldStyle;
+use kairos_editor_widgets::slider::SliderStyle;
 use kairos_editor_widgets::style::Style;
 use kairos_editor_widgets::tree::TreeStyle;
 use serde::{Deserialize, Serialize};
@@ -83,6 +86,54 @@ pub struct ProjectStyle {
     /// Hover/active fill of a toolbar button and of a hovered breadcrumb.
     pub control_hover: Color,
 
+    // --- toolbar search field (Unity/Tuanjie's browser search bar) ---
+    /// Idle fill of the search field; sits inside the toolbar band.
+    pub search_bg: Color,
+    /// Fill once the field owns keyboard focus.
+    pub search_bg_focused: Color,
+    /// 1 px outline of the idle field.
+    pub search_border: Color,
+    /// Outline while focused: the accent that says where typing lands.
+    pub search_border_focused: Color,
+    /// Query text.
+    pub search_text: Color,
+    /// Placeholder text shown while the query is empty.
+    pub search_placeholder: Color,
+    /// Magnifier and clear-button glyphs.
+    pub search_icon: Color,
+    /// Height of the field inside the toolbar band (leaves 3 px above and below).
+    pub search_height: f32,
+    /// Magnifier / clear glyph box.
+    pub search_icon_size: f32,
+
+    // --- content grid / list ---
+    /// Side padding of the grid's cells from the content pane's edges.
+    pub content_grid_pad: f32,
+    /// Breathing room between the content header's closing rule and the first
+    /// row of cells. Without it the icons touch the header and read as a
+    /// continuation of the chrome rather than as content.
+    pub content_grid_top_pad: f32,
+    /// Vertical gap between one grid row and the next.
+    pub content_grid_row_gap: f32,
+    /// Horizontal gap between neighbouring grid cells. Keeps tile fills and
+    /// labels from touching across a row, so the grid reads as separate items.
+    pub content_grid_column_gap: f32,
+    /// Horizontal slack added to the icon size to get a cell's width.
+    pub content_cell_extra_width: f32,
+    /// Icon box in the one-per-row list mode (the tree row's icon size).
+    pub content_list_icon_size: f32,
+
+    // --- zoom slider (status bar, right side of the content pane) ---
+    /// Width of the slider's hit area in the status bar.
+    pub zoom_slider_width: f32,
+    pub zoom_track: Color,
+    /// Track segment left of the handle.
+    pub zoom_track_active: Color,
+    pub zoom_handle: Color,
+    pub zoom_handle_hover: Color,
+    pub zoom_track_height: f32,
+    pub zoom_handle_radius: f32,
+
     // --- splitter ---
     pub splitter_idle: Color,
     pub splitter_hover: Color,
@@ -99,6 +150,11 @@ pub struct ProjectStyle {
     pub header_height: f32,
     pub breadcrumb_text: Color,
     pub breadcrumb_separator: Color,
+    /// The dark vertical rule between search scope segments. Its own token
+    /// instead of `separator`/`breadcrumb_separator` because the header band
+    /// (`header_bg`) is lighter than the toolbar, and a scope rule needs the
+    /// same dark contrast as the Profiler toolbar's segment rules.
+    pub scope_divider: Color,
 
     /// Empty-state and hint text (the right pane until the grid lands).
     pub hint_text: Color,
@@ -214,6 +270,63 @@ impl ProjectStyle {
             bg: self.background.to_egui(),
         }
     }
+
+    /// The search field's widget tokens.
+    ///
+    /// The field's glyphs and text sit inside a recessed well; `padding_left`
+    /// reserves the magnifier and its label gap, `padding_right` the clear
+    /// button's hit box.
+    pub fn search_field(&self) -> SearchFieldStyle {
+        SearchFieldStyle {
+            background: self.search_bg.to_egui(),
+            focused_background: self.search_bg_focused.to_egui(),
+            border: self.search_border.to_egui(),
+            focused_border: self.search_border_focused.to_egui(),
+            border_width: 1.0,
+            corner_radius: 3,
+            text: self.search_text.to_egui(),
+            placeholder: self.search_placeholder.to_egui(),
+            icon: self.search_icon.to_egui(),
+            text_size: self.row_text_size,
+            icon_size: self.search_icon_size,
+            padding_left: self.search_icon_size + 8.0,
+            padding_right: self.search_icon_size + 8.0,
+        }
+    }
+
+    /// The content pane's grid / list tokens.
+    pub fn content_grid(&self) -> ContentGridStyle {
+        ContentGridStyle {
+            grid_pad: self.content_grid_pad,
+            cell_extra_width: self.content_cell_extra_width,
+            column_gap: self.content_grid_column_gap,
+            row_gap: self.content_grid_row_gap,
+            list_row_height: self.row_height,
+            list_icon: self.content_list_icon_size,
+            text_size: self.row_text_size,
+            suffix_size: self.suffix_text_size,
+            text: self.row_text.to_egui(),
+            suffix: self.suffix_text.to_egui(),
+            selected_bg: self.selected_bg.to_egui(),
+            selected_radius: self.selected_radius,
+            hover_bg: self.hover_bg.to_egui(),
+            bg: self.background.to_egui(),
+            ..ContentGridStyle::dark()
+        }
+    }
+
+    /// The zoom slider's widget tokens.
+    pub fn zoom_slider(&self) -> SliderStyle {
+        SliderStyle {
+            track: self.zoom_track.to_egui(),
+            track_active: self.zoom_track_active.to_egui(),
+            handle: self.zoom_handle.to_egui(),
+            handle_hover: self.zoom_handle_hover.to_egui(),
+            track_height: self.zoom_track_height,
+            handle_radius: self.zoom_handle_radius,
+            hit_height: self.status_height,
+        }
+    }
 }
 
 impl Style for ProjectStyle {
@@ -255,9 +368,37 @@ impl Style for ProjectStyle {
 
             toolbar_bg: Color::from_srgb8([0x35, 0x35, 0x35, 255]),
             toolbar_text: Color::from_srgb8([0xB1, 0xB1, 0xB1, 255]),
-            toolbar_height: 20.0,
+            toolbar_height: 28.0,
             hidden_icon_size: 16.0,
             control_hover: Color::from_srgb8([0x46, 0x46, 0x46, 255]),
+
+            // The browser search bar is a recessed well in the toolbar: darker
+            // than the band, a 1 px dark edge, and the accent outline once it
+            // owns typing.
+            search_bg: Color::from_srgb8([0x2B, 0x2B, 0x2B, 255]),
+            search_bg_focused: Color::from_srgb8([0x30, 0x30, 0x30, 255]),
+            search_border: Color::from_srgb8([0x1F, 0x1F, 0x1F, 255]),
+            search_border_focused: Color::from_srgb8([0x5A, 0x9B, 0xE0, 255]),
+            search_text: Color::from_srgb8([0xD8, 0xD8, 0xD8, 255]),
+            search_placeholder: Color::from_srgb8([0x7E, 0x7E, 0x7E, 255]),
+            search_icon: Color::from_srgb8([0x9A, 0x9A, 0x9A, 255]),
+            search_height: 22.0,
+            search_icon_size: 14.0,
+
+            content_grid_pad: 8.0,
+            content_grid_top_pad: 8.0,
+            content_grid_row_gap: 8.0,
+            content_grid_column_gap: 8.0,
+            content_cell_extra_width: 30.0,
+            content_list_icon_size: 18.0,
+
+            zoom_slider_width: 96.0,
+            zoom_track: Color::from_srgb8([0x48, 0x48, 0x48, 255]),
+            zoom_track_active: Color::from_srgb8([0x7A, 0x7A, 0x7A, 255]),
+            zoom_handle: Color::from_srgb8([0xB1, 0xB1, 0xB1, 255]),
+            zoom_handle_hover: Color::from_srgb8([0xE0, 0xE0, 0xE0, 255]),
+            zoom_track_height: 3.0,
+            zoom_handle_radius: 5.0,
 
             splitter_idle: Color::from_srgb8([0x20, 0x20, 0x20, 255]),
             splitter_hover: Color::from_srgb8([0x46, 0x46, 0x46, 255]),
@@ -266,9 +407,10 @@ impl Style for ProjectStyle {
             splitter_grab: 3.0,
 
             header_bg: Color::from_srgb8([0x2F, 0x2F, 0x2F, 255]),
-            header_height: 20.0,
+            header_height: 26.0,
             breadcrumb_text: Color::from_srgb8([0xC8, 0xC8, 0xC8, 255]),
             breadcrumb_separator: Color::from_srgb8([0x78, 0x78, 0x78, 255]),
+            scope_divider: Color::from_srgb8([0x1F, 0x1F, 0x1F, 255]),
             hint_text: Color::from_srgb8([0x78, 0x78, 0x78, 255]),
 
             status_bg: Color::from_srgb8([0x2B, 0x2B, 0x2B, 255]),
@@ -302,12 +444,24 @@ impl Style for ProjectStyle {
             toolbar_bg: Color::from_srgb8([0xC8, 0xC8, 0xC8, 255]),
             toolbar_text: Color::from_srgb8([0x20, 0x20, 0x20, 255]),
             control_hover: Color::from_srgb8([0xB4, 0xB4, 0xB4, 255]),
+            search_bg: Color::from_srgb8([0xE2, 0xE2, 0xE2, 255]),
+            search_bg_focused: Color::from_srgb8([0xF2, 0xF2, 0xF2, 255]),
+            search_border: Color::from_srgb8([0xA0, 0xA0, 0xA0, 255]),
+            search_border_focused: Color::from_srgb8([0x3B, 0x6E, 0xA5, 255]),
+            search_text: Color::from_srgb8([0x20, 0x20, 0x20, 255]),
+            search_placeholder: Color::from_srgb8([0x70, 0x70, 0x70, 255]),
+            search_icon: Color::from_srgb8([0x60, 0x60, 0x60, 255]),
+            zoom_track: Color::from_srgb8([0x9A, 0x9A, 0x9A, 255]),
+            zoom_track_active: Color::from_srgb8([0x6A, 0x6A, 0x6A, 255]),
+            zoom_handle: Color::from_srgb8([0x60, 0x60, 0x60, 255]),
+            zoom_handle_hover: Color::from_srgb8([0x30, 0x30, 0x30, 255]),
             splitter_idle: Color::from_srgb8([0xA6, 0xA6, 0xA6, 255]),
             splitter_hover: Color::from_srgb8([0x8A, 0x8A, 0x8A, 255]),
             splitter_active: Color::from_srgb8([0x5A, 0x5A, 0x5A, 255]),
             header_bg: Color::from_srgb8([0xBD, 0xBD, 0xBD, 255]),
             breadcrumb_text: Color::from_srgb8([0x20, 0x20, 0x20, 255]),
             breadcrumb_separator: Color::from_srgb8([0x6A, 0x6A, 0x6A, 255]),
+            scope_divider: Color::from_srgb8([0x6A, 0x6A, 0x6A, 255]),
             hint_text: Color::from_srgb8([0x6A, 0x6A, 0x6A, 255]),
             status_bg: Color::from_srgb8([0xB4, 0xB4, 0xB4, 255]),
             status_text: Color::from_srgb8([0x60, 0x60, 0x60, 255]),

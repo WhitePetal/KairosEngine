@@ -38,6 +38,15 @@ pub struct FileType {
     pub label: &'static str,
     /// Every extension this family answers to, lower case.
     pub extensions: &'static [&'static str],
+    /// Additional, user-facing names accepted by the `t:` search filter.
+    ///
+    /// [`Self::id`], [`Self::label`] and the extensions already match. This is
+    /// for names a user naturally types for a *group* of related families that
+    /// the raw id hides: `audio_source` answers to `audio`, so `t:audio` finds
+    /// `.audio` assets and `.ogg`/`.wav` source clips alike, just as `t:mesh`
+    /// finds both `.glb` sources and native `.mesh` assets. Search-only: row
+    /// labels and icons stay the family's own.
+    pub search_aliases: &'static [&'static str],
     /// Row icon file name inside the skin's type-icon root, e.g. `texture.png`.
     ///
     /// The table never spells a full path: the root is appearance and lives in
@@ -269,6 +278,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "texture",
         label: "png",
         extensions: &["png"],
+        search_aliases: &[],
         icon: "texture.png",
         companion: false,
         thumbnail: true,
@@ -279,6 +289,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "mesh",
         label: "glb",
         extensions: &["glb"],
+        search_aliases: &[],
         icon: "mesh.png",
         companion: false,
         thumbnail: false,
@@ -289,6 +300,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "mesh_asset",
         label: "mesh",
         extensions: &["mesh"],
+        search_aliases: &["mesh"],
         icon: "mesh_asset.png",
         companion: false,
         thumbnail: false,
@@ -299,6 +311,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "material",
         label: "mat",
         extensions: &["mat"],
+        search_aliases: &[],
         icon: "material.png",
         companion: false,
         thumbnail: false,
@@ -309,6 +322,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "audio",
         label: "audio",
         extensions: &["audio"],
+        search_aliases: &[],
         icon: "audio.png",
         companion: false,
         thumbnail: false,
@@ -319,6 +333,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "audio_source",
         label: "ogg",
         extensions: &["ogg", "wav"],
+        search_aliases: &["audio"],
         icon: "audio_source.png",
         companion: false,
         thumbnail: false,
@@ -329,6 +344,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "shader",
         label: "wgsl",
         extensions: &["wgsl"],
+        search_aliases: &[],
         icon: "shader.png",
         companion: false,
         thumbnail: false,
@@ -339,6 +355,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "script",
         label: "rs",
         extensions: &["rs"],
+        search_aliases: &[],
         icon: "script.png",
         companion: false,
         thumbnail: false,
@@ -349,6 +366,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "document",
         label: "md",
         extensions: &["md"],
+        search_aliases: &[],
         icon: "document.png",
         companion: false,
         thumbnail: false,
@@ -359,6 +377,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "font",
         label: "ttf",
         extensions: &["ttf", "otf"],
+        search_aliases: &[],
         icon: "font.png",
         companion: false,
         thumbnail: false,
@@ -369,6 +388,7 @@ const BUILTIN_TYPES: &[FileType] = &[
         id: "companion",
         label: "meta",
         extensions: &["meta"],
+        search_aliases: &[],
         icon: "",
         companion: true,
         thumbnail: false,
@@ -485,6 +505,30 @@ mod tests {
         );
     }
 
+    /// Search aliases are a separate, user-facing grouping layer: the two audio
+    /// families share `audio`, and the native mesh asset shares `mesh` with the
+    /// `.glb` source family. They must not change display labels or icons.
+    #[test]
+    fn audio_and_mesh_families_share_user_facing_search_aliases() {
+        let registry = builtin();
+        let by_id = |id: &str| {
+            registry
+                .types()
+                .find(|kind| kind.id == id)
+                .unwrap_or_else(|| panic!("missing family {id}"))
+        };
+        assert_eq!(by_id("audio_source").search_aliases, &["audio"]);
+        assert_eq!(by_id("mesh_asset").search_aliases, &["mesh"]);
+        assert!(by_id("audio").search_aliases.is_empty());
+        assert!(by_id("mesh").search_aliases.is_empty());
+
+        // The alias is search-only: the audio pair still has two labels/icons.
+        assert_eq!(registry.label("blip.audio"), Some("audio"));
+        assert_eq!(registry.label("score.ogg"), Some("ogg"));
+        assert_eq!(registry.icon("blip.audio"), Some("audio.png"));
+        assert_eq!(registry.icon("score.ogg"), Some("audio_source.png"));
+    }
+
     /// "Longest registered extension wins": a fake tar.gz family beats gz, which
     /// is what lets a format request a compound extension later without touching
     /// the lookup.
@@ -495,6 +539,7 @@ mod tests {
                 id: "archive",
                 label: "gz",
                 extensions: &["gz"],
+                search_aliases: &[],
                 icon: "",
                 companion: false,
                 thumbnail: false,
@@ -505,6 +550,7 @@ mod tests {
                 id: "bundle",
                 label: "tar.gz",
                 extensions: &["tar.gz"],
+                search_aliases: &[],
                 icon: "",
                 companion: false,
                 thumbnail: false,
@@ -642,6 +688,7 @@ mod tests {
             id: "fake",
             label: "foo",
             extensions: &["foo"],
+            search_aliases: &[],
             icon: "",
             companion: false,
             thumbnail: false,

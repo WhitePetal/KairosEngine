@@ -1,5 +1,6 @@
 //! The user's intent over the tree: what is expanded, which directory is
-//! active, what is selected, and how rows are ordered.
+//! active, what is selected, how rows are ordered, and how large the content
+//! pane's icons are.
 //!
 //! This is runtime state: the panel session is **not** persisted (D13 — M4
 //! persists the editor layout instead; expanded/selected/scroll detail is low
@@ -11,6 +12,24 @@
 use std::collections::BTreeSet;
 
 use super::RelPath;
+
+/// The content icon size at the bottom of its slider: a one-column list.
+///
+/// The content pane has two presentations keyed by this one number: exactly
+/// zero is the compact list (one element per row), and anything in the grid
+/// range draws icon + name cells. A list is not a "tiny grid": keeping the two
+/// apart by an exact value means the slider's left end snaps to a definite
+/// mode (`CONTENT_ICON_LIST`) rather than to an icon size small enough to look
+/// like a list by accident.
+pub const CONTENT_ICON_LIST: f32 = 0.0;
+/// The smallest grid icon edge. The slider's first non-zero stop lands here so
+/// a grid never gets smaller than its name can stay readable beside it.
+pub const CONTENT_ICON_MIN_GRID: f32 = 24.0;
+/// The largest grid icon edge the slider can reach.
+pub const CONTENT_ICON_MAX: f32 = 96.0;
+/// The icon edge a fresh view starts with (and a double-click on the slider
+/// restores).
+pub const CONTENT_ICON_DEFAULT: f32 = 48.0;
 
 /// Row ordering. v1 only sorts by name (directories first is the tree's own
 /// rule, not a sort key).
@@ -66,6 +85,17 @@ pub struct ProjectView {
     /// from the first day because the right pane is part of the layout). The
     /// splitter clamps it to `0.15..=0.6`; the default matches the design.
     pub tree_split: f32,
+    /// The content pane's icon edge in pixels: [`CONTENT_ICON_LIST`] draws the
+    /// one-column list, [`CONTENT_ICON_MIN_GRID`]`..=`[`CONTENT_ICON_MAX`] the
+    /// icon + name grid, and [`CONTENT_ICON_DEFAULT`] is where a fresh view
+    /// starts. Like `tree_split` this is view intent rather than panel-instance
+    /// scratch — closing and reopening the tab must keep the size the user
+    /// chose — but it is runtime-only and is not written to disk (D13).
+    ///
+    /// Written by [`ProjectAction::SetContentIconSize`](super::ProjectAction::SetContentIconSize),
+    /// which owns the clamping: a stored value is always either exactly
+    /// [`CONTENT_ICON_LIST`] or inside the grid range.
+    pub content_icon_size: f32,
 }
 
 impl Default for ProjectView {
@@ -78,6 +108,7 @@ impl Default for ProjectView {
             sort: SortKey::Name,
             show_hidden: false,
             tree_split: 0.28,
+            content_icon_size: CONTENT_ICON_DEFAULT,
         }
     }
 }

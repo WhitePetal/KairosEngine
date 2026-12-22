@@ -21,6 +21,7 @@
 use std::collections::BTreeSet;
 
 use kairos_editor_core::project::{FileTypeRegistry, NodeId, ProjectTree, ProjectView, RelPath};
+use kairos_editor_widgets::content_grid::ContentGridItem;
 use kairos_editor_widgets::tree::{Expander, TreeRow};
 
 /// Icon file paths for one skin, borrowed from the panel's style.
@@ -108,34 +109,12 @@ pub(crate) fn row<'a>(
     let name = node.name();
     let is_folder = node.is_folder();
     let expanded = view.expanded.contains(path);
-    // A texture row draws the file itself; every other row uses the family icon
-    // (or the generic file icon for an unregistered extension).
-    let mut thumbnail = None;
-    let mut icon = Some(if is_folder {
-        if expanded {
-            icons.folder_open
-        } else {
-            icons.folder
-        }
+    let folder_icon = if expanded {
+        icons.folder_open
     } else {
-        let mut type_icon = None;
-        if let Some(kind) = types.lookup(name) {
-            if kind.thumbnail
-                && let Some(resolve) = icons.thumbnails
-            {
-                thumbnail = resolve(root, path.as_str());
-            }
-            if thumbnail.is_none() {
-                type_icon = icons.type_icon(kind.id);
-            }
-        }
-        // A family without artwork (or one still decoding) falls back to the
-        // generic file icon: the table adds families, not panel code.
-        type_icon.unwrap_or(icons.file)
-    });
-    if thumbnail.is_some() {
-        icon = None;
-    }
+        icons.folder
+    };
+    let (icon, thumbnail) = node_icon(types, icons, root, path, name, is_folder, folder_icon);
     Some(TreeRow {
         depth: depth(path),
         label: display_name(name, is_folder),
@@ -157,6 +136,84 @@ pub(crate) fn row<'a>(
         selected: view.selection.contains(path),
         separator_above: tree.is_system_dir(path),
     })
+}
+
+/// Widget props for one item of the content pane's grid / list.
+///
+/// The same naming and icon rules as the tree (a file shows its stem and its
+/// type's icon or thumbnail), with two content-pane differences: folders always
+/// draw the closed folder icon (the content pane never expands folders in
+/// place), and a selected item is flagged from the shared [`ProjectView`]
+/// selection so tree and grid always highlight the same set.
+pub(crate) fn content_item<'a>(
+    tree: &'a ProjectTree,
+    view: &'a ProjectView,
+    types: &'a FileTypeRegistry,
+    root: &'a str,
+    icons: Icons<'a>,
+    id: NodeId,
+) -> Option<ContentGridItem<'a>> {
+    let node = tree.node(id)?;
+    let path = &node.path;
+    let name = node.name();
+    let is_folder = node.is_folder();
+    let (icon, thumbnail) = node_icon(types, icons, root, path, name, is_folder, icons.folder);
+    // A registered family hides its extension (like the tree) and carries it in
+    // the list's suffix column. An unregistered file has no family label to put
+    // there, so the content pane shows its whole name in both layouts and never
+    // adds a suffix: `Cargo.toml` must not collapse to "Cargo" in the grid, nor
+    // read "Cargo.toml  toml" in the list. The rename editor starts from the
+    // same label, so what is edited is what is on screen.
+    let registered = !is_folder && types.lookup(name).is_some();
+    let label = if is_folder || registered {
+        display_name(name, is_folder)
+    } else {
+        name
+    };
+    Some(ContentGridItem {
+        label,
+        suffix: if registered { suffix(name) } else { None },
+        icon,
+        thumbnail,
+        selected: view.selection.contains(path),
+    })
+}
+
+/// The icon one node draws: a folder's chosen glyph, a registered file family's
+/// icon, a texture's host thumbnail (when one has decoded), else the generic
+/// file icon. Shared by tree rows and content cells so the two panes can never
+/// disagree about what a file looks like.
+fn node_icon<'a>(
+    types: &'a FileTypeRegistry,
+    icons: Icons<'a>,
+    root: &str,
+    path: &RelPath,
+    name: &str,
+    is_folder: bool,
+    folder_icon: &'a str,
+) -> (Option<&'a str>, Option<egui::TextureId>) {
+    if is_folder {
+        return (Some(folder_icon), None);
+    }
+    let mut thumbnail = None;
+    let mut type_icon = None;
+    if let Some(kind) = types.lookup(name) {
+        if kind.thumbnail
+            && let Some(resolve) = icons.thumbnails
+        {
+            thumbnail = resolve(root, path.as_str());
+        }
+        if thumbnail.is_none() {
+            type_icon = icons.type_icon(kind.id);
+        }
+    }
+    if thumbnail.is_some() {
+        (None, thumbnail)
+    } else {
+        // A family without artwork (or one still decoding) falls back to the
+        // generic file icon: the table adds families, not panel code.
+        (Some(type_icon.unwrap_or(icons.file)), None)
+    }
 }
 
 /// A blank row, for a node id the tree no longer has.
@@ -572,5 +629,57 @@ mod tests {
             cache.update(&project.tree, &project.view, &project.file_types),
             expected.as_slice()
         );
+    }
+
+    /// The content grid uses the same icon/selection projection as the tree,
+    /// keeps the closed folder glyph (the grid does not expand folders), and
+    /// disambiguates unregistered files by keeping their full name — the grid
+    /// has no suffix column where the extension could live.
+    #[test]
+    fn content_cells_have_stems_for_known_types_and_full_names_for_unknown_files() {
+        let mut project = ProjectState::at("D:/project");
+        project.tree.assemble(
+            &[
+                entry("Cargo.toml", NodeKind::File),
+                entry("Cargo.lock", NodeKind::File),
+                entry("readme.md", NodeKind::File),
+                entry("res", NodeKind::Folder),
+                entry("res/Suzanne.png", NodeKind::File),
+            ],
+            &[],
+            false,
+        );
+        project.view.selection.insert(rel("res"));
+        let cell = |path: &str| {
+            let id = project.tree.find(&rel(path)).expect("fixture node");
+            content_item(
+                &project.tree,
+                &project.view,
+                &project.file_types,
+                ROOT,
+                TYPE_ICONS,
+                id,
+            )
+            .expect("content cell")
+        };
+
+        assert_eq!(cell("Cargo.toml").label, "Cargo.toml");
+        assert_eq!(cell("Cargo.lock").label, "Cargo.lock");
+        assert_eq!(
+            cell("Cargo.toml").suffix,
+            None,
+            "an unregistered file's whole name is its label; no duplicate suffix"
+        );
+        assert_eq!(cell("readme.md").label, "readme");
+        assert_eq!(cell("readme.md").suffix, Some("md"));
+        assert_eq!(
+            cell("res").icon,
+            Some("folder.png"),
+            "a content folder always draws the closed glyph"
+        );
+        assert_eq!(cell("res").label, "res");
+        assert!(cell("res").selected);
+        assert!(!cell("Cargo.toml").selected);
+        assert_eq!(cell("res/Suzanne.png").icon, Some("types/texture.png"));
     }
 }

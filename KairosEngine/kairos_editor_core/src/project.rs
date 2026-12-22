@@ -29,6 +29,7 @@ mod fs;
 mod ignore;
 mod name;
 mod scan;
+pub mod search;
 mod tree;
 mod view;
 
@@ -40,8 +41,12 @@ pub use fs::{CreateKind, FsOp, FsOpId, FsOpKind, FsOutcome};
 pub use ignore::{DEFAULT_IGNORE_LINES, IgnoreRules};
 pub use name::{MAX_NAME_BYTES, NameError, collides as name_collides, validate as validate_name};
 pub use scan::{ScanEntry, ScanPolicy, ScanReason, ScanState};
+pub use search::{SearchQuery, SearchScope, search};
 pub use tree::{AssembleReport, Node, NodeId, NodeKind, ProjectTree, RelPath, RelPathError};
-pub use view::{ProjectView, SelectMode, SortKey};
+pub use view::{
+    CONTENT_ICON_DEFAULT, CONTENT_ICON_LIST, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, ProjectView,
+    SelectMode, SortKey,
+};
 
 use std::path::PathBuf;
 
@@ -79,7 +84,8 @@ pub struct ProjectState {
     /// built-in constants directly.
     pub file_types: FileTypeRegistry,
     /// User intent over the tree: expanded, active directory, selection, sort,
-    /// split ratio. Runtime-only; M4 persists the editor layout, not this (D13).
+    /// split ratio, content icon size. Runtime-only; M4 persists the editor
+    /// layout, not this (D13).
     pub view: ProjectView,
     /// Progress of the scan request/completion protocol.
     pub scan: ScanState,
@@ -209,7 +215,33 @@ pub enum ProjectAction {
     /// which is why this stays a core rule and is testable without egui).
     /// Paths the tree does not have are ignored, so a stale click cannot leave a
     /// selection pointing at nothing.
+    ///
+    /// This is the tree's gesture: a single Replace (or a Range's focus) also
+    /// moves [`ProjectView::active`] to the picked item's directory. The content
+    /// pane uses [`Self::SelectContent`] instead, which has the same selection
+    /// rules but leaves `active` where it is.
     Select {
+        paths: Vec<RelPath>,
+        mode: SelectMode,
+    },
+    /// Change the selection from the content pane (the grid/list or a search
+    /// result) instead of from the tree.
+    ///
+    /// The selection rules are [`Self::Select`]'s — a plain click replaces,
+    /// Ctrl+click toggles, missing paths are ignored, the anchor follows the
+    /// same rule — with one exception that is the whole reason this action
+    /// exists: it **never moves [`ProjectView::active`]**. Browsing a search's
+    /// hits or the contents of "the active folder" must not re-target that
+    /// folder on every click; only the tree row click and `Navigate` use
+    /// `Select`, which keeps its "the content pane follows the pick" rule.
+    ///
+    /// `Range` is treated as `Replace`: the content pane's visible order is
+    /// its own (grid cells or a flat search result list, not tree rows), so the
+    /// panel expands a Shift range over that order and sends the resulting
+    /// paths as a `Replace`. A `Range` that reaches the reducer anyway selects
+    /// exactly the paths it names — no tree-row interval is computed — and
+    /// still leaves `active` alone.
+    SelectContent {
         paths: Vec<RelPath>,
         mode: SelectMode,
     },
@@ -238,6 +270,14 @@ pub enum ProjectAction {
     /// end). Clamped to `0.15..=0.6`; NaN is ignored so a degenerate drag cannot
     /// poison the layout.
     SetTreeSplit(f32),
+    /// Set the content pane's icon size (the status-bar slider's end, and the
+    /// double-click reset to [`CONTENT_ICON_DEFAULT`]).
+    ///
+    /// `0.0` (and anything `<= 0.0`) is the one-column list; every other value
+    /// is clamped to [`CONTENT_ICON_MIN_GRID`]`..=`[`CONTENT_ICON_MAX`]. NaN is
+    /// ignored so a degenerate drag cannot poison the layout (the same rule as
+    /// [`Self::SetTreeSplit`]).
+    SetContentIconSize(f32),
     /// A host-side project failure the user should see (M2: opening a file
     /// failed). Writes [`ProjectState::error`]; the status bar renders it.
     Failed { message: String },

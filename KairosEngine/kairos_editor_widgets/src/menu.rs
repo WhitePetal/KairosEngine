@@ -176,6 +176,71 @@ pub fn image_menu_button<R>(
     response
 }
 
+/// A menu trigger laid out by the caller at an exact rect.
+///
+/// The Project toolbar lays its segments out from measured rects (like the
+/// Console toolbar), so its Create button cannot use [`menu_button`]'s
+/// auto-layout. The caller builds the trigger itself, which lets a toolbar
+/// menu carry a leading glyph, a dropdown caret or its own face; this helper
+/// only pins it to `rect`, tracks the open state and attaches [`show_popup`].
+/// `label` is the stable id salt (unique per ui), not the trigger's visible
+/// text. Keeping the id independent of the rect means a layout shift cannot
+/// close or lose track of an open menu.
+///
+/// The popup is the same one every other menu trigger uses, so the look and
+/// close-on-click behaviour cannot drift between the main menu bar and a panel
+/// toolbar.
+pub fn menu_button_at<R>(
+    ui: &mut Ui,
+    style: &MenuStyle,
+    button: Button<'_>,
+    label: &str,
+    rect: egui::Rect,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> Response {
+    menu_button_at_with(
+        ui,
+        style,
+        label,
+        rect,
+        |ui, id, rect, open| {
+            ui.put(
+                rect,
+                button
+                    .id(id)
+                    .width(rect.width())
+                    .height(rect.height())
+                    .selected(open),
+            )
+        },
+        content,
+    )
+}
+
+/// A menu trigger laid out at an exact rect and painted by the caller.
+///
+/// Same contract as [`menu_button_at`], but instead of a ready [`Button`] the
+/// caller supplies the trigger's drawing closure. The closure receives the
+/// stable trigger id, the pinned rect and whether the popup is currently open,
+/// so a hand-painted control (the Project toolbar's Unity-style plus + caret)
+/// can still own its accessibility, active fill and menu anchoring. The popup
+/// look, close behaviour and open-state id are exactly the same as every other
+/// menu trigger.
+pub fn menu_button_at_with<R>(
+    ui: &mut Ui,
+    style: &MenuStyle,
+    label: &str,
+    rect: egui::Rect,
+    button: impl FnOnce(&mut Ui, egui::Id, egui::Rect, bool) -> Response,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> Response {
+    let id = ui.scope_id().with(("kairos-menu-button-at", label));
+    let open = Popup::is_id_open(ui.ctx(), id.with("popup"));
+    let response = button(ui, id, rect, open);
+    show_popup(&response, style, content);
+    response
+}
+
 /// One dropdown entry.
 pub fn menu_item(ui: &mut Ui, label: &str) -> Response {
     ui.button(label)

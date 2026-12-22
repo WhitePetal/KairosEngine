@@ -28,9 +28,9 @@ use std::collections::BTreeSet;
 
 use crate::external_launchers::{PendingAsk, ResolvedTarget, effective_launcher, key_for_path};
 use crate::project::{
-    CreateKind, FsOp, FsOpId, FsOpKind, FsOutcome, Node, ProjectError, ProjectState, ProjectTree,
-    ProjectView, RelPath, RelPathError, ScanReason, ScanState, SelectMode, name_collides,
-    validate_name,
+    CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FsOp, FsOpId, FsOpKind, FsOutcome, Node,
+    ProjectError, ProjectState, ProjectTree, ProjectView, RelPath, RelPathError, ScanReason,
+    ScanState, SelectMode, name_collides, validate_name,
 };
 use crate::{EditorState, Effect, ProjectAction, ProjectEffect};
 
@@ -83,6 +83,10 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
         }
         ProjectAction::Select { paths, mode } => {
             select(&mut state.project, &paths, mode);
+            Vec::new()
+        }
+        ProjectAction::SelectContent { paths, mode } => {
+            select_content(&mut state.project, &paths, mode);
             Vec::new()
         }
         ProjectAction::ToggleFolder { path } => {
@@ -173,6 +177,23 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             // intent. The range is the documented one (D1).
             if !tree_split.is_nan() {
                 state.project.view.tree_split = tree_split.clamp(0.15, 0.6);
+            }
+            Vec::new()
+        }
+        ProjectAction::SetContentIconSize(icon_size) => {
+            // Same NaN guard as `SetTreeSplit`: NaN fails every comparison and
+            // would survive `clamp`, leaving the content grid with a size that
+            // can never be laid out. Everything at or below zero snaps to the
+            // list value; a positive size below the grid minimum snaps up to
+            // the minimum, and the top is clamped to the maximum. There is no
+            // gap between the list and the grid: only exactly `<= 0.0` is the
+            // list, which is what makes the slider's left end a definite mode.
+            if !icon_size.is_nan() {
+                state.project.view.content_icon_size = if icon_size <= 0.0 {
+                    0.0
+                } else {
+                    icon_size.clamp(CONTENT_ICON_MIN_GRID, CONTENT_ICON_MAX)
+                };
             }
             Vec::new()
         }
@@ -337,13 +358,40 @@ fn visible_error(errors: &[String], skipped: usize) -> Option<ProjectError> {
 // selection
 // ---------------------------------------------------------------------------
 
-/// Apply one of the three desktop selection gestures.
+/// Apply one of the three desktop selection gestures from the tree.
 ///
 /// Every gesture leaves [`ProjectView::anchor`] pointing at the row it was made
 /// from: a plain click re-anchors on that row, a toggle re-anchors on the row it
 /// kept, and a range keeps the anchor it was given so a second Shift+click still
-/// extends from the same row.
+/// extends from the same row. The single-path Replace (and a Range's focus) is
+/// also what moves the content pane's active directory — see
+/// [`select_content`] for the gesture that must not.
 fn select(project: &mut ProjectState, paths: &[RelPath], mode: SelectMode) {
+    select_with(project, paths, mode, true);
+}
+
+/// Apply a selection gesture from the content pane (grid/list or search
+/// results): [`select`]'s rules with `active` left untouched.
+///
+/// The content pane's order is not the tree's row order, so a Shift range is
+/// expanded by the panel over its own visible cells and arrives as a `Replace`.
+/// A `Range` that still names the reducer is handled as a `Replace` too instead
+/// of reaching for tree rows: the caller is the one authority on what is
+/// visible where it is drawing. Either way, clicking content never navigates —
+/// the search scope `SelectedFolder` reads `active` and must not drift when the
+/// user picks a hit.
+fn select_content(project: &mut ProjectState, paths: &[RelPath], mode: SelectMode) {
+    let mode = match mode {
+        SelectMode::Range => SelectMode::Replace,
+        mode => mode,
+    };
+    select_with(project, paths, mode, false);
+}
+
+/// The shared selection rules; `move_active` is what separates a tree click
+/// (which makes the content pane follow the pick) from a content-pane click
+/// (which leaves it where it is).
+fn select_with(project: &mut ProjectState, paths: &[RelPath], mode: SelectMode, move_active: bool) {
     match mode {
         SelectMode::Replace => {
             // A multi-path Replace (Ctrl+A) is a selection gesture, not a click:
@@ -370,8 +418,10 @@ fn select(project: &mut ProjectState, paths: &[RelPath], mode: SelectMode) {
             // Unity's browsing rule: the content pane follows what was picked
             // last (a folder shows itself, a file shows its parent). A
             // multi-path Replace (Ctrl+A) is a selection gesture, not a
-            // navigation: it leaves the content pane where it was.
-            if project.view.selection.len() == 1
+            // navigation: it leaves the content pane where it was. Content-pane
+            // gestures never navigate at all (`move_active == false`).
+            if move_active
+                && project.view.selection.len() == 1
                 && let Some(directory) = last
                     .as_ref()
                     .and_then(|path| project.tree.content_dir(path))
@@ -439,7 +489,12 @@ fn select(project: &mut ProjectState, paths: &[RelPath], mode: SelectMode) {
             // selects the clicked row and re-anchors there instead of doing
             // nothing at all.
             let Some(from) = from else {
-                select(project, std::slice::from_ref(focus), SelectMode::Replace);
+                select_with(
+                    project,
+                    std::slice::from_ref(focus),
+                    SelectMode::Replace,
+                    move_active,
+                );
                 return;
             };
             let (low, high) = if from <= to { (from, to) } else { (to, from) };
@@ -452,7 +507,7 @@ fn select(project: &mut ProjectState, paths: &[RelPath], mode: SelectMode) {
             // A range extends from its anchor and does not move it: repeated
             // Shift+clicks keep growing from the same row.
             project.view.anchor = Some(anchor.clone());
-            if let Some(directory) = project.tree.content_dir(focus) {
+            if move_active && let Some(directory) = project.tree.content_dir(focus) {
                 project.view.active = Some(directory);
             }
         }

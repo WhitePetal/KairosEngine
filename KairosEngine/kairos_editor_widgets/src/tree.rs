@@ -97,18 +97,20 @@ const AUTO_SCROLL_SPEED: f32 = 260.0;
 /// otherwise commit twice for one blur.
 const EDITING_COMMIT_MEMORY: &str = "editing-commit";
 
-/// Arrow keys belong to the tree while it is focused.
+/// Arrow keys and Escape belong to the tree while it is focused.
 ///
 /// egui's focus system moves focus to a neighbouring focusable widget on an
 /// arrow key the focused widget does not "consume"; the panel implements its own
 /// selection movement with those keys (only while [`TreeOutput::focused`]),
-/// so the tree locks the arrows to itself. Tab and Escape keep their default
-/// meaning: leave the tree.
+/// so the tree locks the arrows to itself. Escape is locked too: the Project
+/// panel uses the first Escape to drop a running search and the next to clear
+/// the selection, so egui must not blur the tree out from under that sequence.
+/// Tab keeps its default meaning: leave the tree.
 const TREE_KEY_FILTER: EventFilter = EventFilter {
     tab: false,
     horizontal_arrows: true,
     vertical_arrows: true,
-    escape: false,
+    escape: true,
 };
 
 /// Visual tokens for one tree: row metrics, text sizes and colours.
@@ -773,7 +775,29 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
             // Clicking the tree's empty space focuses it, like clicking a row.
             ui.memory_mut(|memory| memory.request_focus(tree_id));
         }
+        // egui's focus-lock filter is installed one frame late, so on the very
+        // first frame after the tree gained focus egui may already have acted on
+        // a key itself (arrow: walk focus away; Escape: blur the tree). The panel
+        // owns arrows and Escape while the tree is focused — Escape clears a
+        // running search first and the selection second — so undo both here.
+        let had_focus_last_frame = ui.memory(|memory| memory.had_focus_last_frame(tree_id));
+        let focused_now = ui.memory(|memory| memory.has_focus(tree_id));
+        if had_focus_last_frame && !focused_now && ui.input(|input| input.key_pressed(Key::Escape))
+        {
+            ui.memory_mut(|memory| memory.request_focus(tree_id));
+        }
         output.focused = ui.memory(|memory| memory.has_focus(tree_id));
+        if output.focused
+            && ui.input(|input| {
+                !input.modifiers.any()
+                    && (input.key_pressed(Key::ArrowUp)
+                        || input.key_pressed(Key::ArrowDown)
+                        || input.key_pressed(Key::ArrowLeft)
+                        || input.key_pressed(Key::ArrowRight))
+            })
+        {
+            ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        }
         output
     }
 }
@@ -2341,7 +2365,7 @@ mod tests {
             0.3,
             None,
             vec![Event::MouseWheel {
-source: egui::MouseWheelSource::Wheel,
+                source: egui::MouseWheelSource::Wheel,
                 unit: egui::MouseWheelUnit::Point,
                 delta: vec2(0.0, -240.0),
                 phase: egui::TouchPhase::Move,
@@ -2476,7 +2500,7 @@ source: egui::MouseWheelSource::Wheel,
                 vec![
                     Event::PointerMoved(pos2(120.0, 100.0)),
                     Event::MouseWheel {
-source: egui::MouseWheelSource::Wheel,
+                        source: egui::MouseWheelSource::Wheel,
                         unit: egui::MouseWheelUnit::Point,
                         delta: vec2(0.0, -40.0),
                         phase: egui::TouchPhase::Move,

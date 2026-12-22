@@ -32,23 +32,28 @@ mod rows;
 mod style;
 
 use egui::{
-    Align2, Context, CornerRadius, Key, Pos2, Rect, Sense, Ui, Vec2, WidgetText, pos2, vec2,
+    Align2, Context, CornerRadius, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, WidgetText, pos2, vec2,
 };
+use kairos_editor_core::project::search::{SearchQuery, SearchScope};
 use kairos_editor_core::project::{
-    CreateEntry, CreateKind, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath,
-    ScanReason, SelectMode, name_collides, validate_name,
+    CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateEntry, CreateKind,
+    FileTypeRegistry, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath, SelectMode,
+    name_collides, validate_name,
 };
-use kairos_editor_core::{Action, ProjectAction, SourceSyncAction};
-use kairos_editor_widgets::button::{Button, ButtonAlign, ButtonStyle};
+use kairos_editor_core::{Action, ProjectAction};
+use kairos_editor_widgets::button::{Button, ButtonStyle};
 use kairos_editor_widgets::color::ColorExt;
 use kairos_editor_widgets::menu::{self, MenuStyle};
 use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
+use kairos_editor_widgets::search::SearchField;
+use kairos_editor_widgets::slider::Slider;
 use kairos_editor_widgets::splitter::Splitter;
 use kairos_editor_widgets::style::StyleFile;
 use kairos_editor_widgets::text::TextStyle;
 use kairos_editor_widgets::tree::{TreeOutput, TreeView};
 use kairos_editor_widgets::ui_image;
 
+use self::content::{ContentOutput, ContentState};
 use self::rows::{Icons, ProjectRows};
 use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
@@ -64,6 +69,9 @@ struct RowMenu {
     path: RelPath,
     pos: Pos2,
     open: bool,
+    /// Opened from the content pane rather than the tree: rename edits in place
+    /// in the grid, and a create lands in the content view (see [`MenuSource`]).
+    in_content: bool,
 }
 
 /// The panel's half of the inline rename editor.
@@ -75,6 +83,9 @@ struct RenameEdit {
     path: RelPath,
     buffer: String,
     error: Option<String>,
+    /// Where the inline editor is drawn: the grid cell (content pane) or the
+    /// tree row. A rename started in one pane must not open an editor in both.
+    in_content: bool,
 }
 
 /// The delete confirmation dialog and where its title strip has been dragged.
@@ -121,6 +132,85 @@ struct PendingCreate {
     /// made after this one can carry the created row: a walk that was already
     /// running may have read the directory before the entry existed.
     generation: u64,
+    /// Which pane the create came from: the new row starts renaming in the same
+    /// pane (grid cell or tree row).
+    in_content: bool,
+}
+
+/// Which pane a menu command was issued from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuSource {
+    Tree,
+    Content,
+}
+
+/// The panel's search state (per-frame intent, D13: not persisted).
+///
+/// The query text, the parsed form (re-parsed only when the text changes) and
+/// the scope tabs live here; the hit list itself is cached by [`ContentState`].
+/// Search is a Content-pane mode: it never mutates `ProjectView`.
+pub(crate) struct SearchState {
+    /// The text in the toolbar field.
+    pub(crate) text: String,
+    /// The parsed query for [`Self::text`].
+    pub(crate) query: SearchQuery,
+    /// The scope tab the header shows selected.
+    pub(crate) scope: SearchScope,
+    /// The text `query` was parsed from, so typing does not re-parse per frame.
+    parsed_for: String,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            query: SearchQuery::parse(""),
+            scope: SearchScope::default(),
+            parsed_for: String::new(),
+        }
+    }
+}
+
+impl SearchState {
+    /// Whether the content pane currently shows search results.
+    pub(crate) fn is_active(&self) -> bool {
+        !self.text.trim().is_empty()
+    }
+
+    /// Re-parse the query when the text changed (the parse is cached otherwise).
+    pub(crate) fn sync(&mut self) {
+        if self.parsed_for != self.text {
+            self.query = SearchQuery::parse(&self.text);
+            self.parsed_for.clone_from(&self.text);
+        }
+    }
+
+    /// Drop the search and return to the active directory's contents.
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.query = SearchQuery::parse("");
+        self.parsed_for.clear();
+    }
+
+    /// Pick another scope tab (the query text stays as typed).
+    pub(crate) fn set_scope(&mut self, scope: SearchScope) {
+        self.scope = scope;
+    }
+}
+
+/// Put the whole search query in the field's selection range.
+///
+/// The same cursor-state edit the field editors use when a click enters them;
+/// done before the text edit is drawn so Ctrl/Cmd+F + typing replaces the query.
+fn select_all_search_text(ui: &Ui, id: egui::Id, chars: usize) {
+    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::default(),
+            egui::text::CCursor::new(chars),
+        )));
+    state.store(ui.ctx(), id);
 }
 
 /// Panel view state. Everything here is disposable: closing the tab drops it and
@@ -157,6 +247,19 @@ pub(crate) struct ProjectPanel {
     drag: Option<DragMove>,
     /// The move-blocked dialog; `Some` means it is open.
     move_blocked: Option<MoveBlockedDialog>,
+    /// Search text, parsed query and scope tab (view state, not persisted).
+    search: SearchState,
+    /// The content pane's item list cache (directory children or search hits).
+    content: ContentState,
+    /// The content item to reveal on this pass (keyboard move / reopen).
+    content_scroll_to: Option<RelPath>,
+    /// The content grid owned keyboard focus last pass.
+    content_focused: bool,
+    /// Column count the grid laid out last pass (arrow keys move by rows).
+    content_columns: usize,
+    /// The zoom slider's in-flight value (normalised 0..=1) while dragged; `None`
+    /// follows `ProjectView::content_icon_size`, like the tree splitter.
+    zoom_drag: Option<f32>,
 }
 
 impl Default for ProjectPanel {
@@ -174,6 +277,12 @@ impl Default for ProjectPanel {
             delete_confirm: None,
             drag: None,
             move_blocked: None,
+            search: SearchState::default(),
+            content: ContentState::new(),
+            content_scroll_to: None,
+            content_focused: false,
+            content_columns: 1,
+            zoom_drag: None,
         }
     }
 }
@@ -236,6 +345,12 @@ impl Panel for ProjectPanel {
             delete_confirm,
             drag,
             move_blocked,
+            search,
+            content: content_cache,
+            content_scroll_to,
+            content_focused,
+            content_columns,
+            zoom_drag,
         } = self;
 
         // The three bands are laid out from measured rects, so egui's automatic
@@ -247,11 +362,77 @@ impl Panel for ProjectPanel {
             CornerRadius::ZERO,
             style.background.to_egui(),
         );
-        // The bar reports its own reserved row: the buttons are placed with
-        // ui.put, which re-anchors the layout cursor to the last placed widget
-        // (20 px) instead of the reserved 21 px band, so the body must not be
-        // derived from available_rect_before_wrap.
-        let bar = toolbar(ui, style, project, out);
+
+        let search_id = ui.make_persistent_id("project-search-field");
+        let modal_owner = rename.is_some()
+            || delete_confirm.is_some()
+            || move_blocked.is_some()
+            || menu.is_some();
+
+        // Ctrl/Cmd+F focuses the search field (Unity's shortcut). A modal, a
+        // context menu or the inline rename editor owns the keyboard and is left
+        // alone; the widgets' own focus flags keep the tree/grid shortcuts off
+        // while the field is focused.
+        let ctrl_f = !modal_owner
+            && ui.input(|input| {
+                (input.modifiers.command || input.modifiers.ctrl) && input.key_pressed(Key::F)
+            });
+        if ctrl_f {
+            ui.memory_mut(|memory| memory.request_focus(search_id));
+        }
+
+        let esc_pressed = ui.input(|input| input.key_pressed(Key::Escape));
+        let search_focused_before = ui.memory(|memory| memory.has_focus(search_id));
+        let search_was_active = search.is_active();
+
+        // The Create menu is drawn with the toolbar; its command is applied
+        // after the bar returns so the popup closure never mutates panel state.
+        let mut toolbar_command = None;
+        let bar = toolbar(
+            ui,
+            style,
+            project,
+            search,
+            search_id,
+            &mut toolbar_command,
+            out,
+        );
+        search.sync();
+        if ctrl_f {
+            // Unity's find box enters with its whole query selected: typing
+            // after Ctrl/Cmd+F replaces the previous query instead of appending.
+            // Stored after the field drew: the TextEdit's focus-gain path would
+            // otherwise overwrite the cursor we set before the pass.
+            select_all_search_text(ui, search_id, search.text.chars().count());
+        }
+        if let Some(command) = toolbar_command {
+            apply_menu_command(
+                ui,
+                project,
+                command,
+                MenuSource::Content,
+                search,
+                rename,
+                pending_create,
+                delete_confirm,
+                out,
+            );
+        }
+
+        // Esc belongs to the SearchField while it is focused: with text it
+        // clears the query and keeps the caret; when empty it releases focus.
+        // If a search is live while some other widget has focus (the user just
+        // clicked a result), the panel drops the filter here. Either way the
+        // tree/grid keyboard must not also act on the same Esc. A second Esc,
+        // once the search is gone, reaches them and clears the selection.
+        let search_focused_after = ui.memory(|memory| memory.has_focus(search_id));
+        let field_has_focus = search_focused_before || search_focused_after;
+        if esc_pressed && !modal_owner && search_was_active && !field_has_focus {
+            search.clear();
+            search.sync();
+        }
+        let escape_handled = esc_pressed && !modal_owner && (field_has_focus || search_was_active);
+
         let body = Rect::from_min_max(pos2(ui.max_rect().left(), bar.bottom()), ui.max_rect().max);
         let status_height = style.status_height.min(body.height() * 0.5).max(0.0);
         let content_rect =
@@ -271,8 +452,6 @@ impl Panel for ProjectPanel {
         let thumbnails =
             move |root: &str, relative: &str| host.project_thumbnail(&ctx, root, relative);
         // Resolve the type table's icon file names against the skin's folder (T16).
-        // The row closure borrows these paths, so they have to live in this pass;
-        // a handful of small strings is cheaper than a per-row lookup chain.
         let type_icon_paths: Vec<(&'static str, String)> = project
             .file_types
             .types()
@@ -294,40 +473,22 @@ impl Panel for ProjectPanel {
 
         // A create asks for the new row to start in rename mode (T8); a failed
         // one never produces the row, and the pending wait is bounded.
+        let had_pending_create = pending_create.is_some();
         pending_create_ready(project, pending_create, rename);
-
-        // One text cursor at a time: the inline editor, the confirmation dialog
-        // and the context menu all own the keys they need before the tree's own
-        // bindings run. `egui::Modal` blocks pointer hits but not raw keyboard
-        // events, so the dialog must be handled here too (T13 pitfall 2).
-        let keyboard_owner = rename.is_some()
-            || delete_confirm.is_some()
-            || move_blocked.is_some()
-            || menu.is_some();
-
-        // Keyboard first: the pass that moves the selection also scrolls it into
-        // view, because the widget must be told the target before it draws.
-        if *tree_focused && !keyboard_owner {
-            keyboard(ui, project, row_ids, scroll_to, rename, delete_confirm, out);
-        }
-        // Reopening the tab rebuilds this panel but core still holds the
-        // selection, so the first pass brings that row back into view. A keyboard
-        // move on the same pass wins, because it already set `scroll_to`.
-        if *reveal_selection {
-            *reveal_selection = false;
-            if scroll_to.is_none() {
-                *scroll_to = project
-                    .view
-                    .selection
-                    .iter()
-                    .next()
-                    .cloned()
-                    .or_else(|| project.view.active.clone());
+        // The new row may sort off-screen (a long folder, a low scroll offset):
+        // bring its editor into view in whichever pane will draw it.
+        if had_pending_create
+            && pending_create.is_none()
+            && let Some(edit) = rename.as_ref()
+        {
+            if edit.in_content {
+                *content_scroll_to = Some(edit.path.clone());
+            } else {
+                *scroll_to = Some(edit.path.clone());
             }
         }
-        let scroll_to_id = scroll_to.take().and_then(|path| project.tree.find(&path));
 
-        // --- split geometry ---
+        // --- split geometry (measured before the content pane measures its grid) ---
         let total = content_rect.width();
         let mut left_width = split.unwrap_or(project.view.tree_split) * total;
         left_width = left_width.clamp(0.0, total);
@@ -340,11 +501,111 @@ impl Panel for ProjectPanel {
         let tree_rect = Rect::from_min_max(content_rect.min, pos2(boundary, content_rect.max.y));
         let content_pane = Rect::from_min_max(pos2(boundary, content_rect.min.y), content_rect.max);
 
+        // Effective zoom: the slider's local value wins while a drag is in flight
+        // so the grid reflows under the pointer before the action lands.
+        let icon_size = zoom_drag
+            .map(slider_to_icon_size)
+            .unwrap_or(project.view.content_icon_size);
+
+        // The content list this pass: the active folder's children, or the flat
+        // search hits. Rebuilt only when its key changes.
+        let (content_items, reset_scroll) = content_cache.update(project, search);
+        let columns = (*content_columns).max(1);
+
+        // A pending create asks its row to start renaming in the pane it came
+        // from. If the user navigated away or started a search before the scan
+        // landed, the row is not in the list on screen: drop the editor instead
+        // of leaving an invisible rename that holds the keyboard shortcuts
+        // hostage (`modal_owner`). The tree path keeps its old behaviour.
+        let hidden_content_rename = rename.as_ref().is_some_and(|edit| {
+            edit.in_content
+                && !content_items.iter().any(|id| {
+                    project
+                        .tree
+                        .node(*id)
+                        .is_some_and(|node| node.path == edit.path)
+                })
+        });
+        if hidden_content_rename {
+            *rename = None;
+            *content_scroll_to = None;
+        }
+
+        // Keyboard first: the pass that moves the selection also scrolls it into
+        // view. Each pane owns the arrows only while its widget reports focus.
+        let keyboard_owner = rename.is_some()
+            || delete_confirm.is_some()
+            || move_blocked.is_some()
+            || menu.is_some()
+            || escape_handled
+            || search_focused_after;
+        if *tree_focused && !keyboard_owner {
+            keyboard(
+                ui,
+                project,
+                row_ids,
+                scroll_to,
+                rename,
+                delete_confirm,
+                search,
+                out,
+            );
+        }
+        if *content_focused && !keyboard_owner {
+            content_keyboard(
+                ui,
+                project,
+                content_items,
+                columns,
+                content_scroll_to,
+                rename,
+                delete_confirm,
+                search,
+                out,
+            );
+        }
+
+        // Reopening the tab rebuilds this panel but core still holds the
+        // selection, so the first pass brings that row / cell back into view. A
+        // keyboard move on the same pass wins, because it already set the target.
+        if *reveal_selection {
+            *reveal_selection = false;
+            if scroll_to.is_none() {
+                *scroll_to = project
+                    .view
+                    .selection
+                    .iter()
+                    .next()
+                    .cloned()
+                    .or_else(|| project.view.active.clone());
+            }
+            if content_scroll_to.is_none() {
+                *content_scroll_to = project
+                    .view
+                    .selection
+                    .iter()
+                    .find(|path| {
+                        content_items.iter().any(|id| {
+                            project
+                                .tree
+                                .node(*id)
+                                .is_some_and(|node| &node.path == *path)
+                        })
+                    })
+                    .cloned();
+            }
+        }
+        let scroll_to_id = scroll_to.take().and_then(|path| project.tree.find(&path));
+        let content_scroll_id = content_scroll_to
+            .take()
+            .and_then(|path| project.tree.find(&path));
+
         // --- folder tree ---
         let project_tree = &project.tree;
         let project_view = &project.view;
         let editing_id = rename
             .as_ref()
+            .filter(|edit| !edit.in_content)
             .and_then(|edit| project.tree.find(&edit.path));
         // The drop highlight is the panel's decision (the target is validated),
         // so the widget only paints the row it is told about.
@@ -381,8 +642,7 @@ impl Panel for ProjectPanel {
             let output = view.show(ui);
             *tree_focused = output.focused;
             let modifiers = ui.input(|input| input.modifiers);
-            row_actions(project, &output, modifiers, menu, out);
-            edit_actions(project, &output, rename, out);
+            row_actions(project, &output, modifiers, menu, search, out);
             tree_output = output;
         });
         // The drag is advanced after the pass that reported it: the payload is
@@ -391,9 +651,53 @@ impl Panel for ProjectPanel {
         drag_actions(ui, project, &tree_output, drag, move_blocked, out);
 
         // --- right pane ---
+        let mut content_output = ContentOutput::default();
         ui.scope_builder(egui::UiBuilder::new().max_rect(content_pane), |ui| {
-            content::content(ui, frame, style, out);
+            content_output = content::content(
+                ui,
+                frame,
+                style,
+                content_items,
+                search,
+                &root,
+                icons,
+                icon_size,
+                content_scroll_id,
+                reset_scroll,
+                rename,
+            );
         });
+        *content_focused = content_output.focused;
+        if content_output.columns > 0 {
+            *content_columns = content_output.columns;
+        }
+
+        // A scope tab is view state; a breadcrumb is navigation (and ends the
+        // search: the user asked to look at that folder, not at the old hits).
+        if let Some(scope) = content_output.scope_clicked {
+            search.set_scope(scope);
+            search.sync();
+        }
+        if let Some(path) = content_output.breadcrumb_clicked.clone() {
+            search.clear();
+            search.sync();
+            out.push(Action::Project(ProjectAction::Navigate { path }));
+        }
+        let modifiers = ui.input(|input| input.modifiers);
+        content_actions(
+            project,
+            content_items,
+            &content_output,
+            modifiers,
+            menu,
+            search,
+            out,
+        );
+
+        // One inline editor at a time, whichever pane owns it.
+        let edit_committed = tree_output.edit_committed || content_output.edit_committed;
+        let edit_cancelled = tree_output.edit_cancelled || content_output.edit_cancelled;
+        edit_actions(project, edit_committed, edit_cancelled, rename, out);
 
         // The splitter overlays the boundary so it takes no room from either pane
         // and its 1 px line sits exactly where the panes were laid out.
@@ -445,13 +749,18 @@ impl Panel for ProjectPanel {
             }
         }
 
+        let item_count = content_items.len();
         status_bar(
             ui,
             style,
             project,
+            search,
+            item_count,
             status_rect,
             boundary,
             rename.as_ref().and_then(|edit| edit.error.as_deref()),
+            zoom_drag,
+            out,
         );
 
         // The drag ghost follows the pointer on the tooltip layer, above both
@@ -468,6 +777,7 @@ impl Panel for ProjectPanel {
             ui,
             project,
             menu,
+            search,
             rename,
             pending_create,
             delete_confirm,
@@ -476,6 +786,67 @@ impl Panel for ProjectPanel {
         delete_dialog(ui, frame, delete_confirm, out);
         move_blocked_dialog(ui, frame, move_blocked);
     }
+}
+
+/// The Create trigger is Unity/Tuanjie's flat toolbar menu: a bold `+` with a
+/// small dropdown caret beside it, no box or outline. The trigger occupies the
+/// full toolbar height (so its hover/open fill matches the Profiler segments)
+/// and the glyph pair is centred inside it.
+const CREATE_BUTTON_WIDTH: f32 = 42.0;
+const CREATE_PLUS_SIZE: f32 = 18.0;
+const CREATE_PLUS_STROKE: f32 = 2.5;
+const CREATE_CARET_WIDTH: f32 = 9.0;
+const CREATE_CARET_HEIGHT: f32 = 6.0;
+/// Distance from the plus's right edge to the caret's left edge.
+const CREATE_GLYPH_GAP: f32 = 5.0;
+/// Horizontal inset of the Create control from the panel chrome.
+const TOOLBAR_EDGE_PAD: f32 = 4.0;
+/// Gap between a toolbar control and the chrome rule that closes its group.
+const TOOLBAR_RULE_GAP: f32 = 6.0;
+/// The search field starts this far to the right of the toolbar's centre and
+/// fills the rest of the band up to the chrome rule before the eye. Its
+/// magnifier and placeholder therefore sit slightly right of centre, and its
+/// right edge reaches the toolbar's right end instead of stopping mid-band.
+const SEARCH_CENTER_SHIFT: f32 = 16.0;
+/// Below this the field's fixed paddings (icon + clear strips) leave too little
+/// room for the query, so the field is hidden instead of drawn squeezed.
+const SEARCH_FIELD_MIN_WIDTH: f32 = 96.0;
+
+/// Where the Create trigger sits on a toolbar row.
+fn toolbar_create_rect(row: Rect, style: &ProjectStyle) -> Rect {
+    Rect::from_min_size(
+        pos2(row.left() + TOOLBAR_EDGE_PAD, row.top()),
+        vec2(CREATE_BUTTON_WIDTH, style.toolbar_height),
+    )
+}
+
+/// The hidden-files eye's square, flush with the toolbar's right edge.
+fn toolbar_eye_rect(row: Rect, style: &ProjectStyle) -> Rect {
+    let side = style.toolbar_height.max(style.hidden_icon_size + 2.0);
+    Rect::from_min_size(
+        pos2(row.right() - side, row.top()),
+        vec2(side, style.toolbar_height),
+    )
+}
+
+/// The search field's rect inside a toolbar row: its left edge starts just
+/// right of the row's centre and its right edge meets the chrome rule before
+/// the eye, so the field fills the right half of the band. `None` when less
+/// than [`SEARCH_FIELD_MIN_WIDTH`] is left for the query.
+fn toolbar_search_rect(row: Rect, style: &ProjectStyle) -> Option<Rect> {
+    let eye = toolbar_eye_rect(row, style);
+    // The rule at `eye.left() - TOOLBAR_RULE_GAP` closes the right-hand group;
+    // the field ends on the rule's left edge (like the Profiler's segments).
+    let right = eye.left() - TOOLBAR_RULE_GAP - style.separator_width;
+    let left = row.center().x + SEARCH_CENTER_SHIFT;
+    if right - left < SEARCH_FIELD_MIN_WIDTH {
+        return None;
+    }
+    let top = row.top() + (style.toolbar_height - style.search_height) * 0.5;
+    Some(Rect::from_min_size(
+        pos2(left, top),
+        vec2(right - left, style.search_height),
+    ))
 }
 
 /// The style of a toolbar button: transparent until hovered, exact bar height.
@@ -494,18 +865,99 @@ fn toolbar_button_style(style: &ProjectStyle) -> ButtonStyle {
     .padding(vec2(style.button_padding.max(0.0), 0.0))
 }
 
-/// Width a toolbar button needs for its label, measured once per pass.
-fn label_width(ui: &Ui, style: &ProjectStyle, label: &str) -> f32 {
-    let text = TextStyle::sized(style.toolbar_text.to_egui(), style.row_text_size);
-    text.layout(ui, label).size().x + 2.0 * style.button_padding.max(0.0)
+/// Unity/Tuanjie's Create trigger: a flat full-height menu button with a bold
+/// plus and a smaller downward caret beside it. No border or rounded box: at
+/// rest it is just the glyph pair on the toolbar band, and hover / open paint
+/// the same segment fills as the Profiler toolbar.
+fn create_trigger(
+    ui: &mut Ui,
+    style: &ProjectStyle,
+    id: egui::Id,
+    rect: Rect,
+    open: bool,
+) -> egui::Response {
+    let response = ui.interact(rect, id, Sense::click());
+    let fill = if open || response.is_pointer_button_down_on() {
+        style.selected_bg.to_egui()
+    } else if response.hovered() {
+        style.control_hover.to_egui()
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if fill.a() > 0 {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+    }
+
+    let color = style.row_text.to_egui();
+    let group_width = CREATE_PLUS_SIZE + CREATE_GLYPH_GAP + CREATE_CARET_WIDTH;
+    let left = rect.center().x - group_width * 0.5;
+    let center_y = rect.center().y;
+
+    // A plus built from two square-ended bars, not a font glyph: the text `+`
+    // was thin and small next to the caret, and its optical size depended on
+    // the font. `CREATE_PLUS_SIZE` is the glyph's full ink box.
+    let plus_center = pos2(left + CREATE_PLUS_SIZE * 0.5, center_y);
+    ui.painter().rect_filled(
+        Rect::from_center_size(plus_center, vec2(CREATE_PLUS_SIZE, CREATE_PLUS_STROKE)),
+        CornerRadius::same(1),
+        color,
+    );
+    ui.painter().rect_filled(
+        Rect::from_center_size(plus_center, vec2(CREATE_PLUS_STROKE, CREATE_PLUS_SIZE)),
+        CornerRadius::same(1),
+        color,
+    );
+
+    // The caret uses its own, slightly larger box than the shared 7×4 menu
+    // caret so it stays legible beside the 18 px plus; the pair is centred as
+    // one group and shares a horizontal centre line.
+    let caret_center = pos2(
+        left + CREATE_PLUS_SIZE + CREATE_GLYPH_GAP + CREATE_CARET_WIDTH * 0.5,
+        center_y,
+    );
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            pos2(
+                caret_center.x - CREATE_CARET_WIDTH * 0.5,
+                caret_center.y - CREATE_CARET_HEIGHT * 0.5,
+            ),
+            pos2(
+                caret_center.x + CREATE_CARET_WIDTH * 0.5,
+                caret_center.y - CREATE_CARET_HEIGHT * 0.5,
+            ),
+            pos2(caret_center.x, caret_center.y + CREATE_CARET_HEIGHT * 0.5),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+
+    kairos_editor_widgets::paint::labelled_widget_info(
+        &response,
+        egui::Role::Button,
+        "Create",
+        Some(open),
+    );
+    response.on_hover_text("Create")
 }
 
-/// The toolbar: collapse all, refresh and the hidden-files toggle.
+/// The toolbar: Create menu, search field and the hidden-files eye.
 ///
-/// Only actions M2 can actually perform are drawn; the create/delete buttons
-/// arrive with M3 (N7 of the plan's M2 定稿). Buttons are hand-laid-out on a
-/// measured 20 px bar, like the Console's.
-fn toolbar(ui: &mut Ui, style: &ProjectStyle, project: &ProjectState, out: &mut UiOut) -> Rect {
+/// Unity/Tuanjie's Project toolbar has no Collapse all / Refresh / Sync Sources /
+/// Export Changes buttons; those commands live in the main `Assets` menu now
+/// (`content-toolbar.md` §1.1). What remains is the browser's own chrome: the
+/// flat `+ ▾` Create menu trigger on the left, a right-reaching search field
+/// whose left edge sits just right of the band's centre, and the eye toggle
+/// pinned right. Segments are hand-laid-out on the measured toolbar band and
+/// closed by 1 px chrome rules.
+fn toolbar(
+    ui: &mut Ui,
+    style: &ProjectStyle,
+    project: &ProjectState,
+    search: &mut SearchState,
+    search_id: egui::Id,
+    command: &mut Option<MenuCommand>,
+    out: &mut UiOut,
+) -> Rect {
     let width = ui.available_width();
     let (row, _) = ui.allocate_exact_size(
         vec2(width, style.toolbar_height + style.separator_width),
@@ -527,100 +979,57 @@ fn toolbar(ui: &mut Ui, style: &ProjectStyle, project: &ProjectState, out: &mut 
     );
 
     let button_style = toolbar_button_style(style);
-    let mut x = row.left();
-    for (label, action) in [
-        ("Collapse all", ProjectAction::CollapseAll),
-        (
-            "Refresh",
-            ProjectAction::ScanRequested {
-                reason: ScanReason::Manual,
-                focus: None,
-            },
-        ),
-    ] {
-        let button_width = label_width(ui, style, label);
-        let rect =
-            Rect::from_min_size(pos2(x, row.top()), vec2(button_width, style.toolbar_height));
-        let response = ui.put(
-            rect,
-            Button::new(label, &button_style)
-                .width(button_width)
-                .height(style.toolbar_height)
-                .align(ButtonAlign::Center)
-                .id(ui.scope_id().with("project-toolbar").with(label)),
-        );
-        if response.clicked() {
-            out.push(Action::Project(action));
-        }
-        // The project's toolbars close every segment with a 1 px chrome rule
-        // (Console, Profiler); without one the labels read as plain text.
-        x = toolbar_separator(&painter, row, style, rect.right());
-    }
 
-    // Explicit source reimport: compare every recorded source with its local
-    // documents. Clean source changes are applied; a conflict opens the
-    // app-level source-sync dialog. (Booting also checks for conflicts, but
-    // never applies a clean change without this click.)
-    let label = "Sync Sources";
-    let button_width = label_width(ui, style, label);
-    let rect = Rect::from_min_size(pos2(x, row.top()), vec2(button_width, style.toolbar_height));
-    let response = ui.put(
-        rect,
-        Button::new(label, &button_style)
-            .width(button_width)
-            .height(style.toolbar_height)
-            .align(ButtonAlign::Center)
-            .id(ui.scope_id().with("project-toolbar-sync-sources")),
+    // Create: Unity/Tuanjie's flat "+ ▾" toolbar menu. It targets the active
+    // directory (the folder the content pane is showing), or the project root
+    // when no folder is active.
+    let directory = project
+        .view
+        .active
+        .clone()
+        .filter(|path| project.tree.get(path).is_some_and(Node::is_folder))
+        .unwrap_or_default();
+    let create_rect = toolbar_create_rect(row, style);
+    let menu_style = MenuStyle::default();
+    let _ = menu::menu_button_at_with(
+        ui,
+        &menu_style,
+        "project-create",
+        create_rect,
+        |ui, id, rect, open| create_trigger(ui, style, id, rect, open),
+        |ui| {
+            create_menu(
+                ui,
+                project.file_types.create_entries(),
+                &[],
+                &directory,
+                command,
+            );
+        },
     );
-    if response.clicked() {
-        out.push(Action::SourceSync(SourceSyncAction::ReimportRequested));
-    }
-    let x = toolbar_separator(&painter, row, style, rect.right());
-
-    // The other half of sync: write local-only changes back to their source
-    // documents. The host refuses a source whose plan is blocked or whose
-    // value the exporter cannot represent, showing a modal either way.
-    let label = "Export Changes";
-    let button_width = label_width(ui, style, label);
-    let rect = Rect::from_min_size(pos2(x, row.top()), vec2(button_width, style.toolbar_height));
-    let response = ui.put(
-        rect,
-        Button::new(label, &button_style)
-            .width(button_width)
-            .height(style.toolbar_height)
-            .align(ButtonAlign::Center)
-            .id(ui.scope_id().with("project-toolbar-export-changes")),
-    );
-    if response.clicked() {
-        out.push(Action::SourceSync(SourceSyncAction::ExportRequested));
-    }
-    toolbar_separator(&painter, row, style, rect.right());
+    let _ = toolbar_separator(&painter, row, style, create_rect.right() + TOOLBAR_RULE_GAP);
 
     // Hidden files is Unity's eye toggle (the Project browser's own visibility
     // affordance): icon-only and square, two states. A label would read as a
-    // fourth text segment, and the open / crossed-out eye already answers the only
-    // question a count could ("are hidden entries shown?"); a count would also go
-    // stale with every directory change, so it stays out of the bar.
+    // text segment, and the open / crossed-out eye already answers the only
+    // question a count could ("are hidden entries shown?").
     let icon = if project.view.show_hidden {
         &style.icons.eye_open
     } else {
         &style.icons.eye_crossed
     };
-    // Square: a 16 px eye in Unity's 20 px toolbar cell.
-    let side = style.toolbar_height.max(style.hidden_icon_size + 2.0);
-    let rect = Rect::from_min_size(
-        pos2(row.right() - side, row.top()),
-        vec2(side, style.toolbar_height),
-    );
+    // Square: the 16 px eye in a toolbar-height cell.
+    let eye_rect = toolbar_eye_rect(row, style);
+    let side = eye_rect.width();
     // A rule leads into the right-aligned group, like the Console's counts.
-    toolbar_separator(&painter, row, style, rect.left() - style.separator_width);
+    toolbar_separator(&painter, row, style, eye_rect.left() - TOOLBAR_RULE_GAP);
     let tooltip = if project.view.show_hidden {
         "Hide hidden files"
     } else {
         "Show hidden files"
     };
     let response = ui.put(
-        rect,
+        eye_rect,
         Button::icon_only(icon, style.hidden_icon_size, &button_style)
             .width(side)
             .height(style.toolbar_height)
@@ -632,6 +1041,17 @@ fn toolbar(ui: &mut Ui, style: &ProjectStyle, project: &ProjectState, out: &mut 
         out.push(Action::Project(ProjectAction::SetShowHidden(
             !project.view.show_hidden,
         )));
+    }
+
+    // Search: starts just right of the band's centre and runs to the chrome
+    // rule before the eye, so the glass and placeholder sit slightly right of
+    // centre and the field's right edge reaches the toolbar's right end. On a
+    // narrow panel it collapses instead of overlapping the eye.
+    if let Some(search_rect) = toolbar_search_rect(row, style) {
+        let field_style = style.search_field();
+        let _ = SearchField::new(search_id, &mut search.text, &field_style)
+            .placeholder("Search")
+            .show(ui, search_rect);
     }
 
     row
@@ -661,6 +1081,7 @@ fn row_actions(
     output: &TreeOutput<NodeId>,
     modifiers: egui::Modifiers,
     menu: &mut Option<RowMenu>,
+    search: &mut SearchState,
     out: &mut UiOut,
 ) {
     if let Some(id) = output.expander_toggled
@@ -673,6 +1094,9 @@ fn row_actions(
     if let Some(id) = output.double_clicked {
         if let Some(node) = project.tree.node(id) {
             if node.is_folder() {
+                // Navigating in the tree asks for that folder's contents, not
+                // the search hits that were on screen.
+                search.clear();
                 out.push(Action::Project(ProjectAction::Navigate {
                     path: node.path.clone(),
                 }));
@@ -719,6 +1143,7 @@ fn row_actions(
             path: node.path.clone(),
             pos: output.secondary_pos.unwrap_or_else(|| pos2(0.0, 0.0)),
             open: true,
+            in_content: false,
         });
     }
 }
@@ -753,10 +1178,12 @@ enum MenuCommand {
 /// The widget reports secondary_clicked and the pointer position; the menu
 /// itself is the panel's, because a menu is actions and the widget has no
 /// concept of an action.
+#[allow(clippy::too_many_arguments)]
 fn row_context_menu(
     ui: &mut Ui,
     project: &ProjectState,
     menu: &mut Option<RowMenu>,
+    search: &mut SearchState,
     rename: &mut Option<RenameEdit>,
     pending_create: &mut Option<PendingCreate>,
     delete_confirm: &mut Option<DeleteDialog>,
@@ -767,6 +1194,11 @@ fn row_context_menu(
     };
     let path = state.path.clone();
     let pos = state.pos;
+    let source = if state.in_content {
+        MenuSource::Content
+    } else {
+        MenuSource::Tree
+    };
     let Some(node) = project.tree.get(&path) else {
         // The row vanished under the menu (a watcher rescan): drop it whole.
         *menu = None;
@@ -824,6 +1256,8 @@ fn row_context_menu(
             ui,
             project,
             command,
+            source,
+            search,
             rename,
             pending_create,
             delete_confirm,
@@ -873,10 +1307,13 @@ fn create_menu(
 }
 
 /// Apply one picked menu item.
+#[allow(clippy::too_many_arguments)]
 fn apply_menu_command(
     ui: &mut Ui,
     project: &ProjectState,
     command: MenuCommand,
+    source: MenuSource,
+    search: &mut SearchState,
     rename: &mut Option<RenameEdit>,
     pending_create: &mut Option<PendingCreate>,
     delete_confirm: &mut Option<DeleteDialog>,
@@ -884,6 +1321,18 @@ fn apply_menu_command(
 ) {
     match command {
         MenuCommand::Create { parent, name, kind } => {
+            let in_content = source == MenuSource::Content;
+            if in_content {
+                // Creating from the content pane leaves the search so the new
+                // row is visible to start its inline rename; a folder from a
+                // search result is opened first so the row lands on screen.
+                search.clear();
+                if project.view.active.as_ref() != Some(&parent) {
+                    out.push(Action::Project(ProjectAction::Navigate {
+                        path: parent.clone(),
+                    }));
+                }
+            }
             // Arm the auto-rename only for a create that can produce a row. A
             // refused one (the parent is gone, a sister owns the name) never
             // produces a row and asks for no rescan, so the wait would never
@@ -894,6 +1343,7 @@ fn apply_menu_command(
                     *pending_create = Some(PendingCreate {
                         path,
                         generation: project.scan.generation,
+                        in_content,
                     });
                 }
             }
@@ -907,7 +1357,11 @@ fn apply_menu_command(
         }
         MenuCommand::Rename { path } => {
             if let Some(node) = project.tree.get(&path) {
-                *rename = Some(rename_edit(node));
+                *rename = Some(rename_edit(
+                    node,
+                    source == MenuSource::Content,
+                    &project.file_types,
+                ));
             }
         }
         // The panel does not own the OS clipboard: it asks egui to put a string
@@ -1000,7 +1454,7 @@ fn pending_create_ready(
         return;
     }
     if let Some(node) = project.tree.get(&create.path) {
-        *rename = Some(rename_edit(node));
+        *rename = Some(rename_edit(node, create.in_content, &project.file_types));
         *pending = None;
         return;
     }
@@ -1017,11 +1471,24 @@ fn pending_create_ready(
 /// The buffer is the name the row shows, not the entry's whole name: a file's
 /// extension is its type, shown in the suffix column, and must not be editable
 /// through a rename. The suffix is put back when the commit becomes an action.
-fn rename_edit(node: &Node) -> RenameEdit {
+fn rename_edit(node: &Node, in_content: bool, file_types: &FileTypeRegistry) -> RenameEdit {
+    // The editor starts from exactly what the cell/row displays. A registered
+    // file shows its stem (the extension is put back on commit); a folder and a
+    // content-grid unregistered file show their whole name (and commit it
+    // verbatim). A tree row of an unregistered file still shows the stem,
+    // because the tree has a suffix column.
+    let full_name_in_content =
+        in_content && !node.is_folder() && file_types.lookup(node.name()).is_none();
+    let buffer = if full_name_in_content {
+        node.name().to_owned()
+    } else {
+        rows::display_name(node.name(), node.is_folder()).to_owned()
+    };
     RenameEdit {
         path: node.path.clone(),
-        buffer: rows::display_name(node.name(), node.is_folder()).to_owned(),
+        buffer,
         error: None,
+        in_content,
     }
 }
 
@@ -1033,7 +1500,8 @@ fn rename_edit(node: &Node) -> RenameEdit {
 /// of retyping the whole gesture.
 fn edit_actions(
     project: &ProjectState,
-    output: &TreeOutput<NodeId>,
+    committed: bool,
+    cancelled: bool,
     rename: &mut Option<RenameEdit>,
     out: &mut UiOut,
 ) {
@@ -1045,15 +1513,20 @@ fn edit_actions(
         *rename = None;
         return;
     };
-    if output.edit_cancelled {
+    if cancelled {
         *rename = None;
         return;
     }
-    if !output.edit_committed {
+    if !committed {
         return;
     }
     let path = edit.path.clone();
     let buffer = edit.buffer.clone();
+    // A content-grid unregistered file is displayed (and edited) by its whole
+    // name, while a registered file's editor holds only the stem and commits by
+    // appending the original extension. Folders are whole-name in both panes.
+    let edits_full_name =
+        edit.in_content && !node.is_folder() && project.file_types.lookup(node.name()).is_none();
     // The buffer is the name without its extension, so it is validated as a name
     // on its own: an empty buffer would otherwise build ".png", which is a valid
     // hidden file name rather than the error the user made.
@@ -1063,10 +1536,11 @@ fn edit_actions(
         }
         return;
     }
-    // Put the original extension back: the editor never showed it, so a rename
-    // cannot drop or change a file's type.
+    // Put the original extension back when the editor only held the stem: it
+    // never showed the extension, so a rename cannot drop or change a file's
+    // type. An unregistered content-grid file carried its whole name instead.
     let name = match (node.is_folder(), rows::suffix(node.name())) {
-        (false, Some(extension)) => format!("{buffer}.{extension}"),
+        (false, Some(extension)) if !edits_full_name => format!("{buffer}.{extension}"),
         _ => buffer,
     };
     let unchanged = node.name() == name;
@@ -1131,6 +1605,7 @@ fn delete_dialog(
 /// visible row; Shift+arrow extends the selection from core's anchor. The
 /// command keys are the panel's own (F2 rename, Delete trash, Ctrl+A select all,
 /// Escape clear).
+#[allow(clippy::too_many_arguments)]
 fn keyboard(
     ui: &Ui,
     project: &ProjectState,
@@ -1138,6 +1613,7 @@ fn keyboard(
     scroll_to: &mut Option<RelPath>,
     rename: &mut Option<RenameEdit>,
     delete_confirm: &mut Option<DeleteDialog>,
+    search: &mut SearchState,
     out: &mut UiOut,
 ) {
     let tree = &project.tree;
@@ -1187,7 +1663,7 @@ fn keyboard(
             if let Some(path) = rename_target(project, view.anchor.as_ref())
                 && let Some(node) = tree.get(&path)
             {
-                *rename = Some(rename_edit(node));
+                *rename = Some(rename_edit(node, false, &project.file_types));
             }
         } else if input.key_pressed(Key::Delete) {
             let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
@@ -1247,6 +1723,7 @@ fn keyboard(
         } else if input.key_pressed(Key::Enter) {
             if let Some(node) = selected {
                 if node.is_folder() {
+                    search.clear();
                     out.push(Action::Project(ProjectAction::Navigate {
                         path: node.path.clone(),
                     }));
@@ -1288,6 +1765,261 @@ fn rename_target(project: &ProjectState, anchor: Option<&RelPath>) -> Option<Rel
         .iter()
         .find(|path| project.tree.find(path).is_some())
         .cloned()
+}
+
+/// The content pane's pointer results: selection (which never moves `active`),
+/// open, context menu and background click.
+fn content_actions(
+    project: &ProjectState,
+    items: &[NodeId],
+    output: &ContentOutput,
+    modifiers: egui::Modifiers,
+    menu: &mut Option<RowMenu>,
+    search: &mut SearchState,
+    out: &mut UiOut,
+) {
+    if let Some(id) = output.double_clicked {
+        if let Some(node) = project.tree.node(id) {
+            if node.is_folder() {
+                search.clear();
+                out.push(Action::Project(ProjectAction::Navigate {
+                    path: node.path.clone(),
+                }));
+            } else {
+                out.push(Action::Project(ProjectAction::OpenRequested {
+                    path: node.path.clone(),
+                }));
+            }
+        }
+    } else if let Some(id) = output.clicked
+        && let Some(node) = project.tree.node(id)
+    {
+        let path = node.path.clone();
+        let (paths, mode) = if modifiers.shift {
+            let anchor = project.view.anchor.clone().unwrap_or_else(|| path.clone());
+            (
+                range_paths(project, items, &anchor, &path),
+                SelectMode::Replace,
+            )
+        } else if modifiers.ctrl || modifiers.command {
+            (vec![path], SelectMode::Toggle)
+        } else {
+            (vec![path], SelectMode::Replace)
+        };
+        out.push(Action::Project(ProjectAction::SelectContent {
+            paths,
+            mode,
+        }));
+    }
+
+    if output.background_clicked && !project.view.selection.is_empty() {
+        out.push(Action::Project(ProjectAction::SelectContent {
+            paths: Vec::new(),
+            mode: SelectMode::Replace,
+        }));
+    }
+
+    if let Some(id) = output.secondary_clicked
+        && let Some(node) = project.tree.node(id)
+    {
+        if !project.view.selection.contains(&node.path) {
+            out.push(Action::Project(ProjectAction::SelectContent {
+                paths: vec![node.path.clone()],
+                mode: SelectMode::Replace,
+            }));
+        }
+        *menu = Some(RowMenu {
+            path: node.path.clone(),
+            pos: output.secondary_pos.unwrap_or_else(|| pos2(0.0, 0.0)),
+            open: true,
+            in_content: true,
+        });
+    }
+}
+
+/// The visible path range between `anchor` and `focus`, inclusive, in the order
+/// the content pane draws them. Falls back to just `focus` when the anchor is
+/// not on screen (the tree selected another folder's item).
+fn range_paths(
+    project: &ProjectState,
+    items: &[NodeId],
+    anchor: &RelPath,
+    focus: &RelPath,
+) -> Vec<RelPath> {
+    let position = |path: &RelPath| {
+        items.iter().position(|id| {
+            project
+                .tree
+                .node(*id)
+                .is_some_and(|node| &node.path == path)
+        })
+    };
+    match (position(anchor), position(focus)) {
+        (Some(from), Some(to)) => {
+            let (low, high) = if from <= to { (from, to) } else { (to, from) };
+            items[low..=high]
+                .iter()
+                .filter_map(|id| project.tree.node(*id).map(|node| node.path.clone()))
+                .collect()
+        }
+        _ => vec![focus.clone()],
+    }
+}
+
+/// Keyboard navigation over the content grid / search results (Unity's binder).
+///
+/// Runs only while the grid reports focus, so the tree, the search field and
+/// open dialogs keep their own keys. Arrows move by `columns` in grid mode; Shift
+/// extends over the pane's own visible order; Enter opens, F2 renames, Delete
+/// trashes, Ctrl/Cmd+A selects all, Esc clears the selection.
+#[allow(clippy::too_many_arguments)]
+fn content_keyboard(
+    ui: &Ui,
+    project: &ProjectState,
+    items: &[NodeId],
+    columns: usize,
+    scroll_to: &mut Option<RelPath>,
+    rename: &mut Option<RenameEdit>,
+    delete_confirm: &mut Option<DeleteDialog>,
+    search: &mut SearchState,
+    out: &mut UiOut,
+) {
+    if items.is_empty() {
+        // An empty folder / empty search still owns focus through its empty-state
+        // surface: Escape is the one key that has something to do (clear the
+        // selection left over from the previous view).
+        if ui.input(|input| input.key_pressed(Key::Escape)) && !project.view.selection.is_empty() {
+            out.push(Action::Project(ProjectAction::SelectContent {
+                paths: Vec::new(),
+                mode: SelectMode::Replace,
+            }));
+        }
+        return;
+    }
+    let tree = &project.tree;
+    let view = &project.view;
+    let visible = |path: &RelPath| {
+        items
+            .iter()
+            .any(|id| tree.node(*id).is_some_and(|node| &node.path == path))
+    };
+    let current = view
+        .anchor
+        .clone()
+        .filter(|path| visible(path))
+        .or_else(|| view.selection.iter().find(|path| visible(path)).cloned());
+    let index = current
+        .as_ref()
+        .and_then(|path| {
+            items
+                .iter()
+                .position(|id| tree.node(*id).is_some_and(|node| &node.path == path))
+        })
+        .unwrap_or(0);
+    let has_current = current.is_some();
+    let selected = current.as_ref().and_then(|path| tree.get(path));
+    let columns = columns.max(1);
+    let last = items.len() - 1;
+
+    let mut next: Option<RelPath> = None;
+    let mut extend = false;
+    ui.input(|input| {
+        let command = input.modifiers.command || input.modifiers.ctrl;
+        if command && input.key_pressed(Key::A) {
+            let paths: Vec<RelPath> = items
+                .iter()
+                .filter_map(|id| tree.node(*id).map(|node| node.path.clone()))
+                .collect();
+            out.push(Action::Project(ProjectAction::SelectContent {
+                paths,
+                mode: SelectMode::Replace,
+            }));
+        } else if input.key_pressed(Key::F2) {
+            if let Some(path) = rename_target(project, view.anchor.as_ref())
+                && let Some(node) = tree.get(&path)
+            {
+                *rename = Some(rename_edit(node, true, &project.file_types));
+            }
+        } else if input.key_pressed(Key::Delete) {
+            let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
+            if !paths.is_empty() {
+                *delete_confirm = Some(DeleteDialog {
+                    paths,
+                    offset: Vec2::ZERO,
+                });
+            }
+        } else if input.key_pressed(Key::Escape) {
+            if !view.selection.is_empty() {
+                out.push(Action::Project(ProjectAction::SelectContent {
+                    paths: Vec::new(),
+                    mode: SelectMode::Replace,
+                }));
+            }
+        } else {
+            // With nothing selected every arrow lands on the first cell instead
+            // of stepping one row/column past it from a phantom index 0.
+            let target = |moving: usize| if has_current { moving } else { 0 };
+            let (movement, shift) = if input.key_pressed(Key::ArrowDown) {
+                (
+                    Some(target((index + columns).min(last))),
+                    input.modifiers.shift,
+                )
+            } else if input.key_pressed(Key::ArrowUp) {
+                (
+                    Some(target(index.saturating_sub(columns))),
+                    input.modifiers.shift,
+                )
+            } else if input.key_pressed(Key::ArrowRight) {
+                (Some(target((index + 1).min(last))), input.modifiers.shift)
+            } else if input.key_pressed(Key::ArrowLeft) {
+                (Some(target(index.saturating_sub(1))), input.modifiers.shift)
+            } else if input.key_pressed(Key::Home) {
+                (Some(0), input.modifiers.shift)
+            } else if input.key_pressed(Key::End) {
+                (Some(last), input.modifiers.shift)
+            } else if input.key_pressed(Key::Enter) {
+                if let Some(node) = selected {
+                    if node.is_folder() {
+                        search.clear();
+                        out.push(Action::Project(ProjectAction::Navigate {
+                            path: node.path.clone(),
+                        }));
+                    } else {
+                        out.push(Action::Project(ProjectAction::OpenRequested {
+                            path: node.path.clone(),
+                        }));
+                    }
+                }
+                (None, false)
+            } else {
+                (None, false)
+            };
+            if let Some(target) = movement {
+                next = items
+                    .get(target)
+                    .and_then(|id| tree.node(*id))
+                    .map(|node| node.path.clone());
+                extend = shift;
+            }
+        }
+    });
+
+    if let Some(path) = next {
+        let (paths, mode) = if extend {
+            let anchor = view.anchor.clone().unwrap_or_else(|| path.clone());
+            (
+                range_paths(project, items, &anchor, &path),
+                SelectMode::Replace,
+            )
+        } else {
+            (vec![path.clone()], SelectMode::Replace)
+        };
+        out.push(Action::Project(ProjectAction::SelectContent {
+            paths,
+            mode,
+        }));
+        *scroll_to = Some(path);
+    }
 }
 
 /// Advance the tree drag: capture the payload on the start frame, follow the
@@ -1567,23 +2299,90 @@ fn move_blocked_dialog(ui: &mut Ui, frame: &Frame, move_blocked: &mut Option<Mov
     }
 }
 
+/// Horizontal padding of the status bar's text from its half's edges.
+const STATUS_PAD: f32 = 6.0;
+/// Gap between the zoom slider and the status bar's right edge.
+const ZOOM_SLIDER_PAD: f32 = 6.0;
+
+/// The rect of the zoom slider inside the content half of the status bar.
+///
+/// Shared by the draw code and the panel tests so a click lands on the track
+/// without duplicating the arithmetic.
+fn zoom_slider_rect(rect: Rect, boundary: f32, style: &ProjectStyle) -> Rect {
+    let content = Rect::from_min_max(pos2(boundary.max(rect.left()), rect.top()), rect.max);
+    let width = style
+        .zoom_slider_width
+        .min((content.width() - 2.0 * ZOOM_SLIDER_PAD).max(0.0));
+    Rect::from_min_max(
+        pos2(content.right() - ZOOM_SLIDER_PAD - width, rect.top() + 2.0),
+        pos2(content.right() - ZOOM_SLIDER_PAD, rect.bottom() - 2.0),
+    )
+}
+
+/// Slider position (`0..=1`) for a stored content icon size. `0` is the list
+/// view; `24..=96` are grid icon sizes.
+fn zoom_to_slider(icon_size: f32) -> f32 {
+    if icon_size <= 0.0 {
+        0.0
+    } else {
+        ((icon_size - CONTENT_ICON_MIN_GRID) / (CONTENT_ICON_MAX - CONTENT_ICON_MIN_GRID))
+            .clamp(0.0, 1.0)
+    }
+}
+
+/// Icon size for a slider position. The far left is the one-per-row list; any
+/// position right of it is a grid of at least `CONTENT_ICON_MIN_GRID`.
+fn slider_to_icon_size(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    if value <= 0.0 {
+        0.0
+    } else {
+        CONTENT_ICON_MIN_GRID + value * (CONTENT_ICON_MAX - CONTENT_ICON_MIN_GRID)
+    }
+}
+
+/// The text at the left of the content status bar: the selected item's path as
+/// `Project/relative/path`, `N selected` for a multi-selection, or the active
+/// directory when nothing is selected.
+///
+/// Unity shows the selected item next to the icon-size slider (with the full
+/// path while a search is running); the project name replaces Unity's `Assets`
+/// so every path starts at the same root as the breadcrumb.
+fn selection_label(project: &ProjectState) -> String {
+    match project.view.selection.len() {
+        0 => project_path_label(project, project.view.active.as_ref()),
+        1 => project_path_label(project, project.view.selection.iter().next()),
+        count => format!("{count} selected"),
+    }
+}
+
+fn project_path_label(project: &ProjectState, path: Option<&RelPath>) -> String {
+    match path {
+        Some(path) if !path.is_root() => format!("{}/{}", project.name, path),
+        _ => project.name.clone(),
+    }
+}
+
 /// The row under the two panes, split where they meet.
 ///
 /// The left half belongs to the hierarchy: it counts the active directory's
-/// directly visible children — the number the user is looking at, and the one a
-/// single click moves — and appends a truncation warning. The right half belongs
-/// to the content pane and is reserved for the icon-size slider M9 adds; until
-/// then it only reports a failed host action (an open, a scan), because a failure
-/// is the one thing that must not be silent. The selected path used to live there
-/// and is gone on purpose: the header now follows the click, so the path repeated
-/// what the breadcrumb already said.
+/// directly visible items (or the search hits) and appends a truncation warning.
+/// The right half belongs to the content pane: the selected item's path sits at
+/// its left, the icon-size zoom slider at its right, and a failure (inline rename
+/// rejection first, then the last host error) replaces the path when there is
+/// one — a failure is the one thing that must not be silent.
+#[allow(clippy::too_many_arguments)]
 fn status_bar(
-    ui: &Ui,
+    ui: &mut Ui,
     style: &ProjectStyle,
     project: &ProjectState,
+    search: &SearchState,
+    item_count: usize,
     rect: Rect,
     boundary: f32,
     local_error: Option<&str>,
+    zoom: &mut Option<f32>,
+    out: &mut UiOut,
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::ZERO, style.status_bg.to_egui());
@@ -1607,54 +2406,94 @@ fn status_bar(
         );
     }
 
-    let text = TextStyle::sized(style.status_text.to_egui(), style.status_text_size);
+    let text_style = TextStyle::sized(style.status_text.to_egui(), style.status_text_size);
 
-    let root = project
-        .tree
-        .node(project.tree.root())
-        .expect("the root always exists");
-    let directory = project
-        .view
-        .active
-        .as_ref()
-        .and_then(|path| project.tree.get(path))
-        .unwrap_or(root);
-    let items = directory
-        .children
-        .iter()
-        .filter(|id| {
-            project.tree.node(**id).is_some_and(|node| {
-                project.view.show_hidden || !project.file_types.is_hidden(node.name())
-            })
-        })
-        .count();
-    let mut left = format!("{items} items");
+    let mut left = if search.is_active() {
+        format!("{item_count} results")
+    } else {
+        format!("{item_count} items")
+    };
     if project.scan.truncated || project.tree.truncated() {
         left.push_str(" · truncated");
     }
-    text.paint(
+    text_style.paint(
         ui,
-        pos2(rect.left() + 6.0, rect.center().y),
+        pos2(rect.left() + STATUS_PAD, rect.center().y),
         Align2::LEFT_CENTER,
         left,
     );
 
-    // A rejected inline rename wins over the last operation's failure: it is the
-    // message about the text currently on screen, and the editor is still open.
-    if let Some(message) = local_error {
-        text.paint(
-            ui,
-            pos2(rect.right() - 6.0, rect.center().y),
+    // Content half: [selected path / error] ............ [zoom slider].
+    let slider_rect = zoom_slider_rect(rect, boundary, style);
+    let text_left = boundary.max(rect.left()) + STATUS_PAD;
+    let text_rect = Rect::from_min_max(
+        pos2(text_left, rect.top()),
+        pos2((slider_rect.left() - 8.0).max(text_left), rect.bottom()),
+    );
+    let clipped = ui.painter().with_clip_rect(text_rect);
+    let error = local_error.or(project.error.as_ref().map(|error| error.message.as_str()));
+    if let Some(message) = error {
+        clipped.text(
+            pos2(text_rect.right(), rect.center().y),
             Align2::RIGHT_CENTER,
             message,
+            text_style.font_id(ui.style()),
+            text_style.text_color(),
         );
-    } else if let Some(error) = &project.error {
-        text.paint(
-            ui,
-            pos2(rect.right() - 6.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            error.to_string(),
+    } else if text_rect.width() > 4.0 {
+        clipped.text(
+            pos2(text_rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            selection_label(project),
+            text_style.font_id(ui.style()),
+            text_style.text_color(),
         );
+    }
+
+    if slider_rect.width() >= 24.0 && slider_rect.height() > 4.0 {
+        let released = ui.input(|input| input.pointer.any_released());
+        let had_local = zoom.is_some();
+        let mut value = zoom.unwrap_or_else(|| zoom_to_slider(project.view.content_icon_size));
+        let slider_style = style.zoom_slider();
+        let slider = Slider::new(
+            ui.make_persistent_id("project-zoom-slider"),
+            &mut value,
+            &slider_style,
+        )
+        .show(ui, slider_rect);
+        let mut finalize: Option<f32> = None;
+        if slider.double_clicked {
+            // Double-click is a completed gesture: restore the default size in
+            // one action, and drop the local override.
+            finalize = Some(CONTENT_ICON_DEFAULT);
+            *zoom = None;
+        } else if slider.drag_stopped || (released && had_local) {
+            // One action per completed gesture, like the column splitter: a drag
+            // and a plain click both end on release, carrying the final value.
+            let value_now = if slider.changed {
+                value
+            } else {
+                zoom.unwrap_or(value)
+            };
+            finalize = Some(slider_to_icon_size(value_now));
+            *zoom = None;
+        } else if slider.changed {
+            if slider.response.is_pointer_button_down_on() {
+                // A press/drag reflows the grid immediately from the local value;
+                // the action leaves once, when the pointer comes up.
+                *zoom = Some(value);
+            } else {
+                // Keyboard movement is a completed gesture in itself.
+                finalize = Some(slider_to_icon_size(value));
+                *zoom = None;
+            }
+        }
+        if let Some(size) = finalize {
+            out.push(Action::Project(ProjectAction::SetContentIconSize(size)));
+        }
+        let _ = slider
+            .response
+            .on_hover_text("Icon size (drag to the far left for a list)");
     }
 }
 
@@ -1700,6 +2539,26 @@ mod tests {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| flatten(shape, out)),
             _ => {}
         }
+    }
+
+    /// Every filled polygon a frame painted, with its bounding rect. Used by
+    /// chrome tests to prove a vector glyph (the Create caret) was drawn inside
+    /// its control instead of relying on a text glyph.
+    fn painted_polygons(output: &FullOutput) -> Vec<(Rect, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Path(path) if path.points.len() >= 3 => {
+                    out.push((Rect::from_points(&path.points), path.fill));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
     }
 
     /// Every text run a frame painted.
@@ -1758,6 +2617,38 @@ mod tests {
             for path in expanded {
                 state.project.view.expanded.insert(rel(*path));
             }
+            Self::from_state(state)
+        }
+
+        /// A richer snapshot for the content-grid and search tests: two
+        /// materials plus a texture under `res/materials`, a dot file, and a
+        /// texture inside `Library/Logs` so every scope has something to find.
+        fn content_fixture() -> Self {
+            let mut state = EditorState::default();
+            state.project = ProjectState::at("D:/project");
+            state.project.tree.assemble(
+                &[
+                    entry("res", NodeKind::Folder),
+                    entry("res/models", NodeKind::Folder),
+                    entry("res/models/Suzanne.png", NodeKind::File),
+                    entry("res/readme.md", NodeKind::File),
+                    entry("res/materials", NodeKind::Folder),
+                    entry("res/materials/red.mat", NodeKind::File),
+                    entry("res/materials/blue.mat", NodeKind::File),
+                    entry("res/materials/blue.png", NodeKind::File),
+                    entry("res/.secret.txt", NodeKind::File),
+                    entry("res/empty", NodeKind::Folder),
+                    entry("Library", NodeKind::Folder),
+                    entry("Library/Logs", NodeKind::Folder),
+                    entry("Library/Logs/intro.png", NodeKind::File),
+                ],
+                &[String::from("Library")],
+                false,
+            );
+            Self::from_state(state)
+        }
+
+        fn from_state(state: EditorState) -> Self {
             let mut harness = Self {
                 ctx: egui::Context::default(),
                 state,
@@ -1885,6 +2776,14 @@ mod tests {
             actions
         }
 
+        /// Apply actions through the real reducer, as the app does between
+        /// frames, then return what the panel drew next.
+        fn apply(&mut self, actions: &[Action]) {
+            for action in actions {
+                let _ = kairos_editor_core::reduce(&mut self.state, action.clone());
+            }
+        }
+
         /// The rect of the frame's first text run equal to `label`.
         fn text_rect(&mut self, events: Vec<Event>, label: &str) -> Option<Rect> {
             let output = self.frame_output(events);
@@ -1892,6 +2791,35 @@ mod tests {
                 .into_iter()
                 .find(|(text, _)| text == label)
                 .map(|(_, rect)| rect)
+        }
+
+        /// Click the centre of the centred toolbar search field.
+        fn focus_search(&mut self) -> Vec<Action> {
+            self.click(toolbar_search_center())
+        }
+
+        /// Focus the search field and type `text` into its (empty) query.
+        fn type_search(&mut self, text: &str) -> Vec<Action> {
+            let _ = self.focus_search();
+            self.actions(vec![Event::Text(text.to_owned())])
+        }
+
+        /// Type into the search field without assuming focus (for Ctrl+F tests).
+        fn type_text(&mut self, text: &str) -> Vec<Action> {
+            self.actions(vec![Event::Text(text.to_owned())])
+        }
+
+        /// A click on the first painted text run equal to `label`, returning its
+        /// actions and rect. Panics with the painted text list when it is absent.
+        fn click_text(&mut self, label: &str) -> Vec<Action> {
+            let rect = self
+                .text_rect(Vec::new(), label)
+                .unwrap_or_else(|| panic!("{label:?} is not painted"));
+            self.click(rect.center())
+        }
+
+        fn texts(&mut self) -> Vec<String> {
+            self.painted_text(Vec::new())
         }
     }
 
@@ -1989,10 +2917,26 @@ mod tests {
         }]
     }
 
-    /// Vertical centre of row `index`: the toolbar is one row, then 20 px rows.
+    /// Vertical centre of row `index`: the toolbar band, its closing rule, then
+    /// the tree's row pitch.
     fn row_center(index: usize) -> Pos2 {
-        let toolbar = 20.0 + 1.0;
-        pos2(100.0, toolbar + 20.0 * index as f32 + 10.0)
+        let style = ProjectStyle::dark();
+        let toolbar = style.toolbar_height + style.separator_width;
+        pos2(
+            100.0,
+            toolbar + style.row_height * index as f32 + style.row_height * 0.5,
+        )
+    }
+
+    /// The toolbar search field's centre on the 800 px harness canvas. Derived
+    /// from the same layout helper the toolbar uses, so moving or resizing the
+    /// field cannot silently strand the tests on the old coordinates.
+    fn toolbar_search_center() -> Pos2 {
+        let style = ProjectStyle::dark();
+        let row = Rect::from_min_size(Pos2::ZERO, vec2(CANVAS.x, style.toolbar_height));
+        toolbar_search_rect(row, &style)
+            .expect("the harness canvas leaves room for the search field")
+            .center()
     }
 
     /// The chevron hit box of the first row: left pad 4 plus the 13 px box.
@@ -2101,37 +3045,59 @@ mod tests {
         assert!(has(&actions, &ProjectAction::SetShowHidden(false)));
     }
 
+    /// Unity/Tuanjie's Project toolbar has Create + Search + the visibility eye;
+    /// Collapse all / Refresh / Sync Sources / Export Changes belong to the main
+    /// `Assets` menu now, not this bar.
     #[test]
-    fn the_toolbar_collapses_all() {
+    fn the_project_toolbar_is_unitys_create_search_and_eye_only() {
+        let mut harness = ProjectHarness::new(&[]);
+        let texts = harness.painted_text(Vec::new());
+        for gone in ["Collapse all", "Refresh", "Sync Sources", "Export Changes"] {
+            assert!(
+                !texts.iter().any(|text| text == gone),
+                "the Project toolbar must not paint {gone:?}: {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|text| text == "+"),
+            "the Create trigger is a painted glyph pair, not a text run: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Search"),
+            "the search placeholder is painted: {texts:?}"
+        );
+    }
+
+    /// The toolbar's `+` menu reuses the type table's Create entries and lands
+    /// the new row in the active directory, ready for its inline rename.
+    #[test]
+    fn the_toolbar_create_menu_creates_in_the_active_directory() {
         let mut harness = ProjectHarness::new(&["res"]);
-        let actions = harness.click(pos2(4.0, 10.0));
-        assert!(has(&actions, &ProjectAction::CollapseAll));
-    }
-
-    #[test]
-    fn the_toolbar_has_an_explicit_source_sync_action() {
-        let mut harness = ProjectHarness::new(&[]);
-        let rect = harness
-            .text_rect(Vec::new(), "Sync Sources")
-            .expect("the Sync Sources button is painted");
-        let actions = harness.click(rect.center());
-        assert!(actions.iter().any(|action| matches!(
-            action,
-            Action::SourceSync(SourceSyncAction::ReimportRequested)
-        )));
-    }
-
-    #[test]
-    fn the_toolbar_has_an_explicit_export_changes_action() {
-        let mut harness = ProjectHarness::new(&[]);
-        let rect = harness
-            .text_rect(Vec::new(), "Export Changes")
-            .expect("the Export Changes button is painted");
-        let actions = harness.click(rect.center());
-        assert!(actions.iter().any(|action| matches!(
-            action,
-            Action::SourceSync(SourceSyncAction::ExportRequested)
-        )));
+        harness.state.project.view.active = Some(rel("res"));
+        let style = ProjectStyle::dark();
+        let row = Rect::from_min_size(Pos2::ZERO, vec2(CANVAS.x, style.toolbar_height));
+        let _ = harness.click(toolbar_create_rect(row, &style).center());
+        harness.time += 2.0;
+        let folder = harness
+            .text_rect(Vec::new(), "Folder")
+            .expect("Create > Folder is painted");
+        let actions = harness.click(folder.center());
+        assert!(has(
+            &actions,
+            &ProjectAction::CreateRequested {
+                parent: rel("res"),
+                name: String::from("New Folder"),
+                kind: CreateKind::Folder,
+            }
+        ));
+        assert!(
+            harness
+                .panel
+                .pending_create
+                .as_ref()
+                .is_some_and(|create| create.in_content),
+            "a toolbar create starts its inline rename in the content grid"
+        );
     }
 
     #[test]
@@ -2140,7 +3106,7 @@ mod tests {
         let mut harness = ProjectHarness::new(&[]);
         let painted = harness.painted(Vec::new());
         let separator = style.separator.to_egui();
-        let top = row_center(1).y - 10.0;
+        let top = row_center(1).y - ProjectStyle::dark().row_height * 0.5;
         assert!(
             painted.iter().any(|painted| painted.fill == separator
                 && (painted.rect.top() - top).abs() < 0.5
@@ -2160,7 +3126,10 @@ mod tests {
             painted
                 .iter()
                 .any(|painted| painted.fill == style.selected_bg.to_egui()
-                    && (painted.rect.top() - row_center(0).y + 10.0).abs() < 0.5),
+                    && (painted.rect.top() - row_center(0).y
+                        + ProjectStyle::dark().row_height * 0.5)
+                        .abs()
+                        < 0.5),
             "the selected row must be filled"
         );
     }
@@ -2195,7 +3164,11 @@ mod tests {
         // The right pane starts at the split fraction; its first crumb is the
         // project root, so clicking just inside the pane navigates to the root.
         let boundary = harness.state.project.view.tree_split * CANVAS.x;
-        let actions = harness.click(pos2(boundary + 8.0, 31.0));
+        let style = ProjectStyle::dark();
+        let actions = harness.click(pos2(
+            boundary + 8.0,
+            style.toolbar_height + style.separator_width + style.header_height * 0.5,
+        ));
         assert!(
             actions.iter().any(|action| matches!(
                 action,
@@ -2252,7 +3225,7 @@ mod tests {
         let mut harness = ProjectHarness::new(&[]);
         let painted = harness.painted(Vec::new());
         let boundary = (harness.state.project.view.tree_split * CANVAS.x).round();
-        let top = 21.0;
+        let top = style.toolbar_height + style.separator_width;
         assert!(
             painted
                 .iter()
@@ -2285,12 +3258,419 @@ mod tests {
                 painted.fill == style.separator.to_egui()
                     && painted.rect.width() <= style.separator_width + 0.5
                     && painted.rect.top() < 1.0
-                    && painted.rect.bottom() <= 21.0
+                    && painted.rect.bottom() <= style.toolbar_height + 0.5
             })
             .collect();
         assert!(
-            rules.len() >= 3,
-            "Collapse all, Refresh and the right-aligned group each need a rule: {rules:?}"
+            rules.len() >= 2,
+            "the Create and right-aligned eye groups each need a rule: {rules:?}"
+        );
+    }
+
+    /// Feedback round 3: Unity/Tuanjie's Create trigger is a flat, full-height
+    /// toolbar segment rather than a small font `+` in a bordered face. It
+    /// paints a bold 18 px plus and a smaller 9 × 6 caret as one centred pair;
+    /// no outline or box is drawn, and hover uses the segment fill.
+    #[test]
+    fn the_create_button_is_unitys_flat_plus_and_caret_trigger() {
+        let style = ProjectStyle::dark();
+        let mut harness = ProjectHarness::new(&[]);
+        let output = harness.frame_output(Vec::new());
+        let texts = painted_texts(&output);
+        assert!(
+            !texts.iter().any(|text| text == "+"),
+            "the plus is a vector glyph, not a thin font run: {texts:?}"
+        );
+
+        let create = toolbar_create_rect(
+            Rect::from_min_size(Pos2::ZERO, vec2(CANVAS.x, style.toolbar_height)),
+            &style,
+        );
+        assert!(
+            (create.height() - style.toolbar_height).abs() < 0.6,
+            "the trigger is a full-height toolbar segment: {create:?}"
+        );
+
+        let painted = harness.painted(Vec::new());
+        assert!(
+            !painted.iter().any(|painted| {
+                painted.rect == create
+                    && (painted.stroke.width > 0.0
+                        || painted.fill == style.background.to_egui()
+                        || painted.fill == style.search_border.to_egui())
+            }),
+            "idle Create has no outer border or boxed face: {painted:?}"
+        );
+
+        // Two bars make the plus; their union is its full 18 × 18 ink box.
+        let plus_bars: Vec<Rect> = painted
+            .iter()
+            .filter(|painted| {
+                painted.fill == style.row_text.to_egui()
+                    && create.contains(painted.rect.center())
+                    && (painted.rect.width() >= CREATE_PLUS_SIZE - 0.6
+                        || painted.rect.height() >= CREATE_PLUS_SIZE - 0.6)
+            })
+            .map(|painted| painted.rect)
+            .collect();
+        assert_eq!(
+            plus_bars.len(),
+            2,
+            "the plus is painted from two bars: {plus_bars:?}"
+        );
+        let plus = Rect::from_points(
+            &plus_bars
+                .iter()
+                .flat_map(|rect| [rect.min, rect.max])
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            (plus.width() - CREATE_PLUS_SIZE).abs() < 0.6
+                && (plus.height() - CREATE_PLUS_SIZE).abs() < 0.6,
+            "the plus ink box is {CREATE_PLUS_SIZE} px square: {plus:?}"
+        );
+        assert!(
+            plus.height() >= style.toolbar_height * 0.6,
+            "the plus dominates the toolbar band rather than reading as a small glyph: {plus:?}"
+        );
+
+        let caret = painted_polygons(&output)
+            .into_iter()
+            .find(|(rect, fill)| {
+                *fill == style.row_text.to_egui()
+                    && create.contains(rect.min)
+                    && create.contains(rect.max)
+                    && rect.width() >= 7.0
+            })
+            .expect("the Create trigger paints a filled dropdown caret");
+        assert!(
+            (caret.0.width() - CREATE_CARET_WIDTH).abs() < 0.6
+                && (caret.0.height() - CREATE_CARET_HEIGHT).abs() < 0.6,
+            "the caret is a legible {CREATE_CARET_WIDTH} × {CREATE_CARET_HEIGHT} triangle: {:?}",
+            caret.0
+        );
+        assert!(
+            caret.0.width() < plus.width() * 0.6 && caret.0.height() < plus.height() * 0.5,
+            "the plus stays the primary glyph and the arrow smaller: plus {plus:?}, caret {:?}",
+            caret.0
+        );
+        assert!(
+            (caret.0.left() - plus.right() - CREATE_GLYPH_GAP).abs() < 0.6,
+            "the caret sits snugly beside the plus: plus {plus:?}, caret {:?}",
+            caret.0
+        );
+        assert!(
+            (caret.0.center().y - plus.center().y).abs() < 0.6,
+            "the plus and caret share a centre line: plus {plus:?}, caret {:?}",
+            caret.0
+        );
+        let group_center = Rect::from_points(&[plus.min, plus.max, caret.0.min, caret.0.max])
+            .center()
+            .x;
+        assert!(
+            (group_center - create.center().x).abs() < 0.6,
+            "the glyph pair is centred in its clickable segment: {group_center} vs {:?}",
+            create.center()
+        );
+
+        // Hover paints the full-height segment fill, like a Profiler segment.
+        let hovered = harness.painted(vec![Event::PointerMoved(create.center())]);
+        assert!(
+            hovered.iter().any(|painted| {
+                painted.rect == create && painted.fill == style.control_hover.to_egui()
+            }),
+            "hovering the trigger fills its whole toolbar segment: {hovered:?}"
+        );
+    }
+
+    /// Feedback round 3: the search field no longer stops at the middle of the
+    /// band. It starts just right of centre (so the magnifier and placeholder
+    /// read as slightly right of centre) and runs all the way to the chrome
+    /// rule before the eye, so its right edge reaches the toolbar's right end.
+    #[test]
+    fn the_toolbar_search_field_starts_just_right_of_centre_and_reaches_the_eye_rule() {
+        let style = ProjectStyle::dark();
+        let mut harness = ProjectHarness::new(&[]);
+        let output = harness.frame_output(Vec::new());
+        let painted = harness.painted(Vec::new());
+        let field = painted
+            .iter()
+            .find(|painted| {
+                painted.fill == style.search_bg.to_egui()
+                    && painted.rect.width() > 100.0
+                    && painted.rect.height() >= style.search_height - 0.5
+                    && painted.rect.top() >= 0.0
+                    && painted.rect.bottom() <= style.toolbar_height + 0.5
+            })
+            .expect("the toolbar paints the search field's fill");
+        let row = Rect::from_min_size(Pos2::ZERO, vec2(CANVAS.x, style.toolbar_height));
+        let eye = toolbar_eye_rect(row, &style);
+        let right_edge = eye.left() - TOOLBAR_RULE_GAP - style.separator_width;
+        assert!(
+            (field.rect.left() - (CANVAS.x * 0.5 + SEARCH_CENTER_SHIFT)).abs() < 0.6,
+            "the field's left edge begins {SEARCH_CENTER_SHIFT} px right of centre: {:?}",
+            field.rect
+        );
+        assert!(
+            field.rect.left() > CANVAS.x * 0.5,
+            "the magnifier strip starts to the right of the toolbar's centre: {:?}",
+            field.rect
+        );
+        assert!(
+            (field.rect.right() - right_edge).abs() < 0.6 && field.rect.right() > CANVAS.x - 40.0,
+            "the field's right edge reaches the rule at the toolbar's right end: {:?}",
+            field.rect
+        );
+        assert!(
+            field.rect.right() <= eye.left(),
+            "the field stops before the eye segment: {:?} vs {eye:?}",
+            field.rect
+        );
+        assert!(
+            field.rect.width() > 300.0,
+            "the field fills the right half of the 800 px bar: {:?}",
+            field.rect
+        );
+
+        let placeholder = text_rects(&output)
+            .into_iter()
+            .find(|(text, _)| text == "Search")
+            .expect("the field paints its placeholder")
+            .1;
+        assert!(
+            placeholder.left() > CANVAS.x * 0.5,
+            "the placeholder sits to the right of centre: {placeholder:?}"
+        );
+        assert!(
+            placeholder.center().x < CANVAS.x * 0.5 + 80.0,
+            "it is only slightly right of centre, not pushed to the far end: {placeholder:?}"
+        );
+
+        // No fixed 380 px cap any more: the field grows with the row, always
+        // keeping the same left inset and ending on the eye's rule.
+        for width in [1000.0, 1600.0] {
+            let row = Rect::from_min_size(Pos2::ZERO, vec2(width, style.toolbar_height));
+            let field = toolbar_search_rect(row, &style).expect("a wide row has room");
+            let eye = toolbar_eye_rect(row, &style);
+            assert!((field.left() - (width * 0.5 + SEARCH_CENTER_SHIFT)).abs() < 0.6);
+            assert!(
+                (field.right() - (eye.left() - TOOLBAR_RULE_GAP - style.separator_width)).abs()
+                    < 0.6
+            );
+            assert!(field.width() > 400.0, "width {width}: {:?}", field);
+        }
+
+        // On a 400 px panel it still starts right of centre and reaches the
+        // right-hand rule; it only disappears when no 96 px query strip fits.
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(400.0, style.toolbar_height));
+        let field = toolbar_search_rect(narrow, &style).expect("400 px still has room");
+        let create = toolbar_create_rect(narrow, &style);
+        let eye = toolbar_eye_rect(narrow, &style);
+        assert!(field.left() >= create.right());
+        assert!(field.right() <= eye.left());
+        assert!(field.width() >= 100.0);
+        assert!(
+            field.left() > 200.0 && field.right() > 350.0,
+            "the narrow field still starts right of centre and runs to the right: {field:?}"
+        );
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(300.0, style.toolbar_height));
+        let field = toolbar_search_rect(compact, &style).expect("300 px fits a 99 px field");
+        assert!(field.width() >= SEARCH_FIELD_MIN_WIDTH - 0.1);
+        for width in [280.0, 200.0, 120.0] {
+            let tight = Rect::from_min_size(Pos2::ZERO, vec2(width, style.toolbar_height));
+            assert!(
+                toolbar_search_rect(tight, &style).is_none(),
+                "width {width} leaves less than {SEARCH_FIELD_MIN_WIDTH} px"
+            );
+        }
+    }
+
+    /// Feedback round 3: the scopes follow the Profiler toolbar's segments.
+    /// They are flat (no border, no rounded box), fill the header's full
+    /// height, and are separated by dark full-height 1 px rules. Only the
+    /// active segment paints a fill at rest; hover paints the same segment.
+    #[test]
+    fn the_search_scopes_are_flat_segments_with_dark_dividers() {
+        let style = ProjectStyle::dark();
+        let mut harness = ProjectHarness::content_fixture();
+        let _ = harness.type_search("Suzanne");
+        let header_top = style.toolbar_height + style.separator_width;
+        let header_bottom = header_top + style.header_height;
+
+        let mut faces: Vec<(Rect, String)> = Vec::new();
+        for (scope, label) in content::SCOPES {
+            harness.panel.search.scope = scope;
+            let output = harness.frame_output(Vec::new());
+            let mut painted = Vec::new();
+            for clipped in &output.shapes {
+                flatten(&clipped.shape, &mut painted);
+            }
+            let selected: Vec<Rect> = painted
+                .iter()
+                .filter(|painted| {
+                    painted.fill == style.selected_bg.to_egui()
+                        && painted.rect.top() >= header_top - 0.5
+                        && painted.rect.bottom() <= header_bottom + 0.5
+                        && (painted.rect.height() - style.header_height).abs() < 0.6
+                })
+                .map(|painted| painted.rect)
+                .collect();
+            assert_eq!(
+                selected.len(),
+                1,
+                "only the active scope {label:?} paints selected_bg: {selected:?}"
+            );
+            let face = selected[0];
+            assert!(
+                (face.top() - header_top).abs() < 0.6
+                    && (face.bottom() - header_bottom).abs() < 0.6,
+                "the active scope fills the header's whole height, edge to edge: {face:?}"
+            );
+            assert!(
+                !painted.iter().any(|painted| {
+                    painted.stroke.width > 0.0
+                        && painted.rect.top() >= header_top - 0.5
+                        && painted.rect.bottom() <= header_bottom + 0.5
+                        && painted.rect.height() > 1.0
+                }),
+                "scope buttons are borderless; no outline may be painted in the header"
+            );
+            assert!(
+                !painted.iter().any(|painted| {
+                    painted.fill == style.background.to_egui()
+                        && painted.rect.top() >= header_top - 0.5
+                        && painted.rect.bottom() <= header_bottom + 0.5
+                        && painted.rect.height() > 20.0
+                }),
+                "resting scope buttons are transparent, not boxed faces"
+            );
+            let label_rect = text_rects(&output)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("scope label {label:?} is painted"))
+                .1;
+            assert!(
+                (label_rect.center().x - face.center().x).abs() <= 1.5
+                    && (label_rect.center().y - face.center().y).abs() <= 1.5,
+                "the label is centred in its flat segment: {label_rect:?} vs {face:?}"
+            );
+            faces.push((face, label.to_owned()));
+        }
+        faces.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
+        assert_eq!(
+            faces
+                .iter()
+                .map(|(_, label)| label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["All", "In Assets", "In Library", "Selected folder"],
+            "the four segments keep Unity's order"
+        );
+
+        // Run one more frame for the divider pass (Selected folder selected).
+        let output = harness.frame_output(Vec::new());
+        let mut painted = Vec::new();
+        for clipped in &output.shapes {
+            flatten(&clipped.shape, &mut painted);
+        }
+        assert!(
+            style.scope_divider.to_egui().r() < style.header_bg.to_egui().r(),
+            "the scope rule must be a dark line against the header, like the Profiler's"
+        );
+        assert_ne!(
+            style.scope_divider, style.breadcrumb_separator,
+            "the old light breadcrumb slash colour is not the scope divider"
+        );
+        let mut dividers: Vec<Rect> = painted
+            .iter()
+            .filter(|painted| {
+                painted.fill == style.scope_divider.to_egui()
+                    && painted.rect.width() <= style.separator_width.max(1.0) + 0.5
+                    && painted.rect.height() >= style.header_height - 0.5
+                    && painted.rect.top() >= header_top - 0.5
+                    && painted.rect.bottom() <= header_bottom + 0.5
+            })
+            .map(|painted| painted.rect)
+            .collect();
+        dividers.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert_eq!(
+            dividers.len(),
+            3,
+            "the four scope segments are separated by three dark rules: {dividers:?}"
+        );
+        for (index, divider) in dividers.iter().enumerate() {
+            assert!(
+                (divider.top() - header_top).abs() < 0.6
+                    && (divider.bottom() - header_bottom).abs() < 0.6,
+                "divider {index} spans the full header height like the Profiler's rules: {divider:?}"
+            );
+            assert!(
+                (divider.left() - faces[index].0.right()).abs() < 0.6
+                    && (divider.right() - faces[index + 1].0.left()).abs() < 0.6,
+                "divider {index} sits flush between its two segments: {divider:?}, {faces:?}"
+            );
+        }
+
+        // Hovering a resting segment gives it the same full-height fill the
+        // active one has, while the border stays absent.
+        let hovered = harness.frame_output(vec![Event::PointerMoved(faces[0].0.center())]);
+        let mut painted = Vec::new();
+        for clipped in &hovered.shapes {
+            flatten(&clipped.shape, &mut painted);
+        }
+        assert!(
+            painted.iter().any(|painted| {
+                painted.rect == faces[0].0 && painted.fill == style.control_hover.to_egui()
+            }),
+            "hovering All paints its flat segment: {painted:?}"
+        );
+    }
+
+    /// The segmented scope row needs ~350 px. At the 160 px content minimum the
+    /// old layout clipped `Selected folder` off the right edge; the header now
+    /// collapses to one current-scope dropdown so every scope stays reachable.
+    #[test]
+    fn a_narrow_content_pane_uses_a_current_scope_dropdown_instead_of_clipping_tabs() {
+        let mut harness = ProjectHarness::content_fixture();
+        // The splitter clamps to min_content_width (160 px) at this split.
+        harness.state.project.view.tree_split = 0.95;
+        let _ = harness.type_search("Suzanne");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Search: In Assets"),
+            "the compact trigger names the current scope: {texts:?}"
+        );
+        for label in ["All", "In Library", "Selected folder"] {
+            assert!(
+                !texts.iter().any(|text| text == label),
+                "the full segmented row must not be clipped into view: {texts:?}"
+            );
+        }
+
+        let trigger = harness
+            .text_rect(Vec::new(), "Search: In Assets")
+            .expect("the compact scope trigger is painted");
+        let _ = harness.click(trigger.center());
+        let texts = harness.texts();
+        for label in ["All", "In Assets", "In Library", "Selected folder"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the compact dropdown lists {label:?}: {texts:?}"
+            );
+        }
+
+        // egui's click streak counts quick clicks at different positions as a
+        // triple click; give the popup item its own time window.
+        harness.time += 1.0;
+        let actions = harness.click_text("Selected folder");
+        assert!(
+            actions.is_empty(),
+            "changing scope is view state: {actions:?}"
+        );
+        assert_eq!(harness.panel.search.scope, SearchScope::SelectedFolder);
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Search: Selected folder"),
+            "the trigger follows the choice: {texts:?}"
         );
     }
 
@@ -2662,14 +4042,11 @@ mod tests {
             path: rel("res"),
             buffer: String::from("bad/name"),
             error: None,
+            in_content: false,
         });
-        let output = TreeOutput::<NodeId> {
-            edit_committed: true,
-            ..TreeOutput::default()
-        };
         let mut out = UiOut::new();
 
-        edit_actions(&harness.state.project, &output, &mut rename, &mut out);
+        edit_actions(&harness.state.project, true, false, &mut rename, &mut out);
 
         assert!(out.is_empty(), "a rejected name never reaches the reducer");
         let edit = rename.as_ref().expect("the editor stays open");
@@ -2687,14 +4064,11 @@ mod tests {
             path: rel("res"),
             buffer: String::from("typed"),
             error: None,
+            in_content: false,
         });
-        let output = TreeOutput::<NodeId> {
-            edit_cancelled: true,
-            ..TreeOutput::default()
-        };
         let mut out = UiOut::new();
 
-        edit_actions(&harness.state.project, &output, &mut rename, &mut out);
+        edit_actions(&harness.state.project, false, true, &mut rename, &mut out);
 
         assert!(rename.is_none());
         assert!(out.is_empty());
@@ -2708,6 +4082,7 @@ mod tests {
         let mut pending = Some(PendingCreate {
             path: rel("res/New Folder"),
             generation: 7,
+            in_content: false,
         });
         let mut rename = None;
 
@@ -2746,6 +4121,7 @@ mod tests {
         let mut pending = Some(PendingCreate {
             path: rel("res/New Folder"),
             generation: 7,
+            in_content: false,
         });
         let mut rename = None;
 
@@ -2849,6 +4225,7 @@ mod tests {
         let mut rename = None;
         let mut pending = None;
         let mut confirm = None;
+        let mut search = SearchState::default();
         let project = &harness.state.project;
         let output =
             kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
@@ -2858,6 +4235,8 @@ mod tests {
                     MenuCommand::CopyPath {
                         path: rel("res/readme.md"),
                     },
+                    MenuSource::Tree,
+                    &mut search,
                     &mut rename,
                     &mut pending,
                     &mut confirm,
@@ -2890,6 +4269,7 @@ mod tests {
         let mut rename = None;
         let mut pending = None;
         let mut confirm = None;
+        let mut search = SearchState::default();
         let project = &harness.state.project;
         let _ = kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
             apply_menu_command(
@@ -2900,6 +4280,8 @@ mod tests {
                     name: "New Folder",
                     kind: CreateKind::Folder,
                 },
+                MenuSource::Tree,
+                &mut search,
                 &mut rename,
                 &mut pending,
                 &mut confirm,
@@ -2935,6 +4317,7 @@ mod tests {
         let mut rename = None;
         let mut pending = None;
         let mut confirm = None;
+        let mut search = SearchState::default();
         let project = &harness.state.project;
         let _ = kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
             apply_menu_command(
@@ -2945,6 +4328,8 @@ mod tests {
                     name: "models",
                     kind: CreateKind::Folder,
                 },
+                MenuSource::Tree,
+                &mut search,
                 &mut rename,
                 &mut pending,
                 &mut confirm,
@@ -3334,5 +4719,1273 @@ mod tests {
             "self-nesting is not a move: {actions:?}"
         );
         assert!(harness.panel.move_blocked.is_none());
+    }
+    // ------------------------------------------------------------------
+    // Content pane, search, zoom (content-toolbar.md)
+    // ------------------------------------------------------------------
+
+    /// A painted text run inside the content body (below the header, right of
+    /// the tree). The search field and tree can paint the same string, so panel
+    /// tests that click a content cell must use this view.
+    impl ProjectHarness {
+        fn content_text_rect(&mut self, label: &str) -> Option<Rect> {
+            let output = self.frame_output(Vec::new());
+            let boundary = 0.28 * CANVAS.x;
+            let style = ProjectStyle::dark();
+            let content_top = style.toolbar_height
+                + style.separator_width
+                + style.header_height
+                + style.separator_width;
+            text_rects(&output)
+                .into_iter()
+                .find(|(text, rect)| {
+                    text == label && rect.top() >= content_top && rect.left() >= boundary - 1.0
+                })
+                .map(|(_, rect)| rect)
+        }
+
+        fn click_content_text(&mut self, label: &str) -> Vec<Action> {
+            let rect = self
+                .content_text_rect(label)
+                .unwrap_or_else(|| panic!("{label:?} is not painted in the content pane"));
+            self.click(rect.center())
+        }
+    }
+
+    fn search_texts(query: &str) -> Vec<String> {
+        let mut harness = ProjectHarness::content_fixture();
+        let _ = harness.type_search(query);
+        harness.texts()
+    }
+
+    /// Feedback round 2: the first content row used to start on the header's
+    /// closing rule, so the icons touched the chrome. The grid now starts
+    /// `content_grid_top_pad` below the rule, and that gap stays fixed while the
+    /// list scrolls.
+    #[test]
+    fn content_cells_start_below_the_header_with_breathing_room() {
+        let style = ProjectStyle::dark();
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.selection.insert(rel("res"));
+        let painted = harness.painted(Vec::new());
+        let boundary = 0.28 * CANVAS.x;
+        let header_bottom = style.toolbar_height
+            + style.separator_width
+            + style.header_height
+            + style.separator_width;
+        let selected = painted
+            .iter()
+            .find(|painted| {
+                painted.fill == style.selected_bg.to_egui()
+                    && painted.rect.left() >= boundary - 0.5
+                    && painted.rect.width() >= 40.0
+            })
+            .expect("the selected content cell paints its fill");
+        assert!(
+            (selected.rect.top() - (header_bottom + style.content_grid_top_pad)).abs() < 0.5,
+            "the first cell row starts below the header by the top-pad token, not on the rule: {:?}",
+            selected.rect
+        );
+        assert!(
+            selected.rect.top() - header_bottom >= 7.5,
+            "the icon must not touch the header: {selected:?}"
+        );
+
+        // The same inset applies at minimum zoom, where the selected row's
+        // full-width fill starts exactly at the body top instead of a grid cell.
+        harness.state.project.view.content_icon_size = 0.0;
+        let painted = harness.painted(Vec::new());
+        let selected_row = painted
+            .iter()
+            .find(|painted| {
+                painted.fill == style.selected_bg.to_egui()
+                    && painted.rect.left() >= boundary - 0.5
+                    && painted.rect.width() >= 100.0
+            })
+            .expect("the selected list row paints its fill");
+        assert!(
+            (selected_row.rect.top() - (header_bottom + style.content_grid_top_pad)).abs() < 0.5,
+            "the list's first row also starts below the top pad: {:?}",
+            selected_row.rect
+        );
+    }
+
+    #[test]
+    fn the_content_pane_lists_the_active_directory_in_grid_and_list_modes() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "models"),
+            "the content pane shows the active folder's children: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "readme"));
+        assert!(
+            !texts.iter().any(|text| text == "md"),
+            "grid mode shows icon + name, not the list's suffix column: {texts:?}"
+        );
+
+        // The slider's far left is the one-per-row list, with the suffix column
+        // that the tree rows also carry.
+        harness.state.project.view.content_icon_size = 0.0;
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "md"),
+            "list mode shows the suffix: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "models"));
+    }
+
+    #[test]
+    fn an_empty_folder_says_this_folder_is_empty() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res/empty"));
+        harness.state.project.view.selection.clear();
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "This folder is empty"),
+            "Tuanjie's wording for an empty content pane: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_a_content_item_selects_it_without_moving_active() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let actions = harness.click_content_text("models");
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, mode: SelectMode::Replace })
+                    if paths == &vec![rel("res/models")]
+            )),
+            "a grid click is a content selection: {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Project(ProjectAction::Select { .. }))),
+            "the tree's Select action moves active; the grid must not use it"
+        );
+
+        harness.apply(&actions);
+        assert!(
+            harness
+                .state
+                .project
+                .view
+                .selection
+                .contains(&rel("res/models")),
+            "the clicked folder is selected"
+        );
+        assert_eq!(
+            harness.state.project.view.active,
+            Some(rel("res")),
+            "selecting a grid folder must not enter it"
+        );
+    }
+
+    #[test]
+    fn shift_clicking_in_the_content_grid_selects_the_visible_range() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let first = harness.click_content_text("materials");
+        harness.apply(&first);
+
+        let last = harness
+            .content_text_rect("readme")
+            .expect("the readme cell is painted");
+        let actions = harness.click_with(last.center(), Modifiers::SHIFT);
+        let range = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Project(ProjectAction::SelectContent { paths, mode }) => {
+                    Some((paths.clone(), *mode))
+                }
+                _ => None,
+            })
+            .expect("a SelectContent action");
+        assert_eq!(
+            range.0,
+            vec![
+                rel("res/materials"),
+                rel("res/models"),
+                rel("res/readme.md")
+            ],
+            "the range follows the content pane's own visible order"
+        );
+        assert_eq!(range.1, SelectMode::Replace);
+    }
+
+    #[test]
+    fn double_clicking_a_content_folder_navigates_and_a_file_opens() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let materials = harness
+            .content_text_rect("materials")
+            .expect("materials cell");
+        let actions = harness.double_click(materials.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::Navigate { path }) if path == &rel("res/materials")
+            )),
+            "double-clicking a content folder navigates: {actions:?}"
+        );
+        harness.apply(&actions);
+        assert_eq!(
+            harness.state.project.view.active,
+            Some(rel("res/materials"))
+        );
+
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let readme = harness.content_text_rect("readme").expect("readme cell");
+        let actions = harness.double_click(readme.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::OpenRequested { path })
+                    if path == &rel("res/readme.md")
+            )),
+            "double-clicking a content file opens it: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn right_clicking_a_content_item_selects_it_and_opens_the_context_menu() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let rect = harness
+            .content_text_rect("models")
+            .expect("the models cell is painted");
+        let actions = harness.right_click(rect.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, .. })
+                    if paths == &vec![rel("res/models")]
+            )),
+            "right-clicking an unselected item selects it first: {actions:?}"
+        );
+        assert!(
+            harness
+                .panel
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.in_content),
+            "the menu remembers it was opened from the content pane"
+        );
+        let texts = harness.texts();
+        for label in ["Create", "Rename", "Copy Path", "Reveal", "Delete"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the content context menu paints {label:?}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_arrow_keys_move_the_selection_and_enter_opens() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let first = harness.click_content_text("materials");
+        harness.apply(&first);
+
+        let actions = harness.key_with(egui::Key::ArrowRight, Modifiers::NONE);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, mode: SelectMode::Replace })
+                    if paths == &vec![rel("res/models")]
+            )),
+            "ArrowRight moves to the next content cell: {actions:?}"
+        );
+        harness.apply(&actions);
+
+        let actions = harness.key_with(egui::Key::Enter, Modifiers::NONE);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::Navigate { path }) if path == &rel("res/models")
+            )),
+            "Enter on a selected content folder navigates: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn f2_starts_the_inline_rename_in_the_content_grid() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let first = harness.click_content_text("models");
+        harness.apply(&first);
+
+        let actions = harness.key_with(egui::Key::F2, Modifiers::NONE);
+        assert!(actions.is_empty(), "F2 only opens the editor: {actions:?}");
+        let edit = harness
+            .panel
+            .rename
+            .as_ref()
+            .expect("F2 opens the rename editor");
+        assert_eq!(edit.path, rel("res/models"));
+        assert_eq!(edit.buffer, "models");
+        assert!(
+            edit.in_content,
+            "the editor must be drawn in the grid cell, not the tree row"
+        );
+    }
+
+    #[test]
+    fn typing_in_the_search_field_filters_the_content_and_shows_scope_tabs() {
+        let mut harness = ProjectHarness::content_fixture();
+        let _ = harness.type_search("Suzanne");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Suzanne"),
+            "the matching asset is in the result list: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "materials" || text == "models"),
+            "non-matching content is hidden: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "1 results"),
+            "the status bar counts the hits: {texts:?}"
+        );
+        for label in [
+            "Search:",
+            "All",
+            "In Assets",
+            "In Library",
+            "Selected folder",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the search header paints {label:?}: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text == "res"),
+            "the tree is not filtered by a search: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn search_understands_unitys_type_filters() {
+        let texts = search_texts("t: Material");
+        assert!(texts.iter().any(|text| text == "red"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "blue"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "Suzanne"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "2 results"), "{texts:?}");
+
+        for query in ["t:material", "t:mat"] {
+            let texts = search_texts(query);
+            assert!(
+                texts.iter().any(|text| text == "2 results"),
+                "{query}: {texts:?}"
+            );
+        }
+
+        let texts = search_texts("t:mat,png");
+        assert!(
+            texts.iter().any(|text| text == "4 results"),
+            "materials OR textures: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "Suzanne"));
+        assert!(!texts.iter().any(|text| text == "readme"));
+
+        let texts = search_texts("t:folder");
+        assert!(
+            texts.iter().any(|text| text == "4 results"),
+            "folders in Assets: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "materials"));
+        assert!(!texts.iter().any(|text| text == "readme"));
+    }
+
+    #[test]
+    fn search_understands_path_filters_and_exclusions() {
+        for query in ["p:res/models", "res/mod"] {
+            let texts = search_texts(query);
+            assert!(
+                texts.iter().any(|text| text == "2 results"),
+                "{query} matches the models folder and Suzanne.png: {texts:?}"
+            );
+            assert!(texts.iter().any(|text| text == "models"));
+            assert!(texts.iter().any(|text| text == "Suzanne"));
+            assert!(!texts.iter().any(|text| text == "readme"));
+        }
+
+        // `p:` only looks at the directory path, not the file name.
+        let texts = search_texts("p:readme");
+        assert!(
+            texts.iter().any(|text| text == "No results"),
+            "the file name is not part of the p: path: {texts:?}"
+        );
+
+        let texts = search_texts("blue -t:mat");
+        assert!(
+            texts.iter().any(|text| text == "1 results"),
+            "the exclusion removes blue.mat, leaving blue.png: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "blue"));
+    }
+
+    #[test]
+    fn search_scopes_filter_to_assets_library_or_everything() {
+        let mut harness = ProjectHarness::content_fixture();
+        let _ = harness.type_search("intro");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "No results"),
+            "default scope In Assets excludes Library: {texts:?}"
+        );
+
+        let _ = harness.click_text("In Library");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "1 results"),
+            "In Library finds the Library asset: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "intro"));
+
+        let _ = harness.click_text("All");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "1 results"),
+            "All searches Library too: {texts:?}"
+        );
+
+        let _ = harness.click_text("In Assets");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "No results"),
+            "In Assets excludes Library again: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn selected_folder_scope_searches_the_active_directory_only() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res/models"));
+        let _ = harness.type_search("blue");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "2 results"),
+            "In Assets finds blue.mat and blue.png: {texts:?}"
+        );
+
+        let _ = harness.click_text("Selected folder");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "No results"),
+            "res/models holds no blue asset: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "0 results"));
+
+        let _ = harness.click_text("In Assets");
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "2 results"), "{texts:?}");
+    }
+
+    #[test]
+    fn selecting_a_search_result_does_not_move_the_active_directory() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.type_search("red");
+        let _ = harness.click_text("Selected folder");
+
+        let rect = harness
+            .content_text_rect("red")
+            .expect("the red material is in the results");
+        let actions = harness.click(rect.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, mode: SelectMode::Replace })
+                    if paths == &vec![rel("res/materials/red.mat")]
+            )),
+            "a result click is a content selection: {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Project(ProjectAction::Select { .. }))),
+            "no Select action may move the Selected folder scope: {actions:?}"
+        );
+        harness.apply(&actions);
+        assert_eq!(
+            harness.state.project.view.active,
+            Some(rel("res")),
+            "the Selected folder scope must not drift to the hit's folder"
+        );
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "1 results"),
+            "the search is still live after selecting a hit: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn escape_clears_the_search_and_restores_the_folder_view() {
+        let mut harness = ProjectHarness::content_fixture();
+        let _ = harness.type_search("Suzanne");
+        assert!(harness.texts().iter().any(|text| text == "1 results"));
+
+        let _ = harness.key_with(egui::Key::Escape, Modifiers::NONE);
+        let texts = harness.texts();
+        assert!(
+            !texts.iter().any(|text| text == "Search:"),
+            "the scope tabs disappear with the search: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "1 results"),
+            "the status bar returns to the item count: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "2 items"),
+            "the root's children are counted again: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Search"),
+            "the empty field shows its placeholder again: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn ctrl_f_focuses_the_search_field() {
+        let mut harness = ProjectHarness::content_fixture();
+        let modifiers = Modifiers::CTRL;
+        let _ = harness.actions_with_modifiers(
+            vec![Event::Key {
+                key: egui::Key::F,
+                physical_key: Some(egui::Key::F),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+        );
+        let actions = harness.type_text("Suzanne");
+        assert!(actions.is_empty(), "typing only filters: {actions:?}");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "1 results"),
+            "Ctrl+F puts focus in the search field: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn ctrl_f_selects_the_existing_query_so_typing_replaces_it() {
+        let mut harness = ProjectHarness::content_fixture();
+        let _ = harness.type_search("Suzanne");
+        assert!(harness.texts().iter().any(|text| text == "1 results"));
+        let modifiers = Modifiers::CTRL;
+        let _ = harness.actions_with_modifiers(
+            vec![Event::Key {
+                key: egui::Key::F,
+                physical_key: Some(egui::Key::F),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+        );
+        let _ = harness.type_text("red");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "1 results"),
+            "typing after Ctrl+F replaces the old query: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "red"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "Suzanne"), "{texts:?}");
+    }
+
+    #[test]
+    fn hidden_entries_join_search_only_with_the_eye_on() {
+        let mut harness = ProjectHarness::content_fixture();
+        let _ = harness.type_search("secret");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "No results"),
+            "a dot file is hidden from search while the eye is off: {texts:?}"
+        );
+
+        harness.state.project.view.show_hidden = true;
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "1 results"),
+            "showing hidden files lets the dot file match: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_status_bar_shows_the_selected_items_path() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res/materials"));
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(rel("res/materials/red.mat"));
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "project/res/materials/red.mat"),
+            "the selected item's full path sits left of the zoom slider: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "3 items"));
+
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(rel("res/materials/blue.mat"));
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "2 selected"),
+            "a multi-selection is summarized: {texts:?}"
+        );
+
+        harness.state.project.view.selection.clear();
+        harness.state.project.view.active = Some(rel("res/models"));
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "project/res/models"),
+            "with nothing selected the active directory's path is shown: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_zoom_slider_sits_in_the_content_status_bar() {
+        let style = ProjectStyle::dark();
+        let mut harness = ProjectHarness::content_fixture();
+        let painted = harness.painted(Vec::new());
+        let status = Rect::from_min_size(
+            pos2(0.0, CANVAS.y - style.status_height),
+            vec2(CANVAS.x, style.status_height),
+        );
+        let slider = zoom_slider_rect(status, 0.28 * CANVAS.x, &style);
+        assert!(
+            painted.iter().any(|painted| {
+                painted.fill == style.zoom_track.to_egui() && slider.contains(painted.rect.center())
+            }),
+            "the zoom track sits in the content half of the status bar: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|painted| {
+                painted.fill == style.zoom_track_active.to_egui()
+                    && slider.contains(painted.rect.center())
+            }),
+            "the filled part of the zoom track sits beside the handle: {painted:?}"
+        );
+    }
+
+    fn zoom_slider_rect_for_test() -> Rect {
+        let style = ProjectStyle::dark();
+        let status = Rect::from_min_size(
+            pos2(0.0, CANVAS.y - style.status_height),
+            vec2(CANVAS.x, style.status_height),
+        );
+        zoom_slider_rect(status, 0.28 * CANVAS.x, &style)
+    }
+
+    #[test]
+    fn clicking_the_zoom_slider_leaves_list_mode_and_a_right_click_zooms_in() {
+        let slider = zoom_slider_rect_for_test();
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+
+        // Far left of the track: the one-per-row list.
+        let actions = harness.click(pos2(slider.left() + 1.0, slider.center().y));
+        let size = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Project(ProjectAction::SetContentIconSize(size)) => Some(*size),
+                _ => None,
+            })
+            .expect("a click on the track commits one icon-size action");
+        assert_eq!(size, 0.0, "the far left is the list view");
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(
+                    action,
+                    Action::Project(ProjectAction::SetContentIconSize(_))
+                ))
+                .count(),
+            1,
+            "one completed click is one action: {actions:?}"
+        );
+        harness.apply(&actions);
+        assert!(
+            harness.texts().iter().any(|text| text == "md"),
+            "the list view shows the suffix column"
+        );
+
+        // Near the right edge: a large grid icon.
+        let actions = harness.click(pos2(slider.right() - 1.0, slider.center().y));
+        let size = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Project(ProjectAction::SetContentIconSize(size)) => Some(*size),
+                _ => None,
+            })
+            .expect("the click commits the new size");
+        assert!(
+            size > 90.0,
+            "the right edge is the largest grid, got {size}"
+        );
+        harness.apply(&actions);
+        assert_eq!(harness.state.project.view.content_icon_size, size);
+        assert!(
+            !harness.texts().iter().any(|text| text == "md"),
+            "returning to the grid hides the suffix column"
+        );
+    }
+
+    #[test]
+    fn dragging_the_zoom_slider_emits_one_action_on_release() {
+        let slider = zoom_slider_rect_for_test();
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.content_icon_size = 0.0;
+        let from = pos2(slider.left() + 1.0, slider.center().y);
+        let to = pos2(slider.center().x, slider.center().y);
+        let press_actions = harness.actions(press(from));
+        let move_actions = harness.actions(vec![Event::PointerMoved(to)]);
+        let emitted = |actions: &[Action]| {
+            actions.iter().any(|action| {
+                matches!(
+                    action,
+                    Action::Project(ProjectAction::SetContentIconSize(_))
+                )
+            })
+        };
+        assert!(
+            !emitted(&press_actions),
+            "a press starts the local drag without committing: {press_actions:?}"
+        );
+        assert!(
+            !emitted(&move_actions),
+            "moves stay local until the gesture ends: {move_actions:?}"
+        );
+        // The grid reflows from the local drag value before the action lands.
+        assert!(
+            !harness.texts().iter().any(|text| text == "md"),
+            "the grid follows the drag value immediately"
+        );
+        let actions = harness.actions(release(to));
+        let sizes: Vec<f32> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Project(ProjectAction::SetContentIconSize(size)) => Some(*size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sizes.len(),
+            1,
+            "the drag commits exactly once on release: {actions:?}"
+        );
+        assert!(
+            (24.0..=96.0).contains(&sizes[0]),
+            "the committed size is a grid size: {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn double_clicking_the_zoom_slider_restores_the_default_size() {
+        let slider = zoom_slider_rect_for_test();
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.content_icon_size = 0.0;
+        let _ = harness.frame_output(Vec::new());
+        let at = pos2(slider.center().x, slider.center().y);
+
+        // A real double click: press/release twice on the same point.
+        let actions = harness.double_click(at);
+        let sizes: Vec<f32> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Project(ProjectAction::SetContentIconSize(size)) => Some(*size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sizes.last().copied(),
+            Some(CONTENT_ICON_DEFAULT),
+            "the second click restores the default 48 px grid: {actions:?}"
+        );
+        harness.apply(&actions);
+        assert!(
+            (harness.state.project.view.content_icon_size - CONTENT_ICON_DEFAULT).abs() < 0.001,
+            "the default size lands in the view"
+        );
+    }
+
+    #[test]
+    fn ctrl_clicking_a_content_item_toggles_it_without_moving_active() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let first = harness.click_content_text("materials");
+        harness.apply(&first);
+
+        let models = harness
+            .content_text_rect("models")
+            .expect("the models cell is painted");
+        let second = harness.click_with(models.center(), Modifiers::CTRL);
+        harness.apply(&second);
+        let tail = harness
+            .content_text_rect("readme")
+            .expect("the readme cell is painted");
+        let actions = harness.click_with(tail.center(), Modifiers::CTRL);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, mode: SelectMode::Toggle })
+                    if paths == &vec![rel("res/readme.md")]
+            )),
+            "Ctrl+click is a content toggle: {actions:?}"
+        );
+        harness.apply(&actions);
+        assert!(
+            harness
+                .state
+                .project
+                .view
+                .selection
+                .contains(&rel("res/materials"))
+                && harness
+                    .state
+                    .project
+                    .view
+                    .selection
+                    .contains(&rel("res/models"))
+                && harness
+                    .state
+                    .project
+                    .view
+                    .selection
+                    .contains(&rel("res/readme.md")),
+            "the earlier selections survive"
+        );
+        assert_eq!(harness.state.project.view.active, Some(rel("res")));
+    }
+
+    #[test]
+    fn clicking_empty_content_clears_the_selection() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(rel("res/models"));
+        let actions = harness.click(pos2(600.0, 400.0));
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, mode: SelectMode::Replace })
+                    if paths.is_empty()
+            )),
+            "a click on the empty grid clears the selection: {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Project(ProjectAction::Select { .. })))
+        );
+    }
+
+    #[test]
+    fn ctrl_a_in_the_content_grid_selects_every_visible_cell() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.click_content_text("materials");
+        let actions = harness.key_with(egui::Key::A, Modifiers::CTRL);
+        let paths = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Project(ProjectAction::SelectContent {
+                    paths,
+                    mode: SelectMode::Replace,
+                }) => Some(paths.clone()),
+                _ => None,
+            })
+            .expect("Ctrl+A selects all content cells");
+        assert_eq!(
+            paths,
+            vec![
+                rel("res/empty"),
+                rel("res/materials"),
+                rel("res/models"),
+                rel("res/readme.md")
+            ],
+            "every visible content cell, hidden files excluded"
+        );
+    }
+
+    #[test]
+    fn shift_arrow_extends_the_content_selection_from_the_anchor() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let first = harness.click_content_text("materials");
+        harness.apply(&first);
+        let actions = harness.key_with(egui::Key::ArrowRight, Modifiers::SHIFT);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, mode: SelectMode::Replace })
+                    if paths == &vec![rel("res/materials"), rel("res/models")]
+            )),
+            "Shift+ArrowRight extends from the anchor over the grid's order: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn escape_clears_the_content_selection() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let first = harness.click_content_text("materials");
+        harness.apply(&first);
+        let actions = harness.key_with(egui::Key::Escape, Modifiers::NONE);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, .. }) if paths.is_empty()
+            )),
+            "Esc with no search clears the grid selection: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn content_context_menu_create_ends_the_search_and_arms_the_grid_rename() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.type_search("Suzanne");
+        let rect = harness
+            .content_text_rect("Suzanne")
+            .expect("the Suzanne hit is painted");
+        let _ = harness.right_click(rect.center());
+        let create = harness
+            .text_rect(Vec::new(), "Create")
+            .expect("the Create submenu is painted");
+        let _ = harness.click(create.center());
+        harness.time += 2.0;
+        let folder = harness
+            .text_rect(Vec::new(), "Folder")
+            .expect("Create > Folder is painted");
+        let actions = harness.click(folder.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::CreateRequested { parent, name, .. })
+                    if parent == &rel("res/models") && name == "New Folder"
+            )),
+            "Create targets the hit's directory: {actions:?}"
+        );
+        assert!(
+            !harness.panel.search.is_active(),
+            "leaving search shows the new row in its folder"
+        );
+        assert_eq!(
+            harness.state.project.view.active,
+            Some(rel("res")),
+            "the folder is opened on the next action pass, not before"
+        );
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::Project(ProjectAction::Navigate { path }) if path == &rel("res/models")
+        )));
+    }
+    #[test]
+    fn double_clicking_a_search_result_folder_leaves_the_search_and_opens_it() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.type_search("models");
+        // The click into the search field is still inside egui's double-click
+        // window; let it age out so the two clicks on the hit count as a double
+        // click (egui counts a third nearby click, even at another position, as
+        // a triple click).
+        harness.time += 1.0;
+        let rect = harness
+            .content_text_rect("models")
+            .expect("the models folder is a search hit");
+        let actions = harness.double_click(rect.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::Navigate { path }) if path == &rel("res/models")
+            )),
+            "double-clicking a hit folder navigates to it: {actions:?}"
+        );
+        harness.apply(&actions);
+        assert_eq!(harness.state.project.view.active, Some(rel("res/models")));
+        assert!(
+            !harness.panel.search.is_active(),
+            "navigating to the hit ends the search"
+        );
+        let texts = harness.texts();
+        assert!(!texts.iter().any(|text| text == "Search:"));
+        assert!(
+            texts.iter().any(|text| text == "Suzanne"),
+            "the folder's own content is shown: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn escape_clears_a_search_even_when_the_field_lost_focus_to_a_result() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.type_search("red");
+        let rect = harness
+            .content_text_rect("red")
+            .expect("the red material hit is painted");
+        let actions = harness.click(rect.center());
+        harness.apply(&actions);
+        assert!(
+            harness
+                .state
+                .project
+                .view
+                .selection
+                .contains(&rel("res/materials/red.mat")),
+            "the hit is selected"
+        );
+
+        let _ = harness.key_with(egui::Key::Escape, Modifiers::NONE);
+        assert!(
+            !harness.panel.search.is_active(),
+            "Esc with the search live but unfocused still drops the filter"
+        );
+        let texts = harness.texts();
+        assert!(!texts.iter().any(|text| text == "Search:"));
+        assert!(
+            harness
+                .state
+                .project
+                .view
+                .selection
+                .contains(&rel("res/materials/red.mat")),
+            "the selection survives the first Esc"
+        );
+
+        // The first Esc cleared the search without blurring the grid, so the
+        // second one is still the grid's: it clears the selection.
+        let actions = harness.key_with(egui::Key::Escape, Modifiers::NONE);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, .. }) if paths.is_empty()
+            )),
+            "the second Esc reaches the grid and clears the selection: {actions:?}"
+        );
+        harness.apply(&actions);
+        assert!(
+            harness.state.project.view.selection.is_empty(),
+            "the selection is cleared after the second Esc"
+        );
+    }
+    /// Regression for the egui focus-lock timing bug: the first arrow after a
+    /// cell click must stay in the grid (moving the selection by a row), not
+    /// walk focus to the toolbar or the status-bar zoom slider.
+    #[test]
+    fn content_arrow_keys_keep_keyboard_focus_after_a_cell_click() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state = tall_state(20);
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.frame_output(Vec::new());
+
+        let first = harness.click_content_text("item_00");
+        harness.apply(&first);
+        assert!(harness.panel.content_focused, "the click focuses the grid");
+
+        for expected in ["res/item_07.png", "res/item_14.png", "res/item_19.png"] {
+            let actions = harness.key_with(egui::Key::ArrowDown, Modifiers::NONE);
+            assert!(
+                !actions.iter().any(|action| matches!(
+                    action,
+                    Action::Project(ProjectAction::SetContentIconSize(_))
+                )),
+                "the arrow must not reach the zoom slider: {actions:?}"
+            );
+            harness.apply(&actions);
+            assert!(
+                harness.panel.content_focused,
+                "the grid keeps keyboard focus after ArrowDown"
+            );
+            assert_eq!(
+                harness
+                    .state
+                    .project
+                    .view
+                    .selection
+                    .iter()
+                    .map(|path| path.as_str())
+                    .collect::<Vec<_>>(),
+                vec![expected],
+                "ArrowDown moves exactly one grid row"
+            );
+        }
+
+        let actions = harness.key_with(egui::Key::ArrowRight, Modifiers::NONE);
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SetContentIconSize(_))
+            )),
+            "a further arrow still stays in the grid: {actions:?}"
+        );
+    }
+
+    /// With nothing selected, the first arrow lands on the first cell rather
+    /// than stepping one row/column past a phantom index 0.
+    #[test]
+    fn arrows_without_a_selection_start_at_the_first_content_cell() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let first = harness.click_content_text("materials");
+        harness.apply(&first);
+
+        let cleared = harness.click(pos2(600.0, 400.0));
+        harness.apply(&cleared);
+        assert!(harness.state.project.view.selection.is_empty());
+
+        let actions = harness.key_with(egui::Key::ArrowDown, Modifiers::NONE);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, mode: SelectMode::Replace })
+                    if paths == &vec![rel("res/empty")]
+            )),
+            "the first arrow selects the first cell: {actions:?}"
+        );
+    }
+
+    /// A pending content create whose row is not in the visible list when the
+    /// scan lands (the user navigated away or started a search) must not leave
+    /// an invisible rename holding all keyboard shortcuts hostage.
+    #[test]
+    fn a_content_rename_whose_row_left_the_list_is_dropped() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        harness.panel.pending_create = Some(PendingCreate {
+            path: rel("res/models/Suzanne.png"),
+            generation: 0,
+            in_content: true,
+        });
+
+        let _ = harness.frame_output(Vec::new());
+        assert!(
+            harness.panel.pending_create.is_none(),
+            "the row exists in the tree, so the pending wait ends"
+        );
+        assert!(
+            harness.panel.rename.is_none(),
+            "a content rename outside the visible list is dropped, not left invisible"
+        );
+
+        // The keyboard is not stuck behind the dropped editor.
+        let modifiers = Modifiers::CTRL;
+        let _ = harness.actions_with_modifiers(
+            vec![Event::Key {
+                key: egui::Key::F,
+                physical_key: Some(egui::Key::F),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+        );
+        let _ = harness.type_text("red");
+        assert!(
+            harness.texts().iter().any(|text| text == "1 results"),
+            "Ctrl+F still works after the invisible rename was dropped"
+        );
+    }
+
+    /// Both empty surfaces (an empty folder and a search with no hits) accept a
+    /// background click that clears the selection left over from the old view.
+    #[test]
+    fn clicking_an_empty_content_surface_clears_the_selection() {
+        for search in [false, true] {
+            let mut harness = ProjectHarness::content_fixture();
+            harness.state.project.view.active = Some(rel("res/empty"));
+            if search {
+                let _ = harness.type_search("nothing-matches-this");
+            }
+            // Hit-testing reads the previous pass's widget rects: let the empty
+            // surface be laid out before the click.
+            let _ = harness.frame_output(Vec::new());
+            harness
+                .state
+                .project
+                .view
+                .selection
+                .insert(rel("res/empty"));
+            let actions = harness.click(pos2(600.0, 500.0));
+            assert!(
+                actions.iter().any(|action| matches!(
+                    action,
+                    Action::Project(ProjectAction::SelectContent { paths, mode: SelectMode::Replace })
+                        if paths.is_empty()
+                )),
+                "search={search}: a background click clears the selection: {actions:?}"
+            );
+        }
+    }
+
+    /// The content grid edits what it shows: registered files edit the stem and
+    /// keep their extension on commit, while an unregistered file has its whole
+    /// name in the cell and commits that whole name unchanged.
+    #[test]
+    fn content_grid_renames_unregistered_files_by_their_full_name() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state.project.tree.assemble(
+            &[
+                entry("res", NodeKind::Folder),
+                entry("res/Cargo.toml", NodeKind::File),
+            ],
+            &[],
+            false,
+        );
+        let project = &harness.state.project;
+        let node = project
+            .tree
+            .get(&rel("res/Cargo.toml"))
+            .expect("Cargo.toml");
+
+        let content_edit = rename_edit(node, true, &project.file_types);
+        assert_eq!(
+            content_edit.buffer, "Cargo.toml",
+            "the editor starts from the full label the cell showed"
+        );
+        let tree_edit = rename_edit(node, false, &project.file_types);
+        assert_eq!(
+            tree_edit.buffer, "Cargo",
+            "a tree row shows the stem next to its suffix column"
+        );
+
+        let mut rename = Some(RenameEdit {
+            buffer: String::from("Cargo2.toml"),
+            ..content_edit
+        });
+        let mut out = UiOut::new();
+        edit_actions(project, true, false, &mut rename, &mut out);
+        assert!(
+            has(
+                out.as_slice(),
+                &ProjectAction::RenameRequested {
+                    path: rel("res/Cargo.toml"),
+                    name: String::from("Cargo2.toml"),
+                }
+            ),
+            "the whole name is committed without appending the extension twice: {out:?}"
+        );
     }
 }

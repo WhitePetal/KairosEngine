@@ -1,6 +1,7 @@
 # ProjectPanel 迁移重构计划
 
 > **状态**：已拍板（D1–D15 全部落定，见 [§7](#7-决策记录已拍板) 与 §7.2）。**M0 / M0.5 / M1 / M2 已落地**（M1 分 M1a core + M1b app 两刀，M2 分 M2a core+widget / M2b 面板两刀）。M1 开工前对方案做了一次复核，补上了 5 处会现场发明的设计空白、3 处自相矛盾，结论已并入 §2.2 / §2.3 / §2.5 与 §3 的 M1 一节。每个里程碑的实测与已知行为记在对应小节末尾。M2 已按「开工前复核定稿」定稿并开工（M2a/M2b 两刀，见 M2 一节），交付后又按真机验收反馈做了 7 条修正（见 M2 一节末尾的「M2 验收修正」）。**M3 已复核并对齐定稿（T1–T16，含弹窗/类型表/图标三处分界），拆 M3a core+app+widget / M3b 面板两刀，M3a 四层已落地（画面几乎不变）、M3b 面板功能已落地（右键菜单 / 行内重命名 / 删除确认 / 多选与键盘 / 拖拽移动 / 类型图标），并已按真机验收第二轮反馈做了 7 条修正（弹窗背板 / 文件夹区域落点 / 拖拽自滚动 / 多选保持 / 幽灵 / 纹理缩略图 / 多选 anchor）、第三轮反馈做了 3 条修正（离线文件夹的区域框 / 自动滚手感 / 弹窗标题条改用项目共享的红色圆圈关闭按钮），**M3 已收口（2026-11-22）**（见 M3 一节）。**M4 已重定义为「编辑器布局持久化」**（2026-11-25 用户拍板 D13：布局落盘、面板会话态不落盘，原 M4 方案从计划删除），开工前复核定稿见 M4 一节；**实现已落地（2026-11-25），待真机验收**（见 M4 落地状态）。 **新需求（2026-11-25，用户提出）**：`Edit ▸ External Tools` 面板与 Rust 脚本图标已插入本计划——面板见 §2.14（P1–P3 已拍板），图标见 §2.15（已交付）；M5 相应拆为 M5a/M5b（见 M5 一节）。
+> **新需求（2026-12-22，已交付）**：ProjectPanel 的 **Content / Toolbar / 搜索** 按 Unity/Tuanjie 对齐——Content 网格（最小缩放为列表 + 底部选中路径与缩放滑条）、Toolbar 搜索栏（四档范围 + `t:`/`p:`/`-` 语法）、移除顶部四个非 Unity 按钮（能力移入主菜单 `Assets`）。**第二轮视觉修订（同日，用户反馈）**：Create 改为 46×24 带边框 `+ ▾` 菜单按钮；搜索框 380 px 居中；Content header 下加 8 px 顶部间距；scope 选项改成分段按钮并加竖线分割。**第三轮视觉修订（同日傍晚，用户反馈）**：Create 改成 Unity/Tuanjie 的扁平 `+ ▾`（18 px 加号 + 9×6 caret，无边框）；搜索框左缘移到中线右 16 px、右缘顶到眼睛前竖线；scope 改成 Profiler 式无边框满高分段 + 3 条满高深色竖线；网格 tile 间加 8 px gutter；`t:audio` 增加 `audio` 别名，与 `t:mesh` 一样同时命中资产与源文件。组件/widget 契约、交互决策、验收与修订见 [content-toolbar.md](./content-toolbar.md)，决策记录见 §7.3。
 > **范围**：`kairos_editor_core`（项目领域）/ `kairos_editor_app`（扫描、监听、文件操作、持久化、打开方式探测与启动）/ `kairos_editor_component`（面板）/ `kairos_editor_widgets`（树控件）；旧 `kairos_editor` 只冻结，最后退役
 > **配套**：[ADR 0008](../../adr/0008-editor-ui-architecture.md)、[ADR 0009](../../adr/0009-editor-panel-host-and-viewport.md)、[rewrite-plan](../editor-ui-architecture/rewrite-plan.md)（Phase 0.5 写明「只迁 ProjectPanel 一页」）、[panel-viewport-design](../editor-ui-architecture/panel-viewport-design.md) §2.6 状态归属、§6.2 P1、[widget-layer](../editor-ui-architecture/widget-layer.md) §2.2/§5
 > **可抄的形状**：`prototypes/editor-ui/crates/editor-components/src/project_panel.rs`（派生函数 + 行渲染 + action 映射）、`prototypes/editor-ui/crates/editor-core/src/reduce/project.rs`（data-in / effects-out）
@@ -1668,6 +1669,17 @@ kind = "system_default"
 
 > D14 的细节已按 2026-11-25 跨平台修订重新拍板：用户级设置、`rfd`、三平台自绘 Ask、External Launchers 命名（见 [`external-launchers.md`](./external-launchers.md) §1 L1–L7）。D15 已交付，并按 2026-11-25 反馈把橙色改为 Unity 绿（§2.15）。
 
+### 7.3 2026-12-22 新需求（Content / Toolbar / 搜索，已交付）
+
+| # | 决定 | 一句话理由 | 落在哪 |
+|---|---|---|---|
+| **D16** | **Content 视图 = 当前目录子项的网格；缩放最左是每行一项的列表** | Unity/Tuanjie 的 Project 浏览方式；`content_icon_size` = 0 为列表，24..=96 为网格图标边长，默认 48 | `ProjectView::content_icon_size`、`SetContentIconSize`、`widgets::content_grid::ContentGrid` |
+| **D17** | **Toolbar 只留 Create(+) + 搜索框 + 隐藏文件眼睛；四个旧按钮移入主菜单 `Assets`** | Collapse all / Refresh / Sync Sources / Export Changes 不属于 Unity 的 Project 顶栏；功能不丢，放到 Assets 菜单 | `panels/project.rs::toolbar`、`toolbar.rs` 的 `Assets` 菜单 |
+| **D18** | **搜索结果显示在 Content，不过滤左树；范围 = All / In Assets / In Library / Selected folder（默认 In Assets）** | 与 Unity/Tuanjie 一致；`t:`/`p:`/`-` 是 Unity 过滤语法；`Selected folder` 跟随 `view.active` | `core::project::search`、Content header scope tabs、`ContentState` 缓存 |
+| **D19** | **Content 选中走 `SelectContent`（不改 `active`）；缩放/搜索是视图意图，不落盘（D13 不变）** | 单击网格文件夹不能导航进它，否则 `Selected folder` 范围和视图漂移；D13 只持久化布局 | `ProjectAction::SelectContent`、`SelectContent`/`SetContentIconSize` reducer；`SearchState` 是面板状态 |
+
+> D16–D19 的完整组件/接口契约与验收清单见 [content-toolbar.md](./content-toolbar.md)。`SearchScope::All` 取代 D2 里「只能 In Assets / In Library」的两档说法，`In Assets` 仍是默认。
+
 ---
 
 ## 8. 与原 5 步的映射
@@ -1693,7 +1705,7 @@ kind = "system_default"
 - **内容/全文搜索**（需要索引与读文件，独立 ADR）；
 - **面板会话态持久化**（展开集合、当前目录、选中、滚动位置、搜索词）：M4 只存布局，这些不落盘（D13；方向属 `ViewStates`，见 panel-viewport-design §2.6）；
 - **打开的 World/Scene 文档恢复**：等文档系统落地后作为独立「会话」需求（布局文件已带 `version`，届时新增 section 或新文件）；
-- **右栏的网格 / 缩略图本体**（D1：两栏骨架先做好，右栏只放面包屑 + 占位；网格依赖类型任务与预览管线，作为 M7 之后的可选 M9）；
+- **右栏的网格 / 缩略图本体** 已由 2026-12-22 的 [content-toolbar.md](./content-toolbar.md) 交付（D1 的骨架直接填上了网格/列表/缩放）；后续的预览管线、类型专属缩略图仍属独立任务；
 - **从树拖到视口 / 拖出到系统**（需要资产句柄与场景实体，属 Inspector/视口迁移）；
 - **资产导入流水线本身**（processor、`.meta` 生成、成品目录）—— 本计划只读取和显示它们的状态；
 - **成品根的其它布局变更**（改名、按类型分目录、多成品根）：M0.5 只把它搬进 `Library/` 并保持 `imported_assets/Default` 结构不变，更细的布局调整不在本计划；

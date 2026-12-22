@@ -13,8 +13,9 @@
 use std::path::{Path, PathBuf};
 
 use kairos_editor_core::project::{
-    CreateKind, FsOutcome, IgnoreRules, NodeKind, ProjectError, ProjectView, RelPath, ScanEntry,
-    ScanPolicy, ScanReason, ScanState, SelectMode,
+    CONTENT_ICON_DEFAULT, CONTENT_ICON_LIST, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind,
+    FsOutcome, IgnoreRules, NodeKind, ProjectError, ProjectView, RelPath, ScanEntry, ScanPolicy,
+    ScanReason, ScanState, SelectMode,
 };
 use kairos_editor_core::{
     Action, EditorState, Effect, ExternalLaunchersAction, LauncherKey, LauncherProgram,
@@ -125,6 +126,7 @@ fn the_state_tree_starts_with_an_empty_project() {
     assert_eq!(state.project.view.anchor, None);
     assert!(!state.project.view.show_hidden);
     assert_eq!(state.project.view.tree_split, 0.28);
+    assert_eq!(state.project.view.content_icon_size, CONTENT_ICON_DEFAULT);
     assert_eq!(state.project.scan, ScanState::default());
     assert_eq!(state.project.error, None);
 }
@@ -883,6 +885,95 @@ fn tree_split_ignores_nan() {
     assert_eq!(state.project.view.tree_split, 0.4);
 }
 
+/// The content zoom has exactly two presentations keyed by one number: the
+/// list at zero and the grid in `24..=96`. The constants are the contract the
+/// panel's slider and the content grid both read.
+#[test]
+fn content_icon_constants_describe_the_list_and_grid_scale() {
+    assert_eq!(CONTENT_ICON_LIST, 0.0);
+    assert_eq!(CONTENT_ICON_MIN_GRID, 24.0);
+    assert_eq!(CONTENT_ICON_MAX, 96.0);
+    assert_eq!(CONTENT_ICON_DEFAULT, 48.0);
+    assert_eq!(
+        ProjectView::default().content_icon_size,
+        CONTENT_ICON_DEFAULT
+    );
+}
+
+/// `<= 0` is the list value; every positive request clamps into the grid range
+/// (a positive size below the minimum snaps up to 24, not down to the list).
+#[test]
+fn content_icon_size_is_clamped_to_the_list_or_grid_range() {
+    let mut state = scanned_state();
+
+    let cases: &[(f32, f32)] = &[
+        (0.0, CONTENT_ICON_LIST),
+        (-0.0, 0.0),
+        (-1.0, CONTENT_ICON_LIST),
+        (f32::NEG_INFINITY, CONTENT_ICON_LIST),
+        (0.001, CONTENT_ICON_MIN_GRID),
+        (23.9, CONTENT_ICON_MIN_GRID),
+        (24.0, CONTENT_ICON_MIN_GRID),
+        (48.0, 48.0),
+        (95.9, 95.9),
+        (96.0, CONTENT_ICON_MAX),
+        (96.1, CONTENT_ICON_MAX),
+        (f32::INFINITY, CONTENT_ICON_MAX),
+    ];
+    for &(requested, expected) in cases {
+        let effects = view_action(&mut state, ProjectAction::SetContentIconSize(requested));
+        assert!(effects.is_empty());
+        assert_eq!(
+            state.project.view.content_icon_size, expected,
+            "requested {requested}"
+        );
+    }
+}
+
+/// NaN would slip through `clamp` and poison the grid layout on every frame; a
+/// degenerate drag is ignored, leaving the previous size (even the list value)
+/// untouched.
+#[test]
+fn content_icon_size_ignores_nan() {
+    let mut state = scanned_state();
+    state.project.view.content_icon_size = 64.0;
+
+    let effects = view_action(&mut state, ProjectAction::SetContentIconSize(f32::NAN));
+
+    assert!(effects.is_empty());
+    assert_eq!(state.project.view.content_icon_size, 64.0);
+
+    state.project.view.content_icon_size = CONTENT_ICON_LIST;
+    view_action(&mut state, ProjectAction::SetContentIconSize(f32::NAN));
+    assert_eq!(
+        state.project.view.content_icon_size, CONTENT_ICON_LIST,
+        "NaN is ignored, not clamped into the grid range"
+    );
+}
+
+/// Zooming is content appearance only: active, selection, anchor, expansion
+/// and the hidden switch are all untouched.
+#[test]
+fn set_content_icon_size_leaves_the_rest_of_the_view_alone() {
+    let mut state = scanned_state();
+    state.project.view.active = Some(rel("res"));
+    state.project.view.selection.insert(rel("res/a.png"));
+    state.project.view.anchor = Some(rel("res/a.png"));
+    state.project.view.expanded.insert(rel("res"));
+    state.project.view.show_hidden = true;
+    let before = state.project.view.clone();
+
+    view_action(&mut state, ProjectAction::SetContentIconSize(72.0));
+
+    assert_eq!(
+        state.project.view,
+        ProjectView {
+            content_icon_size: 72.0,
+            ..before
+        }
+    );
+}
+
 /// A host failure is state the status bar renders, not a log line.
 #[test]
 fn a_host_failure_lands_in_the_visible_error() {
@@ -1175,6 +1266,305 @@ fn a_range_from_a_hidden_anchor_selects_the_focus_and_reanchors() {
         Some(rel("res/a.png")),
         "the gesture re-anchors on the row it could actually select"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Content-pane selection: the tree's selection rules, but `active` never moves
+// ---------------------------------------------------------------------------
+
+/// The content pane's click selects exactly like the tree's, except that it
+/// never re-targets the pane: `active` stays where the user is browsing, even
+/// though `Select` on the same file would move it to the file's parent.
+#[test]
+fn select_content_replaces_the_selection_without_moving_active() {
+    let mut state = scanned_state();
+    state.project.view.active = Some(rel("res/models"));
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/a.png")],
+            mode: SelectMode::Replace,
+        },
+    );
+
+    assert!(effects.is_empty());
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/a.png")].into_iter().collect()
+    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
+    assert_eq!(
+        state.project.view.active,
+        Some(rel("res/models")),
+        "a content click must not navigate"
+    );
+}
+
+/// Even a folder result cannot become the active directory this way; only the
+/// tree click / `Navigate` moves `active`.
+#[test]
+fn select_content_does_not_activate_a_selected_folder() {
+    let mut state = scanned_state();
+    state.project.view.active = Some(rel("res"));
+
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/models")],
+            mode: SelectMode::Replace,
+        },
+    );
+
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/models")].into_iter().collect()
+    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/models")));
+    assert_eq!(
+        state.project.view.active,
+        Some(rel("res")),
+        "selecting a folder in the grid is a selection, not navigation"
+    );
+}
+
+/// With no active directory the content pane shows the root; a content click
+/// does not invent one (whereas `Select` would set it).
+#[test]
+fn select_content_never_sets_an_active_directory() {
+    let mut state = scanned_state();
+    assert_eq!(state.project.view.active, None);
+
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/a.png")],
+            mode: SelectMode::Replace,
+        },
+    );
+
+    assert_eq!(state.project.view.active, None);
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/a.png")].into_iter().collect()
+    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
+}
+
+/// Ctrl/Cmd+click in the content pane toggles a set, never moves `active`, and
+/// re-anchors on the kept row / falls back to the surviving selection exactly
+/// like the tree's Toggle.
+#[test]
+fn select_content_toggles_without_moving_active() {
+    let mut state = scanned_state();
+    state.project.view.active = Some(rel("res/models"));
+    state.project.view.selection.insert(rel("res/a.png"));
+    state.project.view.anchor = Some(rel("res/a.png"));
+
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/models/a.png")],
+            mode: SelectMode::Toggle,
+        },
+    );
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/a.png"), rel("res/models/a.png")]
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/models/a.png")));
+    assert_eq!(state.project.view.active, Some(rel("res/models")));
+
+    // Toggling the anchor off falls back to a row that is still selected: an
+    // anchor outside the selection would leave the next Shift+click anchored
+    // nowhere.
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/models/a.png")],
+            mode: SelectMode::Toggle,
+        },
+    );
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/a.png")].into_iter().collect()
+    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
+    assert_eq!(state.project.view.active, Some(rel("res/models")));
+}
+
+/// The panel expands a Shift range over its own (grid/search-result) order and
+/// sends `Replace`. A `Range` that reaches the reducer anyway is never resolved
+/// into tree rows: it replaces with exactly the paths it names, applies
+/// Replace's anchor rule, and still leaves `active` alone.
+#[test]
+fn select_content_treats_range_as_replace() {
+    let mut state = scanned_state();
+    state.project.view.active = Some(rel("tmp"));
+    state.project.view.expanded.insert(rel("res"));
+    state.project.view.expanded.insert(rel("res/models"));
+    // Still part of the new selection, so Replace's rule keeps this anchor; a
+    // real `Range` would re-anchor on its first path (`res/models`).
+    state.project.view.anchor = Some(rel("res/a.png"));
+
+    // Visible tree rows between res/models and res/a.png include
+    // res/models/a.png; a content Replace must select only the named paths.
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/models"), rel("res/a.png")],
+            mode: SelectMode::Range,
+        },
+    );
+
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/a.png"), rel("res/models")].into_iter().collect(),
+        "Range is not expanded over the tree's visible rows"
+    );
+    assert_eq!(
+        state.project.view.anchor,
+        Some(rel("res/a.png")),
+        "Replace's anchor rule applies, not Range's re-anchor on the first path"
+    );
+    assert_eq!(state.project.view.active, Some(rel("tmp")));
+
+    // The tree's `Select` range is unchanged: it resolves tree rows and moves
+    // `active` to the focus's directory.
+    let mut tree_state = scanned_state();
+    tree_state.project.view.expanded.insert(rel("res"));
+    tree_state.project.view.expanded.insert(rel("res/models"));
+    view_action(
+        &mut tree_state,
+        ProjectAction::Select {
+            paths: vec![rel("res/models"), rel("res/a.png")],
+            mode: SelectMode::Range,
+        },
+    );
+    assert_eq!(
+        tree_state.project.view.selection,
+        [rel("res/models"), rel("res/models/a.png"), rel("res/a.png")]
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(tree_state.project.view.active, Some(rel("res")));
+}
+
+/// An empty content Replace (a click on blank space, or an empty Range) clears
+/// the selection and with it the anchor, but leaves `active` alone.
+#[test]
+fn select_content_with_no_paths_clears_the_selection_and_anchor() {
+    for mode in [SelectMode::Replace, SelectMode::Range] {
+        let mut state = scanned_state();
+        state.project.view.active = Some(rel("res"));
+        state.project.view.selection.insert(rel("res/a.png"));
+        state.project.view.anchor = Some(rel("res/a.png"));
+
+        let effects = view_action(
+            &mut state,
+            ProjectAction::SelectContent {
+                paths: Vec::new(),
+                mode,
+            },
+        );
+
+        assert!(effects.is_empty());
+        assert!(state.project.view.selection.is_empty(), "mode {mode:?}");
+        assert_eq!(state.project.view.anchor, None, "mode {mode:?}");
+        assert_eq!(
+            state.project.view.active,
+            Some(rel("res")),
+            "clearing the selection is not navigating (mode {mode:?})"
+        );
+    }
+}
+
+/// Stale content clicks are ignored like stale tree clicks: a path the tree no
+/// longer has never enters the selection or the anchor.
+#[test]
+fn select_content_ignores_missing_paths() {
+    let mut state = scanned_state();
+    state.project.view.active = Some(rel("res"));
+
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/gone.png"), rel("res/a.png")],
+            mode: SelectMode::Replace,
+        },
+    );
+
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/a.png")].into_iter().collect()
+    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
+    assert_eq!(state.project.view.active, Some(rel("res")));
+}
+
+/// The multi-path shape the panel sends (Ctrl+A, or an expanded Shift range)
+/// keeps a still-selected anchor and leaves `active` where the user is.
+#[test]
+fn select_content_multi_replace_keeps_a_still_selected_anchor() {
+    let mut state = scanned_state();
+    state.project.view.active = Some(rel("res"));
+    state.project.view.selection.insert(rel("res/a.png"));
+    state.project.view.anchor = Some(rel("res/a.png"));
+
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/models"), rel("res/a.png"), rel("Library")],
+            mode: SelectMode::Replace,
+        },
+    );
+
+    assert_eq!(state.project.view.selection.len(), 3);
+    assert_eq!(
+        state.project.view.anchor,
+        Some(rel("res/a.png")),
+        "a still-selected anchor survives a multi-path Replace"
+    );
+    assert_eq!(state.project.view.active, Some(rel("res")));
+}
+
+/// The selection and anchor a content gesture wrote are ordinary view state:
+/// a rescan keeps the surviving path and prunes the one that vanished.
+#[test]
+fn a_rescan_settles_a_content_selection_like_any_other() {
+    let mut state = scanned_state();
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/a.png")],
+            mode: SelectMode::Replace,
+        },
+    );
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/a.png")].into_iter().collect()
+    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
+
+    // The path survives a rescan: selection and anchor are kept and `active`
+    // is still whatever the content pane had (nothing, here).
+    scan_with(
+        &mut state,
+        vec![dir("res"), file("res/a.png"), dir("Library")],
+    );
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/a.png")].into_iter().collect()
+    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
+    assert_eq!(state.project.view.active, None);
+
+    // The path vanishes: settle prunes it from both the selection and anchor.
+    scan_with(&mut state, vec![dir("res"), dir("Library")]);
+    assert!(state.project.view.selection.is_empty());
+    assert_eq!(state.project.view.anchor, None);
 }
 
 /// A create reveals its new row, which becomes the selection and the anchor: a

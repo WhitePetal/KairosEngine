@@ -705,6 +705,14 @@ fn describe(action: &Action) -> String {
                 (_, 1) => format!("project select: {}", paths[0]),
                 (_, count) => format!("project select: {count} paths"),
             },
+            ProjectAction::SelectContent { paths, mode } => match (mode, paths.len()) {
+                (_, 0) => "project content select: none".to_owned(),
+                (SelectMode::Toggle, count) => {
+                    format!("project content toggle selection: {count} paths")
+                }
+                (_, 1) => format!("project content select: {}", paths[0]),
+                (_, count) => format!("project content select: {count} paths"),
+            },
             ProjectAction::ToggleFolder { path } => format!("project toggle folder: {path}"),
             ProjectAction::Navigate { path } => format!("project navigate: {path}"),
             ProjectAction::OpenRequested { path } => format!("project open: {path}"),
@@ -713,6 +721,7 @@ fn describe(action: &Action) -> String {
             }
             ProjectAction::CollapseAll => "project collapse all".to_owned(),
             ProjectAction::SetTreeSplit(tree_split) => format!("project tree split: {tree_split}"),
+            ProjectAction::SetContentIconSize(size) => format!("project content icon size: {size}"),
             ProjectAction::Failed { message } => format!("project failed: {message}"),
             ProjectAction::CreateRequested { parent, name, kind } => {
                 format!("project create {kind:?}: {parent}/{name}")

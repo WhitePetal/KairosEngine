@@ -1,6 +1,7 @@
 pub mod button;
 pub mod color;
 pub mod color_picker;
+pub mod content_grid;
 pub mod divider;
 pub mod field;
 pub mod fonts;
@@ -9,6 +10,8 @@ pub mod menu;
 pub mod min_max_scroll;
 pub mod modal;
 pub mod paint;
+pub mod search;
+pub mod slider;
 pub mod splitter;
 pub mod style;
 pub mod text;
