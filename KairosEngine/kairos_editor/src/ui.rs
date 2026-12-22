@@ -192,17 +192,14 @@ pub enum Message {
     /// Carries (new render state).
     MaterialInspectorChangeRenderState(RenderState),
     /// Material Inspector: apply (save) the current edits to the .mat file.
-    /// Carries (.mat path, serialized handle, shader path, texture path, render
-    /// state) as shared snapshots so the save targets the right data even if the
-    /// inspector has since been replaced (same pattern as TextureInspectorApply).
-    MaterialInspectorApply(
-        Handle<SerializedMaterial>,
-        Arc<parking_lot::Mutex<Option<SerializedMaterial>>>,
-    ),
+    /// Carries the `.mat` path and the edited `SerializedMaterial` snapshot so the
+    /// save targets the right data even if the inspector has since been replaced
+    /// (same pattern as TextureInspectorApply).
+    MaterialInspectorApply(PathBuf, Arc<parking_lot::Mutex<Option<SerializedMaterial>>>),
     /// Material Inspector: user clicked Discard on the unsaved-changes dialog.
     /// Restores the runtime Material to the persisted (.mat) state, undoing the
-    /// edit-in-place changes. Carries (.mat path, serialized handle, material handle).
-    MaterialInspectorDiscard(Handle<SerializedMaterial>, Handle<Material>),
+    /// edit-in-place changes. Carries the `.mat` path and the material handle.
+    MaterialInspectorDiscard(PathBuf, Handle<Material>),
 }
 
 struct KairosTabDrawer {
@@ -749,23 +746,19 @@ impl Context {
                         material_inspector.change_render_state(&mut engine.world, render_state);
                     }
                 }
-                Message::MaterialInspectorApply(serialized_handle, serialized_mat) => {
-                    if let Some(inspector) = self.get_window_mut::<InspectorWindow>()
+                Message::MaterialInspectorApply(material_path, material_asset) => {
+                    if MaterialInspector::save_material(&material_path, &material_asset)
+                        && let Some(inspector) = self.get_window_mut::<InspectorWindow>()
                         && let Some(material_inspector) =
                             inspector.get_inspector_mut::<MaterialInspector>()
                     {
                         material_inspector.apply();
                     }
-                    MaterialInspector::save_material(
-                        &mut engine.world,
-                        &serialized_handle,
-                        &serialized_mat,
-                    );
                 }
-                Message::MaterialInspectorDiscard(serialized_handle, material_handle) => {
+                Message::MaterialInspectorDiscard(material_path, material_handle) => {
                     MaterialInspector::discard_changes(
                         &mut engine.world,
-                        &serialized_handle,
+                        &material_path,
                         &material_handle,
                     );
                 }

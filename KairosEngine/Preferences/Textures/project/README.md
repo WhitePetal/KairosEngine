@@ -16,9 +16,9 @@ Project 面板（`kairos_editor_component/src/panels/project`）左树的行图�
 
 ## 按类型的行图标（M3 / T16）
 
-M2 的 5 张是通用行图标；M3 起文件行按扩展名分到 8 个家族，各用一张自己的图标
+M2 的 5 张是通用行图标；M3 起文件行按扩展名分成家族，各用一张自己的图标
 （`kairos_editor_core/src/project/file_type.rs` 的 `FileType::icon` 指向它们）。
-除 `script` 外的 7 个家族取自本机 **Tuanjie 2022.3.62t6** 的编辑器资源包（7 个家族 dark + light 实测都有），
+除 `script` 外的 9 个家族取自本机 **Tuanjie 2022.3.62t6** 的编辑器资源包（9 个家族 dark + light 实测都有），
 Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`script` 是项目原创（见下）：
 
 | 家族 | 落点（light 版在同级 `light/`） | dark 源名 | light 源名 |
@@ -26,7 +26,8 @@ Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`sc
 | texture | `types/texture.png` | `d_Texture Icon` | `Texture Icon` |
 | mesh | `types/mesh.png` | `d_PrefabModel Icon` | `PrefabModel Icon` |
 | material | `types/material.png` | `d_Material Icon` | `Material Icon` |
-| audio | `types/audio.png` | `d_AudioClip Icon` | `AudioClip Icon` |
+| audio | `types/audio.png` | `d_AudioMixerController Icon` | `AudioMixerController Icon` |
+| audio_source | `types/audio_source.png` | `d_AudioClip Icon` | `AudioClip Icon` |
 | shader | `types/shader.png` | `d_Shader Icon` | `Shader Icon` |
 | script | `types/script.png` | 项目原创（页面轮廓取自 `d_cs Script Icon`，见下） | 项目原创（页面轮廓取自 `cs Script Icon`，见下） |
 | document | `types/document.png` | `d_TextAsset Icon` | `TextAsset Icon` |
@@ -36,14 +37,19 @@ Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`sc
   `types/mesh_asset.png` / `types/light/mesh_asset.png`，来源是 Tuanjie 资源包的
   `d_Mesh Icon` / `Mesh Icon`——Mesh 资源自己的图标，不是 `.glb` 的
   `d_PrefabModel Icon`（那个图标继续留给 `.glb` 源文件行）。
-- **dark 源名带 `d_` 前缀，light 版就是去掉前缀的同一名字**，7 个家族全部对得上；
+- **音频资产文件与音频源文件**（`FileType` id `audio` / `audio_source`）用不同的图标：
+  `.audio` 是 `types/audio.png` / `types/light/audio.png`，来源
+  `d_AudioMixerController Icon` / `AudioMixerController Icon`（滑杆，表示它的播放设置）；
+  `.ogg` / `.wav` 是 `types/audio_source.png` / `types/light/audio_source.png`，来源
+  `d_AudioClip Icon` / `AudioClip Icon`（音符）。两者不是同一个文件家族，不能共用图标。
+- **dark 源名带 `d_` 前缀，light 版就是去掉前缀的同一名字**，9 个家族全部对得上；
   这是编辑器资源包的命名规律，不是本项目另起的名字。`script` 已不取自资源包（见下）。
 - `document` 用 `d_TextAsset Icon`：`.md`/`.txt`/`.json` 在 Unity 里就是 TextAsset，
   资源包里没有 `d_Document Icon`。`mesh` 用 `d_PrefabModel Icon`（Project 窗口显示的
   模型图标），`d_Mesh Icon` 是 Inspector 用的另一个。
 - 当前主题钉死 Dark（`kairos_editor_app/src/app.rs`），**light 版本先提交、暂未消费**，
   换主题时不用再抽。
-- 重新生成用同一个脚本，一次写出通用行图标 + 其余 7 个类型家族图标（`script` 不重生成）：
+- 重新生成用同一个脚本，一次写出通用行图标 + 其余 9 个类型家族图标（`script` 不重生成）：
 
 ```sh
 python scripts/extract_tuanjie_icons.py --editor "D:/UnityInstalls/2022.3.62t6"

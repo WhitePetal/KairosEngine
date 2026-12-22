@@ -308,8 +308,18 @@ const BUILTIN_TYPES: &[FileType] = &[
     FileType {
         id: "audio",
         label: "audio",
-        extensions: &["ogg", "wav", "audio"],
+        extensions: &["audio"],
         icon: "audio.png",
+        companion: false,
+        thumbnail: false,
+        delete_confirm: true,
+        open: OpenDefault::System(OpenFallback::SystemDefault),
+    },
+    FileType {
+        id: "audio_source",
+        label: "ogg",
+        extensions: &["ogg", "wav"],
+        icon: "audio_source.png",
         companion: false,
         thumbnail: false,
         delete_confirm: true,
@@ -437,10 +447,10 @@ mod tests {
     #[test]
     fn one_family_answers_to_several_extensions() {
         let registry = builtin();
-        for name in ["score.ogg", "sine.wav", "blip.audio"] {
+        for name in ["score.ogg", "sine.wav"] {
             assert_eq!(
                 registry.lookup(name).map(|kind| kind.id),
-                Some("audio"),
+                Some("audio_source"),
                 "{name}"
             );
         }
@@ -451,6 +461,28 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// An `.audio` asset file and an `.ogg`/`.wav` source file are different
+    /// families: they must not look like the same kind of row.
+    #[test]
+    fn audio_asset_files_and_audio_sources_have_distinct_icons() {
+        let registry = builtin();
+        assert_eq!(
+            registry.lookup("blip.audio").map(|kind| kind.id),
+            Some("audio")
+        );
+        assert_eq!(registry.icon("blip.audio"), Some("audio.png"));
+        assert_eq!(
+            registry.lookup("score.ogg").map(|kind| kind.id),
+            Some("audio_source")
+        );
+        assert_eq!(registry.icon("score.ogg"), Some("audio_source.png"));
+        assert_ne!(
+            registry.icon("blip.audio"),
+            registry.icon("score.ogg"),
+            "the audio asset and its source file need two different icons"
+        );
     }
 
     /// "Longest registered extension wins": a fake tar.gz family beats gz, which

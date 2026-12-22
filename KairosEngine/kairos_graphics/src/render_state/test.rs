@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::{
     compare_function::CompareFunction,
-    material::MaterialAsset,
+    material::SerializedMaterial,
     render_state::{
         BlendComponent, BlendFactor, BlendOperation, BlendPreset, BlendState, CullMode,
         PrimitiveTopology, RenderState,
@@ -353,7 +353,7 @@ fn verify_mat_files(dir: &PathBuf, failures: &mut Vec<String>) {
             verify_mat_files(&path, failures);
         } else if path.extension().and_then(|e| e.to_str()) == Some("mat") {
             let content = std::fs::read_to_string(&path).expect("read .mat");
-            match toml::from_str::<MaterialAsset>(&content) {
+            match toml::from_str::<SerializedMaterial>(&content) {
                 Ok(_) => {}
                 Err(e) => failures.push(format!("{}: {}", path.display(), e)),
             }

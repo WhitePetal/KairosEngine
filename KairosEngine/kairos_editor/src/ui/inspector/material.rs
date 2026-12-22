@@ -5,7 +5,9 @@ use egui::{
     menu::{MenuConfig, SubMenuButton},
 };
 use egui_extras::{Column, TableBuilder};
+use kairos_engine::asset::project::AssetRef;
 use kairos_engine::asset::{AssetServer, Assets, Handle};
+use kairos_engine::project_assets::ProjectAssets;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use strum::IntoEnumIterator;
@@ -48,6 +50,28 @@ use kairos_engine::{
 
 #[cfg(test)]
 mod test;
+
+/// The project asset record for a path the old path-based project tree hands us.
+fn asset_ref_for_path(
+    world: &kairos_ecs::world::World,
+    path: &std::path::Path,
+) -> Option<AssetRef> {
+    let assets = world.get_resource::<ProjectAssets>()?;
+    let relative = path.strip_prefix(assets.root()).unwrap_or(path);
+    assets
+        .catalog()
+        .get_by_path(relative)
+        .map(|asset| AssetRef::new(asset.guid))
+}
+
+/// The current project-relative path of a durable asset reference.
+fn asset_path_for_ref(world: &kairos_ecs::world::World, reference: AssetRef) -> Option<PathBuf> {
+    let assets = world.get_resource::<ProjectAssets>()?;
+    assets
+        .catalog()
+        .get(reference.guid())
+        .map(|asset| asset.path.clone())
+}
 
 // ============================================================
 // Style
@@ -285,8 +309,8 @@ impl PreviewState {
 
 struct MaterialInspectorModel {
     style: MaterialInspectorStyle,
-    serialized_handle: Handle<SerializedMaterial>,
-    /// SerializedMaterial
+    material_path: PathBuf,
+    /// The editable contents of the `.mat` asset file.
     serialized_material: Arc<Mutex<Option<SerializedMaterial>>>,
     /// 运行时 Material 句柄（通过 world 的 AssetServer 获取）
     material_handle: Handle<Material>,
@@ -574,7 +598,7 @@ impl MaterialInspector {
         &self,
         ui: &mut egui::Ui,
         nodes: &[ShaderMenuNode],
-        current_path: &PathBuf,
+        current_path: Option<&std::path::Path>,
         messager: &mut Messager,
         min_menu_width: f32,
         menu_height: f32,
@@ -582,7 +606,7 @@ impl MaterialInspector {
         for node in nodes {
             if let Some(ref shader_path) = node.full_path {
                 // Leaf — shader 文件
-                let is_selected = shader_path == current_path;
+                let is_selected = Some(shader_path.as_path()) == current_path;
                 if ui
                     .selectable_label(is_selected, &node.display_name)
                     .clicked()
@@ -1013,10 +1037,15 @@ impl Inspector for MaterialInspector {
         let style = MaterialInspectorStyle::new()?;
         let mat_path = path.to_path_buf();
 
-        // 通过 next 核心异步加载 .mat 文件（可编辑的 SerializedMaterial）
-        let serialized_handle = world
-            .resource::<AssetServer>()
-            .load::<SerializedMaterial>(mat_path.clone());
+        // The editable contents of the `.mat` asset file. The runtime
+        // `Material` loaded below is their resolved view.
+        let serialized_material = match SerializedMaterial::load_from_file(&mat_path) {
+            Ok(material) => Some(material),
+            Err(error) => {
+                log::warn!("Failed to load material '{}': {error}", mat_path.display());
+                None
+            }
+        };
 
         // 加载运行时 Material（异步，句柄立即返回）
         let material_handle = world
@@ -1045,8 +1074,8 @@ impl Inspector for MaterialInspector {
 
         let model = MaterialInspectorModel {
             style,
-            serialized_handle,
-            serialized_material: Arc::new(Mutex::new(None)),
+            material_path: mat_path,
+            serialized_material: Arc::new(Mutex::new(serialized_material)),
             material_handle,
             shader_menu_tree,
             thumbnail: Arc::new(Mutex::new(None)),
@@ -1077,22 +1106,19 @@ impl Inspector for MaterialInspector {
             messager.send(self.apply_message());
         }
 
-        let mut serialize_mat = self.model.serialized_material.lock();
-        let Some(serialize_mat) = serialize_mat.deref_mut() else {
-            if let Some(serialized) = world
-                .resource::<Assets<SerializedMaterial>>()
-                .get(self.model.serialized_handle.id())
-            {
-                *serialize_mat = Some(serialized.clone());
-            }
-            ui.label("Material is loading...");
+        let mut serialized_material = self.model.serialized_material.lock();
+        let Some(serialized_material) = serialized_material.deref_mut() else {
+            ui.label("Material file could not be loaded.");
             return;
         };
 
-        let current_shader_path = &serialize_mat.shader_path;
+        let current_shader_path = asset_path_for_ref(world, serialized_material.shader);
+        let current_texture_path = serialized_material
+            .texture
+            .and_then(|reference| asset_path_for_ref(world, reference));
 
         // ---- Source path ----
-        ui.label(format!("Source: {:?}", serialize_mat.source_path));
+        ui.label(format!("Source: {:?}", self.model.material_path));
         ui.separator();
 
         let width = ui.available_width();
@@ -1101,7 +1127,8 @@ impl Inspector for MaterialInspector {
             .show(ui, |ui| {
                 // ---- Shader 层级下拉菜单 ----
                 let current_shader_name = current_shader_path
-                    .file_stem()
+                    .as_ref()
+                    .and_then(|path| path.file_stem())
                     .and_then(|s| s.to_str())
                     .unwrap_or("Unknown");
 
@@ -1141,7 +1168,7 @@ impl Inspector for MaterialInspector {
                                     self.draw_shader_menu(
                                         ui,
                                         &self.model.shader_menu_tree,
-                                        &current_shader_path,
+                                        current_shader_path.as_deref(),
                                         messager,
                                         (menu_width
                                             * self
@@ -1178,7 +1205,7 @@ impl Inspector for MaterialInspector {
                                 reader,
                                 messager,
                                 world,
-                                &serialize_mat.texture_path,
+                                &current_texture_path,
                             );
                         });
                     });
@@ -1187,7 +1214,7 @@ impl Inspector for MaterialInspector {
                 ui.separator();
 
                 // ---- Render State 编辑区域（issue #33）----
-                self.draw_render_state_section(ui, messager, &serialize_mat.render_state);
+                self.draw_render_state_section(ui, messager, &serialized_material.render_state);
 
                 ui.separator();
 
@@ -1328,10 +1355,27 @@ impl MaterialInspector {
         world: &mut kairos_ecs::world::World,
         new_shader_path: PathBuf,
     ) {
+        let Some(shader) = asset_ref_for_path(world, &new_shader_path) else {
+            log::warn!(
+                "Shader '{}' has no project asset record",
+                new_shader_path.display()
+            );
+            return;
+        };
         // 1. 加载新 shader（异步，句柄立即返回）
-        let new_shader_handle = world
+        let new_shader_handle = match world
             .resource::<AssetServer>()
-            .load::<ShaderAsset>(new_shader_path.clone());
+            .try_load_ref::<ShaderAsset>(shader)
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                log::warn!(
+                    "Failed to resolve shader '{}': {error}",
+                    new_shader_path.display()
+                );
+                return;
+            }
+        };
 
         // 2. 修改现有运行时 Material
         if let Some(mut material) = world
@@ -1342,18 +1386,35 @@ impl MaterialInspector {
         }
 
         // 3. 更新数据状态
-        if let Some(serialized) = self.model.serialized_material.lock().deref_mut() {
-            serialized.shader_path = new_shader_path;
+        if let Some(serialized_material) = self.model.serialized_material.lock().deref_mut() {
+            serialized_material.shader = shader;
         }
         self.model.dirty.set(true);
     }
 
     /// 拖入 / 设置纹理：加载 texture → 更新运行时 Material → 标记 dirty
     pub fn drop_texture(&mut self, world: &mut kairos_ecs::world::World, texture_path: PathBuf) {
+        let Some(texture) = asset_ref_for_path(world, &texture_path) else {
+            log::warn!(
+                "Texture '{}' has no project asset record",
+                texture_path.display()
+            );
+            return;
+        };
         // 加载 texture（异步，句柄立即返回）
-        let texture_handle = world
+        let texture_handle = match world
             .resource::<AssetServer>()
-            .load::<Texture>(texture_path.clone());
+            .try_load_ref::<Texture>(texture)
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                log::warn!(
+                    "Failed to resolve texture '{}': {error}",
+                    texture_path.display()
+                );
+                return;
+            }
+        };
 
         // 更新运行时 Material
         if let Some(mut material) = world
@@ -1367,8 +1428,8 @@ impl MaterialInspector {
         *self.model.thumbnail.lock() = None;
 
         // 更新数据状态
-        if let Some(serialized) = self.model.serialized_material.lock().deref_mut() {
-            serialized.texture_path = Some(texture_path);
+        if let Some(serialized_material) = self.model.serialized_material.lock().deref_mut() {
+            serialized_material.texture = Some(texture);
         }
         self.model.dirty.set(true);
     }
@@ -1388,8 +1449,8 @@ impl MaterialInspector {
         }
 
         // 2. 更新数据状态
-        if let Some(serialized) = self.model.serialized_material.lock().deref_mut() {
-            serialized.render_state = new_render_state;
+        if let Some(serialized_material) = self.model.serialized_material.lock().deref_mut() {
+            serialized_material.render_state = new_render_state;
         }
         self.model.dirty.set(true);
     }
@@ -1407,8 +1468,8 @@ impl MaterialInspector {
         *self.model.thumbnail.lock() = None;
 
         // 更新数据状态
-        if let Some(serialized) = self.model.serialized_material.lock().deref_mut() {
-            serialized.texture_path = None;
+        if let Some(serialized_material) = self.model.serialized_material.lock().deref_mut() {
+            serialized_material.texture = None;
         }
         self.model.dirty.set(true);
     }
@@ -1418,7 +1479,7 @@ impl MaterialInspector {
     /// 保存仍作用于发起时的数据（同 TextureInspectorApply 模式）。
     fn apply_message(&self) -> Message {
         Message::MaterialInspectorApply(
-            self.model.serialized_handle.clone(),
+            self.model.material_path.clone(),
             self.model.serialized_material.clone(),
         )
     }
@@ -1428,43 +1489,40 @@ impl MaterialInspector {
     /// 还原仍作用于发起时的资产。
     fn discard_message(&self) -> Message {
         Message::MaterialInspectorDiscard(
-            self.model.serialized_handle.clone(),
+            self.model.material_path.clone(),
             self.model.material_handle.clone(),
         )
     }
 
     /// Discard：将运行时 Material 还原为磁盘持久化状态。
     /// Inspector 的编辑是 edit-in-place（立即写入运行时 Material 以实时预览），
-    /// 用户点击 Discard 后必须撤销这些内存改动。SerializedMaterial 缓存仅在
-    /// 保存成功时同步、始终与磁盘一致，作为还原源；句柄按路径缓存加载，
-    /// 与初始加载语义一致（None 纹理槽由渲染管线走 white.texture 降级）。
+    /// 用户点击 Discard 后必须撤销这些内存改动。磁盘上的 `SerializedMaterial` 是
+    /// 还原源（None 纹理槽由渲染管线走 white.texture 降级）。
     pub fn discard_changes(
         world: &mut kairos_ecs::world::World,
-        serialized_handle: &Handle<SerializedMaterial>,
+        material_path: &std::path::Path,
         material_handle: &Handle<Material>,
     ) {
-        // 读取持久化状态（clone 出数据后再可变借用 world）
-        let Some(persisted) = world
-            .resource::<Assets<SerializedMaterial>>()
-            .get(serialized_handle.id())
-            .cloned()
-        else {
+        let Ok(persisted) = SerializedMaterial::load_from_file(material_path) else {
             return;
         };
 
         let shader_handle = world
             .resource::<AssetServer>()
-            .load::<ShaderAsset>(persisted.shader_path.clone());
-        let texture_handle = persisted
-            .texture_path
-            .as_ref()
-            .map(|p| world.resource::<AssetServer>().load::<Texture>(p.clone()));
+            .try_load_ref::<ShaderAsset>(persisted.shader)
+            .ok();
+        let texture_handle = persisted.texture.and_then(|reference| {
+            world
+                .resource::<AssetServer>()
+                .try_load_ref::<Texture>(reference)
+                .ok()
+        });
 
         if let Some(mut material) = world
             .resource_mut::<Assets<Material>>()
             .get_mut(material_handle.id())
         {
-            material.shader = Some(shader_handle);
+            material.shader = shader_handle;
             material.texture = texture_handle;
             material.render_state = persisted.render_state;
         }
@@ -1476,34 +1534,23 @@ impl MaterialInspector {
 
     /// 将当前编辑状态写回 .mat 文件（issue #36）。
     /// 返回 true 表示保存成功；状态未加载完成或写盘失败时返回 false，
-    /// 失败静默打 log、不崩溃。成功后同步更新资产系统缓存的
-    /// SerializedMaterial，避免重新打开 Inspector 时读到过期数据。
+    /// 失败静默打 log、不崩溃。
     pub fn save_material(
-        world: &mut kairos_ecs::world::World,
-        serialized_handle: &Handle<SerializedMaterial>,
-        serizlied_mat: &Arc<Mutex<Option<SerializedMaterial>>>,
-    ) {
-        let mut guard = serizlied_mat.lock();
-        let Some(serialized) = guard.take() else {
-            return;
+        material_path: &std::path::Path,
+        serialized_material: &Arc<Mutex<Option<SerializedMaterial>>>,
+    ) -> bool {
+        let guard = serialized_material.lock();
+        let Some(serialized_material) = guard.as_ref() else {
+            return false;
         };
 
-        // 写回磁盘；失败静默打 log（不崩溃）
-        if let Err(err) = serialized.save_to_file() {
+        if let Err(error) = serialized_material.save_to_file(material_path) {
             log::error!(
-                "Failed to save material, error: {}, material_path: {:?}",
-                err,
-                serialized.source_path
+                "Failed to save material '{}': {error}",
+                material_path.display()
             );
-            return;
+            return false;
         }
-
-        // 同步内存缓存，保持与磁盘一致
-        if let Some(mut asset) = world
-            .resource_mut::<Assets<SerializedMaterial>>()
-            .get_mut(serialized_handle.id())
-        {
-            *asset = serialized;
-        }
+        true
     }
 }

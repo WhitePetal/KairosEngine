@@ -46,9 +46,9 @@ pub mod view_port;
 #[cfg(test)]
 mod test_support;
 
-/// Installs the graphics asset types (`ShaderAsset`, `Texture`, `Mesh`,
-/// `Material`, and `SerializedMaterial`) and the `Extract`-stage system that
-/// collects their change events for cache invalidation.
+/// Installs the graphics asset types (`ShaderAsset`, `Texture`, `Mesh`, and
+/// `Material`) and the `Extract`-stage system that collects their change events
+/// for cache invalidation.
 ///
 /// Must run after [`kairos_asset::install`], which creates the
 /// `AssetServer` and the `AssetStages` the per-type registration reads.

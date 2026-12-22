@@ -2517,8 +2517,6 @@ dependencies = [
 name = "kairos_audio"
 version = "0.2.0"
 dependencies = [
- "anyhow",
- "async-fs",
  "kairos_asset",
  "kairos_ecs",
  "kairos_math",

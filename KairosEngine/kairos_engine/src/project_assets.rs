@@ -1,10 +1,15 @@
 //! The live project-asset catalog for a runtime host.
 //!
 //! [`AssetCatalog`] is the pure, rebuildable view of project records. This
-//! module owns the host-side instance: the root it was scanned from, the shared
-//! lock a host can refresh, and the bridge that lets the asset server turn an
-//! [`AssetRef`] into a load path. Editor and runtime use the same catalog and
-//! the same rules; the editor adds UI on top, it does not own a second index.
+//! module owns the host-side snapshot: the root it was scanned from and the
+//! bridge that lets the asset server turn an [`AssetRef`] into a load path.
+//! Editor and runtime use the same catalog and the same rules; the editor adds
+//! UI on top, it does not own a second index.
+//!
+//! A refresh is a whole-snapshot replacement: [`install`] builds a new
+//! [`ProjectAssets`], rebases loaded assets whose paths moved, and swaps the
+//! resolver on the server. The snapshot itself is immutable, so resolvers and
+//! load tasks can share it without a lock.
 //!
 //! That bridge is also the future cook seam: today it returns the canonical
 //! asset path; a shipping host can swap in a resolver that returns a compressed
@@ -12,7 +17,7 @@
 //! Callers and stored references stay on [`AssetRef`] and never see that path.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::Arc;
 
 use kairos_asset::project::{
     AssetCatalog, AssetRef, AssetTypeId, CatalogErrors, MissingAsset, ProjectAssetResolver,
@@ -23,12 +28,13 @@ use kairos_ecs::world::World;
 
 /// The project asset catalog installed on a world's [`AssetServer`].
 ///
-/// Cloning is cheap and shares the same catalog, so a refresh made by the
-/// editor is immediately visible to runtime reference resolution.
+/// Cloning is cheap and shares the same immutable snapshot. A refresh installs
+/// a new snapshot instead of mutating this one, so a load task that already
+/// cloned the resolver finishes against the snapshot it started with.
 #[derive(Clone, Resource)]
 pub struct ProjectAssets {
     root: Arc<PathBuf>,
-    catalog: Arc<RwLock<AssetCatalog>>,
+    catalog: Arc<AssetCatalog>,
 }
 
 impl ProjectAssets {
@@ -38,7 +44,7 @@ impl ProjectAssets {
         let catalog = AssetCatalog::load(&root)?;
         Ok(Self {
             root: Arc::new(root),
-            catalog: Arc::new(RwLock::new(catalog)),
+            catalog: Arc::new(catalog),
         })
     }
 
@@ -48,29 +54,8 @@ impl ProjectAssets {
     }
 
     /// The current catalog snapshot.
-    pub fn catalog(&self) -> RwLockReadGuard<'_, AssetCatalog> {
-        self.catalog
-            .read()
-            .expect("project asset catalog lock poisoned")
-    }
-
-    /// Rebuilds the catalog from disk and swaps it in only if the whole scan is
-    /// valid. A broken project leaves the last valid catalog in place.
-    ///
-    /// Assets whose GUID now resolves to another path are rebased on `server`:
-    /// their loaded ids and values survive, and path lookup/reload follows the
-    /// new path. Pass the server the catalog is installed on.
-    pub fn refresh(&self, server: &AssetServer) -> Result<(), CatalogErrors> {
-        let next = AssetCatalog::load(self.root.as_path())?;
-        {
-            let previous = self.catalog();
-            rebase_moved_assets(&previous, &next, server);
-        }
-        *self
-            .catalog
-            .write()
-            .expect("project asset catalog lock poisoned") = next;
-        Ok(())
+    pub fn catalog(&self) -> &AssetCatalog {
+        self.catalog.as_ref()
     }
 }
 
@@ -109,6 +94,13 @@ impl ProjectAssetResolver for ProjectAssets {
 
 /// Loads the project catalog and installs it on the asset server.
 ///
+/// The new snapshot replaces the previous [`ProjectAssets`] resource and the
+/// resolver installed on the server as a whole. Loaded assets whose GUID now
+/// resolves to another path are rebased on the server: their loaded ids and
+/// values survive, while path lookup and reload follow the new path. A load
+/// that already cloned the old resolver may still finish against the previous
+/// snapshot.
+///
 /// Must run after [`kairos_asset::install`], which creates the server. An
 /// invalid project is an error: the caller decides whether to stop booting or
 /// surface the diagnostics and continue without the catalog.
@@ -122,11 +114,12 @@ pub fn install(
     if let Some(previous) = previous
         && previous.root() == assets.root()
     {
-        let old_catalog = previous.catalog();
-        let new_catalog = assets.catalog();
-        rebase_moved_assets(&old_catalog, &new_catalog, &server);
+        rebase_moved_assets(previous.catalog(), assets.catalog(), &server);
     }
     server.set_project_asset_resolver(Arc::new(assets.clone()));
     world.insert_resource(assets.clone());
     Ok(assets)
 }
+
+#[cfg(test)]
+mod test;

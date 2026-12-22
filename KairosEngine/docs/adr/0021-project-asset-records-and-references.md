@@ -36,9 +36,9 @@ ADR 0020 把 `.mesh` 物化成有 GUID 的独立资产，但身份只在这条 M
    没有 `.assetmeta`，因而永远不是项目资产。PNG 这类自身就是资产的文件两者都可以有。
 2. **一个资产一个 GUID、一个稳定类型，可以有很多运行时视图。** 持久类型是
    `AssetTypeId(String)`，不由后缀/UI/loader 类型名推导。`Texture` 是 PNG 资产的
-   运行时视图；`MaterialAsset` 是材质文档，`Material` 是解析后的运行时视图；
-   它们都不各自成为新资产。`SerializedMaterial`（旧路径式编辑文档）和旧原件
-   `AssetMeta` 保留为过渡兼容，不再拥有项目身份。
+   运行时视图；`SerializedMaterial` 是材质文档，`Material` 是解析后的运行时视图；
+   它们都不各自成为新资产。旧路径式编辑文档和旧原件 `AssetMeta` 保留为过渡兼容，
+   不再拥有项目身份。
 3. **持久引用只存 GUID。** `AssetRef(AssetGuid)` 不携带路径；`AssetCatalog`
    从 `.assetmeta` 重建，解析引用得到当前文件，并校验期望的 `AssetTypeId`。
    `AssetGuid` 与运行时 `AssetId`/`Handle` 分开：一个项目资产可产生多个加载值。
@@ -78,7 +78,7 @@ ADR 0020 把 `.mesh` 物化成有 GUID 的独立资产，但身份只在这条 M
   字段已移除。所有现有 `res/` 项目资产都有唯一 GUID 和稳定类型；`.glb` 只作为源。
 - 运行时按 GUID 加载材质、音频、纹理、Shader、Mesh；`Library` 的默认白纹理路径被
   删除，改走白纹理的 GUID。
-- 旧 `SerializedMaterial` 路径式编辑器和旧加工管线是待退役的兼容层。文件形式变了，
+- 旧路径式材质编辑器和旧加工管线是待退役的兼容层。文件形式变了，
   它们不能假定继续是现役编辑器或烘焙入口。
 - 仍未做：文件「复制」操作的自动重新发 GUID、引用关系 UI/批量重链、已加载句柄在
   文件改名后的自动迁移（目录会刷新，加载值/句柄的重新解析另属后续）。

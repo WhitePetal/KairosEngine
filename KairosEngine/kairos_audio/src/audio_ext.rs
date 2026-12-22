@@ -1,6 +1,6 @@
 //! The `AudioExt` asset: the editor's runtime composite for an `.audio` file.
 //!
-//! An `.audio` descriptor names its source audio file. The audio inspector needs
+//! An `.audio` asset file names its source audio file. The audio inspector needs
 //! both the runtime [`AudioAsset`] (decoded by kira, for playback) and the
 //! [`PcmData`] (raw samples, for the waveform and spectrum views), so
 //! [`AudioExt`] bundles the two handles. It loads through the
@@ -15,7 +15,7 @@ use kairos_ecs::error::KairosError;
 use kairos_ecs::world::World;
 use kairos_tasks::ConditionalSendFuture;
 
-use crate::audio::{AudioAsset, SerializedAudioAsset};
+use crate::audio::{AudioAsset, AudioSource, SerializedAudioAsset};
 
 pub mod pcm;
 pub use pcm::PcmData;
@@ -41,7 +41,7 @@ impl VisitAssetDependencies for AudioExt {
 /// `AUDIO_EXT_ASSETS_CAPACITY`.
 pub const AUDIO_EXT_ASSETS_CAPACITY: usize = 8;
 
-/// Reads a `.audio` descriptor and declares its runtime [`AudioAsset`] and
+/// Reads a `.audio` asset file and declares its runtime [`AudioAsset`] and
 /// [`PcmData`] dependencies.
 #[derive(Debug)]
 pub struct AudioExtLoader;
@@ -60,13 +60,32 @@ impl AssetLoader for AudioExtLoader {
         async move {
             let mut toml_bytes = Vec::new();
             reader.read_to_end(&mut toml_bytes).await?;
-            let serialized: SerializedAudioAsset = toml::from_slice(&toml_bytes)?;
+            let audio_file: SerializedAudioAsset = toml::from_slice(&toml_bytes)?;
 
             // The runtime sound data is this same `.audio` path loaded as an
-            // `AudioAsset`; the PCM is the source file the descriptor names.
+            // `AudioAsset`.
             let audio_path = load_context.path().path().to_path_buf();
             let audio = load_context.load::<AudioAsset>(audio_path);
-            let pcm = load_context.load::<PcmData>(serialized.source_path);
+
+            // The PCM is decoded from the source the audio asset file names.
+            // The `audio_source` record owns that source path with its own
+            // loader, so the PCM is a labeled view of this `.audio` load instead
+            // of a second path load.
+            let source_path = load_context
+                .resolve_ref_path::<AudioSource>(audio_file.source)
+                .map_err(|error| KairosError::error(error.to_string()))?;
+            let extension = source_path
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_owned);
+            let source = load_context
+                .load_builder()
+                .load_value::<AudioSource>(source_path)
+                .await
+                .map_err(|error| KairosError::error(error.to_string()))?;
+            let pcm_data = PcmData::from_bytes(source.take().bytes, extension.as_deref())?;
+            let pcm = load_context.add_labeled_asset("pcm", pcm_data);
 
             Ok(AudioExt {
                 audio: Some(audio),
@@ -95,17 +114,41 @@ pub fn install(world: &mut World) {
 
 #[cfg(test)]
 mod test {
-    use std::{thread, time::Duration};
+    use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
-    use kairos_asset::{AssetOptions, AssetServer, Assets, install};
+    use kairos_asset::import::AssetGuid;
+    use kairos_asset::meta::{AssetAction, AssetMeta, AssetMetaDyn};
+    use kairos_asset::project::{
+        AssetCatalog, AssetRef, AssetTypeId, MissingAsset, ProjectAssetResolver, ProjectRecord,
+        project_record_path,
+    };
+    use kairos_asset::{AssetLoader, AssetOptions, AssetServer, Assets, install};
     use kairos_ecs::schedule::ScheduleLabel;
     use kairos_ecs::world::World;
 
     use super::{AudioExt, PcmData, install as install_audio_ext};
     use crate::audio::{
-        AudioAsset, SerializedAudioAsset, SerializedAudioAssetSettings, install as install_audio,
+        AudioAsset, AudioSourceLoader, SerializedAudioAsset, SerializedAudioAssetSettings,
+        install as install_audio,
     };
     use crate::audio_ext::pcm::wav_bytes;
+
+    struct TempProjectResolver {
+        catalog: AssetCatalog,
+        prefix: PathBuf,
+    }
+
+    impl ProjectAssetResolver for TempProjectResolver {
+        fn resolve_asset_ref(
+            &self,
+            reference: AssetRef,
+            asset_type: &AssetTypeId,
+        ) -> Result<PathBuf, MissingAsset> {
+            self.catalog
+                .resolve_as(reference, asset_type)
+                .map(|asset| self.prefix.join(&asset.path))
+        }
+    }
 
     /// The three ad-hoc stages the asset drivers are installed into.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,8 +182,8 @@ mod test {
     /// `AudioAsset` and `PcmData` dependencies into their stores.
     #[test]
     fn audio_ext_loads_with_its_dependencies() {
-        // The default source is rooted at the cwd, so every path — including the
-        // descriptor's `source_path`, which is loaded as an asset — is relative.
+        // The default source is rooted at the cwd; the catalog resolves the
+        // audio source reference to a path under this temp dir.
         let dir = tempfile::Builder::new()
             .tempdir_in(".")
             .expect("a temp dir in the cwd");
@@ -149,22 +192,32 @@ mod test {
         let source_path = dir.path().join("Probe.wav");
         std::fs::write(&source_path, wav_bytes(&[0.0, 0.5, -0.5, 0.0], 44100))
             .expect("write the source audio");
-        let rel_source = source_path
-            .strip_prefix(&cwd)
-            .expect("the temp dir is under the cwd")
-            .to_path_buf();
+        let source_guid = AssetGuid::new();
+        let source_meta = AssetMeta::<AudioSourceLoader, ()>::new(AssetAction::Load {
+            loader: AudioSourceLoader::loader_name().to_owned(),
+            settings: (),
+        })
+        .with_project_record(ProjectRecord::for_asset(
+            source_guid,
+            AssetTypeId::new("audio_source"),
+        ));
+        std::fs::write(
+            project_record_path(&source_path),
+            AssetMetaDyn::serialize(&source_meta),
+        )
+        .unwrap();
 
-        let descriptor_path = dir.path().join("Probe.audio");
-        let descriptor = SerializedAudioAsset {
-            source_path: rel_source,
+        let audio_file_path = dir.path().join("Probe.audio");
+        let audio_file = SerializedAudioAsset {
+            source: AssetRef::new(source_guid),
             audio_asset_settings: SerializedAudioAssetSettings::default(),
         };
         std::fs::write(
-            &descriptor_path,
-            toml::to_string(&descriptor).expect("serialize the audio descriptor"),
+            &audio_file_path,
+            toml::to_string(&audio_file).expect("serialize the audio asset file"),
         )
-        .expect("write the audio descriptor");
-        let rel_descriptor = descriptor_path
+        .expect("write the audio asset file");
+        let rel_audio_file = audio_file_path
             .strip_prefix(&cwd)
             .expect("the temp dir is under the cwd")
             .to_path_buf();
@@ -174,10 +227,15 @@ mod test {
         install_audio(&mut world);
         crate::audio_ext::pcm::install(&mut world);
         install_audio_ext(&mut world);
+        let catalog = AssetCatalog::load(dir.path()).unwrap();
+        let prefix = dir.path().strip_prefix(&cwd).unwrap().to_path_buf();
+        world
+            .resource::<AssetServer>()
+            .set_project_asset_resolver(Arc::new(TempProjectResolver { catalog, prefix }));
 
         let handle = world
             .resource::<AssetServer>()
-            .load::<AudioExt>(rel_descriptor);
+            .load::<AudioExt>(rel_audio_file);
 
         // The composite's dependencies resolve on their own tasks, so pump until
         // all three values are in their stores.

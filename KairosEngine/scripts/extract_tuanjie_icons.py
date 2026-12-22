@@ -102,10 +102,20 @@ ICONS = [
         64,
     ),
     (
-        "d_AudioClip Icon",
-        "AudioClip Icon",
+        # A .audio asset file: sliders read as its playback settings. The raw
+        # .ogg/.wav source files get the AudioClip note instead (below).
+        "d_AudioMixerController Icon",
+        "AudioMixerController Icon",
         "project/types/audio.png",
         "project/types/light/audio.png",
+        64,
+    ),
+    (
+        # A raw .ogg/.wav audio source file: the AudioClip note.
+        "d_AudioClip Icon",
+        "AudioClip Icon",
+        "project/types/audio_source.png",
+        "project/types/light/audio_source.png",
         64,
     ),
     (

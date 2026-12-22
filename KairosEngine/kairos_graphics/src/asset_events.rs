@@ -115,9 +115,9 @@ pub fn collect_graphics_asset_events(
     }
 }
 
-/// Installs the graphics asset types (`ShaderAsset`, `Texture`, `Mesh`,
-/// `Material`, and `SerializedMaterial`) into `world`, plus the `Extract`-stage
-/// event collector their caches are invalidated by.
+/// Installs the graphics asset types (`ShaderAsset`, `Texture`, `Mesh`, and
+/// `Material`) into `world`, plus the `Extract`-stage event collector their
+/// caches are invalidated by.
 ///
 /// Must run after [`kairos_asset::install`], which creates the
 /// `AssetServer` and the `AssetStages` the per-type registration reads, and

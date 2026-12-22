@@ -22,7 +22,7 @@
 - **引用**：`AssetRef(AssetGuid)` 只存 GUID。`AssetCatalog` 从 `.meta` 重建，
   解析引用取得当前路径并校验期望类型。路径不参与持久引用，也不自动回退猜身份。
   `AssetGuid` 是项目身份；`AssetId` / `Handle` 是运行时加载值的身份，二者分开。
-- **一个资产、多个视图**：`MaterialAsset` 是持久文档，`Material` 是运行时值；
+- **一个资产、多个视图**：`SerializedMaterial` 是持久文档，`Material` 是运行时值；
   PNG 的 `Texture` 是同一个资产的运行时视图。派生值不领 GUID。
 
 ## 已落地
@@ -47,7 +47,7 @@
 - 运行时值类型通过 `ProjectAssetType` 声明自己的项目类型：texture / shader / material /
   mesh / audio / font。
 - `kairos_graphics`：
-  - `MaterialAsset` 使用 `AssetRef`，`MaterialLoader` 通过 `LoadContext::try_load_ref`
+  - `SerializedMaterial` 使用 `AssetRef`，`MaterialLoader` 通过 `LoadContext::try_load_ref`
     解析 Shader / Texture。
   - `TextureAssetLoader` 直接从规范 PNG 和 `.png.meta` 的 `Load` 设置生成 `Texture`。
   - `MeshLoader` 从 `.mesh` 的规范 `AssetValue::Mesh` 生成运行时 `Mesh`；旧的加工
@@ -55,7 +55,8 @@
   - 渲染管线默认白纹理改为白纹理资产的 GUID。
 - `kairos_engine::KairosGame` 的材质、音频、Ball 网格都通过 `AssetRef` 加载；
   `.audio` 通过 `AssetRef` 指向 `audio_source`（原始 `.ogg`/`.wav`），不再存
-  `source_path`。旧 `source_path` 文档仍可由 loader 读取，作兼容。
+  `source_path`。`SerializedAudioAsset` 只有这一种形态；旧的纯路径 `source_path`
+  形式不再由 loader 解析。
 - `kairos_asset::import` 使用 `.meta` 的 `project` 读写导入账本；
   `AssetIndex` 建在 `AssetCatalog` 上。`.meta` 是编辑器伴生文件，移动/改名/删除随文件走。
 - 现有 `res/` 的 53 个资产（4 mesh、10 texture、17 material、11 shader、2 audio、
@@ -86,8 +87,8 @@
 - “复制资产”的底层原语 `duplicate_asset_file` 已实现：复制值与 `.meta`、只把项目
   GUID 换新、保留 loader 设置、不复制源导入账本；尚未接到 UI 命令。
 - 引用关系查询/悬空引用 UI。
-- 继续收编或退役旧 `TextureLoader` / `MeshProcessor` / `SerializedMaterial`
-  路径式编辑器；它们当前只作兼容，已不被项目默认 `.meta` 或新导入触发。
+- 继续收编或退役旧 `TextureLoader` / `MeshProcessor` 路径式编辑器；它们当前只作兼容，
+  已不被项目默认 `.meta` 或新导入触发。
 
 ## 已撤回
 
@@ -95,4 +96,9 @@
 - 把 `asset_guid` / `asset_type` / `import_record` 放进旧 loader `.meta` 而无法表达
   加载设置与项目身份的分层（由统一 `AssetMeta.project` 解决）。
 - `MeshDocumentLoader` 这个文档式命名。
+- 纯路径 `SerializedAudioAsset` 与 GUID 形态合并为单一的 `SerializedAudioAsset`，只保留
+  `source: AssetRef` 的 GUID 引用；`audio/serialize.rs` 的旧路径式读写一并移除。
+- 旧路径式 `SerializedMaterial` 与 GUID 形态合并为单一的 `SerializedMaterial`；`.mat`
+  只有 `shader` / `texture` 的 `AssetRef` 加 `render_state` 一种形态，旧
+  `material/serialize.rs` 一并移除。
 - Content 右栏的资产并排列表、树内展开 `.glb`、`AssetDocument` 中央台账。

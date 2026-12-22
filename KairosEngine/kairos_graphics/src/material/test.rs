@@ -1,4 +1,4 @@
-//! Tests for the `Material` / `SerializedMaterial` loaders.
+//! Tests for the `Material` asset loader.
 
 use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
@@ -12,9 +12,7 @@ use kairos_asset::{AssetLoader, AssetOptions, AssetServer, Assets, install};
 use kairos_ecs::schedule::ScheduleLabel;
 use kairos_ecs::world::World;
 
-use super::{
-    Material, MaterialAsset, MaterialLoader, SerializedMaterial, install as install_material,
-};
+use super::{Material, MaterialLoader, SerializedMaterial, install as install_material};
 use crate::texture::{Texture, TextureAssetLoader, TextureSettings, install as install_texture};
 use crate::{
     render_state::RenderState,
@@ -106,7 +104,7 @@ fn material_declares_and_resolves_its_shader_dependency() {
     write_loader_meta::<ShaderLoader>(&shader_full_path, shader_guid, "shader", ());
     let material_guid = AssetGuid::new();
     write_loader_meta::<MaterialLoader>(&mat_full_path, material_guid, "material", ());
-    let serialized = MaterialAsset {
+    let serialized = SerializedMaterial {
         shader: AssetRef::new(shader_guid),
         render_state: RenderState::default(),
         texture: None,
@@ -187,12 +185,16 @@ fn material_resolves_and_loads_its_texture_reference() {
     let mat_full_path = dir.path().join("Probe.mat");
     let material_guid = AssetGuid::new();
     write_loader_meta::<MaterialLoader>(&mat_full_path, material_guid, "material", ());
-    let document = MaterialAsset {
+    let serialized_material = SerializedMaterial {
         shader: AssetRef::new(shader_guid),
         texture: Some(AssetRef::new(texture_guid)),
         render_state: RenderState::default(),
     };
-    std::fs::write(&mat_full_path, toml::to_string(&document).unwrap()).unwrap();
+    std::fs::write(
+        &mat_full_path,
+        toml::to_string(&serialized_material).unwrap(),
+    )
+    .unwrap();
 
     let mut world = installed_world();
     let catalog = AssetCatalog::load(dir.path()).unwrap();
@@ -238,11 +240,11 @@ fn checked_in_materials_only_reference_typed_project_assets() {
         .filter(|asset| asset.asset_type.as_str() == "material")
     {
         let text = std::fs::read_to_string(root.join(&asset.path)).unwrap();
-        let document: MaterialAsset = toml::from_str(&text).unwrap();
+        let serialized_material: SerializedMaterial = toml::from_str(&text).unwrap();
         catalog
-            .resolve_as(document.shader, &AssetTypeId::new("shader"))
+            .resolve_as(serialized_material.shader, &AssetTypeId::new("shader"))
             .expect("every material shader reference resolves to a shader");
-        if let Some(texture) = document.texture {
+        if let Some(texture) = serialized_material.texture {
             catalog
                 .resolve_as(texture, &AssetTypeId::new("texture"))
                 .expect("every material texture reference resolves to a texture");
@@ -252,48 +254,42 @@ fn checked_in_materials_only_reference_typed_project_assets() {
     assert!(count > 0, "the checked-in materials must be covered");
 }
 
-/// A `SerializedMaterial` load keeps the editable, path-based form.
+/// The old path-only `.mat` shape is not a second input form: a material's
+/// shader and texture are durable references.
 #[test]
-fn serialized_material_loads_with_its_paths() {
+fn a_path_only_material_file_is_rejected() {
+    let legacy = r#"
+source_path = "Probe.mat"
+shader_path = "res/shaders/shader.wgsl"
+texture_path = "res/textures/white.texture"
+
+[render_state]
+depth_test = "LessEqual"
+depth_write = true
+cull_mod = "Back"
+topology = "TriangleList"
+"#;
+    assert!(toml::from_str::<SerializedMaterial>(legacy).is_err());
+}
+
+/// The serialized document is the Inspector's editable form: it round-trips
+/// through its `.mat` file without a separate serialized loader.
+#[test]
+fn serialized_material_saves_and_loads() {
     let dir = tempfile::Builder::new()
         .tempdir_in(".")
         .expect("a temp dir in the cwd");
-    let cwd = std::env::current_dir().expect("the cwd");
-
-    let mat_full_path = dir.path().join("Probe.mat");
-    let mat_rel_path = mat_full_path
-        .strip_prefix(&cwd)
-        .expect("the temp dir is under the cwd")
-        .to_path_buf();
+    let path = dir.path().join("Probe.mat");
     let serialized = SerializedMaterial {
-        source_path: mat_rel_path.clone(),
-        shader_path: "res/shaders/shader.wgsl".into(),
+        shader: AssetRef::new(AssetGuid::new()),
+        texture: Some(AssetRef::new(AssetGuid::new())),
         render_state: RenderState::default(),
-        texture_path: Some("res/textures/white.texture".into()),
     };
-    std::fs::write(&mat_full_path, toml::to_string(&serialized).unwrap())
-        .expect("write the material");
 
-    let mut world = installed_world();
-    let handle = world
-        .resource::<AssetServer>()
-        .load::<SerializedMaterial>(mat_rel_path);
+    serialized.save_to_file(&path).unwrap();
+    let loaded = SerializedMaterial::load_from_file(&path).unwrap();
 
-    let mut texture_path = None;
-    for _ in 0..200 {
-        world.run_schedule(Tracking);
-        if let Some(loaded) = world
-            .resource::<Assets<SerializedMaterial>>()
-            .get(handle.id())
-        {
-            texture_path = Some(loaded.texture_path.clone());
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    assert_eq!(
-        texture_path,
-        Some(Some("res/textures/white.texture".into()))
-    );
+    assert_eq!(loaded.shader, serialized.shader);
+    assert_eq!(loaded.texture, serialized.texture);
+    assert_eq!(loaded.render_state, serialized.render_state);
 }
