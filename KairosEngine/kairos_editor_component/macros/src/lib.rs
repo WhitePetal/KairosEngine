@@ -43,9 +43,10 @@ use syn::{
 /// Generates:
 ///
 /// * `pub const SCENE: PanelId` in the module;
-/// * `impl PanelRegister for ScenePanel` (the only way to implement it: the
-///   seal lives in a crate-private module) and the `inventory::submit!` entry
-///   that `panels::catalog()` collects;
+/// * `impl PanelRegister for ScenePanel` and the `inventory::submit!` entry
+///   that `panels::catalog()` collects (the seal it satisfies is reachable
+///   only inside the component crate; in-crate code can still repeat these
+///   impls by hand, so the attribute is the supported way, not a hard seal);
 /// * the factory: `Default::default()`, or the function named by
 ///   `create = path` (`fn(&PanelContext) -> Self`) for a panel that needs the
 ///   injected identity;

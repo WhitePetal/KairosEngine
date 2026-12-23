@@ -11,8 +11,10 @@
 //! public vocabulary at `panels::SCENE`. A file that nothing declares is never
 //! compiled, so its `#[panel]` submission never runs.
 //!
-//! Panels are defined here and nowhere else: `PanelRegister` is sealed, so only
-//! `#[panel]` can implement it, and `Panel` requires it.
+//! Panels are defined here and nowhere else: `PanelRegister` is sealed against
+//! other crates, and `Panel` requires it. In this crate the seal cannot tell a
+//! `#[panel]` expansion from a hand-written impl; the compiler note on the
+//! missing seal points back to the attribute.
 //!
 //! `about` is the first panel ported from the legacy `kairos_editor` whose
 //! body has real content (the others are still demo bodies that establish the

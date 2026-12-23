@@ -114,7 +114,16 @@ extern crate self as kairos_editor_component;
 
 /// The seals behind the declaration macros: unreachable outside this crate, so
 /// a panel or shared style cannot be registered by hand.
+///
+/// A seal only stops other crates. Code in this crate can repeat the impls a
+/// declaration macro expands to; the `#[diagnostic::on_unimplemented]` notes
+/// on the sealed supertraits point anyone who reaches for that back to the macro.
 pub(crate) mod __sealed {
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not declared with the `#[panel]` attribute",
+        label = "`#[panel]` also generates the seal this impl is missing",
+        note = "remove the manual `impl Sealed` / `impl PanelRegister`, then put `#[panel(NAME = \"panel.id\")]` above `impl Panel for {Self}`"
+    )]
     pub trait Sealed {}
 
     /// The erasure half of `SharedStyle`, implemented only by the

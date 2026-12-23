@@ -58,10 +58,15 @@ pub use kairos_editor_core::PanelInstanceId;
 /// compile. The attribute also submits the [`PanelDef`] to the link-section
 /// table.
 ///
-/// **Sealed.** The supertrait is only reachable inside this crate, so a panel
-/// cannot implement this by hand, and panels are defined in this crate only.
-/// The seal is what makes "implements `Panel` but was never registered"
-/// impossible rather than merely discouraged.
+/// **Sealed.** The supertrait is only reachable inside this crate, so other
+/// crates cannot implement this by hand. Inside this crate a seal cannot tell
+/// a macro expansion from hand-written code: `#[panel]` is the supported way,
+/// and the compiler's note points back to it when the seal is skipped.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not declared with the `#[panel]` attribute",
+    label = "add `#[panel(NAME = \"panel.id\")]` above the `impl Panel for {Self}` block",
+    note = "`#[panel]` generates `PanelRegister`, the seal and the factory registration; a hand-written impl registers nothing"
+)]
 pub trait PanelRegister: crate::__sealed::Sealed {
     /// Stable kind id: the key in `LayoutState` and persisted layouts.
     fn panel_id(&self) -> PanelId;

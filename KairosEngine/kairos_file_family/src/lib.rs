@@ -149,9 +149,18 @@ pub struct FileFamilyDef {
 
 #[doc(hidden)]
 pub mod __sealed {
-    /// Only the declaration macro may implement a [`super::FileFamily`].
-    /// This is a seal in the same sense as the editor's panel registration:
-    /// the path is reachable for macro expansion, not part of the public API.
+    /// The seal behind the declaration macro.
+    ///
+    /// The macro expands in the crates that declare assets, so this module has
+    /// to stay reachable from them: unlike the editor's crate-private panel
+    /// seal, it is a `#[doc(hidden)]` convention rather than an access
+    /// barrier. The compiler note on the missing impl points back to the
+    /// attribute.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not declared with the `#[file_family]` attribute",
+        label = "`#[file_family]` also generates the seal this impl is missing",
+        note = "remove the manual `impl Sealed`; put `#[file_family(...)]` on `impl FileFamily for {Self}` or `impl Asset for {Self}` (`#[file_family(internal)]` for a runtime-only asset)"
+    )]
     pub trait Sealed {}
 }
 
@@ -160,6 +169,11 @@ pub mod __sealed {
 /// Every `Asset` implements this trait. `FAMILIES` is empty for a runtime
 /// value that is not a file family (a loaded folder, an edit buffer, and so
 /// on); the `internal` declaration exists so that even that answer is explicit.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no `#[file_family]` declaration",
+    label = "declare this type with `#[file_family(...)]`",
+    note = "put `#[file_family(...)]` on `impl FileFamily for {Self}` or `impl Asset for {Self}`; use `#[file_family(internal)]` for a runtime-only asset"
+)]
 pub trait FileFamily: __sealed::Sealed + 'static {
     /// Every file family this type declares.
     const FAMILIES: &'static [FileFamilyDef];
