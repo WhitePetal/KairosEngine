@@ -396,9 +396,21 @@ mod tests {
     }
 
     #[test]
-    fn assets_menu_opens_the_asset_libraries_manager() {
+    fn the_window_menu_opens_the_asset_libraries_manager() {
+        let mut harness = Harness::new();
+        let window = harness.text_rect("Window").expect("the Window menu label");
+        let _ = harness.click(window.center());
+        harness.time += 2.0;
+        let asset = harness
+            .text_rect("Asset")
+            .expect("the Window menu Asset submenu is painted");
+        // egui opens a submenu when its entry is hovered.
+        let _ = harness.actions(vec![Event::PointerMoved(asset.center())]);
+        let item = harness
+            .text_rect("Asset Libraries")
+            .expect("the Asset submenu item is painted");
         assert_eq!(
-            click_assets_item("Asset Libraries…"),
+            harness.click(item.center()),
             vec![Action::Layout(LayoutAction::ShowPanel {
                 panel: panels::ASSET_LIBRARIES,
             })]

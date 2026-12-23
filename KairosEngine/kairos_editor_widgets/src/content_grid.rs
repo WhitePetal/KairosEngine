@@ -27,6 +27,10 @@
 //!   pitch. In grid mode each cell's painted face is inset from its pitch by
 //!   `ContentGridStyle::column_gap` horizontally and `row_gap` below, so
 //!   neighbouring tiles (and their hover/selection fills) never touch.
+//! - **Grid cells name themselves on hover.** In grid mode a cell shows the
+//!   caller-supplied `tooltip` (the full file name including its suffix, or the
+//!   folder name) after egui's usual tooltip delay. List rows do not repeat the
+//!   name they already show in their label and suffix column.
 //! - **The grid, not a cell, is the keyboard focus unit.** Cells sense clicks
 //!   and drags but never take keyboard focus themselves; the grid claims one
 //!   focusable rect under the rows, requests focus on any primary click (a cell
@@ -55,7 +59,9 @@
 //!   focus as [`ContentGridOutput::edit_committed`], Escape as
 //!   [`ContentGridOutput::edit_cancelled`]. The buffer belongs to the panel and
 //!   is never reverted or validated here: a rejected commit keeps the editor
-//!   open simply because the panel passes it again next frame.
+//!   open simply because the panel passes it again next frame. A grid label
+//!   narrower than its buffer switches to left alignment so egui's singleline
+//!   editor scrolls horizontally with the caret instead of hiding the name.
 //!
 //! Icons are runtime image files painted through [`crate::ui_image::paint`]; a
 //! host-decoded texture thumbnail ([`ContentGridItem::thumbnail`]) is painted in
@@ -325,6 +331,12 @@ pub struct ContentGridMetrics {
 pub struct ContentGridItem<'a> {
     /// Cell text (a file's stem or a folder's full name).
     pub label: &'a str,
+    /// What hovering the cell shows in grid mode: the full name with the suffix
+    /// for a file, or the folder name. [`None`] suppresses the tooltip; list
+    /// rows ignore it because their label and suffix already show the full
+    /// name. The widget only displays this caller-supplied text — it does not
+    /// reconstruct the name from `label` and `suffix`.
+    pub tooltip: Option<&'a str>,
     /// Right-aligned trailing text, typically a file extension (list mode only;
     /// grid mode ignores it).
     pub suffix: Option<&'a str>,
@@ -364,16 +376,23 @@ pub struct ContentGridOutput<Id> {
     /// Primary click on the grid's empty space (below the rows, the trailing
     /// gap after the last row, or the side padding): clear the selection.
     pub background_clicked: bool,
+    /// Secondary click on the same empty space as [`Self::background_clicked`].
+    ///
+    /// The panel opens the current folder's context menu at [`Self::secondary_pos`].
+    /// A right-click on a cell is reported through [`Self::secondary_clicked`]
+    /// instead, never both.
+    pub background_secondary_clicked: bool,
 
     /// Item right-clicked this frame (the primary click is [`Self::clicked`]).
     ///
     /// The panel owns the context menu: the widget only reports which item was
     /// right-clicked and where, and never opens or positions a popup itself.
     pub secondary_clicked: Option<Id>,
-    /// Pointer position of [`Self::secondary_clicked`], in screen points.
+    /// Pointer position of [`Self::secondary_clicked`] or
+    /// [`Self::background_secondary_clicked`], in screen points.
     ///
-    /// The panel anchors its context menu here; `None` when no item was
-    /// right-clicked this frame.
+    /// The panel anchors its context menu here; `None` when neither channel
+    /// reported a right click this frame.
     pub secondary_pos: Option<Pos2>,
 
     /// Cell a drag started on this frame: the drag source, and the panel's
@@ -436,6 +455,7 @@ impl<Id> Default for ContentGridOutput<Id> {
             hovered: None,
             focused: false,
             background_clicked: false,
+            background_secondary_clicked: false,
             secondary_clicked: None,
             secondary_pos: None,
             drag_started: None,
@@ -728,6 +748,18 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
                         // also turn Enter into a fake click.
                         let response =
                             ui.interact(cell_rect, egui_item_id, Sense::CLICK | Sense::DRAG);
+                        // Only grid mode needs the tooltip: list rows show the
+                        // name and its suffix inline. The inline editor owns
+                        // the label while renaming, so it suppresses the
+                        // tooltip too.
+                        let response = if !metrics.list
+                            && !editing_this_item
+                            && let Some(tooltip) = data.tooltip
+                        {
+                            response.on_hover_text(tooltip)
+                        } else {
+                            response
+                        };
                         let hovered = response.hovered();
                         let layout = cell_layout(cell_rect, style, icon_size, metrics.list);
                         paint_cell(
@@ -860,6 +892,12 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
             // Clicking the grid's empty space focuses it, like clicking a cell.
             output.background_clicked = true;
             ui.memory_mut(|memory| memory.request_focus(grid_id));
+        }
+        if grid_response.secondary_clicked() && output.secondary_clicked.is_none() {
+            // The cell responses won the hit test above; reaching the grid's own
+            // response means the pointer was on its blank area.
+            output.background_secondary_clicked = true;
+            output.secondary_pos = ui.input(|input| input.pointer.interact_pos());
         }
         // egui's focus-lock filter is installed one frame late, so on the very
         // first frame after the grid gained focus egui may have already acted on
@@ -1188,7 +1226,19 @@ fn draw_editor(
     // editor sets the same).
     child.visuals_mut().selection.stroke = Stroke::new(1.0, style.text);
 
-    let align = if centered {
+    // egui's singleline horizontal scrolling only runs when the text is
+    // left-aligned (`align_offset.x == 0`). Centering a text that is wider than
+    // the cell therefore clips the name and moving the caret cannot reveal the
+    // hidden end. Keep short grid names centered, but switch to the normal
+    // left-aligned editable field once the buffer outgrows the label rect.
+    let mut measure = LayoutJob::simple_singleline(
+        buffer.clone(),
+        FontId::proportional(style.text_size),
+        style.text,
+    );
+    measure.keep_trailing_whitespace = true;
+    let text_width = ui.painter().layout_job(measure).size().x;
+    let align = if centered && text_width <= label.width() {
         Align2::CENTER_CENTER
     } else {
         Align2::LEFT_CENTER
@@ -1292,6 +1342,7 @@ mod tests {
     #[derive(Clone, Copy)]
     struct ItemSpec {
         label: &'static str,
+        tooltip: Option<&'static str>,
         suffix: Option<&'static str>,
         icon: Option<&'static str>,
         thumbnail: Option<TextureId>,
@@ -1302,6 +1353,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 label: "item",
+                tooltip: None,
                 suffix: None,
                 icon: None,
                 thumbnail: None,
@@ -1471,6 +1523,7 @@ mod tests {
                 let spec = describe(id);
                 ContentGridItem {
                     label: spec.label,
+                    tooltip: spec.tooltip,
                     suffix: spec.suffix,
                     icon: spec.icon,
                     thumbnail: spec.thumbnail,
@@ -1945,6 +1998,7 @@ mod tests {
         assert_eq!(out.clicked, None, "a right click must not select the cell");
         assert_eq!(out.double_clicked, None);
         assert!(!out.background_clicked);
+        assert!(!out.background_secondary_clicked);
         assert!(!out.focused, "a right click must not move keyboard focus");
 
         // Once the grid owns keyboard focus, a context-menu press keeps it: the
@@ -2058,6 +2112,69 @@ mod tests {
         assert!(out.focused);
     }
 
+    /// A secondary click on empty grid space is the panel's hook for the
+    /// current folder's context menu. It is one channel or the other — never
+    /// both the cell and the background.
+    #[test]
+    fn right_clicking_empty_grid_space_reports_the_background_and_pointer() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(4);
+        let describe = |_id: usize| ItemSpec::default();
+        let at = pos2(300.0, 180.0);
+
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let (_, out) = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            right_click(at),
+        );
+        assert!(out.background_secondary_clicked);
+        assert_eq!(out.secondary_clicked, None);
+        assert_eq!(out.secondary_pos, Some(at));
+        assert_eq!(out.clicked, None);
+        assert!(!out.background_clicked);
+
+        // List mode has the same blank surface below its rows.
+        let ctx = Context::default();
+        let _ = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let (_, out) = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            right_click(pos2(100.0, 100.0)),
+        );
+        assert!(out.background_secondary_clicked);
+        assert_eq!(out.secondary_clicked, None);
+    }
+
     /// Hovering a cell highlights it and reports the hovered id.
     #[test]
     fn hovering_a_grid_cell_paints_the_hover_fill() {
@@ -2095,6 +2212,122 @@ mod tests {
             .map(|(rect, _)| rect)
             .collect();
         assert_eq!(hovered, vec![grid_cell(1, &style, 48.0)]);
+    }
+
+    /// Grid cells name the hovered element in full; list rows already show the
+    /// name and suffix inline, so they do not add a tooltip.
+    #[test]
+    fn grid_cells_show_a_full_name_tooltip_and_list_rows_do_not() {
+        let style = style();
+        let items = ids(2);
+        let describe = |id: usize| ItemSpec {
+            label: if id == 0 { "hero" } else { "files" },
+            tooltip: Some(if id == 0 { "hero.png" } else { "files" }),
+            suffix: (id == 0).then_some("png"),
+            ..ItemSpec::default()
+        };
+        let short_delay = |ctx: &Context| {
+            ctx.all_styles_mut(|style| {
+                style.interaction.tooltip_delay = 0.0;
+                style.interaction.show_tooltips_only_when_still = false;
+            });
+        };
+
+        let ctx = Context::default();
+        short_delay(&ctx);
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let mut time = 0.1;
+        let mut output = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            time,
+            Extras::default(),
+            hover(grid_cell(0, &style, 48.0).center()),
+        )
+        .0;
+        for _ in 0..10 {
+            if text_rects(&output)
+                .iter()
+                .any(|(text, ..)| text == "hero.png")
+            {
+                break;
+            }
+            time += 0.016;
+            output = draw(
+                &ctx,
+                &items,
+                48.0,
+                &style,
+                &describe,
+                time,
+                Extras::default(),
+                Vec::new(),
+            )
+            .0;
+        }
+        assert!(
+            text_rects(&output)
+                .iter()
+                .any(|(text, ..)| text == "hero.png"),
+            "hovering the grid cell shows its full file name: {:?}",
+            text_rects(&output)
+        );
+
+        let ctx = Context::default();
+        short_delay(&ctx);
+        let _ = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let mut output = draw(
+            &ctx,
+            &items,
+            0.0,
+            &style,
+            &describe,
+            0.1,
+            Extras::default(),
+            hover(list_row(0, &style).center()),
+        )
+        .0;
+        for step in 0..4 {
+            output = draw(
+                &ctx,
+                &items,
+                0.0,
+                &style,
+                &describe,
+                0.116 + 0.016 * step as f64,
+                Extras::default(),
+                Vec::new(),
+            )
+            .0;
+        }
+        assert!(
+            !text_rects(&output)
+                .iter()
+                .any(|(text, ..)| text == "hero.png"),
+            "list rows do not show the grid tooltip: {:?}",
+            text_rects(&output)
+        );
     }
 
     /// The selected cells paint the rounded selection fill over exactly their
@@ -4165,6 +4398,140 @@ mod tests {
         assert!(!out.edit_cancelled);
         assert_eq!(buffer, "x");
         assert_eq!(out.clicked, None);
+    }
+
+    /// The viewport of one painted text run: its painted galley rect and the
+    /// clip rect that decides which part of it is actually visible.
+    fn painted_text_rect_and_clip(output: &FullOutput, wanted: &str) -> Option<(Rect, Rect)> {
+        output.shapes.iter().find_map(|clipped| {
+            if let Shape::Text(text) = &clipped.shape
+                && text.galley.text() == wanted
+            {
+                Some((
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                    clipped.clip_rect,
+                ))
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn grid_rename_scrolls_a_long_name_to_follow_the_caret() {
+        let ctx = Context::default();
+        let style = style();
+        let items = ids(2);
+        let long = "a very long label that will not fit in a cell";
+        let describe = |id: usize| ItemSpec {
+            label: if id == 0 { long } else { "ok" },
+            ..ItemSpec::default()
+        };
+        let mut buffer = long.to_owned();
+        let _ = draw(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0.0,
+            Extras::default(),
+            Vec::new(),
+        );
+        let _ = draw_editing(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0,
+            &mut buffer,
+            0.1,
+            Vec::new(),
+        );
+        let (at_end, _) = draw_editing(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0,
+            &mut buffer,
+            0.2,
+            Vec::new(),
+        );
+        let (text_rect, clip) =
+            painted_text_rect_and_clip(&at_end, long).expect("the editor's long text is painted");
+        assert!(
+            text_rect.width() > clip.width(),
+            "precondition: the name is wider than the editor viewport: {text_rect:?} vs {clip:?}"
+        );
+        assert!(
+            text_rect.right() <= clip.right() + 1.0 && text_rect.right() >= clip.right() - 1.5,
+            "with the caret at the end, horizontal scrolling reveals the name's tail: {text_rect:?} vs {clip:?}"
+        );
+        assert!(
+            text_rect.left() < clip.left(),
+            "the text was scrolled: {text_rect:?} vs {clip:?}"
+        );
+
+        let _ = draw_editing(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0,
+            &mut buffer,
+            0.3,
+            key(Key::Home),
+        );
+        let (at_home, _) = draw_editing(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0,
+            &mut buffer,
+            0.4,
+            Vec::new(),
+        );
+        let (text_rect, clip) = painted_text_rect_and_clip(&at_home, long)
+            .expect("the editor's long text is still painted");
+        assert!(
+            text_rect.left() <= clip.left() + 1.5 && text_rect.left() >= clip.left() - 1.5,
+            "with the caret back at the start, the name's beginning is in view: {text_rect:?} vs {clip:?}"
+        );
+
+        let _ = draw_editing(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0,
+            &mut buffer,
+            0.5,
+            key(Key::End),
+        );
+        let (at_end, _) = draw_editing(
+            &ctx,
+            &items,
+            48.0,
+            &style,
+            &describe,
+            0,
+            &mut buffer,
+            0.6,
+            Vec::new(),
+        );
+        let (text_rect, clip) = painted_text_rect_and_clip(&at_end, long)
+            .expect("the editor's long text is still painted");
+        assert!(
+            text_rect.right() <= clip.right() + 1.0 && text_rect.right() >= clip.right() - 1.5,
+            "moving the caret back to the end scrolls the name's tail into view: {text_rect:?} vs {clip:?}"
+        );
     }
 
     /// Cells are mouse targets, not Tab stops: Tab leaves the grid (so the

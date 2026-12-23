@@ -168,6 +168,10 @@ pub(crate) fn content_item<'a>(
     let label = display_name(name, is_folder);
     Some(ContentGridItem {
         label,
+        // The grid tooltip always names the element in full, even though the
+        // file's visible label drops the extension (the list's suffix column
+        // carries it only in list mode).
+        tooltip: Some(name),
         suffix: if is_folder { None } else { suffix(name) },
         icon,
         thumbnail,
@@ -661,6 +665,12 @@ mod tests {
 
         assert_eq!(cell("Cargo.toml").label, "Cargo");
         assert_eq!(cell("Cargo.lock").label, "Cargo");
+        assert_eq!(
+            cell("Cargo.toml").tooltip,
+            Some("Cargo.toml"),
+            "the grid tooltip carries the complete file name, extension included"
+        );
+        assert_eq!(cell("res").tooltip, Some("res"));
         assert_eq!(cell("Cargo.lock").suffix, Some("lock"));
         assert_eq!(
             cell("Cargo.toml").suffix,

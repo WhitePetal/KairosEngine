@@ -473,9 +473,12 @@ impl EditorApp {
 
         // 1. Host work that completed since the last frame. It joins the
         // completions an effect produced last frame: both are actions waiting
-        // for the reducer. An external change also invalidates every decoded
-        // preview: the image behind a path may be a different image now.
-        let mut events = self.project.poll(now);
+        // for the reducer. A watcher report also names the project paths whose
+        // previews may have changed; only those are invalidated, and they stay
+        // painted until their background decode lands.
+        let project_poll = self.project.poll(now);
+        let mut events = project_poll.actions;
+        let changed_paths = project_poll.changed_paths;
         events.extend(self.external_launchers.poll(now));
         events.extend(self.asset_libraries.poll());
         let external_change = events.iter().any(|action| {
@@ -487,9 +490,6 @@ impl EditorApp {
                 })
             )
         });
-        if external_change {
-            self.host_view.thumbnails.clear();
-        }
         self.inbox.extend(events);
         // An external change may have touched a source file. Re-check for
         // conflicts — this only prompts; a clean source change still waits for
@@ -504,7 +504,35 @@ impl EditorApp {
         if batch.iter().any(may_change_project_records) {
             self.catalog_dirty = true;
         }
+        // A successful file operation reports where its entries went before
+        // the follow-up scan replaces the tree. Carry the cached previews over
+        // first so neither the old row (still drawn this frame) nor the new row
+        // has to fall back to its type icon. The watcher's later report for the
+        // same paths then refreshes the new path in the background.
+        let root = self.state.project.root.to_string_lossy().into_owned();
+        for action in &batch {
+            if let Action::Project(ProjectAction::FsCompleted {
+                result: Ok(outcome),
+                ..
+            }) = action
+            {
+                self.host_view.thumbnails.rename(&root, &outcome.moved);
+            }
+        }
+        if !changed_paths.is_empty() {
+            self.host_view.thumbnails.invalidate(&root, &changed_paths);
+        }
+        let scanned = batch
+            .iter()
+            .any(|action| matches!(action, Action::Project(ProjectAction::Scanned { .. })));
         self.apply_actions(batch);
+        if scanned && !self.state.project.scan.running {
+            // The tree now names only paths that exist: release the old-path
+            // aliases a completed rename kept alive for the preceding frames.
+            // A stale scan (superseded by a newer request in the same batch)
+            // leaves the tree unchanged, so only prune when no scan is running.
+            self.host_view.thumbnails.prune_missing();
+        }
 
         // 3. Instances and tabs must match the layout before effects run: a
         // placement effect for a panel whose instance does not exist yet would
@@ -1330,6 +1358,83 @@ mod tests {
                 )
                 .is_some(),
             "the tree holds what the walk found"
+        );
+    }
+
+    #[test]
+    fn a_completed_rename_keeps_the_cached_texture_thumbnail() {
+        use kairos_editor_core::project::{FsOpId, FsOutcome, NodeKind, ScanEntry};
+
+        scratch_style_root();
+        let dir = tempfile::tempdir().expect("temp project");
+        let root = dir.path().to_path_buf();
+        let old_path = root.join("a.png");
+        let new_path = root.join("b.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([200, 40, 40, 255]))
+            .save(&old_path)
+            .expect("write texture fixture");
+        let ctx = egui::Context::default();
+        let mut app = build_with_root(root.clone());
+        let old_relative =
+            kairos_editor_core::project::RelPath::parse("a.png").expect("fixture path");
+        let new_relative =
+            kairos_editor_core::project::RelPath::parse("b.png").expect("fixture path");
+        app.state.project.tree.assemble(
+            &[ScanEntry {
+                path: old_relative.clone(),
+                kind: NodeKind::File,
+            }],
+            &[],
+            false,
+        );
+
+        let root_text = root.to_string_lossy().into_owned();
+        let mut old_id = None;
+        for _ in 0..200 {
+            if let Some(id) = app.host_view.thumbnails.get(&ctx, &root_text, "a.png") {
+                old_id = Some(id);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let old_id = old_id.expect("the texture preview is ready before the rename");
+
+        std::fs::rename(&old_path, &new_path).expect("rename the fixture");
+        app.inbox
+            .push_back(Action::Project(ProjectAction::FsCompleted {
+                op: FsOpId::default(),
+                result: Ok(FsOutcome::renamed(
+                    old_relative.clone(),
+                    new_relative.clone(),
+                )),
+            }));
+        app.begin_frame(&ctx);
+
+        assert_eq!(
+            app.host_view.thumbnails.get(&ctx, &root_text, "b.png"),
+            Some(old_id),
+            "the renamed texture keeps its ready preview instead of falling back and decoding again"
+        );
+        assert_eq!(
+            app.host_view.thumbnails.get(&ctx, &root_text, "a.png"),
+            Some(old_id),
+            "the old path stays painted until the follow-up scan replaces the tree"
+        );
+
+        app.begin_frame(&ctx);
+        assert!(
+            app.state.project.tree.find(&new_relative).is_some(),
+            "the completed rename's follow-up scan lands"
+        );
+        assert_eq!(
+            app.host_view.thumbnails.get(&ctx, &root_text, "b.png"),
+            Some(old_id),
+            "the new tree's row still paints the same ready preview"
+        );
+        assert_eq!(
+            app.host_view.thumbnails.get(&ctx, &root_text, "a.png"),
+            None,
+            "the scan drops the old path's alias now that the tree no longer names it"
         );
     }
 

@@ -26,7 +26,7 @@ use kairos_editor_widgets::text::TextStyle;
 
 use super::rows::{self, Icons};
 use super::style::ProjectStyle;
-use super::{RenameEdit, SearchState};
+use super::{Pane, RenameEdit, SearchState};
 use crate::frame::Frame;
 
 /// Inset of the first crumb / first scope tab from the header's left edge.
@@ -64,6 +64,9 @@ pub(crate) struct ContentOutput {
     pub secondary_clicked: Option<NodeId>,
     pub secondary_pos: Option<Pos2>,
     pub background_clicked: bool,
+    /// Right-click on the content body's empty space (including an empty folder
+    /// or a search with no hits): the panel opens the active folder's menu.
+    pub background_secondary_clicked: bool,
     pub edit_committed: bool,
     pub edit_cancelled: bool,
     pub focused: bool,
@@ -268,6 +271,10 @@ pub(crate) fn content(
                 output.background_clicked = true;
                 ui.memory_mut(|memory| memory.request_focus(empty_id));
             }
+            if empty.secondary_clicked() {
+                output.background_secondary_clicked = true;
+                output.secondary_pos = ui.input(|input| input.pointer.interact_pos());
+            }
             output.focused = ui.memory(|memory| memory.has_focus(empty_id));
             if search.is_active() {
                 empty_state(
@@ -298,6 +305,7 @@ pub(crate) fn content(
             |id| {
                 rows::content_item(tree, view, types, root, icons, id).unwrap_or(ContentGridItem {
                     label: "",
+                    tooltip: None,
                     suffix: None,
                     icon: None,
                     thumbnail: None,
@@ -311,7 +319,7 @@ pub(crate) fn content(
         if reset_scroll {
             grid = grid.reset_scroll();
         }
-        if let Some(edit) = rename.as_mut().filter(|edit| edit.in_content)
+        if let Some(edit) = rename.as_mut().filter(|edit| edit.pane == Pane::Content)
             && let Some(id) = tree.find(&edit.path)
         {
             grid = grid.editing(id, &mut edit.buffer);
@@ -326,6 +334,7 @@ pub(crate) fn content(
         output.secondary_clicked = grid.secondary_clicked;
         output.secondary_pos = grid.secondary_pos;
         output.background_clicked = grid.background_clicked;
+        output.background_secondary_clicked = grid.background_secondary_clicked;
         output.edit_committed = grid.edit_committed;
         output.edit_cancelled = grid.edit_cancelled;
         output.focused = grid.focused;

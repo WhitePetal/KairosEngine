@@ -32,10 +32,10 @@ const DEBOUNCE_WAIT: Duration = Duration::from_millis(300);
 /// Watches the project root for changes made outside the editor.
 ///
 /// Dropping the watcher stops the watching; the notifications arrive on the
-/// bundled channel and are drained by [`Watcher::take_change`].
+/// bundled channel and are drained by [`Watcher::take_changes`].
 pub(crate) struct Watcher {
     _backend: Debouncer<RecommendedWatcher, RecommendedCache>,
-    changed: Receiver<()>,
+    changed: Receiver<Vec<RelPath>>,
 }
 
 impl Watcher {
@@ -61,16 +61,27 @@ impl Watcher {
                 Ok(events) => {
                     // One notification per batch that contains at least one path
                     // worth rescanning. A batch of only ignored changes is not.
-                    let worth = events.iter().any(|event| {
-                        event
-                            .paths
-                            .iter()
-                            .any(|path| worth_a_rescan(path, &filter_root, &ignore, &system_dirs))
-                    });
+                    let mut worth = false;
+                    let mut changed = Vec::new();
+                    for event in &events {
+                        for path in &event.paths {
+                            if !worth_a_rescan(path, &filter_root, &ignore, &system_dirs) {
+                                continue;
+                            }
+                            worth = true;
+                            if let Some(relative) =
+                                watched_relative(path, &filter_root, &ignore, &system_dirs)
+                            {
+                                changed.push(relative);
+                            }
+                        }
+                    }
                     if worth {
+                        changed.sort();
+                        changed.dedup();
                         // `send` cannot block (unbounded) and a failure only means
                         // the watcher was dropped.
-                        let _ = sender.send(());
+                        let _ = sender.send(changed);
                     }
                 }
                 Err(errors) => {
@@ -90,15 +101,20 @@ impl Watcher {
         })
     }
 
-    /// Drain pending notifications, reporting whether anything under the watched
-    /// root changed since the last call.
-    pub(crate) fn take_change(&self) -> bool {
-        let mut changed = false;
+    /// Drain pending notifications, with the project-relative paths that caused
+    /// them. `Some` means at least one batch was worth a rescan even when the
+    /// paths are empty (an unclassifiable path outside the root).
+    pub(crate) fn take_changes(&self) -> Option<Vec<RelPath>> {
+        let mut changed: Option<Vec<RelPath>> = None;
         loop {
             match self.changed.try_recv() {
-                Ok(()) => changed = true,
+                Ok(mut paths) => changed.get_or_insert_with(Vec::new).append(&mut paths),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
+        }
+        if let Some(paths) = &mut changed {
+            paths.sort();
+            paths.dedup();
         }
         changed
     }
@@ -133,6 +149,28 @@ fn worth_a_rescan(path: &Path, root: &Path, ignore: &IgnoreRules, system_dirs: &
         return false;
     }
     true
+}
+
+/// The project-relative path of an event that is worth acting on.
+///
+/// The same filters as [`worth_a_rescan`], returning `None` for the paths that
+/// are deliberately ignored. An event outside the root can still force a rescan
+/// without having a project-relative path to invalidate.
+fn watched_relative(
+    path: &Path,
+    root: &Path,
+    ignore: &IgnoreRules,
+    system_dirs: &[String],
+) -> Option<RelPath> {
+    let relative = relative_to_root(path, root)?;
+    let relative = super::to_rel_path(&relative)?;
+    if relative.is_root() || ignore.is_ignored_path(&relative) {
+        return None;
+    }
+    if is_in_system(&relative, system_dirs) {
+        return None;
+    }
+    Some(relative)
 }
 
 /// The event path relative to the watched root.

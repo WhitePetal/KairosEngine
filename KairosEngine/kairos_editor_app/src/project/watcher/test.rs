@@ -18,15 +18,18 @@ const PATIENCE: Duration = Duration::from_secs(15);
 /// dropped cannot still be in flight.
 const QUIET: Duration = Duration::from_millis(700);
 
-fn wait_for_change(watcher: &Watcher, timeout: Duration) -> bool {
+fn wait_for_change(
+    watcher: &Watcher,
+    timeout: Duration,
+) -> Option<Vec<kairos_editor_core::project::RelPath>> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if watcher.take_change() {
-            return true;
+        if let Some(paths) = watcher.take_changes() {
+            return Some(paths);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    false
+    None
 }
 
 fn start(dir: &tempfile::TempDir) -> Watcher {
@@ -38,7 +41,10 @@ fn starting_the_watcher_is_not_a_change() {
     let dir = tempfile::TempDir::new().expect("a temp dir");
     let watcher = start(&dir);
 
-    assert!(!watcher.take_change(), "construction alone must not rescan");
+    assert!(
+        watcher.take_changes().is_none(),
+        "construction alone must not rescan"
+    );
 }
 
 /// A file written by another program is the case the editor cannot see any other
@@ -51,8 +57,26 @@ fn a_change_outside_the_editor_is_reported() {
     fs::write(dir.path().join("hero.wgsl"), "// hero").expect("write the file");
 
     assert!(
-        wait_for_change(&watcher, PATIENCE),
+        wait_for_change(&watcher, PATIENCE).is_some(),
         "writing a file under the root must reach the watcher"
+    );
+}
+
+#[test]
+fn a_change_reports_the_changed_project_relative_path() {
+    let dir = tempfile::TempDir::new().expect("a temp dir");
+    let nested = dir.path().join("res/shaders");
+    fs::create_dir_all(&nested).expect("the nested directory");
+    let watcher = start(&dir);
+
+    fs::write(nested.join("shader.wgsl"), "// shader").expect("write the file");
+
+    let changes = wait_for_change(&watcher, PATIENCE).expect("the file change is reported");
+    let expected =
+        kairos_editor_core::project::RelPath::parse("res/shaders/shader.wgsl").expect("path");
+    assert!(
+        changes.contains(&expected),
+        "the watcher carries the changed relative path so only its preview is invalidated: {changes:?}"
     );
 }
 
@@ -66,7 +90,7 @@ fn a_nested_change_is_reported() {
     fs::write(nested.join("shader.wgsl"), "// shader").expect("write the file");
 
     assert!(
-        wait_for_change(&watcher, PATIENCE),
+        wait_for_change(&watcher, PATIENCE).is_some(),
         "writing a file below the root must reach the watcher"
     );
 }
@@ -84,7 +108,7 @@ fn a_change_in_an_ignored_directory_is_not_reported() {
     std::thread::sleep(QUIET);
 
     assert!(
-        !watcher.take_change(),
+        watcher.take_changes().is_none(),
         "a build artifact must not trigger a project rescan"
     );
 }
@@ -101,7 +125,7 @@ fn a_change_under_a_system_directory_is_not_reported() {
     std::thread::sleep(QUIET);
 
     assert!(
-        !watcher.take_change(),
+        watcher.take_changes().is_none(),
         "the editor's own log writes must not trigger a project rescan"
     );
 }

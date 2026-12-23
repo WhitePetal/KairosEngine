@@ -59,6 +59,19 @@ use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
 use style::ProjectStyle;
 
+/// Which of the project panel's two panes an interaction belongs to: the folder
+/// tree on the left or the content pane on the right.
+///
+/// A menu remembers the pane it was opened from so its command lands there, a
+/// rename remembers where its editor is drawn, a pending create remembers where
+/// the new row starts renaming, and a drag remembers which pane owns the
+/// highlighted drop target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pane {
+    Tree,
+    Content,
+}
+
 /// The row context menu: the row it targets, where it opened, and whether it is
 /// still up.
 ///
@@ -70,8 +83,12 @@ struct RowMenu {
     pos: Pos2,
     open: bool,
     /// Opened from the content pane rather than the tree: rename edits in place
-    /// in the grid, and a create lands in the content view (see [`MenuSource`]).
-    in_content: bool,
+    /// in the grid, and a create lands in the content view (see [`Pane`]).
+    pane: Pane,
+    /// Opened on the content pane's blank area: `path` is the active folder
+    /// itself, not a visible row. Creates still land in the content view, while
+    /// Rename must use that folder's tree row because no content cell shows it.
+    background: bool,
 }
 
 /// The panel's half of the inline rename editor.
@@ -85,7 +102,7 @@ struct RenameEdit {
     error: Option<String>,
     /// Where the inline editor is drawn: the grid cell (content pane) or the
     /// tree row. A rename started in one pane must not open an editor in both.
-    in_content: bool,
+    pane: Pane,
 }
 
 /// The delete confirmation dialog and where its title strip has been dragged.
@@ -97,29 +114,17 @@ struct DeleteDialog {
     offset: Vec2,
 }
 
-/// Which pane's drop target the pointer is on while a drag is in flight.
-///
-/// The tree and the content grid both report the item under the pointer; the
-/// panel resolves the one that is actually under the pointer to a folder and
-/// highlights it in that pane only. A content folder is a target directly; a
-/// tree row targets the nearest folder owning it ([`drop_directory`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DragSurface {
-    Tree,
-    Content,
-}
-
 /// A project drag in flight: the entries being moved, the pointer, and the
 /// directory the pointer would drop them into (validated against the tree).
 ///
 /// It can start on a tree row or on a content cell; either way the payload, the
 /// ghost and the move rules are the panel's, because the widgets have no domain
-/// types (T2). `target_surface` says which pane owns the highlighted target.
+/// types (T2). `target_pane` says which pane owns the highlighted target.
 struct DragMove {
     sources: Vec<RelPath>,
     pos: Pos2,
     target: Option<RelPath>,
-    target_surface: Option<DragSurface>,
+    target_pane: Option<Pane>,
     /// What the ghost shows: the single entry's display name, or the count.
     label: String,
 }
@@ -147,14 +152,7 @@ struct PendingCreate {
     generation: u64,
     /// Which pane the create came from: the new row starts renaming in the same
     /// pane (grid cell or tree row).
-    in_content: bool,
-}
-
-/// Which pane a menu command was issued from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MenuSource {
-    Tree,
-    Content,
+    pane: Pane,
 }
 
 /// The panel's search state (per-frame intent, D13: not persisted).
@@ -434,7 +432,9 @@ impl Panel for ProjectPanel {
                 ui,
                 project,
                 command,
-                MenuSource::Content,
+                Pane::Content,
+                false,
+                scroll_to,
                 search,
                 rename,
                 pending_create,
@@ -506,7 +506,7 @@ impl Panel for ProjectPanel {
             && pending_create.is_none()
             && let Some(edit) = rename.as_ref()
         {
-            if edit.in_content {
+            if edit.pane == Pane::Content {
                 *content_scroll_to = Some(edit.path.clone());
             } else {
                 *scroll_to = Some(edit.path.clone());
@@ -543,7 +543,7 @@ impl Panel for ProjectPanel {
         // of leaving an invisible rename that holds the keyboard shortcuts
         // hostage (`modal_owner`). The tree path keeps its old behaviour.
         let hidden_content_rename = rename.as_ref().is_some_and(|edit| {
-            edit.in_content
+            edit.pane == Pane::Content
                 && !content_items.iter().any(|id| {
                     project
                         .tree
@@ -630,7 +630,7 @@ impl Panel for ProjectPanel {
         let project_view = &project.view;
         let editing_id = rename
             .as_ref()
-            .filter(|edit| !edit.in_content)
+            .filter(|edit| edit.pane == Pane::Tree)
             .and_then(|edit| project.tree.find(&edit.path));
         // The drop highlight is the panel's decision (the target is validated),
         // so the widget only paints the row it is told about. Only the pane
@@ -638,7 +638,7 @@ impl Panel for ProjectPanel {
         // also happens to be an expanded tree row must not light up both.
         let highlight_id = drag
             .as_ref()
-            .filter(|state| state.target_surface == Some(DragSurface::Tree))
+            .filter(|state| state.target_pane == Some(Pane::Tree))
             .and_then(|state| state.target.as_ref())
             .and_then(|path| project.tree.find(path));
         // A drag started in the tree is already known to the content pane on
@@ -681,7 +681,7 @@ impl Panel for ProjectPanel {
         let content_drag_active = drag_in_flight || tree_output.dragging;
         let content_highlight_id = drag
             .as_ref()
-            .filter(|state| state.target_surface == Some(DragSurface::Content))
+            .filter(|state| state.target_pane == Some(Pane::Content))
             .and_then(|state| state.target.as_ref())
             .and_then(|path| {
                 content_items.iter().copied().find(|id| {
@@ -838,6 +838,7 @@ impl Panel for ProjectPanel {
             rename,
             pending_create,
             delete_confirm,
+            scroll_to,
             out,
         );
         delete_dialog(ui, frame, delete_confirm, out);
@@ -1200,7 +1201,8 @@ fn row_actions(
             path: node.path.clone(),
             pos: output.secondary_pos.unwrap_or_else(|| pos2(0.0, 0.0)),
             open: true,
-            in_content: false,
+            pane: Pane::Tree,
+            background: false,
         });
     }
 }
@@ -1244,6 +1246,7 @@ fn row_context_menu(
     rename: &mut Option<RenameEdit>,
     pending_create: &mut Option<PendingCreate>,
     delete_confirm: &mut Option<DeleteDialog>,
+    scroll_to: &mut Option<RelPath>,
     out: &mut UiOut,
 ) {
     let Some(state) = menu.as_mut() else {
@@ -1251,11 +1254,8 @@ fn row_context_menu(
     };
     let path = state.path.clone();
     let pos = state.pos;
-    let source = if state.in_content {
-        MenuSource::Content
-    } else {
-        MenuSource::Tree
-    };
+    let pane = state.pane;
+    let background = state.background;
     let Some(node) = project.tree.get(&path) else {
         // The row vanished under the menu (a watcher rescan): drop it whole.
         *menu = None;
@@ -1268,6 +1268,7 @@ fn row_context_menu(
     } else {
         path.parent().unwrap_or_default()
     };
+    let is_root = path.is_root();
 
     let mut command: Option<MenuCommand> = None;
     let mut open = state.open;
@@ -1285,17 +1286,17 @@ fn row_context_menu(
             );
         });
         menu::menu_separator(ui);
-        if menu::menu_item(ui, "Rename").clicked() {
+        if menu::menu_item_enabled(ui, "Rename", !is_root).clicked() {
             command = Some(MenuCommand::Rename { path: path.clone() });
         }
-        if menu::menu_item(ui, "Copy Path").clicked() {
+        if menu::menu_item_enabled(ui, "Copy Path", !is_root).clicked() {
             command = Some(MenuCommand::CopyPath { path: path.clone() });
         }
         if menu::menu_item(ui, "Reveal").clicked() {
             command = Some(MenuCommand::Reveal { path: path.clone() });
         }
         menu::menu_separator(ui);
-        if menu::menu_item(ui, "Delete").clicked() {
+        if menu::menu_item_enabled(ui, "Delete", !is_root).clicked() {
             command = Some(MenuCommand::Delete {
                 paths: delete_targets(project, &path),
             });
@@ -1313,7 +1314,9 @@ fn row_context_menu(
             ui,
             project,
             command,
-            source,
+            pane,
+            background,
+            scroll_to,
             search,
             rename,
             pending_create,
@@ -1369,7 +1372,9 @@ fn apply_menu_command(
     ui: &mut Ui,
     project: &ProjectState,
     command: MenuCommand,
-    source: MenuSource,
+    pane: Pane,
+    background: bool,
+    scroll_to: &mut Option<RelPath>,
     search: &mut SearchState,
     rename: &mut Option<RenameEdit>,
     pending_create: &mut Option<PendingCreate>,
@@ -1378,8 +1383,7 @@ fn apply_menu_command(
 ) {
     match command {
         MenuCommand::Create { parent, name, kind } => {
-            let in_content = source == MenuSource::Content;
-            if in_content {
+            if pane == Pane::Content {
                 // Creating from the content pane leaves the search so the new
                 // row is visible to start its inline rename; a folder from a
                 // search result is opened first so the row lands on screen.
@@ -1400,7 +1404,7 @@ fn apply_menu_command(
                     *pending_create = Some(PendingCreate {
                         path,
                         generation: project.scan.generation,
-                        in_content,
+                        pane,
                     });
                 }
             }
@@ -1414,7 +1418,16 @@ fn apply_menu_command(
         }
         MenuCommand::Rename { path } => {
             if let Some(node) = project.tree.get(&path) {
-                *rename = Some(rename_edit(node, source == MenuSource::Content));
+                // The folder shown in the content pane has no cell of its own,
+                // so its folder-level menu edits the matching tree row just as
+                // right-clicking that row in the tree would.
+                let target_pane = if background { Pane::Tree } else { pane };
+                if background {
+                    // The active folder's row may be scrolled out of view; bring
+                    // it back so its editor actually gets drawn and focused.
+                    *scroll_to = Some(path.clone());
+                }
+                *rename = Some(rename_edit(node, target_pane));
             }
         }
         // The panel does not own the OS clipboard: it asks egui to put a string
@@ -1507,7 +1520,7 @@ fn pending_create_ready(
         return;
     }
     if let Some(node) = project.tree.get(&create.path) {
-        *rename = Some(rename_edit(node, create.in_content));
+        *rename = Some(rename_edit(node, create.pane));
         *pending = None;
         return;
     }
@@ -1526,13 +1539,13 @@ fn pending_create_ready(
 /// editable through a rename. The suffix is put back when the commit becomes
 /// an action. The tree and the content pane edit the same text now, so a file
 /// cannot be renamed one way in the grid and another way in the tree.
-fn rename_edit(node: &Node, in_content: bool) -> RenameEdit {
+fn rename_edit(node: &Node, pane: Pane) -> RenameEdit {
     let buffer = rows::display_name(node.name(), node.is_folder()).to_owned();
     RenameEdit {
         path: node.path.clone(),
         buffer,
         error: None,
-        in_content,
+        pane,
     }
 }
 
@@ -1701,7 +1714,7 @@ fn keyboard(
             if let Some(path) = rename_target(project, view.anchor.as_ref())
                 && let Some(node) = tree.get(&path)
             {
-                *rename = Some(rename_edit(node, false));
+                *rename = Some(rename_edit(node, Pane::Tree));
             }
         } else if input.key_pressed(Key::Delete) {
             let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
@@ -1870,9 +1883,39 @@ fn content_actions(
             path: node.path.clone(),
             pos: output.secondary_pos.unwrap_or_else(|| pos2(0.0, 0.0)),
             open: true,
-            in_content: true,
+            pane: Pane::Content,
+            background: false,
         });
     }
+
+    if output.background_secondary_clicked
+        && output.secondary_clicked.is_none()
+        && let Some(pos) = output.secondary_pos
+    {
+        *menu = Some(RowMenu {
+            path: content_directory(project),
+            pos,
+            open: true,
+            pane: Pane::Content,
+            background: true,
+        });
+    }
+}
+
+/// The folder the content pane is currently showing: its active directory, or
+/// the project root when there is none (the same fallback the item cache uses).
+fn content_directory(project: &ProjectState) -> RelPath {
+    let directory = project
+        .view
+        .active
+        .as_ref()
+        .and_then(|path| project.tree.find(path))
+        .unwrap_or_else(|| project.tree.root());
+    project
+        .tree
+        .node(directory)
+        .map(|node| node.path.clone())
+        .unwrap_or_default()
 }
 
 /// The visible path range between `anchor` and `focus`, inclusive, in the order
@@ -1976,7 +2019,7 @@ fn content_keyboard(
             if let Some(path) = rename_target(project, view.anchor.as_ref())
                 && let Some(node) = tree.get(&path)
             {
-                *rename = Some(rename_edit(node, true));
+                *rename = Some(rename_edit(node, Pane::Content));
             }
         } else if input.key_pressed(Key::Delete) {
             let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
@@ -2111,14 +2154,14 @@ fn drag_actions(
         let content_target = content_output
             .drop_target
             .and_then(|id| content_drop_directory(&project.tree, &state.sources, id))
-            .map(|path| (path, DragSurface::Content));
+            .map(|path| (path, Pane::Content));
         let tree_target = tree_output
             .drop_target
             .and_then(|id| drop_directory(&project.tree, &state.sources, id))
-            .map(|path| (path, DragSurface::Tree));
+            .map(|path| (path, Pane::Tree));
         let target = content_target.or(tree_target);
         state.target = target.as_ref().map(|(path, _)| path.clone());
-        state.target_surface = target.map(|(_, surface)| surface);
+        state.target_pane = target.map(|(_, pane)| pane);
     }
 
     if (tree_output.drag_stopped || content_output.drag_stopped)
@@ -2179,7 +2222,7 @@ fn begin_drag(ui: &Ui, project: &ProjectState, id: NodeId) -> Option<DragMove> {
         sources,
         pos: pointer_position(ui).unwrap_or_else(|| ui.max_rect().center()),
         target: None,
-        target_surface: None,
+        target_pane: None,
         label,
     })
 }
@@ -3211,7 +3254,7 @@ mod tests {
                 .panel
                 .pending_create
                 .as_ref()
-                .is_some_and(|create| create.in_content),
+                .is_some_and(|create| create.pane == Pane::Content),
             "a toolbar create starts its inline rename in the content grid"
         );
     }
@@ -4158,7 +4201,7 @@ mod tests {
             path: rel("res"),
             buffer: String::from("bad/name"),
             error: None,
-            in_content: false,
+            pane: Pane::Tree,
         });
         let mut out = UiOut::new();
 
@@ -4180,7 +4223,7 @@ mod tests {
             path: rel("res"),
             buffer: String::from("typed"),
             error: None,
-            in_content: false,
+            pane: Pane::Tree,
         });
         let mut out = UiOut::new();
 
@@ -4198,7 +4241,7 @@ mod tests {
         let mut pending = Some(PendingCreate {
             path: rel("res/New Folder"),
             generation: 7,
-            in_content: false,
+            pane: Pane::Tree,
         });
         let mut rename = None;
 
@@ -4237,7 +4280,7 @@ mod tests {
         let mut pending = Some(PendingCreate {
             path: rel("res/New Folder"),
             generation: 7,
-            in_content: false,
+            pane: Pane::Tree,
         });
         let mut rename = None;
 
@@ -4351,7 +4394,9 @@ mod tests {
                     MenuCommand::CopyPath {
                         path: rel("res/readme.md"),
                     },
-                    MenuSource::Tree,
+                    Pane::Tree,
+                    false,
+                    &mut None,
                     &mut search,
                     &mut rename,
                     &mut pending,
@@ -4396,7 +4441,9 @@ mod tests {
                     name: "New Folder",
                     kind: CreateKind::Folder,
                 },
-                MenuSource::Tree,
+                Pane::Tree,
+                false,
+                &mut None,
                 &mut search,
                 &mut rename,
                 &mut pending,
@@ -4444,7 +4491,9 @@ mod tests {
                     name: "models",
                     kind: CreateKind::Folder,
                 },
-                MenuSource::Tree,
+                Pane::Tree,
+                false,
+                &mut None,
                 &mut search,
                 &mut rename,
                 &mut pending,
@@ -5123,7 +5172,7 @@ mod tests {
                 .panel
                 .drag
                 .as_ref()
-                .is_some_and(|drag| drag.target.is_none() && drag.target_surface.is_none()),
+                .is_some_and(|drag| drag.target.is_none() && drag.target_pane.is_none()),
             "a folder cannot be dropped inside itself: {:?}",
             harness.panel.drag.as_ref().map(|drag| &drag.target)
         );
@@ -5453,6 +5502,65 @@ mod tests {
     }
 
     #[test]
+    fn content_grid_hover_shows_the_full_file_or_folder_name_but_list_mode_does_not() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        harness.ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let _ = harness.frame_output(Vec::new());
+
+        let readme = harness
+            .content_text_rect("readme")
+            .expect("the readme grid cell is painted");
+        let mut texts = harness.painted_text(vec![Event::PointerMoved(readme.center())]);
+        for _ in 0..10 {
+            if texts.iter().any(|text| text == "readme.md") {
+                break;
+            }
+            texts = harness.painted_text(Vec::new());
+        }
+        assert!(
+            texts.iter().any(|text| text == "readme.md"),
+            "hovering a grid file cell shows its full name with the suffix: {texts:?}"
+        );
+
+        let materials = harness
+            .content_text_rect("materials")
+            .expect("the materials folder cell is painted");
+        let _ = harness.painted_text(vec![Event::PointerMoved(materials.center())]);
+        let mut texts = Vec::new();
+        for _ in 0..10 {
+            texts = harness.painted_text(Vec::new());
+            if texts.iter().filter(|text| *text == "materials").count() > 1 {
+                break;
+            }
+        }
+        assert!(
+            texts.iter().filter(|text| *text == "materials").count() > 1,
+            "hovering a grid folder cell adds its folder-name tooltip: {texts:?}"
+        );
+
+        // Moving away hides the tooltip before the list-mode check.
+        let _ = harness.painted_text(vec![Event::PointerMoved(Pos2::ZERO)]);
+        harness.state.project.view.content_icon_size = 0.0;
+        let _ = harness.frame_output(Vec::new());
+        let readme = harness
+            .content_text_rect("readme")
+            .expect("the readme list row is painted");
+        let _ = harness.painted_text(vec![Event::PointerMoved(readme.center())]);
+        for _ in 0..4 {
+            let _ = harness.frame_output(Vec::new());
+        }
+        let texts = harness.painted_text(Vec::new());
+        assert!(
+            !texts.iter().any(|text| text == "readme.md"),
+            "list mode already shows name and suffix inline, so it adds no tooltip: {texts:?}"
+        );
+    }
+
+    #[test]
     fn an_empty_folder_says_this_folder_is_empty() {
         let mut harness = ProjectHarness::content_fixture();
         harness.state.project.view.active = Some(rel("res/empty"));
@@ -5589,7 +5697,7 @@ mod tests {
                 .panel
                 .menu
                 .as_ref()
-                .is_some_and(|menu| menu.in_content),
+                .is_some_and(|menu| menu.pane == Pane::Content),
             "the menu remembers it was opened from the content pane"
         );
         let texts = harness.texts();
@@ -5599,6 +5707,100 @@ mod tests {
                 "the content context menu paints {label:?}: {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn right_clicking_content_blank_space_opens_the_active_folders_context_menu() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.right_click(pos2(600.0, 400.0));
+        let menu = harness
+            .panel
+            .menu
+            .as_ref()
+            .expect("right-clicking the content background opens its folder menu");
+        assert_eq!(
+            menu.path,
+            rel("res"),
+            "the menu targets the active folder the content pane is showing"
+        );
+        assert!(menu.background);
+        assert_eq!(menu.pane, Pane::Content);
+        assert_eq!(menu.pos, pos2(600.0, 400.0));
+        let texts = harness.texts();
+        for label in ["Create", "Rename", "Copy Path", "Reveal", "Delete"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the background context menu paints {label:?}: {texts:?}"
+            );
+        }
+
+        // The active folder is not a cell in its own content view, so Rename
+        // opens the matching tree row editor, exactly like that row's menu.
+        let _ = harness.click_text("Rename");
+        let edit = harness
+            .panel
+            .rename
+            .as_ref()
+            .expect("Rename opens the active folder's editor");
+        assert_eq!(edit.path, rel("res"));
+        assert_eq!(edit.pane, Pane::Tree);
+    }
+
+    #[test]
+    fn content_blank_context_menu_create_targets_the_active_folder_in_content() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.right_click(pos2(600.0, 400.0));
+        let create = harness
+            .text_rect(Vec::new(), "Create")
+            .expect("the background menu paints Create");
+        let _ = harness.click(create.center());
+        harness.time += 2.0;
+        let folder = harness
+            .text_rect(Vec::new(), "Folder")
+            .expect("the Create submenu paints Folder");
+        let actions = harness.click(folder.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::CreateRequested { parent, .. })
+                    if parent == &rel("res")
+            )),
+            "Create from the content background stays in the active folder: {actions:?}"
+        );
+        assert_eq!(
+            harness
+                .panel
+                .pending_create
+                .as_ref()
+                .map(|create| create.pane),
+            Some(Pane::Content),
+            "the created row should start its rename in the content grid"
+        );
+    }
+
+    #[test]
+    fn right_clicking_an_empty_content_folder_opens_its_folder_menu() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res/empty"));
+        // Hit-testing reads the previous pass's widget rects: let the empty
+        // surface be laid out before the right click.
+        let _ = harness.frame_output(Vec::new());
+        let _ = harness.right_click(pos2(600.0, 400.0));
+        let menu = harness
+            .panel
+            .menu
+            .as_ref()
+            .expect("an empty folder's blank surface opens its context menu");
+        assert_eq!(menu.path, rel("res/empty"));
+        assert!(menu.background);
+        assert!(harness.panel.menu.as_ref().is_some_and(|menu| menu.open));
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Create"),
+            "the empty-state context menu is the folder menu: {texts:?}"
+        );
     }
 
     #[test]
@@ -5646,7 +5848,7 @@ mod tests {
         assert_eq!(edit.path, rel("res/models"));
         assert_eq!(edit.buffer, "models");
         assert!(
-            edit.in_content,
+            edit.pane == Pane::Content,
             "the editor must be drawn in the grid cell, not the tree row"
         );
     }
@@ -6493,7 +6695,7 @@ mod tests {
         harness.panel.pending_create = Some(PendingCreate {
             path: rel("res/models/Suzanne.png"),
             generation: 0,
-            in_content: true,
+            pane: Pane::Content,
         });
 
         let _ = harness.frame_output(Vec::new());
@@ -6577,12 +6779,12 @@ mod tests {
             .get(&rel("res/Cargo.toml"))
             .expect("Cargo.toml");
 
-        let content_edit = rename_edit(node, true);
+        let content_edit = rename_edit(node, Pane::Content);
         assert_eq!(
             content_edit.buffer, "Cargo",
             "the editor starts from the stem the cell showed"
         );
-        let tree_edit = rename_edit(node, false);
+        let tree_edit = rename_edit(node, Pane::Tree);
         assert_eq!(
             tree_edit.buffer, "Cargo",
             "the tree and the content grid edit the same stem"
@@ -6609,7 +6811,7 @@ mod tests {
         // stem, the editor edits that stem, and the bare extension is restored.
         // (`Cargo.toml` above is a registered family; this one is not.)
         let notes = project.tree.get(&rel("res/notes.xyz")).expect("notes.xyz");
-        let notes_edit = rename_edit(notes, true);
+        let notes_edit = rename_edit(notes, Pane::Content);
         assert_eq!(notes_edit.buffer, "notes");
         let mut rename = Some(RenameEdit {
             buffer: String::from("notes2"),

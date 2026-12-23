@@ -33,6 +33,13 @@ use kairos_editor_core::project::{
 };
 use kairos_editor_core::{Action, ProjectAction, ProjectEffect};
 
+/// What one host-phase poll produced: actions for the reducer and the
+/// project-relative paths of a watcher notification that invalidates previews.
+pub(crate) struct ProjectPoll {
+    pub actions: Vec<Action>,
+    pub changed_paths: Vec<RelPath>,
+}
+
 /// The project-relative form of an OS path below the root.
 ///
 /// Components are joined with `/` rather than translating separators: a Unix
@@ -150,13 +157,15 @@ impl ProjectService {
         }
     }
 
-    /// Host work that completed since the last frame, as actions.
+    /// Host work that completed since the last frame, as actions plus the
+    /// watcher's changed paths for thumbnail invalidation.
     ///
     /// Drained once per frame in `EditorApp::begin_frame`. A scan that is still
     /// running stays in `self.scan`; a finished one becomes its completion, and
     /// the watcher may add a rescan request after it. Completions and requests
-    /// travel the same inbox as UI actions, in arrival order.
-    pub(crate) fn poll(&mut self, _now: Instant) -> Vec<Action> {
+    /// travel the same inbox as UI actions, in arrival order. A watcher report
+    /// also returns its project-relative paths so only their previews refresh.
+    pub(crate) fn poll(&mut self, _now: Instant) -> ProjectPoll {
         let mut actions = Vec::new();
 
         if let Some(job) = self.scan.take() {
@@ -194,16 +203,21 @@ impl ProjectService {
         }
         self.trash = still_running;
 
+        let mut changed_paths = Vec::new();
         if let Some(watcher) = &self.watcher
-            && watcher.take_change()
+            && let Some(changed) = watcher.take_changes()
         {
+            changed_paths = changed;
             actions.push(Action::Project(ProjectAction::ScanRequested {
                 reason: ScanReason::ExternalChange,
                 focus: None,
             }));
         }
 
-        actions
+        ProjectPoll {
+            actions,
+            changed_paths,
+        }
     }
 
     /// Execute one effect, returning the actions it produced immediately.
