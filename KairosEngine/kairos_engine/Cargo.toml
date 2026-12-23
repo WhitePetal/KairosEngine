@@ -22,6 +22,10 @@ debug_stepping = ["kairos_ecs/debug_stepping"]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
 
 [dependencies]
+kairos_markdown = { path = "../kairos_markdown" }
+kairos_script = { path = "../kairos_script" }
+kairos_toml = { path = "../kairos_toml" }
+kairos_file_family = { path = "../kairos_file_family" }
 rkyv = "0.8.16"
 rand = "0.10.1"
 smallvec = { version = "1.15.2", features = ["union", "serde", "const_new", "write"] }

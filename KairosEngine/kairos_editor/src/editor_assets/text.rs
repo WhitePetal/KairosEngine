@@ -17,6 +17,7 @@ use kairos_tasks::ConditionalSendFuture;
 #[derive(Debug, Clone)]
 pub struct Text(pub String);
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for Text {}
 impl VisitAssetDependencies for Text {}
 

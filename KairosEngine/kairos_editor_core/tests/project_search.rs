@@ -27,6 +27,9 @@
 //! says *what* is wrong, and they are spelled in tree display order: folders
 //! before files, names case-insensitively, system roots last, pre-order DFS.
 
+// Link the crates whose file-family declarations the builtin view collects.
+use kairos_engine as _;
+
 use kairos_editor_core::project::search::{SearchQuery, SearchScope, search};
 use kairos_editor_core::project::{
     FileTypeRegistry, NodeId, NodeKind, ProjectTree, ProjectView, RelPath, ScanEntry,

@@ -62,6 +62,7 @@ impl ScheduleLabel for Events {
 #[derive(Debug)]
 struct MyAsset(usize, &'static str);
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for MyAsset {}
 impl VisitAssetDependencies for MyAsset {}
 

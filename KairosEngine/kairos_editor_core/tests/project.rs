@@ -10,6 +10,9 @@
 //! are pinned here too: they are plain state transitions over paths the tree
 //! already has, so they need no scanner.
 
+// Link the crates whose file-family declarations the builtin view collects.
+use kairos_engine as _;
+
 use std::path::{Path, PathBuf};
 
 use kairos_editor_core::project::{

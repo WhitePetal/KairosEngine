@@ -68,6 +68,7 @@ fn options() -> AssetOptions {
 #[derive(Debug, PartialEq, Eq)]
 struct ByteAsset(Vec<u8>);
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for ByteAsset {}
 impl VisitAssetDependencies for ByteAsset {}
 
@@ -75,6 +76,7 @@ impl VisitAssetDependencies for ByteAsset {}
 #[derive(Debug, PartialEq, Eq)]
 struct OtherAsset(u32);
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for OtherAsset {}
 impl VisitAssetDependencies for OtherAsset {}
 

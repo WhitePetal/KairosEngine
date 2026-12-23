@@ -1,5 +1,4 @@
 use futures_lite::AsyncWriteExt;
-use kairos_asset::project::ProjectAssetType;
 use kairos_asset::{
     Asset, AssetLoader, AssetProcessor, AssetWorldExt, LoadContext, Process, ProcessContext,
     ProcessError, Reader, VisitAssetDependencies, Writer,
@@ -107,10 +106,19 @@ pub struct Texture {
     pub sampler: SamplerConfig,
 }
 
+#[kairos_file_family::file_family(
+    id = "texture",
+    extensions = ["png"],
+    search_aliases = [],
+    icon = "texture.png",
+    thumbnail = true,
+    delete_confirm = true,
+    open = system_default,
+    create = &[],
+    role = project_asset,
+    asset_type = "texture"
+)]
 impl Asset for Texture {}
-impl ProjectAssetType for Texture {
-    const PROJECT_ASSET_TYPE: &'static str = "texture";
-}
 impl VisitAssetDependencies for Texture {}
 
 /// Loads the **processed** [`Texture`] produced by [`TextureProcessor`].

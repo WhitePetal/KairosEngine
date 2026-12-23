@@ -29,6 +29,7 @@ asset_processor = []
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
 
 [dependencies]
+kairos_file_family = { path = "../kairos_file_family" }
 async-broadcast = "0.7.2"
 async-channel = "2.5.0"
 async-fs = "2.1"

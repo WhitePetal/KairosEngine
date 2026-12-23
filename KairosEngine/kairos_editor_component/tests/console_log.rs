@@ -99,3 +99,5 @@ fn clear_and_is_empty() {
     log.clear();
     assert!(log.is_empty());
 }
+
+use kairos_engine as _;

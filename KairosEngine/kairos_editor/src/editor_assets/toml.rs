@@ -16,6 +16,7 @@ use kairos_tasks::ConditionalSendFuture;
 #[derive(Debug, Clone)]
 pub struct Toml(pub toml::Table);
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for Toml {}
 impl VisitAssetDependencies for Toml {}
 

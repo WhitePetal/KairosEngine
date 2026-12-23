@@ -35,6 +35,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use kairos_file_family::{FileFamily, FileFamilyRole};
+
 use crate::loader::AssetLoader;
 use crate::meta::AssetMetaMinimal;
 use crate::processor::Process;
@@ -581,8 +583,9 @@ pub fn classify(base: Fingerprint, source: Fingerprint, local: Fingerprint) -> S
 ///
 /// The import ledger and its comparison rules are format-agnostic. A format
 /// only knows how to read its own source bytes into [`SourceAsset`]s and how
-/// to write edited values back into a copy of the source.
-pub trait SourceFormat {
+/// to write edited values back into a copy of the source. Its files are declared
+/// once as the type's `Source` file family.
+pub trait SourceFormat: FileFamily {
     /// The canonical authoring value this format extracts.
     ///
     /// There is no engine-wide value union here: every source format keeps its
@@ -594,7 +597,15 @@ pub trait SourceFormat {
     type Processor: Process;
 
     /// The source-file extensions this format owns, without the leading dot.
-    fn extensions(&self) -> &'static [&'static str];
+    ///
+    /// This reuses the extensions declared by the type's `Source` file family;
+    /// an implementor only needs to override it if it wants something else.
+    fn extensions(&self) -> &'static [&'static str] {
+        Self::FAMILIES
+            .iter()
+            .find(|family| family.role == FileFamilyRole::Source)
+            .map_or(&[], |family| family.extensions)
+    }
 
     /// Reads the whole source, yielding every asset this build can materialize.
     ///
@@ -1938,13 +1949,22 @@ mod source_import_tests {
 
     const FAKE: FakeFormat = FakeFormat;
 
+    #[kairos_file_family::file_family(
+        id = "fake",
+        extensions = ["fake"],
+        search_aliases = [],
+        icon = "",
+        thumbnail = false,
+        delete_confirm = true,
+        open = system_default,
+        create = &[],
+        role = source
+    )]
+    impl kairos_file_family::FileFamily for FakeFormat {}
+
     impl SourceFormat for FakeFormat {
         type Value = u32;
         type Processor = ();
-
-        fn extensions(&self) -> &'static [&'static str] {
-            &["fake"]
-        }
 
         fn read(&self, bytes: &[u8]) -> Result<Vec<SourceAsset<u32>>, String> {
             let value = std::str::from_utf8(bytes)

@@ -20,6 +20,7 @@ pub struct LoadedFolder {
     pub handles: Vec<UntypedHandle>,
 }
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for LoadedFolder {}
 
 impl VisitAssetDependencies for LoadedFolder {

@@ -47,6 +47,26 @@ use crate::path::AssetPath;
 use crate::processor::{Process, ProcessContext, ProcessError};
 use crate::project::ProjectRecord;
 
+/// The `.meta` sidecar file family.
+///
+/// It is a family with a declaration but no asset value: a sidecar is owned by
+/// the file beside it, so the editor hides it and moves it with its owner
+/// ([`kairos_file_family::FileFamilyRole::Companion`]).
+pub struct MetaSidecar;
+
+#[kairos_file_family::file_family(
+    id = "companion",
+    extensions = ["meta"],
+    search_aliases = [],
+    icon = "",
+    thumbnail = false,
+    delete_confirm = true,
+    open = system_default,
+    create = &[],
+    role = companion
+)]
+impl kairos_file_family::FileFamily for MetaSidecar {}
+
 /// The version of the `.meta` format. Bump it on any breaking change to the
 /// sidecar layout or its hashing.
 pub const META_FORMAT_VERSION: &str = "1.0";
@@ -437,7 +457,10 @@ pub fn loader_settings_meta_transform<S: Settings>(
 
 // The unit type is the "no loader" / "no processor" placeholder the meta format
 // needs, so `AssetMeta<(), ()>` and its one-sided forms are expressible. The
-// impls should never be called: bevy does the same.
+// impls should never be called: bevy does the same. Its `FileFamily` impl is
+// the `internal` (empty) declaration in `kairos_file_family`: the orphan rule
+// puts that impl in the trait's crate because both the trait and `()` are
+// foreign here.
 
 impl Asset for () {}
 

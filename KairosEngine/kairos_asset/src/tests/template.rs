@@ -10,6 +10,7 @@ use crate::{Asset, Assets, Handle, HandleTemplate, VisitAssetDependencies, asset
 #[derive(Debug, PartialEq, Eq)]
 struct TestAsset(u32);
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for TestAsset {}
 impl VisitAssetDependencies for TestAsset {}
 

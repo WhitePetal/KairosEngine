@@ -9,6 +9,7 @@ description = "The Kairos engine's audio subsystem — a kira-backed `AudioEngin
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
 
 [dependencies]
+kairos_file_family = { path = "../kairos_file_family" }
 kira = { version = "0.12.0", features = ["serde"] }
 mint = "0.5"
 serde = { version = "1.0.228", features = ["derive"] }

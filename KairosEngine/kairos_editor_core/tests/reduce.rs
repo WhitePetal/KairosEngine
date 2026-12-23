@@ -1,5 +1,8 @@
 //! Layout slice: actions are the only way the layout changes.
 
+// Link the crates whose file-family declarations the builtin view collects.
+use kairos_engine as _;
+
 use kairos_editor_core::{
     Action, EditorState, Effect, LayoutAction, LayoutEffect, PanelId, PanelInstanceId, reduce,
 };

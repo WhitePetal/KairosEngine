@@ -1,6 +1,6 @@
 use std::{io::Cursor, path::Path, time::Duration};
 
-use kairos_asset::project::{AssetRef, ProjectAssetType};
+use kairos_asset::project::AssetRef;
 use kairos_asset::{
     Asset, AssetLoader, AssetWorldExt, LoadContext, Reader, VisitAssetDependencies,
 };
@@ -182,10 +182,19 @@ pub struct AudioAsset {
     pub sound_data: StaticSoundData,
 }
 
+#[kairos_file_family::file_family(
+    id = "audio",
+    extensions = ["audio"],
+    search_aliases = [],
+    icon = "audio.png",
+    thumbnail = false,
+    delete_confirm = true,
+    open = system_default,
+    create = &[],
+    role = project_asset,
+    asset_type = "audio"
+)]
 impl Asset for AudioAsset {}
-impl ProjectAssetType for AudioAsset {
-    const PROJECT_ASSET_TYPE: &'static str = "audio";
-}
 impl VisitAssetDependencies for AudioAsset {}
 
 /// The raw bytes of a source audio file (`.ogg` or `.wav`).
@@ -199,10 +208,19 @@ pub struct AudioSource {
     pub bytes: Vec<u8>,
 }
 
+#[kairos_file_family::file_family(
+    id = "audio_source",
+    extensions = ["ogg", "wav"],
+    search_aliases = ["audio"],
+    icon = "audio_source.png",
+    thumbnail = false,
+    delete_confirm = true,
+    open = system_default,
+    create = &[],
+    role = project_asset,
+    asset_type = "audio_source"
+)]
 impl Asset for AudioSource {}
-impl ProjectAssetType for AudioSource {
-    const PROJECT_ASSET_TYPE: &'static str = "audio_source";
-}
 impl VisitAssetDependencies for AudioSource {}
 
 /// Loads a source audio file's bytes for a `.audio` asset file.

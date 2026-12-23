@@ -187,6 +187,7 @@ impl PcmData {
     }
 }
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for PcmData {}
 impl VisitAssetDependencies for PcmData {}
 

@@ -34,6 +34,7 @@ use crate::{
 #[derive(Debug, PartialEq, Eq)]
 struct ByteAsset(Vec<u8>);
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for ByteAsset {}
 impl VisitAssetDependencies for ByteAsset {}
 
@@ -44,6 +45,7 @@ struct ParentAsset {
     dep: Handle<ByteAsset>,
 }
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for ParentAsset {}
 impl VisitAssetDependencies for ParentAsset {
     fn visit_dependencies(&self, visit: &mut impl FnMut(UntypedAssetId)) {

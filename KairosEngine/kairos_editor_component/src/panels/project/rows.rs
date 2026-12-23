@@ -14,9 +14,9 @@
 //! * [`display_name`] is what the row shows (and what the rename editor edits):
 //!   the extension is not part of a file's name there, it is the right-aligned
 //!   [`suffix`] column, so renaming cannot silently change a file's type.
-//! * [`suffix`] is the file type label. M5 replaces it with the
-//!   `FileTypeRegistry`'s `label`; until then the extension is the best answer and
-//!   the only one that cannot disagree with a registry that does not exist.
+//! * [`suffix`] is the file's own extension, read from its name. A family can
+//!   answer to several extensions (`.ogg` and `.wav`), so the family does not
+//!   carry one shared row label: the row shows the extension the file has.
 
 use std::collections::BTreeSet;
 

@@ -19,9 +19,25 @@ use crate::gltf_extract::{
 use crate::gltf_source;
 use crate::mesh::{MESH_EXTENSION, Mesh, MeshLoader, MeshProcessor};
 
-/// The glTF source-format adapter.
+/// The glTF source-format adapter: owns the `.glb` source file family.
+///
+/// A `.glb` is a source file, not a mesh; its family has no project asset type
+/// of its own (the canonical `.mesh` family is [`Mesh`]'s `mesh_asset`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GltfFormat;
+
+#[kairos_file_family::file_family(
+    id = "model",
+    extensions = ["glb"],
+    search_aliases = ["mesh"],
+    icon = "model.png",
+    thumbnail = false,
+    delete_confirm = true,
+    open = system_default,
+    create = &[],
+    role = source
+)]
+impl kairos_file_family::FileFamily for GltfFormat {}
 
 impl MaterialisedAsset for Mesh {
     const KIND: AssetKind = AssetKind::Mesh;
@@ -33,10 +49,6 @@ impl MaterialisedAsset for Mesh {
 impl SourceFormat for GltfFormat {
     type Value = GltfAssetValue;
     type Processor = MeshProcessor;
-
-    fn extensions(&self) -> &'static [&'static str] {
-        &["glb"]
-    }
 
     fn read(&self, bytes: &[u8]) -> Result<Vec<SourceAsset<Self::Value>>, String> {
         let inventory = gltf_source::inventory(bytes).map_err(|error| error.to_string())?;

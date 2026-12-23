@@ -28,6 +28,7 @@ pub struct AudioExt {
     pub pcm: Option<Handle<PcmData>>,
 }
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for AudioExt {}
 impl VisitAssetDependencies for AudioExt {
     fn visit_dependencies(&self, visit: &mut impl FnMut(UntypedAssetId)) {

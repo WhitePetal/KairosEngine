@@ -19,6 +19,7 @@ use crate::{
 #[derive(Debug, PartialEq, Eq)]
 struct ByteAsset(Vec<u8>);
 
+#[kairos_file_family::file_family(internal)]
 impl crate::Asset for ByteAsset {}
 impl VisitAssetDependencies for ByteAsset {}
 
@@ -27,6 +28,7 @@ impl VisitAssetDependencies for ByteAsset {}
 #[derive(Debug, PartialEq, Eq)]
 struct OtherAsset(u32);
 
+#[kairos_file_family::file_family(internal)]
 impl crate::Asset for OtherAsset {}
 impl VisitAssetDependencies for OtherAsset {}
 
@@ -35,6 +37,7 @@ struct EmbeddingAsset {
     inner: Handle<ByteAsset>,
 }
 
+#[kairos_file_family::file_family(internal)]
 impl crate::Asset for EmbeddingAsset {}
 impl VisitAssetDependencies for EmbeddingAsset {
     fn visit_dependencies(&self, visit: &mut impl FnMut(UntypedAssetId)) {
@@ -500,6 +503,7 @@ struct CountSettings {
 #[derive(Debug, PartialEq, Eq)]
 struct CountAsset(u32);
 
+#[kairos_file_family::file_family(internal)]
 impl crate::Asset for CountAsset {}
 impl VisitAssetDependencies for CountAsset {}
 

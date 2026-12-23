@@ -3,7 +3,6 @@ use gltf::Gltf;
 use rkyv::Archive;
 use serde::{Deserialize, Serialize};
 
-use kairos_asset::project::ProjectAssetType;
 use kairos_asset::{
     Asset, AssetLoader, AssetProcessor, AssetSaver, AssetWorldExt, IdentityAssetTransformer,
     LoadContext, LoadTransformAndSave, LoadTransformAndSaveSettings, Process, ProcessContext,
@@ -34,10 +33,19 @@ pub struct Mesh {
 /// The file extension of a canonical `.mesh` project asset.
 pub const MESH_EXTENSION: &str = "mesh";
 
+#[kairos_file_family::file_family(
+    id = "mesh_asset",
+    extensions = ["mesh"],
+    search_aliases = ["mesh"],
+    icon = "mesh_asset.png",
+    thumbnail = false,
+    delete_confirm = true,
+    open = internal_inspector,
+    create = &[],
+    role = project_asset,
+    asset_type = "mesh"
+)]
 impl Asset for Mesh {}
-impl ProjectAssetType for Mesh {
-    const PROJECT_ASSET_TYPE: &'static str = "mesh";
-}
 impl VisitAssetDependencies for Mesh {}
 
 /// Legacy loader for the **processed** [`Mesh`] product of [`MeshProcessor`].

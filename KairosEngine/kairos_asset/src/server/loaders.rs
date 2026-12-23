@@ -257,11 +257,13 @@ mod tests {
 
     #[derive(Debug)]
     struct AssetA;
+    #[kairos_file_family::file_family(internal)]
     impl Asset for AssetA {}
     impl VisitAssetDependencies for AssetA {}
 
     #[derive(Debug)]
     struct AssetB;
+    #[kairos_file_family::file_family(internal)]
     impl Asset for AssetB {}
     impl VisitAssetDependencies for AssetB {}
 

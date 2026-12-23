@@ -26,6 +26,7 @@ use crate::{Asset, AssetLoader, AssetServer, LoadContext, VisitAssetDependencies
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TextAsset(String);
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for TextAsset {}
 impl VisitAssetDependencies for TextAsset {}
 

@@ -17,6 +17,8 @@
 
 use std::path::PathBuf;
 
+use kairos_file_family::CreateKind;
+
 use super::RelPath;
 
 /// Identity of one requested file operation.
@@ -77,22 +79,6 @@ pub enum FsOpKind {
     /// one request for the same reason a multi-entry move is: the panel performs
     /// one gesture, so the protocol answers it once.
     Trash { paths: Vec<RelPath> },
-}
-
-/// What a create makes: the two shapes the type table's menu offers.
-///
-/// The template text rides in the request because the created file's first bytes
-/// are part of what the user asked for, not something the executor invents.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CreateKind {
-    /// A directory in the parent directory.
-    Folder,
-    /// One file with the given initial text. The extension is the template's,
-    /// so the created row's display comes back from the type table.
-    File {
-        extension: &'static str,
-        contents: &'static str,
-    },
 }
 
 /// What an operation actually changed.

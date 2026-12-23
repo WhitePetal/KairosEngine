@@ -25,6 +25,14 @@ pub mod project_assets;
 // engine and editor code already uses.
 pub use kairos_paths;
 
+// The content asset crates declare their file families at the type (and the
+// link-section table only sees linked crates). Engine is the umbrella that
+// links the runtime content kinds it ships; each type still lives in its own
+// crate, not in an engine module.
+use kairos_markdown as _;
+use kairos_script as _;
+use kairos_toml as _;
+
 // The asset core is its own crate (`kairos_asset`); re-export it under the name
 // engine code uses, so `crate::asset::…` resolves like `crate::graphics` /
 // `kairos_graphics`.

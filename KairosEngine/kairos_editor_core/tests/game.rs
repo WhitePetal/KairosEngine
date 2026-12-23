@@ -1,5 +1,8 @@
 //! Game slice: the play toolbar's intent and the Game view size are pure state.
 
+// Link the crates whose file-family declarations the builtin view collects.
+use kairos_engine as _;
+
 use kairos_editor_core::{Action, EditorState, GameAction, PlayMode, reduce};
 
 fn game(action: GameAction) -> Action {

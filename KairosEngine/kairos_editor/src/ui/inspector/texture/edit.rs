@@ -38,6 +38,7 @@ pub struct TextureEdit {
     pub original_rgba: Vec<u8>,
 }
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for TextureEdit {}
 impl VisitAssetDependencies for TextureEdit {}
 

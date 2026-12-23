@@ -35,3 +35,8 @@ kairos_editor_widgets = { path = "../kairos_editor_widgets" }
 # `#[panel]` (id + registration) and `#[derive(StyleFields)]` (the style editor's
 # field table): both keep the declaration next to the thing it describes.
 kairos_editor_component_macros = { path = "macros" }
+
+[dev-dependencies]
+# The builtin file-type view is collected from the crates that declare the
+# families; component tests link the runtime owners just like the app does.
+kairos_engine = { path = "../kairos_engine" }

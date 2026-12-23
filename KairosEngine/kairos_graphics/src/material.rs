@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use kairos_asset::project::{AssetRef, ProjectAssetType};
+use kairos_asset::project::AssetRef;
 use kairos_asset::{
     Asset, AssetLoader, AssetWorldExt, Handle, LoadContext, Reader, UntypedAssetId,
     VisitAssetDependencies,
@@ -69,10 +69,19 @@ impl Default for Material {
     }
 }
 
+#[kairos_file_family::file_family(
+    id = "material",
+    extensions = ["mat"],
+    search_aliases = [],
+    icon = "material.png",
+    thumbnail = false,
+    delete_confirm = true,
+    open = system_default,
+    create = &[],
+    role = project_asset,
+    asset_type = "material"
+)]
 impl Asset for Material {}
-impl ProjectAssetType for Material {
-    const PROJECT_ASSET_TYPE: &'static str = "material";
-}
 impl VisitAssetDependencies for Material {
     fn visit_dependencies(&self, visit: &mut impl FnMut(UntypedAssetId)) {
         self.shader.visit_dependencies(visit);

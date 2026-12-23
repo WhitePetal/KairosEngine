@@ -157,6 +157,7 @@ fn a_reference_round_trips_as_a_bare_guid() {
 
 struct TextureView;
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for TextureView {}
 impl VisitAssetDependencies for TextureView {
     fn visit_dependencies(&self, _visit: &mut impl FnMut(UntypedAssetId)) {}

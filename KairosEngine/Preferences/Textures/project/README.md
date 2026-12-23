@@ -25,7 +25,7 @@ Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`sc
 | 家族 | 落点（light 版在同级 `light/`） | dark 源名 | light 源名 |
 |---|---|---|---|
 | texture | `types/texture.png` | `d_Texture Icon` | `Texture Icon` |
-| mesh | `types/mesh.png` | `d_PrefabModel Icon` | `PrefabModel Icon` |
+| model | `types/model.png` | `d_PrefabModel Icon` | `PrefabModel Icon` |
 | material | `types/material.png` | `d_Material Icon` | `Material Icon` |
 | audio | `types/audio.png` | `d_AudioMixerController Icon` | `AudioMixerController Icon` |
 | audio_source | `types/audio_source.png` | `d_AudioClip Icon` | `AudioClip Icon` |
@@ -47,7 +47,7 @@ Lanczos 缩到 64×64，dark 落在 `types/`、light 落在 `types/light/`；`sc
 - **dark 源名带 `d_` 前缀，light 版就是去掉前缀的同一名字**，9 个取自资源包的家族全部对得上；
   这是编辑器资源包的命名规律，不是本项目另起的名字。`script` 与 `toml` 不取自资源包（见下）。
 - `document` 用 `d_TextAsset Icon`：`.md`/`.txt`/`.json` 在 Unity 里就是 TextAsset，
-  资源包里没有 `d_Document Icon`。`mesh` 用 `d_PrefabModel Icon`（Project 窗口显示的
+  资源包里没有 `d_Document Icon`。`model` 用 `d_PrefabModel Icon`（Project 窗口显示的
   模型图标），`d_Mesh Icon` 是 Inspector 用的另一个。
 - 当前主题钉死 Dark（`kairos_editor_app/src/app.rs`），**light 版本先提交、暂未消费**，
   换主题时不用再抽。

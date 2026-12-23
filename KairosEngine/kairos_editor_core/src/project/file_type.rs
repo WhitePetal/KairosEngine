@@ -1,51 +1,48 @@
-//! Asset families: what one file's extension decides about it.
+//! Editor view of the file families declared by `kairos_file_family`.
 //!
-//! The plan's M5 seam, pulled forward into M3 because M3 needs three of its
-//! answers: which sidecars travel with a file ([`FileType::companion`], the
-//! rename/move/delete cluster rule), whether a delete asks first
-//! ([`FileType::delete_confirm`], D5), and what "New ..." offers
-//! ([`CreateEntry`]). Building the table now means M3's file operations are
-//! written against data instead of against three hardcoded branches that M5
-//! would then rewrite.
-//!
-//! The registry is **display and policy only**: it never opens a file, never
-//! names a path and never reads the disk. Opening ([`OpenWith`]) and persistent
-//! identity ([`referenceable`], M7) are added in their own milestones, when they
-//! have a consumer.
+//! A family's id, extensions, icon, search aliases, delete/open policy,
+//! role, optional project-asset type and Create entries are all declared
+//! together with the type in `#[file_family]`. The link-section table is the
+//! only source of truth; [`FileTypeRegistry::builtin`] collects and sorts it.
+//! There is no second per-type table.
 //!
 //! Two tables, on purpose:
 //!
 //! * [`FileType`] is keyed by extension: one file's family decides its row
-//!   label, icon, whether it hides, and whether it moves with a sidecar.
+//!   suffix and icon, whether it hides, and whether it moves with a sidecar.
 //! * [`CreateEntry`] is keyed by *intent*: the "Create" menu is a list of things
 //!   a user makes ("Folder", "Document > Markdown"), which is not the same axis
 //!   as the file format. A creatable entry names the extension it produces, so
-//!   the created row's display still comes from [`FileType`].
+//!   the created row's display still comes from [`FileType`]. Create entries
+//!   are optional; a family may have none.
+//!
+//! A family declaration and a `ProjectAssetType` are different facts. The
+//! file-family id and the durable asset-type id are not interchangeable: the
+//! `.mesh` family is `mesh_asset` while its project asset type is `mesh`, and
+//! `.glb` is a source family with no project asset type at all.
 
 use std::fmt;
+use std::sync::OnceLock;
 
-use super::fs::CreateKind;
+use kairos_file_family::{CreateEntry, CreateKind, FileFamilyDef, FileFamilyRole, OpenDefault};
 
 /// One family of project files, keyed by extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileType {
     /// Stable id: what a future open/edit handler switches on ("texture",
-    /// "material", ...). The extension is [`Self::label`]'s job, not the id's: a
-    /// later type can own several extensions.
+    /// "material", ...). The id is not a suffix: a family can own several
+    /// extensions, and the row shows each file's own extension.
     pub id: &'static str,
-    /// The row's right-aligned type label ("png", "mat"), which is the file's
-    /// extension for every type in today's table.
-    pub label: &'static str,
     /// Every extension this family answers to, lower case.
     pub extensions: &'static [&'static str],
     /// Additional, user-facing names accepted by the `t:` search filter.
     ///
-    /// [`Self::id`], [`Self::label`] and the extensions already match. This is
+    /// [`Self::id`] and the extensions already match. This is
     /// for names a user naturally types for a *group* of related families that
     /// the raw id hides: `audio_source` answers to `audio`, so `t:audio` finds
     /// `.audio` assets and `.ogg`/`.wav` source clips alike, just as `t:mesh`
     /// finds both `.glb` sources and native `.mesh` assets. Search-only: row
-    /// labels and icons stay the family's own.
+    /// suffixes and icons stay the file's and family's own.
     pub search_aliases: &'static [&'static str],
     /// Row icon file name inside the skin's type-icon root, e.g. `texture.png`.
     ///
@@ -75,55 +72,12 @@ pub struct FileType {
     pub open: OpenDefault,
 }
 
-/// The default opening policy of a file family (M5, plan §2.14).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpenDefault {
-    /// Use the first detected application; `OpenFallback` answers when none is
-    /// installed.
-    Sniffed(OpenFallback),
-    /// The OS association, or the editor's own chooser.
-    System(OpenFallback),
-    /// An editor-internal view (Inspector/Preview), added per type task.
-    Internal(InternalOpen),
-}
-
-/// What a `Sniffed`/`System` family does when no program is available.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpenFallback {
-    /// Open with the OS association.
-    SystemDefault,
-    /// Show the editor's "open with" chooser.
-    Ask,
-}
-
-/// Which editor-internal view opens a family (future type tasks).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InternalOpen {
-    Inspector,
-    Preview,
-}
-
 impl FileType {
     fn matches(&self, extension: &str) -> bool {
         self.extensions
             .iter()
             .any(|known| known.eq_ignore_ascii_case(extension))
     }
-}
-
-/// One entry of the Project panel's "Create" menu.
-///
-/// [`menu`] is the display path under "Create": empty draws the entry directly
-/// below it ("Create > Folder"), a path draws nested submenus
-/// ("Create > Document > Markdown"). M5's per-type tasks add rows here; the
-/// panel's menu code never changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CreateEntry {
-    pub menu: &'static [&'static str],
-    pub label: &'static str,
-    /// Initial name for the new entry; the panel starts an inline rename on it.
-    pub default_stem: &'static str,
-    pub target: CreateKind,
 }
 
 /// The project's file-type table plus its create entries.
@@ -143,12 +97,13 @@ impl Default for FileTypeRegistry {
 }
 
 impl FileTypeRegistry {
-    /// The table this build ships.
-    pub const fn builtin() -> Self {
-        Self {
-            types: BUILTIN_TYPES,
-            create: BUILTIN_CREATE,
-        }
+    /// The table this build ships: every collected file-family declaration.
+    ///
+    /// The declaration order is link order, so the collected definitions are
+    /// sorted by id; tests and UI order must not depend on object-file layout.
+    pub fn builtin() -> Self {
+        static BUILTIN: OnceLock<FileTypeRegistry> = OnceLock::new();
+        *BUILTIN.get_or_init(collect_builtin)
     }
 
     /// A registry from explicit tables: the M5 acceptance test registers a fake
@@ -182,15 +137,6 @@ impl FileTypeRegistry {
             }
         }
         None
-    }
-
-    /// The row's type label: the family's, or the bare extension for a file no
-    /// family claims. [`None`] only for names without an extension.
-    pub fn label<'a>(&self, name: &'a str) -> Option<&'a str> {
-        match self.lookup(name) {
-            Some(kind) => Some(kind.label),
-            None => extension(name),
-        }
     }
 
     /// The row icon file name for a file, or [`None`] for the panel's generic
@@ -266,175 +212,52 @@ pub fn extension(name: &str) -> Option<&str> {
     Some(extension)
 }
 
-/// The types this build ships (see the plan's section 2.8).
-///
-/// The list mirrors the legacy asset kinds (one row per family the old tree
-/// displayed) so M3 and M5 do not re-decide what a [`.mat`] is. The icon files
-/// arrive with M3b's Tuanjie extraction; until then a row with a missing file
-/// simply draws nothing and the panel's generic file icon is used for files with
-/// no artwork.
-const BUILTIN_TYPES: &[FileType] = &[
-    FileType {
-        id: "texture",
-        label: "png",
-        extensions: &["png"],
-        search_aliases: &[],
-        icon: "texture.png",
-        companion: false,
-        thumbnail: true,
-        delete_confirm: true,
-        open: OpenDefault::System(OpenFallback::SystemDefault),
-    },
-    FileType {
-        id: "mesh",
-        label: "glb",
-        extensions: &["glb"],
-        search_aliases: &[],
-        icon: "mesh.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::System(OpenFallback::SystemDefault),
-    },
-    FileType {
-        id: "mesh_asset",
-        label: "mesh",
-        extensions: &["mesh"],
-        search_aliases: &["mesh"],
-        icon: "mesh_asset.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::Internal(InternalOpen::Inspector),
-    },
-    FileType {
-        id: "material",
-        label: "mat",
-        extensions: &["mat"],
-        search_aliases: &[],
-        icon: "material.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::System(OpenFallback::SystemDefault),
-    },
-    FileType {
-        id: "audio",
-        label: "audio",
-        extensions: &["audio"],
-        search_aliases: &[],
-        icon: "audio.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::System(OpenFallback::SystemDefault),
-    },
-    FileType {
-        id: "audio_source",
-        label: "ogg",
-        extensions: &["ogg", "wav"],
-        search_aliases: &["audio"],
-        icon: "audio_source.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::System(OpenFallback::SystemDefault),
-    },
-    FileType {
-        id: "shader",
-        label: "wgsl",
-        extensions: &["wgsl"],
-        search_aliases: &[],
-        icon: "shader.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::Sniffed(OpenFallback::Ask),
-    },
-    FileType {
-        id: "script",
-        label: "rs",
-        extensions: &["rs"],
-        search_aliases: &[],
-        icon: "script.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::Sniffed(OpenFallback::Ask),
-    },
-    FileType {
-        id: "document",
-        label: "md",
-        extensions: &["md"],
-        search_aliases: &[],
-        icon: "document.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::Sniffed(OpenFallback::Ask),
-    },
-    FileType {
-        id: "toml",
-        label: "toml",
-        extensions: &["toml"],
-        search_aliases: &[],
-        icon: "toml.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::Sniffed(OpenFallback::Ask),
-    },
-    FileType {
-        id: "font",
-        label: "ttf",
-        extensions: &["ttf", "otf"],
-        search_aliases: &[],
-        icon: "font.png",
-        companion: false,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::System(OpenFallback::SystemDefault),
-    },
-    FileType {
-        id: "companion",
-        label: "meta",
-        extensions: &["meta"],
-        search_aliases: &[],
-        icon: "",
-        companion: true,
-        thumbnail: false,
-        delete_confirm: true,
-        open: OpenDefault::System(OpenFallback::SystemDefault),
-    },
-];
+const SYSTEM_CREATE_ENTRIES: &[CreateEntry] = &[CreateEntry {
+    menu: &[],
+    label: "Folder",
+    default_stem: "New Folder",
+    target: CreateKind::Folder,
+}];
 
-/// The Create menu this build ships.
-///
-/// Two entries for M3: the folder, and the one document template the design
-/// review approved. [`.toml`] deliberately has no entry: it is a serialisation
-/// format that some other system owns, not something a user creates bare. The
-/// per-type entries (shader, script, material, ...) arrive with M5's type tasks,
-/// one row each.
-const BUILTIN_CREATE: &[CreateEntry] = &[
-    CreateEntry {
-        menu: &[],
-        label: "Folder",
-        default_stem: "New Folder",
-        target: CreateKind::Folder,
-    },
-    CreateEntry {
-        menu: &["Document"],
-        label: "Markdown",
-        default_stem: "New Document",
-        target: CreateKind::File {
-            extension: "md",
-            contents: "# ",
-        },
-    },
-];
+fn file_type_from(def: &FileFamilyDef) -> FileType {
+    FileType {
+        id: def.id,
+        extensions: def.extensions,
+        search_aliases: def.search_aliases,
+        icon: def.icon,
+        companion: def.role == FileFamilyRole::Companion,
+        thumbnail: def.thumbnail,
+        delete_confirm: def.delete_confirm,
+        open: def.open,
+    }
+}
+
+fn collect_builtin() -> FileTypeRegistry {
+    let mut defs: Vec<FileFamilyDef> = kairos_file_family::declared().copied().collect();
+    defs.sort_by(|left, right| left.id.cmp(right.id));
+    debug_assert!(
+        defs.windows(2).all(|pair| pair[0].id != pair[1].id),
+        "two file-family declarations submitted the same id"
+    );
+
+    let mut types: Vec<FileType> = Vec::with_capacity(defs.len());
+    let mut create: Vec<CreateEntry> = SYSTEM_CREATE_ENTRIES.to_vec();
+    for def in &defs {
+        types.push(file_type_from(def));
+        create.extend_from_slice(def.create);
+    }
+
+    // The registry stays Copy (two static slices) once it has been collected;
+    // the one-time allocation lives for the process, like `PanelCatalog`'s.
+    let types: &'static [FileType] = Vec::leak(types);
+    let create: &'static [CreateEntry] = Vec::leak(create);
+    FileTypeRegistry::new(types, create)
+}
 
 #[cfg(test)]
 mod tests {
+    use kairos_file_family::OpenFallback;
+
     use super::*;
 
     fn builtin() -> FileTypeRegistry {
@@ -465,14 +288,13 @@ mod tests {
             registry.lookup("Ball.Sphere.mesh").map(|kind| kind.id),
             Some("mesh_asset")
         );
-        assert_eq!(registry.label("Ball.Sphere.mesh"), Some("mesh"));
         assert_eq!(registry.icon("Ball.Sphere.mesh"), Some("mesh_asset.png"));
-        // The source .glb keeps its existing family and icon.
+        // The .glb source is its own family, with the model row icon.
         assert_eq!(
             registry.lookup("Ball.glb").map(|kind| kind.id),
-            Some("mesh")
+            Some("model")
         );
-        assert_eq!(registry.icon("Ball.glb"), Some("mesh.png"));
+        assert_eq!(registry.icon("Ball.glb"), Some("model.png"));
     }
 
     #[test]
@@ -531,11 +353,9 @@ mod tests {
         assert_eq!(by_id("audio_source").search_aliases, &["audio"]);
         assert_eq!(by_id("mesh_asset").search_aliases, &["mesh"]);
         assert!(by_id("audio").search_aliases.is_empty());
-        assert!(by_id("mesh").search_aliases.is_empty());
+        assert_eq!(by_id("model").search_aliases, &["mesh"]);
 
         // The alias is search-only: the audio pair still has two labels/icons.
-        assert_eq!(registry.label("blip.audio"), Some("audio"));
-        assert_eq!(registry.label("score.ogg"), Some("ogg"));
         assert_eq!(registry.icon("blip.audio"), Some("audio.png"));
         assert_eq!(registry.icon("score.ogg"), Some("audio_source.png"));
     }
@@ -555,7 +375,6 @@ mod tests {
             registry.lookup("deny.TOML").map(|kind| kind.id),
             Some("toml")
         );
-        assert_eq!(registry.label("Cargo.toml"), Some("toml"));
         assert_eq!(registry.icon("Cargo.toml"), Some("toml.png"));
         assert!(!registry.thumbnail("Cargo.toml"));
         assert!(!registry.is_companion("Cargo.toml"));
@@ -573,7 +392,6 @@ mod tests {
         static FAKE: [FileType; 2] = [
             FileType {
                 id: "archive",
-                label: "gz",
                 extensions: &["gz"],
                 search_aliases: &[],
                 icon: "",
@@ -584,7 +402,6 @@ mod tests {
             },
             FileType {
                 id: "bundle",
-                label: "tar.gz",
                 extensions: &["tar.gz"],
                 search_aliases: &[],
                 icon: "",
@@ -613,7 +430,6 @@ mod tests {
         assert_eq!(extension("no-extension"), None);
         assert_eq!(extension("trailing."), None);
         assert_eq!(builtin().lookup(".gitignore"), None);
-        assert_eq!(builtin().label(".gitignore"), None);
     }
 
     #[test]
@@ -632,19 +448,10 @@ mod tests {
         let registry = builtin();
         assert_eq!(registry.lookup("notes.xyz"), None);
         assert_eq!(registry.icon("notes.xyz"), None);
-        assert_eq!(registry.label("notes.xyz"), Some("xyz"));
         assert!(
             registry.delete_confirm("notes.xyz"),
             "D5: an unknown type confirms by default"
         );
-    }
-
-    #[test]
-    fn the_label_is_the_family_extension() {
-        let registry = builtin();
-        assert_eq!(registry.label("material.mat"), Some("mat"));
-        assert_eq!(registry.label("Suzanne.glb"), Some("glb"));
-        assert_eq!(registry.label("no-extension"), None);
     }
 
     /// The table names files, not paths: the skin owns the folder (dark and
@@ -722,7 +529,6 @@ mod tests {
     fn a_fake_registry_serves_the_same_questions() {
         static FAKE: [FileType; 1] = [FileType {
             id: "fake",
-            label: "foo",
             extensions: &["foo"],
             search_aliases: &[],
             icon: "",
@@ -750,5 +556,90 @@ mod tests {
             "the type turned confirmation off"
         );
         assert_eq!(registry.create_entries(), CREATE.as_slice());
+    }
+
+    #[test]
+    fn every_declared_file_family_reaches_the_builtin_view() {
+        let registry = builtin();
+        let declared: Vec<_> = kairos_file_family::declared().copied().collect();
+        assert!(
+            !declared.is_empty(),
+            "the runtime families must be linked in"
+        );
+        assert_eq!(
+            registry.types().count(),
+            declared.len(),
+            "every declaration appears once and no row is hand-written"
+        );
+        for def in &declared {
+            let probe = format!("probe.{}", def.extensions[0]);
+            let row = registry
+                .lookup(&probe)
+                .unwrap_or_else(|| panic!("declared family {} has no editor row", def.id));
+            assert_eq!(row.id, def.id);
+            assert_eq!(row.extensions, def.extensions);
+            assert_eq!(row.search_aliases, def.search_aliases);
+            assert_eq!(row.icon, def.icon);
+            assert_eq!(row.companion, def.role == FileFamilyRole::Companion);
+            assert_eq!(row.thumbnail, def.thumbnail);
+            assert_eq!(row.delete_confirm, def.delete_confirm);
+            assert_eq!(row.open, def.open);
+        }
+    }
+
+    #[test]
+    fn the_empty_document_families_are_declared_too() {
+        let registry = builtin();
+        for (id, extension) in [
+            ("document", "md"),
+            ("script", "rs"),
+            ("toml", "toml"),
+            ("companion", "meta"),
+        ] {
+            assert!(
+                registry.types().any(|kind| kind.id == id),
+                "the empty family {id} is missing"
+            );
+            assert_eq!(
+                registry
+                    .lookup(&format!("probe.{extension}"))
+                    .map(|kind| kind.id),
+                Some(id)
+            );
+        }
+        assert!(registry.is_companion("thing.meta"));
+        assert!(registry.is_hidden("thing.meta"));
+    }
+
+    #[test]
+    fn a_file_family_id_and_a_project_asset_type_id_are_not_the_same_field() {
+        let declared: Vec<_> = kairos_file_family::declared().copied().collect();
+        let family = |id: &str| {
+            *declared
+                .iter()
+                .find(|def| def.id == id)
+                .unwrap_or_else(|| panic!("missing declared family {id}"))
+        };
+        assert_eq!(family("mesh_asset").asset_type, Some("mesh"));
+        assert_eq!(family("model").role, FileFamilyRole::Source);
+        assert_eq!(family("model").asset_type, None);
+        assert_eq!(family("texture").asset_type, Some("texture"));
+        assert_eq!(family("document").role, FileFamilyRole::Document);
+        assert_eq!(family("document").asset_type, None);
+        assert_eq!(family("companion").role, FileFamilyRole::Companion);
+        assert_eq!(family("companion").asset_type, None);
+    }
+
+    #[test]
+    fn declared_extensions_do_not_overlap() {
+        let mut seen = std::collections::BTreeSet::new();
+        for def in kairos_file_family::declared() {
+            for extension in def.extensions {
+                assert!(
+                    seen.insert(*extension),
+                    "extension {extension} is claimed by more than one family"
+                );
+            }
+        }
     }
 }

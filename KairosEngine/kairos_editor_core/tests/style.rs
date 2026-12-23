@@ -1,5 +1,8 @@
 //! Style slice: routing only — the value lands in the panel, not in state.
 
+// Link the crates whose file-family declarations the builtin view collects.
+use kairos_engine as _;
+
 use kairos_editor_core::style::{Skin, StyleBlob};
 use kairos_editor_core::{
     Action, EditorState, Effect, PanelId, ProjectState, StyleAction, StyleEffect, reduce,

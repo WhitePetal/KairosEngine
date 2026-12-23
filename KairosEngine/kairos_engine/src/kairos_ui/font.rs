@@ -4,7 +4,6 @@
 //! (`AssetLoader` + `Assets<Font>` + `Handle<Font>`), so the loader, its
 //! registration, and the capacity knob all live next to the type they belong to.
 
-use crate::asset::project::ProjectAssetType;
 use crate::asset::{
     Asset, AssetLoader, AssetWorldExt, LoadContext, Reader, VisitAssetDependencies,
 };
@@ -17,10 +16,19 @@ pub struct Font {
     pub bytes: Vec<u8>,
 }
 
+#[kairos_file_family::file_family(
+    id = "font",
+    extensions = ["ttf", "otf"],
+    search_aliases = [],
+    icon = "font.png",
+    thumbnail = false,
+    delete_confirm = true,
+    open = system_default,
+    create = &[],
+    role = project_asset,
+    asset_type = "font"
+)]
 impl Asset for Font {}
-impl ProjectAssetType for Font {
-    const PROJECT_ASSET_TYPE: &'static str = "font";
-}
 impl VisitAssetDependencies for Font {}
 
 /// How many font slots [`Assets<Font>`](crate::asset::Assets) preallocates.

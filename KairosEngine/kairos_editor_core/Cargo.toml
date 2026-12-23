@@ -10,8 +10,14 @@ description = "kairos editor's core state (no egui, no IO)"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
 
 [dependencies]
+kairos_file_family = { path = "../kairos_file_family" }
 kairos_color = { path = "../kairos_color" }
 kairos_paths = { path = "../kairos_paths" }
 # The editor-only Asset Libraries domain: pure snapshot/diagnostic types and
 # rules. Core holds the state slice only; it never reads a library file.
 kairos_editor_asset_library = { path = "../kairos_editor_asset_library" }
+
+[dev-dependencies]
+# The builtin file-type view is collected from the crates that declare the
+# families. The real editor links them; core tests link the same owners here.
+kairos_engine = { path = "../kairos_engine" }

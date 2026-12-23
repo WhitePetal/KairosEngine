@@ -2502,6 +2502,7 @@ dependencies = [
  "kairos_collections",
  "kairos_ecs",
  "kairos_ecs_macros",
+ "kairos_file_family",
  "kairos_paths",
  "kairos_tasks",
  "notify-debouncer-full",
@@ -2519,6 +2520,7 @@ version = "0.2.0"
 dependencies = [
  "kairos_asset",
  "kairos_ecs",
+ "kairos_file_family",
  "kairos_math",
  "kairos_tasks",
  "kairos_time",
@@ -2627,6 +2629,7 @@ dependencies = [
  "kairos_collections",
  "kairos_ecs",
  "kairos_engine",
+ "kairos_file_family",
  "kairos_paths",
  "kairos_profile",
  "kairos_tasks",
@@ -2721,6 +2724,7 @@ dependencies = [
  "kairos_editor_core",
  "kairos_editor_docking",
  "kairos_editor_widgets",
+ "kairos_engine",
  "kairos_log",
  "kairos_profile",
  "serde",
@@ -2742,6 +2746,8 @@ version = "0.2.0"
 dependencies = [
  "kairos_color",
  "kairos_editor_asset_library",
+ "kairos_engine",
+ "kairos_file_family",
  "kairos_paths",
 ]
 
@@ -2778,13 +2784,17 @@ dependencies = [
  "kairos_audio",
  "kairos_color",
  "kairos_ecs",
+ "kairos_file_family",
  "kairos_graphics",
+ "kairos_markdown",
  "kairos_math",
  "kairos_paths",
  "kairos_physics",
  "kairos_profile",
+ "kairos_script",
  "kairos_tasks",
  "kairos_time",
+ "kairos_toml",
  "kairos_transform",
  "log",
  "pollster 0.3.0",
@@ -2796,6 +2806,23 @@ dependencies = [
  "toml",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "kairos_file_family"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "kairos_file_family_macros",
+]
+
+[[package]]
+name = "kairos_file_family_macros"
+version = "0.2.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2814,6 +2841,7 @@ dependencies = [
  "image",
  "kairos_asset",
  "kairos_ecs",
+ "kairos_file_family",
  "kairos_math",
  "kairos_tasks",
  "kairos_transform",
@@ -2851,6 +2879,14 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "toml_edit",
+]
+
+[[package]]
+name = "kairos_markdown"
+version = "0.2.0"
+dependencies = [
+ "kairos_asset",
+ "kairos_file_family",
 ]
 
 [[package]]
@@ -2898,6 +2934,14 @@ name = "kairos_ptr"
 version = "0.2.0"
 
 [[package]]
+name = "kairos_script"
+version = "0.2.0"
+dependencies = [
+ "kairos_asset",
+ "kairos_file_family",
+]
+
+[[package]]
 name = "kairos_supervisor"
 version = "0.1.0"
 
@@ -2920,6 +2964,14 @@ name = "kairos_time"
 version = "0.2.0"
 dependencies = [
  "kairos_ecs",
+]
+
+[[package]]
+name = "kairos_toml"
+version = "0.2.0"
+dependencies = [
+ "kairos_asset",
+ "kairos_file_family",
 ]
 
 [[package]]

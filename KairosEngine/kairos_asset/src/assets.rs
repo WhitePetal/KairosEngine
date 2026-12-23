@@ -740,6 +740,7 @@ pub struct LoadedUntypedAsset {
     pub handle: UntypedHandle,
 }
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for LoadedUntypedAsset {}
 
 impl VisitAssetDependencies for LoadedUntypedAsset {

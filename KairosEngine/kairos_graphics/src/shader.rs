@@ -1,4 +1,3 @@
-use kairos_asset::project::ProjectAssetType;
 use kairos_asset::{
     Asset, AssetLoader, AssetWorldExt, LoadContext, Reader, VisitAssetDependencies,
 };
@@ -16,10 +15,19 @@ pub struct ShaderAsset {
     pub shader_string: String,
 }
 
+#[kairos_file_family::file_family(
+    id = "shader",
+    extensions = ["wgsl"],
+    search_aliases = [],
+    icon = "shader.png",
+    thumbnail = false,
+    delete_confirm = true,
+    open = sniffed_ask,
+    create = &[],
+    role = project_asset,
+    asset_type = "shader"
+)]
 impl Asset for ShaderAsset {}
-impl ProjectAssetType for ShaderAsset {
-    const PROJECT_ASSET_TYPE: &'static str = "shader";
-}
 impl VisitAssetDependencies for ShaderAsset {}
 
 /// Reads a WGSL source file into a [`ShaderAsset`].

@@ -352,6 +352,7 @@ impl ProcessorTransactionLog for TestTransactionLog {
 #[derive(Debug, PartialEq, Eq)]
 struct TextAsset(String);
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for TextAsset {}
 impl VisitAssetDependencies for TextAsset {}
 

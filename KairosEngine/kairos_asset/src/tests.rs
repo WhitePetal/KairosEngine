@@ -13,12 +13,14 @@ use super::*;
 #[derive(Debug)]
 struct TestAsset;
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for TestAsset {}
 impl VisitAssetDependencies for TestAsset {}
 
 #[derive(Debug)]
 struct OtherAsset;
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for OtherAsset {}
 impl VisitAssetDependencies for OtherAsset {}
 
@@ -269,6 +271,7 @@ struct CountedAsset {
     value: u32,
 }
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for CountedAsset {}
 impl VisitAssetDependencies for CountedAsset {}
 

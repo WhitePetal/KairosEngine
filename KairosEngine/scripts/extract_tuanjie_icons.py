@@ -81,8 +81,8 @@ ICONS = [
         # Project browser; the editor resource bundle has no separate mesh icon.
         "d_PrefabModel Icon",
         "PrefabModel Icon",
-        "project/types/mesh.png",
-        "project/types/light/mesh.png",
+        "project/types/model.png",
+        "project/types/light/model.png",
         64,
     ),
     (

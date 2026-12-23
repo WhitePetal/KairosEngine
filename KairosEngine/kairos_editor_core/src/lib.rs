@@ -30,6 +30,12 @@
 
 #![forbid(unsafe_code)]
 
+// The builtin file-type view is collected across linked crates. Unit tests
+// of this crate link the crate that declares the runtime file families; the
+// real editor links it (and the other owners) through the app.
+#[cfg(test)]
+use kairos_engine as _;
+
 pub mod action;
 pub mod asset_libraries;
 pub mod effect;

@@ -1,5 +1,8 @@
 //! Shared-style slice: routing only, exactly like the panel-skin slice.
 
+// Link the crates whose file-family declarations the builtin view collects.
+use kairos_engine as _;
+
 use kairos_editor_core::style::{Skin, StyleBlob};
 use kairos_editor_core::{
     Action, EditorState, Effect, ProjectState, SharedStyleAction, SharedStyleEffect, SharedStyleId,

@@ -1,13 +1,17 @@
 //! The [`Asset`] trait and its dependency visitor.
 //!
 //! Unlike `bevy_asset`, `kairos` has no `TypePath`/reflection machinery, so
-//! [`Asset`] is simply a sendable, `'static` value whose handles can be
-//! discovered by [`VisitAssetDependencies`]. There is no `#[derive(Asset)]`
-//! macro; implement the two traits directly.
+//! [`Asset`] is a sendable, `'static` value whose handles can be discovered by
+//! [`VisitAssetDependencies`]. Every asset also declares its file family: an
+//! `impl Asset for T` needs a `FileFamily` impl, which the `#[file_family]`
+//! declaration macro generates together with the editor-facing family data.
+//! A runtime value that is not file-facing declares itself `internal` instead
+//! of silently having no family.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kairos_collections::{FixedHashMap as HashMap, FixedHashSet as HashSet};
+use kairos_file_family::FileFamily;
 
 use crate::handle::{Handle, UntypedHandle};
 use crate::id::UntypedAssetId;
@@ -18,7 +22,12 @@ use crate::id::UntypedAssetId;
 /// and handles are built around. `Send + Sync + 'static` lets an asset cross
 /// threads and live in a world resource; [`VisitAssetDependencies`] lets the
 /// loader discover the other assets it depends on.
-pub trait Asset: VisitAssetDependencies + Send + Sync + 'static {}
+///
+/// [`FileFamily`] is a supertrait on purpose: there is no way to add an asset
+/// type without saying whether it is a file family (and, if so, which). Use the
+/// `#[file_family(...)]` attribute on the asset's `impl Asset` block, or
+/// `#[file_family(internal)]` for a runtime-only value.
+pub trait Asset: FileFamily + VisitAssetDependencies + Send + Sync + 'static {}
 
 /// Visits the assets that a value depends on.
 ///

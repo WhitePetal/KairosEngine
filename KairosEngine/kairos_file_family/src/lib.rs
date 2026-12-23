@@ -1,0 +1,194 @@
+//! File-family declarations: the single place every file-facing type says what
+//! files it owns.
+//!
+//! A file family is not the same thing as an asset type. The mesh asset type
+//! is `mesh` while its canonical file family is `mesh_asset` (`.mesh`), and a
+//! `.glb` is a source file family with no project asset type at all. A runtime
+//! asset type may also appear as more than one file family, and several
+//! internal `Asset` values have no file family at all. The declaration below
+//! records what is needed to tell those apart; display and open policy stay in
+//! the editor.
+//!
+//! The declaration is deliberately a trait: `kairos_asset::Asset` requires it,
+//! so a runtime asset type cannot exist without declaring at least the explicit
+//! "internal, not a file family" choice. The macro is the only supported way to
+//! implement it.
+//!
+//! Every non-internal declaration is submitted to the link-section table; the
+//! editor collects those entries once to build its file-type view.
+//! A `project_asset` declaration's `asset_type` also generates the type's
+//! `ProjectAssetType` impl, so the durable type id is written only here.
+
+use std::fmt;
+
+pub use kairos_file_family_macros::file_family;
+
+/// How a declared file family participates in the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileFamilyRole {
+    /// A durable project asset type: files in this family can carry an asset
+    /// identity and references.
+    ProjectAsset,
+    /// A document or source-code file whose content behaviour is not (yet)
+    /// modelled as a project asset.
+    Document,
+    /// A source file an importer reads; it is not itself a project asset.
+    Source,
+    /// A sidecar owned by another file (`.meta`): hidden by default and kept
+    /// with its owner.
+    Companion,
+}
+
+impl fmt::Display for FileFamilyRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ProjectAsset => "project_asset",
+            Self::Document => "document",
+            Self::Source => "source",
+            Self::Companion => "companion",
+        })
+    }
+}
+
+/// The default opening policy of a file family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenDefault {
+    /// Use the first detected application; `OpenFallback` answers when none is
+    /// installed.
+    Sniffed(OpenFallback),
+    /// The OS association, or the editor's own chooser.
+    System(OpenFallback),
+    /// An editor-internal view (Inspector/Preview), added per type task.
+    Internal(InternalOpen),
+}
+
+/// What a `Sniffed`/`System` family does when no program is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFallback {
+    /// Open with the OS association.
+    SystemDefault,
+    /// Show the editor's "open with" chooser.
+    Ask,
+}
+
+/// Which editor-internal view opens a family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InternalOpen {
+    Inspector,
+    Preview,
+}
+
+/// What a create action makes.
+///
+/// The template text rides in the request because the created file's first
+/// bytes are part of what the user asked for, not something the executor
+/// invents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateKind {
+    /// A directory in the parent directory.
+    Folder,
+    /// One file with the given initial text. The extension is the template's,
+    /// so the created row's display comes back from the family table.
+    File {
+        extension: &'static str,
+        contents: &'static str,
+    },
+}
+
+/// One entry of the Project panel's "Create" menu.
+///
+/// `menu` is the display path under "Create": empty draws the entry directly
+/// below it ("Create > Folder"), a path draws nested submenus
+/// ("Create > Document > Markdown"). Create entries are optional, and a family
+/// may declare more than one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateEntry {
+    pub menu: &'static [&'static str],
+    pub label: &'static str,
+    /// Initial name for the new entry; the panel starts an inline rename on it.
+    pub default_stem: &'static str,
+    pub target: CreateKind,
+}
+
+/// One declared file family.
+///
+/// `id` is the editor-facing family id (the key settings, search and open
+/// policy use); it is deliberately separate from [`Self::asset_type`], which
+/// is the durable project-asset type recorded in `.meta`. They differ for
+/// `.mesh`: the family is `mesh_asset`, the project asset type is `mesh`.
+///
+/// The display and workflow fields live here too, in the same declaration:
+/// there is no second table keyed by id. A family that needs a different icon
+/// or a Create entry declares it where the family is declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileFamilyDef {
+    /// Stable id of the file family.
+    pub id: &'static str,
+    /// Every extension this family answers to, lower case and without a dot.
+    pub extensions: &'static [&'static str],
+    /// Additional, user-facing names accepted by the `t:` search filter.
+    pub search_aliases: &'static [&'static str],
+    /// Row icon file name inside the skin's type-icon root; empty means the
+    /// generic file icon.
+    pub icon: &'static str,
+    /// Draw the file's own decoded content (a thumbnail) instead of `icon`.
+    pub thumbnail: bool,
+    /// Whether deleting a file of this family asks for confirmation first.
+    pub delete_confirm: bool,
+    /// What opens this family when the user has no override.
+    pub open: OpenDefault,
+    /// The Create-menu entries for this family, in menu order.
+    pub create: &'static [CreateEntry],
+    /// What kind of thing this file family is.
+    pub role: FileFamilyRole,
+    /// The durable project-asset type this family carries, when it is one.
+    /// The declaration macro also uses this literal for the type's
+    /// `ProjectAssetType::PROJECT_ASSET_TYPE`.
+    pub asset_type: Option<&'static str>,
+}
+
+#[doc(hidden)]
+pub mod __sealed {
+    /// Only the declaration macro may implement a [`super::FileFamily`].
+    /// This is a seal in the same sense as the editor's panel registration:
+    /// the path is reachable for macro expansion, not part of the public API.
+    pub trait Sealed {}
+}
+
+/// A type that declares the file families it appears as.
+///
+/// Every `Asset` implements this trait. `FAMILIES` is empty for a runtime
+/// value that is not a file family (a loaded folder, an edit buffer, and so
+/// on); the `internal` declaration exists so that even that answer is explicit.
+pub trait FileFamily: __sealed::Sealed + 'static {
+    /// Every file family this type declares.
+    const FAMILIES: &'static [FileFamilyDef];
+}
+
+// `()` is the meta format's "no loader / no processor" placeholder. It cannot
+// be annotated with an attribute (the orphan rules put the impl here), so its
+// internal declaration lives in the trait's own crate.
+impl __sealed::Sealed for () {}
+impl FileFamily for () {
+    const FAMILIES: &'static [FileFamilyDef] = &[];
+}
+
+inventory::collect!(FileFamilyDef);
+
+/// Every declaration submitted by the linked crates.
+///
+/// Link order is not declaration order; callers that display or compare lists
+/// must sort by [`FileFamilyDef::id`].
+pub fn declared() -> impl Iterator<Item = &'static FileFamilyDef> {
+    inventory::iter::<FileFamilyDef>.into_iter()
+}
+
+/// Paths the declaration macro expands to. Not part of the public API.
+#[doc(hidden)]
+pub mod __macro {
+    pub use crate::{
+        CreateEntry, CreateKind, FileFamily, FileFamilyDef, FileFamilyRole, InternalOpen,
+        OpenDefault, OpenFallback,
+    };
+    pub use inventory;
+}

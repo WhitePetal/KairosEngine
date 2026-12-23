@@ -4,6 +4,9 @@
 //! actually write; the two consumers (the scanner and the watcher) are pinned
 //! separately because they ask different questions of the same rules.
 
+// Link the crates whose file-family declarations the builtin view collects.
+use kairos_engine as _;
+
 use kairos_editor_core::project::{DEFAULT_IGNORE_LINES, IgnoreRules, RelPath};
 
 /// A canonical test path; `parse` is the only public constructor.

@@ -416,3 +416,5 @@ fn the_ask_chooser_is_reachable_from_outside_the_crate() {
     );
     assert!(out.is_empty(), "a plain pass emits nothing");
 }
+
+use kairos_engine as _;

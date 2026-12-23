@@ -1,5 +1,8 @@
 //! App slice: quitting is an intent, and the reducer answers it with host work.
 
+// Link the crates whose file-family declarations the builtin view collects.
+use kairos_engine as _;
+
 use kairos_editor_core::{
     Action, AppAction, AppEffect, EditorState, Effect, LayoutAction, PanelId, ProjectState, reduce,
 };

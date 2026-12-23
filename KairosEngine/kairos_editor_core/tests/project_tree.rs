@@ -4,6 +4,9 @@
 //! which is the point of keeping the walk in the app: the tree's rules are pure
 //! and test in milliseconds.
 
+// Link the crates whose file-family declarations the builtin view collects.
+use kairos_engine as _;
+
 use kairos_editor_core::project::{
     FileTypeRegistry, Node, NodeKind, ProjectTree, ProjectView, RelPath, ScanEntry,
 };

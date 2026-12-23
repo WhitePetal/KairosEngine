@@ -19,7 +19,7 @@
 //! * a leading `-` negates a term (`-t:meta`, `-p:tmp`, `-readme`);
 //! * a bare term is a case-insensitive substring of the node's own name, or of
 //!   its project-relative path when the term contains `/`;
-//! * `t:` filters by file type: a [`FileType`](super::FileType) id, label,
+//! * `t:` filters by file type: a [`FileType`](super::FileType) id,
 //!   extension or user-facing search alias (comma-separated alternatives are
 //!   ORed), or `folder` for directories. An unregistered extension still
 //!   matches itself. The aliases let a broad, intuitive type name cover a
@@ -284,7 +284,6 @@ fn type_matches(types: &FileTypeRegistry, node: &Node, any_of: &[String]) -> boo
     match types.lookup(node.name()) {
         Some(kind) => {
             matches(kind.id)
-                || matches(kind.label)
                 || kind.extensions.iter().any(|extension| matches(extension))
                 || kind.search_aliases.iter().any(|alias| matches(alias))
         }

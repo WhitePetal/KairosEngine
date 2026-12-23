@@ -175,3 +175,6 @@ pub mod __macro {
     pub use inventory;
     pub use kairos_editor_core::SharedStyleId;
 }
+
+#[cfg(test)]
+use kairos_engine as _;

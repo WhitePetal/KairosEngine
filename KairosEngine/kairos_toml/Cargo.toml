@@ -1,0 +1,13 @@
+[package]
+name = "kairos_toml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The TOML document content asset and its file-family declaration"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
+
+[dependencies]
+kairos_asset = { path = "../kairos_asset" }
+kairos_file_family = { path = "../kairos_file_family" }

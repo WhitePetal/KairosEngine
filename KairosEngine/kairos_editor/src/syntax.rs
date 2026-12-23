@@ -278,6 +278,7 @@ impl SyntaxConfig {
 /// sized up front. The constant lands with the type it belongs to.
 pub const SYNTAX_ASSETS_CAPACITY: usize = 8;
 
+#[kairos_file_family::file_family(internal)]
 impl Asset for SyntaxHighlightSettings {}
 impl VisitAssetDependencies for SyntaxHighlightSettings {}
 

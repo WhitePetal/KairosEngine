@@ -9,6 +9,7 @@ description = "The Kairos engine's graphics subsystem — textures, materials, m
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
 
 [dependencies]
+kairos_file_family = { path = "../kairos_file_family" }
 async-fs = "2.1"
 bytemuck = { version = "1.25.0", features = ["derive"] }
 egui = { version = "0.38.1", features = ["default_fonts"] }

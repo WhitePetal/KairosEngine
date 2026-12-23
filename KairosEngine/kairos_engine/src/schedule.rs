@@ -40,7 +40,6 @@
 //! schedule — no user systems, no warn, and no forced first step.
 
 use crate::time::{FixedTime, Time};
-use kairos_profile::Category;
 use kairos_ecs::{
     message::{
         MessageRegistry, MessageUpdateSystems, ShouldUpdateMessages, message_update_comdition,
@@ -54,6 +53,7 @@ use kairos_ecs::{
     system::{Local, ResMut},
     world::World,
 };
+use kairos_profile::Category;
 
 /// The top-level schedule driven once per frame; hosts [`run_main`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
