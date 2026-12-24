@@ -107,6 +107,14 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# The Project panel's drag-out (src/native_drag.rs): starts an OS file drag
+# session so another application (Blender, Finder, ...) can accept the drop.
+# The crate covers macOS (NSDraggingSession) and Windows (DoDragDrop). Its
+# Linux backend needs a GTK window, which a winit app does not have, so the
+# Linux build keeps the in-window behaviour and a message from `native_drag`.
+drag = "2.2.0"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS shows the *application* icon in the Dock, and winit's window icon is a
 # no-op there, so the app sets it through AppKit itself (src/branding.rs).

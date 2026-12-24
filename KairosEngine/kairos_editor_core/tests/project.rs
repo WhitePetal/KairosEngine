@@ -2571,6 +2571,58 @@ fn revealing_a_missing_path_does_nothing() {
     assert!(effects.is_empty());
 }
 
+/// Dragging entries out of the editor window hands the host their
+/// project-relative paths under the project root — what the OS drag session
+/// turns into file URLs for the drop target (Blender, Finder, ...).
+#[test]
+fn dragging_entries_out_of_the_window_hands_the_os_their_paths() {
+    let mut state = scanned_state();
+    let effects = view_action(
+        &mut state,
+        ProjectAction::DragOutRequested {
+            paths: vec![rel("res/models/a.png"), rel("res")],
+        },
+    );
+
+    assert_eq!(
+        effects,
+        vec![Effect::Project(ProjectEffect::DragOut {
+            root: state.project.root.clone(),
+            paths: vec![rel("res/models/a.png"), rel("res")],
+        })]
+    );
+}
+
+/// Only entries the current tree still has become part of the OS drag: a
+/// stale panel snapshot after a rescan must not hand another application a
+/// path that has vanished (or now names something else).
+#[test]
+fn a_drag_out_drops_paths_the_tree_no_longer_has() {
+    let mut state = scanned_state();
+    let effects = view_action(
+        &mut state,
+        ProjectAction::DragOutRequested {
+            paths: vec![rel("res/gone.png"), rel("res/models/a.png")],
+        },
+    );
+
+    assert_eq!(
+        effects,
+        vec![Effect::Project(ProjectEffect::DragOut {
+            root: state.project.root.clone(),
+            paths: vec![rel("res/models/a.png")],
+        })]
+    );
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::DragOutRequested {
+            paths: vec![rel("res/gone.png")],
+        },
+    );
+    assert!(effects.is_empty());
+}
+
 /// The empty state carries the built-in type table and a fresh operation id.
 #[test]
 fn a_new_project_has_the_builtin_type_table() {

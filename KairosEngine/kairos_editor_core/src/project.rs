@@ -335,6 +335,12 @@ pub enum ProjectAction {
     },
     /// Show `path` in the OS file manager (M3).
     RevealRequested { path: RelPath },
+    /// The user dragged project entries out of the editor window: hand them to
+    /// the OS so another application (Blender, Finder, ...) can accept the
+    /// drop. The panel emits this the frame the pointer leaves the window; a
+    /// pointer that stays inside is a move within the project and never reaches
+    /// here. Entries the tree no longer has are dropped by the reducer.
+    DragOutRequested { paths: Vec<RelPath> },
 }
 
 /// Host work for the project slice.
@@ -370,4 +376,9 @@ pub enum ProjectEffect {
     Fs(FsOp),
     /// Show `path` in the OS file manager (M3).
     Reveal { root: PathBuf, path: RelPath },
+    /// Start a native OS drag session with `paths` under `root`. One-shot: the
+    /// drop target belongs to another application, so the host has no
+    /// completion to send back. The paths are handed to the OS exactly as the
+    /// project tree names them; the gesture ends with the drop or cancel.
+    DragOut { root: PathBuf, paths: Vec<RelPath> },
 }

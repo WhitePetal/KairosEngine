@@ -325,6 +325,10 @@ impl ProjectService {
                 let absolute = root.join(path.as_str());
                 crate::external_launchers::launch::open(&absolute, &target, intent)
             }
+            // The drag-out is started by the app's EffectExecutor, which owns
+            // the window handle the OS drag session needs; this service is
+            // never handed it.
+            ProjectEffect::DragOut { .. } => Vec::new(),
         }
     }
 

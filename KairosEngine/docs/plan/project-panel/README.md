@@ -8,6 +8,7 @@
 > **追补（2026-12-24）**：`.audio` 改为 Internal view（只有 `.ogg` / `.wav` 音源交给 Audacity），`.glb` 导入 Blender 而非当文档加载，下载进度条抽成共享 `ProgressBar` widget。详情见 [external-launchers.md](./external-launchers.md) §16。
 > **追补（2026-12-24 晚）**：macOS `.app` 用进程内 `NSWorkspace` 做协作式前台激活；External Launchers 在重新可见及窗口重新激活时自动 Detect。详情见 [external-launchers.md](./external-launchers.md) §17。
 > **二轮追补（2026-12-24 晚）**：`NSWorkspace` 完成回调后补一次显式 `yieldActivation` → `activate`；家族显示名改按 `_` 分词大写（`Audio Source`），同 id 的 `project_asset` 可省略 `asset_type`。仍见 [external-launchers.md](./external-launchers.md) §17。
+> **拖出到系统（2026-12-24 晚，已交付）**：Project Panel 的拖拽越过引擎窗口后转成 OS 原生文件拖拽（macOS `NSDraggingSession` / Windows `DoDragDrop`），`.glb` 可以直接拖进 Blender，文件可以拖进 Finder；窗口内的拖拽移动语义不变（`.glb` 是 copy 语义，不会把文件移出项目）。Linux 暂无原生后端（`drag` crate 的 Linux 端需要 GTK 窗口，winit 宿主没有）。`DragOutRequested → ProjectEffect::DragOut → kairos_editor_app/src/native_drag.rs`。
 > **范围**：`kairos_editor_core`（项目领域）/ `kairos_editor_app`（扫描、监听、文件操作、持久化、打开方式探测与启动）/ `kairos_editor_component`（面板）/ `kairos_editor_widgets`（树控件）；旧 `kairos_editor` 只冻结，最后退役
 > **配套**：[ADR 0008](../../adr/0008-editor-ui-architecture.md)、[ADR 0009](../../adr/0009-editor-panel-host-and-viewport.md)、[rewrite-plan](../editor-ui-architecture/rewrite-plan.md)（Phase 0.5 写明「只迁 ProjectPanel 一页」）、[panel-viewport-design](../editor-ui-architecture/panel-viewport-design.md) §2.6 状态归属、§6.2 P1、[widget-layer](../editor-ui-architecture/widget-layer.md) §2.2/§5
 > **可抄的形状**：`prototypes/editor-ui/crates/editor-components/src/project_panel.rs`（派生函数 + 行渲染 + action 映射）、`prototypes/editor-ui/crates/editor-core/src/reduce/project.rs`（data-in / effects-out）
@@ -1714,7 +1715,7 @@ kind = "system_default"
 - **面板会话态持久化**（展开集合、当前目录、选中、滚动位置、搜索词）：M4 只存布局，这些不落盘（D13；方向属 `ViewStates`，见 panel-viewport-design §2.6）；
 - **打开的 World/Scene 文档恢复**：等文档系统落地后作为独立「会话」需求（布局文件已带 `version`，届时新增 section 或新文件）；
 - **右栏的网格 / 缩略图本体** 已由 2026-12-22 的 [content-toolbar.md](./content-toolbar.md) 交付（D1 的骨架直接填上了网格/列表/缩放）；后续的预览管线、类型专属缩略图仍属独立任务；
-- **从树拖到视口 / 拖出到系统**（需要资产句柄与场景实体，属 Inspector/视口迁移）；
+- **从树拖到视口**（需要资产句柄与场景实体，属 Inspector/视口迁移）；**拖出到系统**已交付（见顶部 2026-12-24 拖出到系统一条）；
 - **资产导入流水线本身**（processor、`.meta` 生成、成品目录）—— 本计划只读取和显示它们的状态；
 - **成品根的其它布局变更**（改名、按类型分目录、多成品根）：M0.5 只把它搬进 `Library/` 并保持 `imported_assets/Default` 结构不变，更细的布局调整不在本计划；
 - **引用维护的「重链 / 批量修复」**（把坏引用指回正确资产、跨工程迁移）：M7 只做到「解析 + 标缺失」，重链 UI 不在本计划；

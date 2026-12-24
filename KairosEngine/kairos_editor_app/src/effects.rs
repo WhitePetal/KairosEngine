@@ -8,16 +8,19 @@
 //! preconditions to `apply` (the old single `focus_tab` preamble made every
 //! future effect depend on tab focus).
 
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{Context, Rect};
 use kairos_editor_component::skin::SkinId;
 use kairos_editor_component::{PageSkin, PanelHost, PanelInstanceId, shared_style::SharedStyles};
+use kairos_editor_core::project::RelPath;
 use kairos_editor_core::{
     Action, AppEffect, AssetLibrariesEffect, Effect, ExternalLaunchersEffect, LayoutEffect,
-    PanelId, ProjectEffect, SharedStyleEffect, SourceSyncEffect, StyleEffect,
+    PanelId, ProjectAction, ProjectEffect, SharedStyleEffect, SourceSyncEffect, StyleEffect,
 };
 use kairos_editor_docking::docker::DockState;
+use winit::window::Window;
 
 use crate::asset_library::AssetLibrariesService;
 use crate::external_launchers::ExternalLaunchersService;
@@ -41,6 +44,14 @@ pub(crate) struct EffectExecutor<'a> {
     /// the snapshot's copy of that page is refreshed here: the page only reads
     /// it when the user switches to it, and a switch back must show the edit.
     pages: &'a mut Vec<PageSkin>,
+    /// The editor window: host work that hands a gesture to the OS (the
+    /// Project panel's drag-out) needs its native view. The layer attaches it
+    /// once the window exists; a headless app has none.
+    window: Option<&'a Window>,
+    /// Set when host work took a pointer gesture away from egui — a native
+    /// drag consumed the mouse-up. The layer reads it after the host phase and
+    /// gives egui that release in the next input (see `EditorLayer::render`).
+    pointer_release: &'a mut bool,
     /// The instant the effects run. Timing policy that depends on wall-clock
     /// time (scan elapsed time) is computed in the host, never in the reducer,
     /// which must stay a pure function.
@@ -56,6 +67,8 @@ impl<'a> EffectExecutor<'a> {
         asset_libraries: &'a mut AssetLibrariesService,
         external_launchers: &'a mut ExternalLaunchersService,
         pages: &'a mut Vec<PageSkin>,
+        window: Option<&'a Window>,
+        pointer_release: &'a mut bool,
         now: Instant,
     ) -> Self {
         Self {
@@ -66,6 +79,8 @@ impl<'a> EffectExecutor<'a> {
             asset_libraries,
             external_launchers,
             pages,
+            window,
+            pointer_release,
             now,
         }
     }
@@ -123,8 +138,47 @@ impl<'a> EffectExecutor<'a> {
     /// Project work: the service owns the file system, so an effect becomes a
     /// service call and whatever the service completed becomes actions.
     fn apply_project(&mut self, effect: ProjectEffect) -> Vec<Action> {
-        let now = self.now;
-        self.project.execute(effect, now)
+        match effect {
+            ProjectEffect::DragOut { root, paths } => self.apply_drag_out(&root, paths),
+            effect => {
+                let now = self.now;
+                self.project.execute(effect, now)
+            }
+        }
+    }
+
+    /// The Project panel's drag-out: the pointer left the window mid-drag and
+    /// the entries must reach another application. `drag::start_drag` runs the
+    /// OS session to completion in its own loop, so the pointer release egui
+    /// would have seen never arrives; the layer gives it the release this
+    /// request asks for. Either way the in-window gesture is over: the panel
+    /// dropped its drag state when it asked. A session that cannot start
+    /// (no window, unsupported platform) still ends the gesture and surfaces
+    /// the reason in the panel's status bar.
+    fn apply_drag_out(&mut self, root: &Path, paths: Vec<RelPath>) -> Vec<Action> {
+        *self.pointer_release = true;
+
+        let Some(window) = self.window else {
+            return vec![Action::Project(ProjectAction::Failed {
+                message: String::from(
+                    "dragging files out of the editor needs the editor window, which is not available",
+                ),
+            })];
+        };
+
+        let files: Vec<PathBuf> = paths.iter().map(|path| root.join(path.as_str())).collect();
+        match crate::native_drag::start(window, &files) {
+            Ok(()) => Vec::new(),
+            Err(error) => {
+                kairos_log::warn!(
+                    target: "kairos_editor",
+                    "project drag-out: cannot start the drag session: {error}"
+                );
+                vec![Action::Project(ProjectAction::Failed {
+                    message: format!("cannot drag files out of the editor: {error}"),
+                })]
+            }
+        }
     }
 
     /// Asset Libraries work: the host owns the file system, the native picker

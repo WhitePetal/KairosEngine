@@ -237,6 +237,24 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 path,
             })]
         }
+        ProjectAction::DragOutRequested { paths } => {
+            let project = &state.project;
+            // Only entries the current tree still has can be handed to another
+            // application: a panel snapshot from before a rescan must not turn
+            // a vanished (or reused) path into a drag payload. The root is the
+            // project's, never a path the panel supplied.
+            let paths: Vec<RelPath> = paths
+                .into_iter()
+                .filter(|path| project.tree.get(path).is_some())
+                .collect();
+            if paths.is_empty() {
+                return Vec::new();
+            }
+            vec![Effect::Project(ProjectEffect::DragOut {
+                root: project.root.clone(),
+                paths,
+            })]
+        }
     }
 }
 

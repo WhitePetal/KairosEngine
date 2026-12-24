@@ -30,6 +30,7 @@ use kairos_engine::{
 };
 use kairos_log::SinkHandle;
 use kairos_profile::{Category, Profiler};
+use winit::window::Window;
 
 use crate::asset_library::AssetLibrariesService;
 use crate::consts;
@@ -299,6 +300,16 @@ pub struct EditorApp {
     /// Appearance owned by the editor shell (toolbar, color picker). Loaded
     /// once at boot, edited live from the Preferences panel's shared pages.
     shared_styles: SharedStyles,
+    /// The editor window, attached by the host layer once the engine's loop has
+    /// created it. Host work that needs the native view (the Project panel's
+    /// drag-out starts an OS drag session on it) reads it from here; the loop
+    /// still owns the window.
+    window: Option<Arc<Window>>,
+    /// Set by host work that took a pointer gesture away from egui: a native
+    /// drag session consumed the mouse-up, so egui never saw the release. The
+    /// layer clears this and injects the release it missed (see
+    /// `EditorLayer::render`), keeping the pointer from staying down.
+    pointer_release: bool,
 }
 
 impl EditorApp {
@@ -447,7 +458,23 @@ impl EditorApp {
             layout,
             pages: Vec::new(),
             shared_styles,
+            window: None,
+            pointer_release: false,
         }
+    }
+
+    /// The host layer attaches the window once the engine's loop has created
+    /// it. The app never creates or owns the window; it only borrows the handle
+    /// for host work that needs the native view.
+    pub(crate) fn attach_window(&mut self, window: Arc<Window>) {
+        self.window = Some(window);
+    }
+
+    /// Whether the last host phase needs the layer to synthesize the pointer
+    /// release egui missed (a native drag consumed the mouse-up). The call
+    /// clears the request.
+    pub(crate) fn take_pointer_release(&mut self) -> bool {
+        std::mem::replace(&mut self.pointer_release, false)
     }
 
     /// Start one engine frame: settle host work, then make the live instances
@@ -650,6 +677,8 @@ impl EditorApp {
                 asset_libraries,
                 external_launchers,
                 pages,
+                window,
+                pointer_release,
                 ..
             } = self;
             let mut executor = EffectExecutor::new(
@@ -660,6 +689,8 @@ impl EditorApp {
                 asset_libraries,
                 external_launchers,
                 pages,
+                window.as_deref(),
+                pointer_release,
                 now,
             );
             for effect in effects {
@@ -795,6 +826,9 @@ fn describe(action: &Action) -> String {
                 Err(error) => format!("project {op} failed: {error}"),
             },
             ProjectAction::RevealRequested { path } => format!("project reveal: {path}"),
+            ProjectAction::DragOutRequested { paths } => {
+                format!("project drag out: {} entries", paths.len())
+            }
         },
         Action::ExternalLaunchers(action) => match action {
             ExternalLaunchersAction::Loaded { settings, missing } => format!(
@@ -1332,6 +1366,8 @@ mod tests {
             layout: LayoutPersist::disabled(),
             pages: Vec::new(),
             shared_styles: SharedStyles::default(),
+            window: None,
+            pointer_release: false,
         }
     }
 

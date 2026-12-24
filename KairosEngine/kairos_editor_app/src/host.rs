@@ -269,6 +269,11 @@ impl Layer for EditorLayer {
         window: &std::sync::Arc<Window>,
         max_texture_side: u32,
     ) {
+        // Host work that starts an OS-level gesture (the Project panel's
+        // drag-out) needs the native view this window carries. The loop still
+        // owns the window; the app only borrows the handle.
+        self.app.attach_window(window.clone());
+
         let mut state = egui_winit::State::new(
             self.egui_ctx.clone(),
             ViewportId::ROOT,
@@ -365,6 +370,28 @@ impl Layer for EditorLayer {
         // pass: `run_ui` may run the pass more than once, and host work must not
         // depend on that count.
         self.app.begin_frame(&self.egui_ctx);
+
+        // A Project panel drag that left the window became an OS drag session.
+        // That session consumed the mouse-up, so egui's pointer would stay down
+        // for good. Give egui the release it missed at the last inside-window
+        // position, then declare the pointer gone again (the CursorLeft event
+        // had already done so before the OS took the gesture over).
+        if self.app.take_pointer_release() {
+            let pos = self
+                .egui_ctx
+                .input(|input| input.pointer.interact_pos())
+                .unwrap_or(egui::Pos2::ZERO);
+            if let Some(state) = self.egui_state.as_mut() {
+                let input = state.egui_input_mut();
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                input.events.push(egui::Event::PointerGone);
+            }
+        }
 
         let state = self
             .egui_state

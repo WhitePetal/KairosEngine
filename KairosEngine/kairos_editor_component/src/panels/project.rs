@@ -2308,28 +2308,54 @@ fn drag_actions(
         *drag = begin_drag(ui, project, id);
     }
 
+    // The pointer left the editor window while the drag was in flight: egui's
+    // `hover_pos` goes away with the CursorLeft event, while `interact_pos`
+    // still carries the last inside position for that frame. A CursorMoved can
+    // trail the CursorLeft and carry an outside position instead (winit sends
+    // both while a button is held), so a hover position outside the window's
+    // content rect counts as left too. This is no longer a move within the
+    // project — hand the entries to the OS so another application (Blender,
+    // Finder, ...) can take the drop. The panel's drag ends with that hand-off
+    // so the widget's leftover session cannot later turn an unrelated release
+    // into a move.
+    let window_rect = ui.ctx().content_rect();
+    let pointer_left = ui.input(|input| match input.pointer.hover_pos() {
+        None => true,
+        Some(pos) => !window_rect.contains(pos),
+    });
+    let mut drag_out = None;
+
     if let Some(state) = drag.as_mut() {
-        if let Some(pos) = pointer_position(ui) {
-            state.pos = pos;
+        if pointer_left {
+            drag_out = Some(state.sources.clone());
+        } else {
+            if let Some(pos) = pointer_position(ui) {
+                state.pos = pos;
+            }
+            // The release frame reports where the drag ended, so it has to be
+            // resolved as well: otherwise the move would use the target the pointer
+            // was over one frame earlier. Both widgets report drop_target only while
+            // a drag is in flight (their own, or one the panel told them is active),
+            // so the pointer's pane is the one that supplies a target. A content
+            // cell is a target only if it is a folder; a tree row resolves to its
+            // nearest folder.
+            let content_target = content_output
+                .drop_target
+                .and_then(|id| content_drop_directory(&project.tree, &state.sources, id))
+                .map(|path| (path, Pane::Content));
+            let tree_target = tree_output
+                .drop_target
+                .and_then(|id| drop_directory(&project.tree, &state.sources, id))
+                .map(|path| (path, Pane::Tree));
+            let target = content_target.or(tree_target);
+            state.target = target.as_ref().map(|(path, _)| path.clone());
+            state.target_pane = target.map(|(_, pane)| pane);
         }
-        // The release frame reports where the drag ended, so it has to be
-        // resolved as well: otherwise the move would use the target the pointer
-        // was over one frame earlier. Both widgets report drop_target only while
-        // a drag is in flight (their own, or one the panel told them is active),
-        // so the pointer's pane is the one that supplies a target. A content
-        // cell is a target only if it is a folder; a tree row resolves to its
-        // nearest folder.
-        let content_target = content_output
-            .drop_target
-            .and_then(|id| content_drop_directory(&project.tree, &state.sources, id))
-            .map(|path| (path, Pane::Content));
-        let tree_target = tree_output
-            .drop_target
-            .and_then(|id| drop_directory(&project.tree, &state.sources, id))
-            .map(|path| (path, Pane::Tree));
-        let target = content_target.or(tree_target);
-        state.target = target.as_ref().map(|(path, _)| path.clone());
-        state.target_pane = target.map(|(_, pane)| pane);
+    }
+
+    if let Some(paths) = drag_out {
+        out.push(Action::Project(ProjectAction::DragOutRequested { paths }));
+        *drag = None;
     }
 
     if (tree_output.drag_stopped || content_output.drag_stopped)
@@ -5672,6 +5698,78 @@ mod tests {
             )),
             "releasing after Escape must not move the tree row: {actions:?}"
         );
+    }
+
+    /// Leaving the editor window mid-drag is not a move within the project: the
+    /// panel hands the entries to the OS (the host starts a native drag session)
+    /// and ends its own drag, so a release that lands back on the window cannot
+    /// turn into a move.
+    #[test]
+    fn dragging_a_tree_row_out_of_the_window_asks_for_an_os_drag() {
+        let mut harness = ProjectHarness::new(&["res"]);
+        let _ = harness.actions(press(row_center(1)));
+        let _ = harness.actions(vec![Event::PointerMoved(row_center(3))]);
+        assert!(
+            harness.panel.drag.is_some(),
+            "the in-window drag is in flight before the pointer leaves"
+        );
+
+        let actions = harness.actions(vec![Event::PointerGone]);
+
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::DragOutRequested {
+                    paths: vec![rel("res/models")],
+                }
+            ),
+            "leaving the window must hand the dragged entries to the OS: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::MoveRequested { .. })
+            )),
+            "a pointer outside the window has no move target: {actions:?}"
+        );
+        assert!(harness.panel.drag.is_none());
+
+        // The release never comes back to this window. If it does (the drop
+        // target is a window of ours), the drag is already over and cannot move.
+        let actions = harness.actions(release(row_center(1)));
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::MoveRequested { .. })
+            )),
+            "the ended drag cannot revive on a later release: {actions:?}"
+        );
+    }
+
+    /// winit can report a CursorMoved with a position outside the window right
+    /// after the CursorLeft event (the pointer is held, so motion keeps
+    /// coming). That is also a pointer that left: it must hand off instead of
+    /// leaving the drag stuck on a target-less ghost.
+    #[test]
+    fn a_pointer_move_outside_the_window_also_asks_for_an_os_drag() {
+        let mut harness = ProjectHarness::new(&["res"]);
+        let _ = harness.actions(press(row_center(1)));
+        let _ = harness.actions(vec![Event::PointerMoved(row_center(3))]);
+        assert!(harness.panel.drag.is_some());
+
+        let outside = pos2(CANVAS.x + 40.0, 300.0);
+        let actions = harness.actions(vec![Event::PointerMoved(outside)]);
+
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::DragOutRequested {
+                    paths: vec![rel("res/models")],
+                }
+            ),
+            "a position outside the window is a pointer that left: {actions:?}"
+        );
+        assert!(harness.panel.drag.is_none());
     }
 
     /// A drag whose content list disappears mid-gesture (here: the search was

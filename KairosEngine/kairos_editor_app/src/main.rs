@@ -23,6 +23,7 @@ mod eyedropper;
 mod game_view;
 mod host;
 mod layout;
+mod native_drag;
 mod paths;
 mod project;
 mod source_sync;
