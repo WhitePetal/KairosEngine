@@ -31,6 +31,8 @@ mod content;
 mod rows;
 mod style;
 
+use std::path::PathBuf;
+
 use egui::{
     Align2, Context, CornerRadius, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, WidgetText, pos2, vec2,
 };
@@ -749,6 +751,7 @@ impl Panel for ProjectPanel {
         drag_actions(
             ui,
             project,
+            style,
             &tree_output,
             &content_output,
             drag,
@@ -2285,6 +2288,7 @@ fn content_keyboard(
 fn drag_actions(
     ui: &Ui,
     project: &ProjectState,
+    style: &ProjectStyle,
     tree_output: &TreeOutput<NodeId>,
     content_output: &ContentOutput,
     drag: &mut Option<DragMove>,
@@ -2354,7 +2358,11 @@ fn drag_actions(
     }
 
     if let Some(paths) = drag_out {
-        out.push(Action::Project(ProjectAction::DragOutRequested { paths }));
+        let preview_icon = drag_out_preview_icon(project, style, &paths);
+        out.push(Action::Project(ProjectAction::DragOutRequested {
+            paths,
+            preview_icon,
+        }));
         *drag = None;
     }
 
@@ -2383,6 +2391,33 @@ fn drag_actions(
             MovePlan::NoChange | MovePlan::Refused(MoveRefusal::IntoItself(_)) => {}
         }
     }
+}
+
+/// The icon file a native drag of `sources` follows the cursor with: the icon
+/// the tree row / content cell draws for the payload.
+///
+/// One entry uses its own icon — the folder icon, the family's type icon, or
+/// the generic file icon when the family has no artwork. Several entries use
+/// the generic file icon, like the ghost's `N items` row. Thumbnails are the
+/// one thing a row can show that this does not: a thumbnail is a decoded GPU
+/// texture, not a file the OS drag session can load.
+fn drag_out_preview_icon(
+    project: &ProjectState,
+    style: &ProjectStyle,
+    sources: &[RelPath],
+) -> Option<PathBuf> {
+    let [only] = sources else {
+        return Some(project.root.join(&style.icons.file));
+    };
+    let node = project.tree.get(only)?;
+    if node.is_folder() {
+        return Some(project.root.join(&style.icons.folder));
+    }
+    let icon = match project.file_types.icon(node.name()) {
+        Some(icon) => format!("{}/{}", style.type_icon_root, icon),
+        None => style.icons.file.clone(),
+    };
+    Some(project.root.join(icon))
 }
 
 /// Capture the payload of a drag that just started on `id`, from either pane.
@@ -5721,6 +5756,13 @@ mod tests {
                 &actions,
                 &ProjectAction::DragOutRequested {
                     paths: vec![rel("res/models")],
+                    preview_icon: Some(
+                        harness
+                            .state
+                            .project
+                            .root
+                            .join("Preferences/Textures/project/folder.png")
+                    ),
                 }
             ),
             "leaving the window must hand the dragged entries to the OS: {actions:?}"
@@ -5765,11 +5807,50 @@ mod tests {
                 &actions,
                 &ProjectAction::DragOutRequested {
                     paths: vec![rel("res/models")],
+                    preview_icon: Some(
+                        harness
+                            .state
+                            .project
+                            .root
+                            .join("Preferences/Textures/project/folder.png")
+                    ),
                 }
             ),
             "a position outside the window is a pointer that left: {actions:?}"
         );
         assert!(harness.panel.drag.is_none());
+    }
+
+    /// The OS drag image is the icon the panel itself draws for the entry: the
+    /// folder icon, the family's type icon, or the generic file icon for
+    /// several entries. A path that is not in the tree has no preview.
+    #[test]
+    fn a_drag_preview_uses_the_dragged_entrys_own_icon() {
+        let harness = ProjectHarness::new(&["res"]);
+        let state = &harness.state.project;
+        let style = &harness.panel.style;
+        let icon = |relative: &str| state.root.join(relative);
+
+        assert_eq!(
+            drag_out_preview_icon(state, style, &[rel("res/models")]),
+            Some(icon("Preferences/Textures/project/folder.png"))
+        );
+        assert_eq!(
+            drag_out_preview_icon(state, style, &[rel("res/models/Suzanne.png")]),
+            Some(icon("Preferences/Textures/project/types/texture.png"))
+        );
+        assert_eq!(
+            drag_out_preview_icon(state, style, &[rel("res/readme.md")]),
+            Some(icon("Preferences/Textures/project/types/document.png"))
+        );
+        assert_eq!(
+            drag_out_preview_icon(state, style, &[rel("res/models"), rel("res/readme.md")]),
+            Some(icon("Preferences/Textures/project/file.png"))
+        );
+        assert_eq!(
+            drag_out_preview_icon(state, style, &[rel("res/gone.png")]),
+            None
+        );
     }
 
     /// A drag whose content list disappears mid-gesture (here: the search was

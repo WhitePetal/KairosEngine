@@ -139,7 +139,11 @@ impl<'a> EffectExecutor<'a> {
     /// service call and whatever the service completed becomes actions.
     fn apply_project(&mut self, effect: ProjectEffect) -> Vec<Action> {
         match effect {
-            ProjectEffect::DragOut { root, paths } => self.apply_drag_out(&root, paths),
+            ProjectEffect::DragOut {
+                root,
+                paths,
+                preview_icon,
+            } => self.apply_drag_out(&root, paths, preview_icon),
             effect => {
                 let now = self.now;
                 self.project.execute(effect, now)
@@ -155,7 +159,12 @@ impl<'a> EffectExecutor<'a> {
     /// dropped its drag state when it asked. A session that cannot start
     /// (no window, unsupported platform) still ends the gesture and surfaces
     /// the reason in the panel's status bar.
-    fn apply_drag_out(&mut self, root: &Path, paths: Vec<RelPath>) -> Vec<Action> {
+    fn apply_drag_out(
+        &mut self,
+        root: &Path,
+        paths: Vec<RelPath>,
+        preview_icon: Option<PathBuf>,
+    ) -> Vec<Action> {
         *self.pointer_release = true;
 
         let Some(window) = self.window else {
@@ -167,7 +176,7 @@ impl<'a> EffectExecutor<'a> {
         };
 
         let files: Vec<PathBuf> = paths.iter().map(|path| root.join(path.as_str())).collect();
-        match crate::native_drag::start(window, &files) {
+        match crate::native_drag::start(window, &files, preview_icon.as_deref()) {
             Ok(()) => Vec::new(),
             Err(error) => {
                 kairos_log::warn!(

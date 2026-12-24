@@ -340,7 +340,12 @@ pub enum ProjectAction {
     /// drop. The panel emits this the frame the pointer leaves the window; a
     /// pointer that stays inside is a move within the project and never reaches
     /// here. Entries the tree no longer has are dropped by the reducer.
-    DragOutRequested { paths: Vec<RelPath> },
+    /// `preview_icon` is the icon file the panel drew for the payload; the OS
+    /// drag uses it as the image that follows the pointer.
+    DragOutRequested {
+        paths: Vec<RelPath>,
+        preview_icon: Option<PathBuf>,
+    },
 }
 
 /// Host work for the project slice.
@@ -380,5 +385,11 @@ pub enum ProjectEffect {
     /// drop target belongs to another application, so the host has no
     /// completion to send back. The paths are handed to the OS exactly as the
     /// project tree names them; the gesture ends with the drop or cancel.
-    DragOut { root: PathBuf, paths: Vec<RelPath> },
+    /// `preview_icon` is the drag image (a file path); the host falls back to
+    /// the app icon when it is missing or unreadable.
+    DragOut {
+        root: PathBuf,
+        paths: Vec<RelPath>,
+        preview_icon: Option<PathBuf>,
+    },
 }

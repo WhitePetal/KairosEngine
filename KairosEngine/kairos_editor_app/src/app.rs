@@ -826,7 +826,7 @@ fn describe(action: &Action) -> String {
                 Err(error) => format!("project {op} failed: {error}"),
             },
             ProjectAction::RevealRequested { path } => format!("project reveal: {path}"),
-            ProjectAction::DragOutRequested { paths } => {
+            ProjectAction::DragOutRequested { paths, .. } => {
                 format!("project drag out: {} entries", paths.len())
             }
         },

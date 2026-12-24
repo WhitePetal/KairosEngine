@@ -18,17 +18,24 @@
 //!
 //! [`ProjectEffect::DragOut`]: kairos_editor_core::ProjectEffect::DragOut
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use winit::window::Window;
 
 /// Start an OS drag with `files` (absolute project paths), using `window` as
-/// the drag source. `Ok(())` means the session ran to its end; a drop target
-/// and a cancelled drag are both that. `Err` is a session that could not start.
-pub(crate) fn start(window: &Window, files: &[PathBuf]) -> Result<(), String> {
+/// the drag source. `preview_icon` is the icon the panel drew for the payload:
+/// the image that follows the cursor. Without one (or when the file cannot be
+/// read) the app icon stands in. `Ok(())` means the session ran to its end; a
+/// drop target and a cancelled drag are both that. `Err` is a session that
+/// could not start.
+pub(crate) fn start(
+    window: &Window,
+    files: &[PathBuf],
+    preview_icon: Option<&Path>,
+) -> Result<(), String> {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        let preview = preview_image().ok_or_else(|| {
+        let preview = preview_image(preview_icon).ok_or_else(|| {
             format!(
                 "the drag preview image {} could not be read",
                 crate::paths::PATH_ENGINE_ICON
@@ -58,7 +65,7 @@ pub(crate) fn start(window: &Window, files: &[PathBuf]) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (window, files);
+        let _ = (window, files, preview_icon);
         Err(String::from(
             "dragging files out of the editor is not supported on this platform yet",
         ))
@@ -67,11 +74,27 @@ pub(crate) fn start(window: &Window, files: &[PathBuf]) -> Result<(), String> {
 
 /// The image that follows the cursor during the drag.
 ///
-/// The app icon, scaled once to a 64 px square: the packaged icon is 256 px,
-/// which AppKit would draw at its intrinsic size (a quarter of the window),
-/// and the drag crate takes the size from the image and has no sizing option.
+/// The Project panel passes the icon file its row draws for the dragged entry
+/// (a type icon, or the folder icon); the file is a ready-made 64 px image, so
+/// the drag crate can load it as-is. The app icon is the fallback for a payload
+/// without one — multiples and unknown types already arrive with the panel's
+/// generic file icon, so this covers a missing style asset rather than a
+/// missing type.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn preview_image() -> Option<drag::Image> {
+fn preview_image(icon: Option<&Path>) -> Option<drag::Image> {
+    if let Some(icon) = icon.filter(|path| path.is_file()) {
+        return Some(drag::Image::File(icon.to_path_buf()));
+    }
+    fallback_preview_image()
+}
+
+/// The app icon, scaled once to a 64 px square.
+///
+/// The packaged icon is 256 px, which AppKit would draw at its intrinsic size
+/// (a quarter of the window); the drag crate takes the size from the image and
+/// has no sizing option.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn fallback_preview_image() -> Option<drag::Image> {
     use std::sync::OnceLock;
 
     // One decode per process: a drag starts many times, the icon never changes.

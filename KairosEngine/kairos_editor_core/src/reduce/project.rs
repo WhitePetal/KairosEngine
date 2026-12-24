@@ -237,7 +237,10 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 path,
             })]
         }
-        ProjectAction::DragOutRequested { paths } => {
+        ProjectAction::DragOutRequested {
+            paths,
+            preview_icon,
+        } => {
             let project = &state.project;
             // Only entries the current tree still has can be handed to another
             // application: a panel snapshot from before a rescan must not turn
@@ -253,6 +256,7 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             vec![Effect::Project(ProjectEffect::DragOut {
                 root: project.root.clone(),
                 paths,
+                preview_icon,
             })]
         }
     }

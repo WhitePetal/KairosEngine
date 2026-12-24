@@ -2577,10 +2577,15 @@ fn revealing_a_missing_path_does_nothing() {
 #[test]
 fn dragging_entries_out_of_the_window_hands_the_os_their_paths() {
     let mut state = scanned_state();
+    let preview_icon = state
+        .project
+        .root
+        .join("Preferences/Textures/project/types/texture.png");
     let effects = view_action(
         &mut state,
         ProjectAction::DragOutRequested {
             paths: vec![rel("res/models/a.png"), rel("res")],
+            preview_icon: Some(preview_icon.clone()),
         },
     );
 
@@ -2589,6 +2594,7 @@ fn dragging_entries_out_of_the_window_hands_the_os_their_paths() {
         vec![Effect::Project(ProjectEffect::DragOut {
             root: state.project.root.clone(),
             paths: vec![rel("res/models/a.png"), rel("res")],
+            preview_icon: Some(preview_icon),
         })]
     );
 }
@@ -2603,6 +2609,7 @@ fn a_drag_out_drops_paths_the_tree_no_longer_has() {
         &mut state,
         ProjectAction::DragOutRequested {
             paths: vec![rel("res/gone.png"), rel("res/models/a.png")],
+            preview_icon: None,
         },
     );
 
@@ -2611,6 +2618,7 @@ fn a_drag_out_drops_paths_the_tree_no_longer_has() {
         vec![Effect::Project(ProjectEffect::DragOut {
             root: state.project.root.clone(),
             paths: vec![rel("res/models/a.png")],
+            preview_icon: None,
         })]
     );
 
@@ -2618,6 +2626,7 @@ fn a_drag_out_drops_paths_the_tree_no_longer_has() {
         &mut state,
         ProjectAction::DragOutRequested {
             paths: vec![rel("res/gone.png")],
+            preview_icon: None,
         },
     );
     assert!(effects.is_empty());
