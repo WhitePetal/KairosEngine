@@ -25,8 +25,7 @@ pub struct Font {
     delete_confirm = true,
     open = system_default,
     create = &[],
-    role = project_asset,
-    asset_type = "font"
+    role = project_asset
 )]
 impl Asset for Font {}
 impl VisitAssetDependencies for Font {}

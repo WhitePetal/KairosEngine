@@ -113,10 +113,9 @@ pub struct Texture {
     icon = "texture.png",
     thumbnail = true,
     delete_confirm = true,
-    open = system_default,
+    open = sniffed(ImageEditor, system_default),
     create = &[],
-    role = project_asset,
-    asset_type = "texture"
+    role = project_asset
 )]
 impl Asset for Texture {}
 impl VisitAssetDependencies for Texture {}

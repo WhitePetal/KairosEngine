@@ -1,12 +1,13 @@
 //! Starting a program for one file (plan §7.3).
 //!
-//! The reducer already resolved *which* target opens a file (`ResolvedTarget`);
-//! this module turns that into a host process. The split is deliberate:
+//! The reducer already resolved *which* target opens a file (`ResolvedTarget`)
+//! and whether the file family calls for a document open or an import; this
+//! module turns that into a host process. The split is deliberate:
 //!
 //! * [`plan`] is pure — it decides between the OS association, a macOS
-//!   `open -a` launch and an argv spawn, and it expands the user's `$FILE`
-//!   template through the core's [`LauncherProgram::argv`]. That is what the
-//!   tests assert without starting an IDE.
+//!   `NSWorkspace` application-bundle launch and an argv spawn, and it expands
+//!   the user's `$FILE` template through the core's [`LauncherProgram::argv`].
+//!   That is what the tests assert without starting an IDE.
 //! * [`run`] performs one plan and returns a message on failure.
 //! * [`open`] is the action-facing entry point: a failure produces **both**
 //!   [`ProjectAction::Failed`] (the status bar) and
@@ -17,12 +18,16 @@
 //! template's elements are passed as separate arguments. A program is launched
 //! detached — on Unix it is spawned and joined by a reaper thread so the editor
 //! neither blocks nor collects a zombie, and on Windows the console window is
-//! suppressed. macOS `.app` bundles go through `/usr/bin/open -a ... --` so
-//! LaunchServices handles activation and an already-running instance.
+//! suppressed. macOS `.app` bundles go through `NSWorkspace` in this process
+//! so LaunchServices handles activation and an already-running instance. An
+//! import starts a new instance with its command-line arguments, because an
+//! existing instance receives only the activation event, not the importer
+//! expression.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use kairos_editor_core::project::OpenIntent;
 use kairos_editor_core::{
     Action, ExternalLaunchersAction, LauncherProgram, ProjectAction, ResolvedTarget,
 };
@@ -33,9 +38,17 @@ pub(crate) enum Plan {
     /// Hand the file to the OS association (`open` / `xdg-open` /
     /// ShellExecuteEx through the `open` crate).
     SystemDefault(PathBuf),
-    /// A macOS application bundle: `/usr/bin/open -a <bundle> -- <file>`.
+    /// A macOS application bundle opening `file` through `NSWorkspace`.
     #[cfg(target_os = "macos")]
     OpenAppBundle { bundle: PathBuf, file: PathBuf },
+    /// A macOS application bundle with command-line arguments, opened through
+    /// `NSWorkspace` as a new instance.
+    ///
+    /// The new instance matters for an importer: an already-running editor
+    /// would otherwise receive only the activation event, not the script that
+    /// asks it to import.
+    #[cfg(target_os = "macos")]
+    AppBundleArguments { bundle: PathBuf, args: Vec<String> },
     /// Run the program with the expanded argv.
     Program { program: PathBuf, args: Vec<String> },
     /// The host cannot start this target; the message says why.
@@ -43,8 +56,8 @@ pub(crate) enum Plan {
 }
 
 /// Open `file` with `target`; success is silent, failure is two visible actions.
-pub(crate) fn open(file: &Path, target: &ResolvedTarget) -> Vec<Action> {
-    match run(plan(file, target)) {
+pub(crate) fn open(file: &Path, target: &ResolvedTarget, intent: OpenIntent) -> Vec<Action> {
+    match run(plan(file, target, intent)) {
         Ok(()) => Vec::new(),
         Err(error) => failure(file, error),
     }
@@ -65,10 +78,13 @@ fn failure(file: &Path, error: String) -> Vec<Action> {
 }
 
 /// Decide how to open `file` without touching the process table.
-pub(crate) fn plan(file: &Path, target: &ResolvedTarget) -> Plan {
+pub(crate) fn plan(file: &Path, target: &ResolvedTarget, intent: OpenIntent) -> Plan {
     match target {
         ResolvedTarget::SystemDefault => Plan::SystemDefault(file.to_path_buf()),
-        ResolvedTarget::Program(program) => program_plan(file, program),
+        ResolvedTarget::Program(program) => match intent {
+            OpenIntent::Open => program_plan(file, program),
+            OpenIntent::Import => import_plan(file, program),
+        },
         // The reducer writes a pending chooser choice instead of asking the
         // host to open an `Ask` target; reaching here is a stale/verboten input.
         ResolvedTarget::Ask => Plan::Rejected(String::from(
@@ -80,9 +96,66 @@ pub(crate) fn plan(file: &Path, target: &ResolvedTarget) -> Plan {
     }
 }
 
-/// macOS: a `.app` bundle is an application launch (`open -a`), everything else
-/// is an executable that receives the expanded argv. A bundle target ignores
-/// the argv template — the plan hides the arguments editor for it (v1 limit).
+/// Blender's command-line entry point for a glTF source. A source file cannot
+/// be passed as Blender's positional document argument — that loader expects a
+/// `.blend` and reports "File format is not supported". The import operator
+/// reads the same file as glTF instead, starting from an empty scene so the
+/// model is not mixed with the startup cube. The path travels after `--` and
+/// is read from `sys.argv`, so a quote or dash in the project path never
+/// becomes Python or option syntax.
+const BLENDER_GLTF_IMPORT_EXPRESSION: &str = "import bpy, sys; bpy.ops.wm.read_homefile(use_empty=True); bpy.ops.import_scene.gltf(filepath=sys.argv[sys.argv.index('--') + 1])";
+
+/// The arguments Blender needs to import `file` into a new scene.
+fn blender_import_args(file: &Path) -> Vec<String> {
+    vec![
+        String::from("--python-exit-code"),
+        String::from("1"),
+        String::from("--python-expr"),
+        String::from(BLENDER_GLTF_IMPORT_EXPRESSION),
+        String::from("--"),
+        file.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Whether `program` is a Blender installation whose glTF importer this host
+/// knows how to drive. The file family chooses the group; this check only
+/// selects the command-line adapter for the editor that group resolved to.
+fn is_blender_program(program: &LauncherProgram) -> bool {
+    let Some(name) = program.path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "blender"
+        || lower == "blender.exe"
+        || (lower.starts_with("blender") && lower.ends_with(".app"))
+        || program.label.eq_ignore_ascii_case("blender")
+}
+
+fn import_plan(file: &Path, program: &LauncherProgram) -> Plan {
+    if !is_blender_program(program) {
+        return Plan::Rejected(format!(
+            "{} cannot import this source file type; use Blender in its editor group",
+            program.label
+        ));
+    }
+    let args = blender_import_args(file);
+    #[cfg(target_os = "macos")]
+    if crate::external_launchers::detect::is_app_bundle(&program.path) {
+        return Plan::AppBundleArguments {
+            bundle: program.path.clone(),
+            args,
+        };
+    }
+    Plan::Program {
+        program: program.path.clone(),
+        args,
+    }
+}
+
+/// macOS: a `.app` bundle is an application launch through `NSWorkspace`,
+/// everything else is an executable that receives the expanded argv. A bundle
+/// target ignores the argv template — the plan hides the arguments editor for
+/// it (v1 limit).
 #[cfg(target_os = "macos")]
 fn program_plan(file: &Path, program: &LauncherProgram) -> Plan {
     if crate::external_launchers::detect::is_app_bundle(&program.path) {
@@ -157,15 +230,170 @@ fn run(plan: Plan) -> Result<(), String> {
             open::that_detached(&file).map_err(|error| format!("{}: {error}", file.display()))
         }
         #[cfg(target_os = "macos")]
-        Plan::OpenAppBundle { bundle, file } => {
-            let mut command = Command::new("/usr/bin/open");
-            // `--` ends the launcher's own options, so a document name starting
-            // with a dash is still a document.
-            command.arg("-a").arg(&bundle).arg("--").arg(&file);
-            spawn_detached(command, &bundle)
+        Plan::OpenAppBundle { bundle, file } => macos_workspace::open_file(&bundle, &file),
+        #[cfg(target_os = "macos")]
+        Plan::AppBundleArguments { bundle, args } => {
+            macos_workspace::open_application(&bundle, &args)
         }
         Plan::Program { program, args } => spawn_program(&program, &args),
         Plan::Rejected(message) => Err(message),
+    }
+}
+
+/// macOS application-bundle opens through `NSWorkspace` in this process.
+///
+/// `/usr/bin/open` is reliable for asking LaunchServices to open something,
+/// but as a child process its implicit activation request can be ignored:
+/// Blender/Krita then start behind the editor. Starting from macOS 14,
+/// activation is cooperative and the **active app** has to make the request.
+/// `NSWorkspace` handles that hand-off for URLs and applications, so the file
+/// open and the imported-file launch use its configuration API instead of the
+/// `open(1)` child. `activates = true` is explicit; the import keeps its
+/// command-line arguments and new-instance flag on the same configuration.
+///
+/// `activates` is a request, however, and the completion handler can run while
+/// the target has been launched but is not active yet. Once the completion
+/// returns, issue the documented two-step cooperative hand-off from the main
+/// thread as a follow-up: yield to the returned application, then ask that
+/// application to activate. If it is
+/// already active this is skipped, so a normal hand-off is not repeated.
+#[cfg(target_os = "macos")]
+mod macos_workspace {
+    use std::path::Path;
+
+    use block2::RcBlock;
+    use dispatch2::run_on_main;
+    use objc2::MainThreadMarker;
+    use objc2::available;
+    use objc2::rc::Retained;
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
+        NSWorkspaceOpenConfiguration,
+    };
+    use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+
+    fn url(path: &Path) -> Retained<NSURL> {
+        NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+    }
+
+    fn config() -> Retained<NSWorkspaceOpenConfiguration> {
+        let config = NSWorkspaceOpenConfiguration::new();
+        config.setActivates(true);
+        config.setPromptsUserIfNeeded(true);
+        config
+    }
+
+    /// The completion handler for both NSWorkspace calls.
+    ///
+    /// It runs on a concurrent queue, so the activation follow-up hops to the
+    /// main thread before touching AppKit. The target is retained only for
+    /// that hop; the block API owns the original pointer only for the call.
+    fn completion_handler(
+        bundle: &Path,
+    ) -> RcBlock<dyn Fn(*mut NSRunningApplication, *mut NSError)> {
+        let bundle = bundle.display().to_string();
+        RcBlock::new(
+            move |application: *mut NSRunningApplication, error: *mut NSError| {
+                if let Some(error) = unsafe { error.as_ref() } {
+                    let message = error.localizedDescription().to_string();
+                    kairos_log::warn!(
+                        target: "kairos_editor",
+                        "external launchers: cannot open with {bundle}: {message}"
+                    );
+                    return;
+                }
+                let Some(application) = (unsafe { application.as_ref() }) else {
+                    return;
+                };
+                let Some(application) = (unsafe {
+                    Retained::retain(
+                        application as *const NSRunningApplication as *mut NSRunningApplication,
+                    )
+                }) else {
+                    return;
+                };
+                let bundle = bundle.clone();
+                run_on_main(move |mtm| activate_after_open(mtm, &application, &bundle));
+            },
+        )
+    }
+
+    /// Complete the cooperative hand-off when NSWorkspace's own activation
+    /// request has not taken by the time its completion handler runs.
+    ///
+    /// macOS 14's activation API is a request rather than a command; the
+    /// active app must yield before the target asks to activate. Only act while
+    /// the target is not already active, and never poll — repeating requests
+    /// could take focus back after the user switched elsewhere.
+    fn activate_after_open(
+        mtm: MainThreadMarker,
+        application: &NSRunningApplication,
+        bundle: &str,
+    ) {
+        if application.isActive() {
+            return;
+        }
+        let options = NSApplicationActivationOptions::ActivateAllWindows;
+        if available!(macos = 14.0) {
+            let sender = NSApplication::sharedApplication(mtm);
+            let current = NSRunningApplication::currentApplication();
+            sender.yieldActivationToApplication(application);
+            if application.activateFromApplication_options(&current, options) {
+                return;
+            }
+        }
+        // Earlier macOS versions have no cooperative hand-off; macOS 14+ can
+        // still refuse the request. This is the last attempt, never a retry.
+        if !application.activateWithOptions(options) {
+            kairos_log::warn!(
+                target: "kairos_editor",
+                "external launchers: {bundle} did not accept the activation request"
+            );
+        }
+    }
+
+    /// Open `file` with `bundle`; LaunchServices handles activation as part of
+    /// the request because this call comes from the active editor process.
+    pub(super) fn open_file(bundle: &Path, file: &Path) -> Result<(), String> {
+        if !file.is_file() {
+            return Err(format!("{} is not a readable file", file.display()));
+        }
+        let workspace = NSWorkspace::sharedWorkspace();
+        let file_url = url(file);
+        let urls = NSArray::from_slice(&[file_url.as_ref()]);
+        let bundle_url = url(bundle);
+        let config = config();
+        let handler = completion_handler(bundle);
+        workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
+            &urls,
+            &bundle_url,
+            &config,
+            Some(&handler),
+        );
+        Ok(())
+    }
+
+    /// Launch `bundle` with `args` as a new application instance. This is the
+    /// Blender glTF import: its Python expression arrives as command-line
+    /// arguments, and it must be a fresh instance because a running editor
+    /// would receive only an activation event.
+    pub(super) fn open_application(bundle: &Path, args: &[String]) -> Result<(), String> {
+        let bundle_url = url(bundle);
+        let strings: Vec<Retained<NSString>> = args
+            .iter()
+            .map(|argument| NSString::from_str(argument))
+            .collect();
+        let arguments = NSArray::from_retained_slice(&strings);
+        let config = config();
+        config.setCreatesNewApplicationInstance(true);
+        config.setArguments(&arguments);
+        let handler = completion_handler(bundle);
+        NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+            &bundle_url,
+            &config,
+            Some(&handler),
+        );
+        Ok(())
     }
 }
 
@@ -328,7 +556,7 @@ mod tests {
             path: script.to_path_buf(),
             args,
         });
-        let actions = open(file, &target);
+        let actions = open(file, &target, OpenIntent::Open);
         assert!(
             actions.is_empty(),
             "a successful launch reports nothing: {actions:?}"
@@ -373,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn an_application_bundle_is_opened_through_the_open_launcher() {
+    fn an_application_bundle_uses_the_macos_workspace_plan() {
         let dir = tempfile::tempdir().expect("temp dir");
         let bundle = dir.path().join("Fake.app");
         std::fs::create_dir(&bundle).expect("bundle directory");
@@ -381,6 +609,7 @@ mod tests {
         let planned = plan(
             Path::new("/tmp/a.rs"),
             &ResolvedTarget::Program(LauncherProgram::new("Fake", bundle.clone())),
+            OpenIntent::Open,
         );
 
         match planned {
@@ -391,14 +620,90 @@ mod tests {
                 assert_eq!(planned_bundle, bundle);
                 assert_eq!(file, PathBuf::from("/tmp/a.rs"));
             }
-            other => panic!("an .app bundle must go through open -a, got {other:?}"),
+            other => panic!("an .app bundle must go through NSWorkspace, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn blender_import_uses_the_gltf_importer_not_a_document_argument() {
+        let target = ResolvedTarget::Program(LauncherProgram::new("Blender", "/opt/blender"));
+        let file = Path::new("/tmp/a 'quoted' model.glb");
+
+        match plan(file, &target, OpenIntent::Import) {
+            Plan::Program { program, args } => {
+                assert_eq!(program, PathBuf::from("/opt/blender"));
+                assert_eq!(
+                    args,
+                    vec![
+                        String::from("--python-exit-code"),
+                        String::from("1"),
+                        String::from("--python-expr"),
+                        String::from(BLENDER_GLTF_IMPORT_EXPRESSION),
+                        String::from("--"),
+                        String::from("/tmp/a 'quoted' model.glb"),
+                    ]
+                );
+                assert!(args[3].contains("bpy.ops.import_scene.gltf("));
+                assert!(!args[3].contains("model.glb"), "the path travels in argv");
+            }
+            other => panic!("Blender import must use the import expression, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_blender_bundle_gets_its_import_expression_through_open_args() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("Blender.app");
+        std::fs::create_dir(&bundle).expect("bundle directory");
+        let target = ResolvedTarget::Program(LauncherProgram::new("Blender", bundle.clone()));
+        let file = Path::new("/tmp/Cube.glb");
+
+        match plan(file, &target, OpenIntent::Import) {
+            Plan::AppBundleArguments {
+                bundle: planned_bundle,
+                args,
+            } => {
+                assert_eq!(planned_bundle, bundle);
+                assert_eq!(args.len(), 6);
+                assert_eq!(args[2], "--python-expr");
+                assert_eq!(args[3], BLENDER_GLTF_IMPORT_EXPRESSION);
+                assert_eq!(args[4], "--");
+                assert_eq!(args[5], "/tmp/Cube.glb");
+            }
+            other => panic!("a Blender bundle must receive --args, got {other:?}"),
+        }
+
+        assert!(
+            matches!(
+                plan(file, &target, OpenIntent::Open),
+                Plan::OpenAppBundle { .. }
+            ),
+            "the ordinary document path is unchanged for other families"
+        );
+    }
+
+    #[test]
+    fn import_mode_refuses_a_program_without_an_importer_adapter() {
+        let target = ResolvedTarget::Program(LauncherProgram::new("Other Tool", "/opt/other"));
+        assert!(matches!(
+            plan(
+                Path::new("/tmp/Cube.glb"),
+                &target,
+                OpenIntent::Import
+            ),
+            Plan::Rejected(message) if message.contains("cannot import this source file type")
+        ));
     }
 
     #[test]
     fn the_system_default_route_has_no_program() {
         assert_eq!(
-            plan(Path::new("/tmp/a.rs"), &ResolvedTarget::SystemDefault),
+            plan(
+                Path::new("/tmp/a.rs"),
+                &ResolvedTarget::SystemDefault,
+                OpenIntent::Open,
+            ),
             Plan::SystemDefault(PathBuf::from("/tmp/a.rs"))
         );
     }
@@ -409,7 +714,7 @@ mod tests {
         let missing = dir.path().join("no-such-program");
         let target = ResolvedTarget::Program(LauncherProgram::new("Gone", missing));
 
-        let actions = open(Path::new("/tmp/a.rs"), &target);
+        let actions = open(Path::new("/tmp/a.rs"), &target, OpenIntent::Open);
 
         assert_eq!(actions.len(), 2, "{actions:?}");
         assert!(

@@ -78,8 +78,7 @@ impl Default for Material {
     delete_confirm = true,
     open = system_default,
     create = &[],
-    role = project_asset,
-    asset_type = "material"
+    role = project_asset
 )]
 impl Asset for Material {}
 impl VisitAssetDependencies for Material {

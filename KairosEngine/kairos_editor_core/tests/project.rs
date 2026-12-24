@@ -17,13 +17,13 @@ use std::path::{Path, PathBuf};
 
 use kairos_editor_core::project::{
     CONTENT_ICON_DEFAULT, CONTENT_ICON_LIST, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind,
-    FileName, FsOutcome, IgnoreRules, NodeKind, ProjectError, ProjectView, RelPath, ScanEntry,
-    ScanPolicy, ScanReason, ScanState, SelectMode,
+    FileName, FsOutcome, IgnoreRules, NodeKind, OpenIntent, ProjectError, ProjectView, RelPath,
+    ScanEntry, ScanPolicy, ScanReason, ScanState, SelectMode,
 };
 use kairos_editor_core::{
-    Action, BrowseTarget, EditorState, Effect, ExternalLaunchersAction, ExternalLaunchersEffect,
-    LauncherKey, LauncherProgram, LauncherTarget, MissingPrograms, ProjectAction, ProjectEffect,
-    ProjectState, ResolvedTarget, reduce,
+    Action, BrowseTarget, DetectedApp, DetectedAppKind, EditorState, Effect,
+    ExternalLaunchersAction, ExternalLaunchersEffect, LauncherKey, LauncherProgram, LauncherTarget,
+    MissingPrograms, ProjectAction, ProjectEffect, ProjectState, ResolvedTarget, reduce,
 };
 
 /// A canonical test path; `parse` is the only public constructor.
@@ -814,9 +814,44 @@ fn open_requested_asks_the_host_to_open_the_path() {
             path: rel("res/a.png"),
             // .png is a texture: the type table's default is the OS association.
             target: ResolvedTarget::SystemDefault,
+            intent: OpenIntent::Open,
         })]
     );
     assert_eq!(state.project.view, before, "opening changes no state");
+}
+
+#[test]
+fn opening_a_glb_asks_the_resolved_3d_editor_to_import_it() {
+    let mut state = EditorState::new();
+    state.project.root = PathBuf::from("res/project");
+    scan_with(&mut state, vec![dir("res"), file("res/Cube.glb")]);
+    let blender = LauncherProgram::new("Blender", "/Applications/Blender.app");
+    state.external_launchers.detected = vec![DetectedApp {
+        id: "blender",
+        label: "Blender",
+        kind: DetectedAppKind::ArtEditor,
+        program: blender.clone(),
+    }];
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::OpenRequested {
+            path: rel("res/Cube.glb"),
+        },
+    );
+
+    assert_eq!(
+        effects,
+        vec![Effect::Project(ProjectEffect::Open {
+            root: PathBuf::from("res/project"),
+            path: rel("res/Cube.glb"),
+            target: ResolvedTarget::Program(blender),
+            intent: OpenIntent::Import,
+            // The family says how to hand the file over; the editor group
+            // still comes from the file family's own `sniffed(...)` policy.
+        })],
+        "a source family is importer input, not a document Blender can load"
+    );
 }
 
 #[test]
@@ -859,6 +894,7 @@ fn open_with_uses_its_target_once_without_touching_the_launcher_settings() {
             root: PathBuf::from("res/project"),
             path: rel("res/a.png"),
             target: ResolvedTarget::Program(program),
+            intent: OpenIntent::Open,
         })],
         "the chosen program is the target even when the settings point elsewhere"
     );
@@ -897,6 +933,7 @@ fn open_with_ignores_folders_missing_paths_and_does_not_look_up_defaults() {
             root: PathBuf::new(),
             path: rel("res/a.png"),
             target: ResolvedTarget::SystemDefault,
+            intent: OpenIntent::Open,
         })]
     );
 }
@@ -943,6 +980,7 @@ fn a_one_time_picker_result_opens_the_file_and_keeps_the_defaults() {
             root: PathBuf::new(),
             path: rel("res/a.png"),
             target: ResolvedTarget::Program(LauncherProgram::new("My Editor", "/opt/my-editor")),
+            intent: OpenIntent::Open,
         })]
     );
     assert_eq!(
@@ -1020,6 +1058,7 @@ fn open_requests_queue_each_ask_and_promote_it_after_the_previous_answer() {
             root: PathBuf::from("res/project"),
             path: rel("res/a.rs"),
             target: ResolvedTarget::SystemDefault,
+            intent: OpenIntent::Open,
         })]
     );
     assert_eq!(
@@ -1045,6 +1084,7 @@ fn open_requests_queue_each_ask_and_promote_it_after_the_previous_answer() {
             root: PathBuf::from("res/project"),
             path: rel("res/b.rs"),
             target: ResolvedTarget::SystemDefault,
+            intent: OpenIntent::Open,
         })]
     );
     assert_eq!(state.external_launchers.pending_ask, None);

@@ -24,6 +24,7 @@
 mod browse;
 mod detect;
 mod icons;
+mod install;
 // The effect executor calls the launcher platform layer for `ProjectEffect::Open`.
 pub(crate) mod launch;
 mod settings;
@@ -31,13 +32,15 @@ mod settings;
 pub(crate) use icons::AppIcons;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use kairos_editor_core::project::FileTypeRegistry;
 use kairos_editor_core::{
     Action, BrowseTarget, DetectedApp, ExternalLaunchersAction, ExternalLaunchersEffect,
-    LauncherSettings, MissingPrograms, ProjectAction,
+    InstallRelease, LauncherSettings, MissingPrograms, ProjectAction,
 };
 
 use settings::SettingsWriter;
@@ -53,6 +56,10 @@ pub(crate) struct ExternalLaunchersService {
     /// service reading `EditorState`.
     settings: LauncherSettings,
     detection: Option<DetectionJob>,
+    /// A vendor-release lookup in flight (the setup dialog's "Checking…").
+    release_lookup: Option<ReleaseJob>,
+    /// The one download/verify/install worker in flight.
+    install: Option<InstallJob>,
 }
 
 /// How the service answers a detection request.
@@ -69,6 +76,28 @@ enum Mode {
 /// One sniffing pass in flight.
 struct DetectionJob {
     result: Receiver<Vec<DetectedApp>>,
+}
+
+/// One vendor release lookup in flight.
+struct ReleaseJob {
+    app_id: &'static str,
+    generation: u64,
+    result: Receiver<ExternalLaunchersAction>,
+}
+
+/// One active install worker. Dropping the job requests cancellation; the
+/// worker also observes the flag between chunks and stages.
+struct InstallJob {
+    app_id: &'static str,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    result: Receiver<ExternalLaunchersAction>,
+}
+
+impl Drop for InstallJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl ExternalLaunchersService {
@@ -93,6 +122,8 @@ impl ExternalLaunchersService {
             writer: SettingsWriter::disabled(),
             settings: LauncherSettings::default(),
             detection: None,
+            release_lookup: None,
+            install: None,
         }
     }
 
@@ -137,6 +168,8 @@ impl ExternalLaunchersService {
             writer: SettingsWriter::new(path),
             settings: settings.clone(),
             detection: None,
+            release_lookup: None,
+            install: None,
         };
         let actions = vec![
             Action::ExternalLaunchers(ExternalLaunchersAction::Loaded { settings, missing }),
@@ -189,7 +222,75 @@ impl ExternalLaunchersService {
             ));
         }
 
+        self.poll_release_lookup(&mut actions);
+        self.poll_install(&mut actions);
+
         actions
+    }
+
+    /// Read whatever the vendor-release lookup has sent. A worker that stops
+    /// without answering becomes a dialog error, not a forever-"Checking…".
+    fn poll_release_lookup(&mut self, actions: &mut Vec<Action>) {
+        let Some(job) = self.release_lookup.take() else {
+            return;
+        };
+        match job.result.try_recv() {
+            Ok(action) => actions.push(Action::ExternalLaunchers(action)),
+            Err(TryRecvError::Empty) => self.release_lookup = Some(job),
+            Err(TryRecvError::Disconnected) => {
+                actions.push(Action::ExternalLaunchers(
+                    ExternalLaunchersAction::InstallReleaseResolved {
+                        app_id: job.app_id,
+                        generation: job.generation,
+                        result: Err(String::from(
+                            "the release lookup thread stopped without a result",
+                        )),
+                    },
+                ));
+            }
+        }
+    }
+
+    /// Drain the install worker. Progress actions are cheap; a terminal action
+    /// (success or failure) drops the job, whose Drop requests cancellation.
+    fn poll_install(&mut self, actions: &mut Vec<Action>) {
+        let Some(job) = self.install.take() else {
+            return;
+        };
+        let app_id = job.app_id;
+        let generation = job.generation;
+        let mut still_running = true;
+        loop {
+            match job.result.try_recv() {
+                Ok(action) => {
+                    let terminal = matches!(
+                        action,
+                        ExternalLaunchersAction::InstallSucceeded { .. }
+                            | ExternalLaunchersAction::InstallFailed { .. }
+                    );
+                    actions.push(Action::ExternalLaunchers(action));
+                    if terminal {
+                        still_running = false;
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    actions.push(Action::ExternalLaunchers(
+                        ExternalLaunchersAction::InstallFailed {
+                            app_id,
+                            generation,
+                            message: String::from("the installer worker stopped without a result"),
+                        },
+                    ));
+                    still_running = false;
+                    break;
+                }
+            }
+        }
+        if still_running {
+            self.install = Some(job);
+        }
     }
 
     /// Execute one effect from the reducer.
@@ -205,13 +306,125 @@ impl ExternalLaunchersService {
                 self.writer.schedule(settings, now);
                 Vec::new()
             }
+            ExternalLaunchersEffect::ResolveInstall { app_id, generation } => {
+                self.start_release_lookup(app_id, generation)
+            }
+            ExternalLaunchersEffect::Install {
+                app_id,
+                generation,
+                release,
+                destination_dir,
+            } => self.start_install(app_id, generation, release, destination_dir),
+            ExternalLaunchersEffect::CancelInstall { app_id, generation } => {
+                if let Some(job) = &self.install
+                    && job.app_id == app_id
+                    && job.generation == generation
+                {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    self.install = None;
+                }
+                if let Some(job) = &self.release_lookup
+                    && job.app_id == app_id
+                    && job.generation == generation
+                {
+                    self.release_lookup = None;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Query one vendor's official metadata on a worker thread. The receiver
+    /// is one-shot: the thread sends exactly one `InstallReleaseResolved`.
+    fn start_release_lookup(&mut self, app_id: &'static str, generation: u64) -> Vec<Action> {
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("external-launchers-install-release"))
+            .spawn(move || {
+                let result = install::resolve_release(app_id);
+                let _ = sender.send(ExternalLaunchersAction::InstallReleaseResolved {
+                    app_id,
+                    generation,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(_) => {
+                self.release_lookup = Some(ReleaseJob {
+                    app_id,
+                    generation,
+                    result: receiver,
+                });
+                Vec::new()
+            }
+            Err(error) => vec![Action::ExternalLaunchers(
+                ExternalLaunchersAction::InstallReleaseResolved {
+                    app_id,
+                    generation,
+                    result: Err(format!("cannot start the release lookup thread: {error}")),
+                },
+            )],
+        }
+    }
+
+    /// Start the one download/verify/install worker. A spawn failure answers
+    /// through `InstallFailed` so the row keeps its error/Retry path.
+    fn start_install(
+        &mut self,
+        app_id: &'static str,
+        generation: u64,
+        release: InstallRelease,
+        destination_dir: PathBuf,
+    ) -> Vec<Action> {
+        let Some(app) = kairos_editor_core::external_launchers::installable_app(app_id) else {
+            return vec![Action::ExternalLaunchers(
+                ExternalLaunchersAction::InstallFailed {
+                    app_id,
+                    generation,
+                    message: format!("{app_id:?} is not in the installable catalog"),
+                },
+            )];
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("external-launchers-install"))
+            .spawn(move || {
+                install::run(
+                    app,
+                    app_id,
+                    generation,
+                    &release,
+                    &destination_dir,
+                    &worker_cancel,
+                    &sender,
+                );
+            });
+        match spawned {
+            Ok(_) => {
+                self.install = Some(InstallJob {
+                    app_id,
+                    generation,
+                    cancel,
+                    result: receiver,
+                });
+                Vec::new()
+            }
+            Err(error) => vec![Action::ExternalLaunchers(
+                ExternalLaunchersAction::InstallFailed {
+                    app_id,
+                    generation,
+                    message: format!("cannot start the installer thread: {error}"),
+                },
+            )],
         }
     }
 
     /// Start the sniffing pass (or answer it immediately in the in-memory mode).
     fn execute_detect(&mut self) -> Vec<Action> {
         match self.mode {
-            Mode::Background => match start_detection() {
+            Mode::Background => match start_detection(&self.settings.installed_apps) {
                 Ok(job) => {
                     // A second Detect supersedes the first: the dropped receiver
                     // makes the old thread's send fail and it exits after its
@@ -235,6 +448,25 @@ impl ExternalLaunchersService {
 
     /// Open the native picker and route its answer back to the caller's UI.
     fn execute_browse(&mut self, target: BrowseTarget) -> Vec<Action> {
+        if let BrowseTarget::InstallLocation {
+            app_id,
+            generation,
+            start_directory,
+        } = target
+        {
+            return match browse::choose_install_folder(&start_directory) {
+                Some(directory) => vec![Action::ExternalLaunchers(
+                    ExternalLaunchersAction::InstallLocationChosen {
+                        app_id,
+                        generation,
+                        directory,
+                    },
+                )],
+                // Closing the folder picker leaves the previously chosen path
+                // in place; this dialog is not an error.
+                None => Vec::new(),
+            };
+        }
         match browse::choose_program() {
             Ok(Some(program)) => match target {
                 BrowseTarget::Panel(key) => vec![Action::ExternalLaunchers(
@@ -246,6 +478,9 @@ impl ExternalLaunchersService {
                 BrowseTarget::OpenWith(path) => vec![Action::ExternalLaunchers(
                     ExternalLaunchersAction::OpenWithBrowseCompleted { path, program },
                 )],
+                BrowseTarget::InstallLocation { .. } => {
+                    unreachable!("the install-location picker returned before choose_program")
+                }
             },
             // Cancelling a dialog is not an error: it closes nothing and opens
             // nothing.
@@ -256,6 +491,9 @@ impl ExternalLaunchersService {
             Err(message) => match target {
                 BrowseTarget::OpenWith(_) => {
                     vec![Action::Project(ProjectAction::Failed { message })]
+                }
+                BrowseTarget::InstallLocation { .. } => {
+                    unreachable!("the install-location picker returned before choose_program")
                 }
                 _ => vec![Action::ExternalLaunchers(
                     ExternalLaunchersAction::BrowseFailed { message },
@@ -268,6 +506,10 @@ impl ExternalLaunchersService {
     /// action sink on exit, so a failure is logged; the in-memory value was
     /// already live either way.
     pub(crate) fn flush(&mut self) {
+        // Stop any in-flight download when the editor exits; dropping the job
+        // sets its cancel flag and the worker's TempDir removes its scratch.
+        self.install = None;
+        self.release_lookup = None;
         if let Err(error) = self.writer.flush() {
             kairos_log::warn!(
                 target: "kairos_editor",
@@ -285,13 +527,17 @@ impl ExternalLaunchersService {
 }
 
 /// Spawn the sniffing walk on its named worker thread.
-fn start_detection() -> Result<DetectionJob, String> {
+fn start_detection(
+    installed: &std::collections::BTreeMap<String, PathBuf>,
+) -> Result<DetectionJob, String> {
     let (sender, result) = mpsc::channel();
+    let installed = installed.clone();
     std::thread::Builder::new()
         .name(String::from("external-launchers-detect"))
         .spawn(move || {
             let search = detect::SearchPaths::from_env();
-            let apps = detect::detect(&detect::candidates(), &search);
+            let candidates = detect::with_installed_paths(detect::candidates(), &installed);
+            let apps = detect::detect(&candidates, &search);
             // A dropped receiver means the pass was superseded or the editor
             // exited; either way there is nobody to answer.
             let _ = sender.send(apps);

@@ -19,12 +19,16 @@
 //! A family declaration and a `ProjectAssetType` are different facts. The
 //! file-family id and the durable asset-type id are not interchangeable: the
 //! `.mesh` family is `mesh_asset` while its project asset type is `mesh`, and
-//! `.glb` is a source family with no project asset type at all.
+//! `.glb` is a source family with no project asset type at all. When a
+//! `project_asset` family uses the same id for both, its `asset_type` may be
+//! omitted; the declaration macro fills it from the family id.
 
 use std::fmt;
 use std::sync::OnceLock;
 
-use kairos_file_family::{CreateEntry, CreateKind, FileFamilyDef, FileFamilyRole, OpenDefault};
+use kairos_file_family::{
+    CreateEntry, CreateKind, FileFamilyDef, FileFamilyRole, OpenDefault, OpenIntent,
+};
 
 /// One family of project files, keyed by extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +75,13 @@ pub struct FileType {
     /// means the OS association or the editor's chooser; `Internal` reserves
     /// the editor's own view for a type task that has not landed yet.
     pub open: OpenDefault,
+    /// Whether the host opens this family as a document or imports it into
+    /// the editor it resolved to.
+    ///
+    /// Source families are importer inputs by definition: their bytes are not
+    /// a document the target application can load as its own format. This is
+    /// derived from the family's role, not another per-extension table.
+    pub open_intent: OpenIntent,
 }
 
 impl FileType {
@@ -230,6 +241,10 @@ fn file_type_from(def: &FileFamilyDef) -> FileType {
         thumbnail: def.thumbnail,
         delete_confirm: def.delete_confirm,
         open: def.open,
+        open_intent: match def.role {
+            FileFamilyRole::Source => OpenIntent::Import,
+            _ => OpenIntent::Open,
+        },
     }
 }
 
@@ -280,6 +295,25 @@ mod tests {
             registry.lookup("shader.WGSL").map(|kind| kind.id),
             Some("shader")
         );
+    }
+
+    #[test]
+    fn source_families_are_imports_not_documents() {
+        let registry = builtin();
+        assert_eq!(
+            registry
+                .lookup("Suzanne.glb")
+                .map(|family| family.open_intent),
+            Some(OpenIntent::Import),
+            "a source family is consumed by an importer"
+        );
+        for name in ["Suzanne.png", "main.rs", "material.mat", "readme.md"] {
+            assert_eq!(
+                registry.lookup(name).map(|family| family.open_intent),
+                Some(OpenIntent::Open),
+                "{name} is a document/asset, not an importer source"
+            );
+        }
     }
 
     #[test]
@@ -400,6 +434,7 @@ mod tests {
                 thumbnail: false,
                 delete_confirm: true,
                 open: OpenDefault::System(OpenFallback::SystemDefault),
+                open_intent: OpenIntent::Open,
             },
             FileType {
                 id: "bundle",
@@ -410,6 +445,7 @@ mod tests {
                 thumbnail: false,
                 delete_confirm: true,
                 open: OpenDefault::System(OpenFallback::SystemDefault),
+                open_intent: OpenIntent::Open,
             },
         ];
         static NONE: [CreateEntry; 0] = [];
@@ -537,6 +573,7 @@ mod tests {
             thumbnail: false,
             delete_confirm: false,
             open: OpenDefault::System(OpenFallback::SystemDefault),
+            open_intent: OpenIntent::Open,
         }];
         static CREATE: [CreateEntry; 1] = [CreateEntry {
             menu: &["Test"],
@@ -625,6 +662,7 @@ mod tests {
         assert_eq!(family("model").role, FileFamilyRole::Source);
         assert_eq!(family("model").asset_type, None);
         assert_eq!(family("texture").asset_type, Some("texture"));
+        assert_eq!(family("audio_source").asset_type, Some("audio_source"));
         assert_eq!(family("document").role, FileFamilyRole::Document);
         assert_eq!(family("document").asset_type, None);
         assert_eq!(family("companion").role, FileFamilyRole::Companion);

@@ -1,11 +1,14 @@
 //! Finding the applications the editor can hand a file to (plan §7.2).
 //!
-//! There are two groups, in this priority order: **script editors**
+//! Four groups are scanned in this priority order: **script editors**
 //! ([`APPS`]: Cursor, VS Code, VS Code Insiders, Zed, Windsurf, IntelliJ IDEA,
-//! Fleet, RustRover) and **3D editors** ([`ART_APPS`]: Blender, 3ds Max, Maya).
-//! The script table is **data** — one [`AppSpec`] per IDE with its per-platform
-//! locations. The 3D editors install into versioned vendor folders, so their
-//! probes are built per platform and only the id/label table is shared.
+//! Fleet, RustRover), **3D editors** ([`ART_APPS`]: Blender, 3ds Max, Maya),
+//! **image editors** (Krita) and **audio editors** (Audacity). The script table
+//! is **data** — one [`AppSpec`] per IDE with its per-platform locations. The
+//! 3D editors install into versioned vendor folders, so their probes are built
+//! per platform and only the id/label table is shared. Paths recorded by the
+//! built-in installer are prepended by [`with_installed_paths`], so a custom
+//! install folder survives a restart.
 //! Wherever a program may be, the fixed locations come first: macOS application
 //! bundles and the known Homebrew/local bin directories before `PATH`; Windows
 //! `%LOCALAPPDATA%`/`%ProgramFiles%` locations before `PATH`+`PATHEXT`; Linux
@@ -22,6 +25,7 @@
 //! the candidate order and the first-hit rule are testable against a temp
 //! directory instead of the developer's machine.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -215,6 +219,20 @@ pub(crate) fn candidates() -> Vec<Candidate> {
     platform_candidates()
 }
 
+/// Prepend the locations of apps Kairos installed itself. A custom folder is
+/// therefore found again after a restart, before any vendor default path.
+pub(crate) fn with_installed_paths(
+    mut candidates: Vec<Candidate>,
+    installed: &BTreeMap<String, PathBuf>,
+) -> Vec<Candidate> {
+    for candidate in &mut candidates {
+        if let Some(path) = installed.get(candidate.id) {
+            candidate.probes.insert(0, Probe::Path(path.clone()));
+        }
+    }
+    candidates
+}
+
 /// Child directories of `root` whose name starts with `prefix`, newest version
 /// first.
 ///
@@ -399,7 +417,7 @@ const ART_APPS: [ArtAppSpec; 3] = [
 /// The ids in priority order, fixed by the plan and independent of platform
 /// data: a test pins this so reordering the table is a deliberate change.
 #[cfg(test)]
-const EXPECTED_ORDER: [&str; 11] = [
+const EXPECTED_ORDER: [&str; 13] = [
     "cursor",
     "code",
     "code-insiders",
@@ -411,6 +429,8 @@ const EXPECTED_ORDER: [&str; 11] = [
     "blender",
     "3dsmax",
     "maya",
+    "krita",
+    "audacity",
 ];
 
 // --- macOS ---------------------------------------------------------------
@@ -453,6 +473,7 @@ fn platform_candidates() -> Vec<Candidate> {
         })
         .collect();
     candidates.extend(art_candidates(&bundle_roots, &bin_dirs));
+    candidates.extend(media_candidates(&bundle_roots, &bin_dirs));
     candidates
 }
 
@@ -499,6 +520,48 @@ fn art_candidates(bundle_roots: &[PathBuf], bin_dirs: &[PathBuf]) -> Vec<Candida
         .collect()
 }
 
+/// macOS image and audio editors. Both ship a normally named app bundle; the
+/// lowercase Krita spelling is also probed because that is the bundle name in
+/// the official disk image.
+#[cfg(target_os = "macos")]
+fn media_candidates(bundle_roots: &[PathBuf], bin_dirs: &[PathBuf]) -> Vec<Candidate> {
+    let krita_bundles = ["krita.app", "Krita.app"];
+    let krita_probes = bundle_roots
+        .iter()
+        .flat_map(|root| {
+            krita_bundles
+                .iter()
+                .map(move |bundle| Probe::Path(root.join(bundle)))
+        })
+        .chain(bin_dirs.iter().map(|dir| Probe::Path(dir.join("krita"))))
+        .chain(std::iter::once(Probe::Command("krita")))
+        .collect();
+    let audacity_probes = bundle_roots
+        .iter()
+        .flat_map(|root| {
+            ["Audacity 4.app", "Audacity.app", "audacity.app"]
+                .iter()
+                .map(move |bundle| Probe::Path(root.join(bundle)))
+        })
+        .chain(bin_dirs.iter().map(|dir| Probe::Path(dir.join("audacity"))))
+        .chain(std::iter::once(Probe::Command("audacity")))
+        .collect();
+    vec![
+        Candidate {
+            id: "krita",
+            label: "Krita",
+            kind: DetectedAppKind::ImageEditor,
+            probes: krita_probes,
+        },
+        Candidate {
+            id: "audacity",
+            label: "Audacity",
+            kind: DetectedAppKind::AudioEditor,
+            probes: audacity_probes,
+        },
+    ]
+}
+
 // --- Windows -------------------------------------------------------------
 
 /// Windows fixed install locations first (Toolbox scripts are under
@@ -536,6 +599,7 @@ fn platform_candidates() -> Vec<Candidate> {
         })
         .collect();
     candidates.extend(art_candidates(local.as_deref(), program_files.as_deref()));
+    candidates.extend(media_candidates(local.as_deref(), program_files.as_deref()));
     candidates
 }
 
@@ -586,6 +650,46 @@ fn art_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<Can
         .collect()
 }
 
+/// Windows image and audio editors: fixed install folders first, then PATH.
+#[cfg(target_os = "windows")]
+fn media_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<Candidate> {
+    fn join(base: Option<&Path>, relative: &str) -> Option<Probe> {
+        base.map(|base| Probe::Path(base.join(relative)))
+    }
+
+    let mut krita: Vec<Probe> = Vec::new();
+    for relative in [r"Krita (x64)\bin\krita.exe", r"Krita (x86)\bin\krita.exe"] {
+        krita.extend(join(program_files, relative));
+    }
+    for relative in [
+        r"Programs\Krita (x64)\bin\krita.exe",
+        r"Programs\Krita\bin\krita.exe",
+    ] {
+        krita.extend(join(local, relative));
+    }
+    krita.push(Probe::Command("krita"));
+
+    let mut audacity: Vec<Probe> = Vec::new();
+    audacity.extend(join(program_files, r"Audacity\Audacity.exe"));
+    audacity.extend(join(local, r"Programs\Audacity\Audacity.exe"));
+    audacity.push(Probe::Command("audacity"));
+
+    vec![
+        Candidate {
+            id: "krita",
+            label: "Krita",
+            kind: DetectedAppKind::ImageEditor,
+            probes: krita,
+        },
+        Candidate {
+            id: "audacity",
+            label: "Audacity",
+            kind: DetectedAppKind::AudioEditor,
+            probes: audacity,
+        },
+    ]
+}
+
 // --- Linux ---------------------------------------------------------------
 
 /// Linux: the freedesktop install directories first, then `PATH`.
@@ -611,6 +715,7 @@ fn platform_candidates() -> Vec<Candidate> {
         })
         .collect();
     candidates.extend(art_candidates());
+    candidates.extend(media_candidates());
     candidates
 }
 
@@ -650,6 +755,45 @@ fn art_candidates() -> Vec<Candidate> {
             }
         })
         .collect()
+}
+
+/// Linux image and audio editors from the distro, snap and Flatpak exports.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn media_candidates() -> Vec<Candidate> {
+    let krita = [
+        "/usr/bin/krita",
+        "/usr/local/bin/krita",
+        "/snap/bin/krita",
+        "/var/lib/flatpak/exports/bin/org.kde.krita",
+    ]
+    .iter()
+    .map(|path| Probe::Path(PathBuf::from(path)))
+    .chain(std::iter::once(Probe::Command("krita")))
+    .collect();
+    let audacity = [
+        "/usr/bin/audacity",
+        "/usr/local/bin/audacity",
+        "/snap/bin/audacity",
+        "/var/lib/flatpak/exports/bin/org.audacityteam.Audacity",
+    ]
+    .iter()
+    .map(|path| Probe::Path(PathBuf::from(path)))
+    .chain(std::iter::once(Probe::Command("audacity")))
+    .collect();
+    vec![
+        Candidate {
+            id: "krita",
+            label: "Krita",
+            kind: DetectedAppKind::ImageEditor,
+            probes: krita,
+        },
+        Candidate {
+            id: "audacity",
+            label: "Audacity",
+            kind: DetectedAppKind::AudioEditor,
+            probes: audacity,
+        },
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -727,12 +871,28 @@ mod tests {
         assert_eq!(detected_order, EXPECTED_ORDER);
         assert!(
             candidates().iter().all(|candidate| candidate.kind
-                == if matches!(candidate.id, "blender" | "3dsmax" | "maya") {
-                    DetectedAppKind::ArtEditor
-                } else {
-                    DetectedAppKind::ScriptEditor
+                == match candidate.id {
+                    "blender" | "3dsmax" | "maya" => DetectedAppKind::ArtEditor,
+                    "krita" => DetectedAppKind::ImageEditor,
+                    "audacity" => DetectedAppKind::AudioEditor,
+                    _ => DetectedAppKind::ScriptEditor,
                 }),
             "each candidate carries the group it is shown in"
+        );
+    }
+
+    #[test]
+    fn a_remembered_install_path_is_probed_before_the_vendor_defaults() {
+        let custom = PathBuf::from("/custom/Krita.app");
+        let installed = BTreeMap::from([(String::from("krita"), custom.clone())]);
+        let candidates = with_installed_paths(candidates(), &installed);
+        let krita = candidates
+            .iter()
+            .find(|candidate| candidate.id == "krita")
+            .expect("Krita is a candidate");
+        assert!(
+            matches!(krita.probes.first(), Some(Probe::Path(path)) if *path == custom),
+            "the remembered custom location must win over fixed probes"
         );
     }
 

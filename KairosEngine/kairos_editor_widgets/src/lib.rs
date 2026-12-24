@@ -10,6 +10,7 @@ pub mod menu;
 pub mod min_max_scroll;
 pub mod modal;
 pub mod paint;
+pub mod progress;
 pub mod search;
 pub mod slider;
 pub mod splitter;

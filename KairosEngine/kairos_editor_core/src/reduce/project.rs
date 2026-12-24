@@ -32,8 +32,8 @@ use crate::external_launchers::{
 };
 use crate::project::{
     CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, FsOp, FsOpId, FsOpKind,
-    FsOutcome, MovePlan, MoveRefusal, Node, ProjectError, ProjectState, ProjectTree, ProjectView,
-    RelPath, ScanReason, ScanState, SelectMode, plan_move,
+    FsOutcome, MovePlan, MoveRefusal, Node, OpenIntent, ProjectError, ProjectState, ProjectTree,
+    ProjectView, RelPath, ScanReason, ScanState, SelectMode, plan_move,
 };
 use crate::{EditorState, Effect, ProjectAction, ProjectEffect};
 
@@ -257,12 +257,28 @@ fn open_resolved(state: &mut EditorState, path: RelPath, target: ResolvedTarget)
                 Some(ProjectError::new("this file type has no internal view yet"));
             Vec::new()
         }
-        target => vec![Effect::Project(ProjectEffect::Open {
-            root: state.project.root.clone(),
-            path,
-            target,
-        })],
+        target => vec![open_effect(state, path, target)],
     }
+}
+
+/// Build the host work for an open that has already chosen its target.
+///
+/// The file family is the only place that decides whether the target receives
+/// the file as a document or imports it (a source family is importer input).
+/// Centralising the effect here keeps every entry path — Open, Open With and
+/// the chooser — on that same decision.
+pub(super) fn open_effect(state: &EditorState, path: RelPath, target: ResolvedTarget) -> Effect {
+    let intent = state
+        .project
+        .file_types
+        .lookup(path.name())
+        .map_or(OpenIntent::Open, |family| family.open_intent);
+    Effect::Project(ProjectEffect::Open {
+        root: state.project.root.clone(),
+        path,
+        target,
+        intent,
+    })
 }
 
 // ---------------------------------------------------------------------------

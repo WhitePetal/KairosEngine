@@ -11,3 +11,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)
 [dependencies]
 inventory = "0.3"
 kairos_file_family_macros = { path = "macros" }
+strum = { version = "0.28.0", features = ["derive"] }

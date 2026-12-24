@@ -71,13 +71,28 @@ ron = "0.12"
 # Streaming digest of a library file's exact bytes (EntryDigest file fallback,
 # `LibraryFile` table).
 blake3 = "1.8"
+# The settings DTO enumerates editor groups through the enum's `EnumIter`
+# instead of keeping a second per-group field list.
+strum = { version = "0.28.0", features = ["derive"] }
+# Official release sources publish a SHA-256 for the downloadable image.
+sha2 = "0.10"
+# Download/mount scratch directories, removed on every worker exit path.
+tempfile = "3"
 
 [dev-dependencies]
 # Project-slice tests build real directory trees (src/project/scanner.rs,
 # src/project/watcher.rs) instead of mocking `std::fs`.
-tempfile = "3"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+# Installer release metadata and installers come from each vendor's official
+# HTTPS endpoint. Other platforms use the pure-Rust TLS stack (no extra system
+# libraries); Windows uses the OS SChannel stack instead (below).
+ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
+# The same installer client, using SChannel so the Windows target needs no C
+# compiler solely for a bundled TLS stack.
+ureq = { version = "3.4.2", default-features = false, features = ["native-tls"] }
 # The eyedropper's screen sampler (src/eyedropper/win32.rs): the OS pointer,
 # a 15x15 BitBlt of the desktop, and the GDI loupe overlay. The widget layer
 # stays pure egui; only this host crate touches the platform.
@@ -117,6 +132,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSImageRep",
     "NSBitmapImageRep",
     "NSWorkspace",
+    "NSRunningApplication",
     "NSColor",
     "NSColorSampler",
     "NSColorSpace",
@@ -135,6 +151,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSString",
     "NSArray",
+    "NSURL",
     "NSDictionary",
     "NSAttributedString",
     "NSData",
@@ -160,6 +177,10 @@ objc2-screen-capture-kit = { version = "0.3.2", default-features = false, featur
     "objc2-core-graphics",
 ] }
 block2 = "0.6.2"
+# The macOS file-family launch path (src/external_launchers/launch.rs) must
+# issue the cooperative activation hand-off on the main thread. The app's
+# completion handler runs on a concurrent queue; `run_on_main` hops back.
+dispatch2 = "0.3.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The eyedropper's X11 sampler (src/eyedropper/linux.rs): QueryPointer and

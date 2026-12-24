@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 
 use crate::project::{FileTypeRegistry, InternalOpen, OpenDefault, OpenFallback, RelPath};
 
+pub use kairos_file_family::DetectedAppKind;
+
 /// One row of the settings table: a file family, or the unknown-type row.
 ///
 /// `Type` carries the [`FileType::id`](crate::project::file_type::FileType::id)
@@ -110,25 +112,6 @@ impl LauncherProgram {
     }
 }
 
-/// Which group a detected application belongs to.
-///
-/// The groups are what the panel shows ("Detected Script Editor" and
-/// "Detected 3D Editor") and each has its own default that a `Sniffed` file
-/// family of that group resolves through. The two groups never cross: a
-/// script family only ever falls back to a script editor, a 3D family only to
-/// a 3D editor.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumIter, strum::Display,
-)]
-pub enum DetectedAppKind {
-    /// A code editor for source and text families.
-    #[strum(to_string = "Script Editor")]
-    ScriptEditor,
-    /// A 3D content editor for art families (Blender, 3ds Max, Maya).
-    #[strum(to_string = "3D Editor")]
-    ArtEditor,
-}
-
 /// One application the host found installed, in sniffing priority order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedApp {
@@ -195,13 +178,238 @@ pub struct EffectiveLauncher {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LauncherSettings {
     pub overrides: BTreeMap<LauncherKey, LauncherTarget>,
-    /// The [`DetectedApp::id`] a script `Sniffed` family should use. `None`
-    /// keeps the historic rule: the first detected script editor in priority
-    /// order.
-    pub default_script_editor: Option<String>,
-    /// The [`DetectedApp::id`] a 3D `Sniffed` family should use. `None` keeps
-    /// the first detected 3D editor in priority order.
-    pub default_art_editor: Option<String>,
+    /// Chosen [`DetectedApp::id`] per editor group. A missing entry keeps the
+    /// historic rule: the first detected editor of that group in priority
+    /// order. The map means a new [`DetectedAppKind`] needs no new field or
+    /// match arm here.
+    pub default_editors: BTreeMap<DetectedAppKind, String>,
+    /// Apps Kairos installed itself, keyed by their catalog id. Detection
+    /// probes these paths first so a custom install folder is still found on
+    /// the next launch.
+    pub installed_apps: BTreeMap<String, PathBuf>,
+}
+
+impl LauncherSettings {
+    /// The default editor choice of one group, when the user chose one.
+    pub fn default_editor(&self, kind: DetectedAppKind) -> Option<&str> {
+        self.default_editors.get(&kind).map(String::as_str)
+    }
+
+    /// Set or clear a group's chosen default. Returns whether it changed.
+    pub fn set_default_editor(&mut self, kind: DetectedAppKind, id: Option<String>) -> bool {
+        let old = self.default_editors.get(&kind).cloned();
+        if old == id {
+            return false;
+        }
+        match id {
+            Some(id) => {
+                self.default_editors.insert(kind, id);
+            }
+            None => {
+                self.default_editors.remove(&kind);
+            }
+        }
+        true
+    }
+}
+
+/// One program the built-in installer can fetch from its official release
+/// source. Only the identity and fixed legal metadata live here; the version,
+/// asset URL, checksum, and size are resolved at install time by the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallableApp {
+    /// Matches [`DetectedApp::id`] and the settings key of the installed record.
+    pub id: &'static str,
+    pub label: &'static str,
+    pub kind: DetectedAppKind,
+    /// File name of the macOS application bundle inside the downloaded image.
+    pub bundle_name: &'static str,
+    /// The official site shown as the release source in the setup dialog.
+    pub source_name: &'static str,
+    pub license: &'static str,
+    pub license_url: &'static str,
+}
+
+/// The installable software catalog shown by the External Launchers panel.
+///
+/// This is a list of software identities, not a version table: every release
+/// lookup goes to the vendor's own release metadata when the user starts the
+/// install. Entries declare the group they belong to; the panel renders them
+/// through `DetectedAppKind::iter()` and never carries a second file-to-kind
+/// mapping.
+pub const INSTALLABLE_APPS: [InstallableApp; 4] = [
+    InstallableApp {
+        id: "zed",
+        label: "Zed",
+        kind: DetectedAppKind::ScriptEditor,
+        bundle_name: "Zed.app",
+        source_name: "zed.dev",
+        license: "GPL-3.0",
+        license_url: "https://zed.dev/software-overview",
+    },
+    InstallableApp {
+        id: "blender",
+        label: "Blender",
+        kind: DetectedAppKind::ArtEditor,
+        bundle_name: "Blender.app",
+        source_name: "blender.org",
+        license: "GPL-3.0-or-later",
+        license_url: "https://www.blender.org/about/license/",
+    },
+    InstallableApp {
+        id: "krita",
+        label: "Krita",
+        kind: DetectedAppKind::ImageEditor,
+        bundle_name: "krita.app",
+        source_name: "krita.org",
+        license: "GPL-3.0",
+        license_url: "https://krita.org/en/about/license/",
+    },
+    InstallableApp {
+        id: "audacity",
+        label: "Audacity",
+        kind: DetectedAppKind::AudioEditor,
+        bundle_name: "Audacity 4.app",
+        source_name: "audacityteam.org",
+        license: "GPL-2.0",
+        license_url: "https://manual.audacityteam.org/man/license.html",
+    },
+];
+
+/// The installable catalog in declaration order.
+pub fn installable_apps() -> &'static [InstallableApp] {
+    &INSTALLABLE_APPS
+}
+
+/// One catalog entry by its stable id.
+pub fn installable_app(id: &str) -> Option<&'static InstallableApp> {
+    INSTALLABLE_APPS.iter().find(|app| app.id == id)
+}
+
+/// Whether this host can install a catalog app in the current milestone.
+///
+/// The release resolvers and installer are macOS-only for now; the model and
+/// the disabled behavior on other hosts are shared.
+pub fn install_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// The directory whose child is the installed application bundle.
+pub fn default_install_directory() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/Applications")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PathBuf::new()
+    }
+}
+
+/// The final `.app` path for `app` installed below `directory`.
+pub fn installable_path(app: &InstallableApp, directory: &Path) -> PathBuf {
+    directory.join(app.bundle_name)
+}
+
+/// The release metadata the host resolved for one install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallRelease {
+    pub version: String,
+    pub download_url: String,
+    pub sha256: String,
+    pub size: Option<u64>,
+}
+
+/// Which stage a running install is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallPhase {
+    Downloading,
+    Verifying,
+    Installing,
+}
+
+impl InstallPhase {
+    /// The short status word the panel shows with an ellipsis.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Downloading => "Downloading",
+            Self::Verifying => "Verifying",
+            Self::Installing => "Installing",
+        }
+    }
+}
+
+/// The setup dialog's state while it resolves metadata or waits for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallPreparation {
+    pub generation: u64,
+    pub app_id: &'static str,
+    pub destination_dir: PathBuf,
+    /// `None` while the host is still querying the vendor's official source.
+    pub release: Option<InstallRelease>,
+    /// A failed metadata lookup or setup validation, shown in the dialog.
+    pub error: Option<String>,
+}
+
+/// A download/verify/install worker in progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallTask {
+    pub generation: u64,
+    pub app_id: &'static str,
+    pub destination_dir: PathBuf,
+    pub release: InstallRelease,
+    pub phase: InstallPhase,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
+/// The External Launchers install flow. A single value means at most one
+/// install can be prepared or running; the setup dialog is present only in
+/// `Preparing`, so the download itself never holds a modal surface.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum InstallState {
+    #[default]
+    Idle,
+    Preparing(InstallPreparation),
+    Active(InstallTask),
+    Failed {
+        task: InstallTask,
+        message: String,
+    },
+    Completed {
+        generation: u64,
+        app_id: &'static str,
+        version: String,
+        /// The final `.app` path the application was copied to.
+        destination: PathBuf,
+    },
+}
+
+impl InstallState {
+    /// The generation of this attempt, if one is present.
+    pub fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Idle => None,
+            Self::Preparing(preparation) => Some(preparation.generation),
+            Self::Active(task) | Self::Failed { task, .. } => Some(task.generation),
+            Self::Completed { generation, .. } => Some(*generation),
+        }
+    }
+
+    /// The app id this state belongs to, if any.
+    pub fn app_id(&self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Preparing(preparation) => Some(preparation.app_id),
+            Self::Active(task) | Self::Failed { task, .. } => Some(task.app_id),
+            Self::Completed { app_id, .. } => Some(*app_id),
+        }
+    }
+
+    /// Whether a setup dialog or a worker still owns the single install slot.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Preparing(_) | Self::Active(_))
+    }
 }
 
 /// Configured programs the host could not find, keyed by the row they belong to.
@@ -244,6 +452,13 @@ pub struct ExternalLaunchersState {
     /// chooser round in turn instead of overwriting the previous question.
     pub pending_ask_queue: VecDeque<PendingAsk>,
     pub error: Option<String>,
+    /// The one installation flow (setup dialog, background task, or its
+    /// result). State lives here rather than in a panel instance so closing
+    /// the panel cannot drop a download.
+    pub install: InstallState,
+    /// Monotonic transaction id for an install: every request/retry starts a
+    /// new one, and a completion with a stale id is ignored.
+    pub next_install_generation: u64,
 }
 
 /// One chooser entry: a target the user can pick for this open.
@@ -345,12 +560,7 @@ fn default_launcher(
         LauncherKey::Type(id) => match registry.types().find(|kind| kind.id == *id) {
             None => (ask(), LauncherSource::TypeDefault),
             Some(kind) => match kind.open {
-                OpenDefault::Sniffed(fallback) => {
-                    sniffed_target(state, DetectedAppKind::ScriptEditor, fallback)
-                }
-                OpenDefault::Sniffed3D(fallback) => {
-                    sniffed_target(state, DetectedAppKind::ArtEditor, fallback)
-                }
+                OpenDefault::Sniffed { kind, fallback } => sniffed_target(state, kind, fallback),
                 OpenDefault::System(fallback) => {
                     (fallback_target(fallback), LauncherSource::TypeDefault)
                 }
@@ -372,15 +582,12 @@ fn default_launcher(
 ///
 /// The user's chosen default for that group wins while the application is
 /// still detected; otherwise the first detected editor of the group keeps the
-/// historic priority order. The two groups never answer for each other.
+/// historic priority order. Groups never answer for each other.
 pub fn sniffed_editor(
     state: &ExternalLaunchersState,
     kind: DetectedAppKind,
 ) -> Option<&DetectedApp> {
-    let chosen = match kind {
-        DetectedAppKind::ScriptEditor => state.settings.default_script_editor.as_deref(),
-        DetectedAppKind::ArtEditor => state.settings.default_art_editor.as_deref(),
-    };
+    let chosen = state.settings.default_editor(kind);
     let mut first = None;
     for app in &state.detected {
         if app.kind != kind {
@@ -489,6 +696,71 @@ pub enum ExternalLaunchersAction {
         kind: DetectedAppKind,
         id: Option<String>,
     },
+    /// Open the setup dialog for one catalog app and resolve its latest
+    /// official stable release.
+    InstallRequested {
+        app_id: &'static str,
+    },
+    /// Metadata lookup finished (or failed) for one install transaction.
+    InstallReleaseResolved {
+        app_id: &'static str,
+        generation: u64,
+        result: Result<InstallRelease, String>,
+    },
+    /// The setup dialog asks for a destination-folder picker.
+    InstallLocationRequested {
+        app_id: &'static str,
+        generation: u64,
+    },
+    /// The destination-folder picker returned one existing folder.
+    InstallLocationChosen {
+        app_id: &'static str,
+        generation: u64,
+        directory: PathBuf,
+    },
+    /// The user accepted the setup; the host starts the background worker.
+    InstallStartRequested {
+        app_id: &'static str,
+        generation: u64,
+    },
+    /// Download progress for the active task.
+    InstallProgress {
+        app_id: &'static str,
+        generation: u64,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    /// The active task moved from downloading to verifying or installing.
+    InstallStageChanged {
+        app_id: &'static str,
+        generation: u64,
+        phase: InstallPhase,
+    },
+    /// The app is installed at the chosen location.
+    InstallSucceeded {
+        app_id: &'static str,
+        generation: u64,
+    },
+    /// The active task failed; its downloaded bytes have been discarded.
+    InstallFailed {
+        app_id: &'static str,
+        generation: u64,
+        message: String,
+    },
+    /// Retry either the failed metadata lookup or the failed install.
+    InstallRetryRequested {
+        app_id: &'static str,
+        generation: u64,
+    },
+    /// Cancel the active download/install or close the setup dialog.
+    InstallCancelRequested {
+        app_id: &'static str,
+        generation: u64,
+    },
+    /// Close a completed, failed or idle setup surface.
+    InstallDismissed {
+        generation: u64,
+    },
     /// Drop the override and follow the type default.
     ClearTarget {
         key: LauncherKey,
@@ -551,6 +823,25 @@ pub enum ExternalLaunchersEffect {
     Browse { target: BrowseTarget },
     /// Write the settings file (the app debounces and owns the DTO).
     Persist { settings: LauncherSettings },
+    /// Query the vendor's official release metadata for this catalog app.
+    ResolveInstall {
+        app_id: &'static str,
+        generation: u64,
+    },
+    /// Download, verify and install the already-resolved release in the
+    /// background. The chosen destination directory is where the `.app`
+    /// bundle becomes a child.
+    Install {
+        app_id: &'static str,
+        generation: u64,
+        release: InstallRelease,
+        destination_dir: PathBuf,
+    },
+    /// Stop the active worker and discard its temporary files.
+    CancelInstall {
+        app_id: &'static str,
+        generation: u64,
+    },
 }
 
 /// Who asked for the picker; the completion travels back to the same place.
@@ -561,6 +852,12 @@ pub enum BrowseTarget {
     /// The Project menu's Open With -> Choose program…: a one-time picker for
     /// this file, with no pending ask and no saved override.
     OpenWith(RelPath),
+    /// The setup dialog's destination-folder picker.
+    InstallLocation {
+        app_id: &'static str,
+        generation: u64,
+        start_directory: PathBuf,
+    },
 }
 
 #[cfg(test)]
@@ -629,11 +926,32 @@ mod tests {
         }
     }
 
+    fn krita() -> DetectedApp {
+        DetectedApp {
+            id: "krita",
+            label: "Krita",
+            kind: DetectedAppKind::ImageEditor,
+            program: LauncherProgram::new("Krita", "/Applications/krita.app"),
+        }
+    }
+
+    fn audacity() -> DetectedApp {
+        DetectedApp {
+            id: "audacity",
+            label: "Audacity",
+            kind: DetectedAppKind::AudioEditor,
+            program: LauncherProgram::new("Audacity", "/Applications/Audacity 4.app"),
+        }
+    }
+
     #[test]
     fn the_chosen_default_script_editor_answers_sniffed_families() {
         let mut state = state_with_detected();
         state.detected.push(code());
-        state.settings.default_script_editor = Some(String::from("code"));
+        state
+            .settings
+            .default_editors
+            .insert(DetectedAppKind::ScriptEditor, String::from("code"));
 
         let effective = effective_launcher(&state, &registry(), LauncherKey::Type("script"));
         assert_eq!(effective.target, ResolvedTarget::Program(code().program));
@@ -644,7 +962,10 @@ mod tests {
     fn a_default_that_is_no_longer_detected_falls_back_to_the_first_script_editor() {
         let mut state = state_with_detected();
         state.detected.push(code());
-        state.settings.default_script_editor = Some(String::from("gone"));
+        state
+            .settings
+            .default_editors
+            .insert(DetectedAppKind::ScriptEditor, String::from("gone"));
 
         let effective = effective_launcher(&state, &registry(), LauncherKey::Type("script"));
         assert_eq!(effective.target, ResolvedTarget::Program(cursor().program));
@@ -671,7 +992,10 @@ mod tests {
         assert_eq!(effective.source, LauncherSource::Sniffed);
         assert_eq!(effective.target, ResolvedTarget::Program(blender().program));
 
-        state.settings.default_art_editor = Some(String::from("blender"));
+        state
+            .settings
+            .default_editors
+            .insert(DetectedAppKind::ArtEditor, String::from("blender"));
         assert_eq!(
             effective_launcher(&state, &registry(), LauncherKey::Type("model")).source,
             LauncherSource::Sniffed
@@ -682,8 +1006,14 @@ mod tests {
     fn the_two_defaults_are_independent() {
         let mut state = ExternalLaunchersState::default();
         state.detected = vec![cursor(), code(), blender()];
-        state.settings.default_script_editor = Some(String::from("code"));
-        state.settings.default_art_editor = Some(String::from("blender"));
+        state
+            .settings
+            .default_editors
+            .insert(DetectedAppKind::ScriptEditor, String::from("code"));
+        state
+            .settings
+            .default_editors
+            .insert(DetectedAppKind::ArtEditor, String::from("blender"));
 
         assert_eq!(
             effective_launcher(&state, &registry(), LauncherKey::Type("script")).target,
@@ -861,12 +1191,20 @@ mod tests {
         let labels: Vec<String> = DetectedAppKind::iter()
             .map(|kind| kind.to_string())
             .collect();
-        assert_eq!(labels, ["Script Editor", "3D Editor"]);
+        assert_eq!(
+            labels,
+            ["Script Editor", "3D Editor", "Image Editor", "Audio Editor"]
+        );
 
         let kinds: Vec<DetectedAppKind> = DetectedAppKind::iter().collect();
         assert_eq!(
             kinds,
-            [DetectedAppKind::ScriptEditor, DetectedAppKind::ArtEditor]
+            [
+                DetectedAppKind::ScriptEditor,
+                DetectedAppKind::ArtEditor,
+                DetectedAppKind::ImageEditor,
+                DetectedAppKind::AudioEditor,
+            ]
         );
     }
 
@@ -874,27 +1212,131 @@ mod tests {
     fn the_builtin_defaults_match_the_plan() {
         assert_eq!(
             default_for(&registry(), &LauncherKey::Type("script")),
-            OpenDefault::Sniffed(OpenFallback::Ask)
+            OpenDefault::Sniffed {
+                kind: DetectedAppKind::ScriptEditor,
+                fallback: OpenFallback::Ask,
+            }
         );
         assert_eq!(
             default_for(&registry(), &LauncherKey::Type("shader")),
-            OpenDefault::Sniffed(OpenFallback::Ask)
+            OpenDefault::Sniffed {
+                kind: DetectedAppKind::ScriptEditor,
+                fallback: OpenFallback::Ask,
+            }
         );
         assert_eq!(
             default_for(&registry(), &LauncherKey::Type("document")),
-            OpenDefault::Sniffed(OpenFallback::Ask)
+            OpenDefault::Sniffed {
+                kind: DetectedAppKind::ScriptEditor,
+                fallback: OpenFallback::Ask,
+            }
         );
         assert_eq!(
             default_for(&registry(), &LauncherKey::Type("model")),
-            OpenDefault::Sniffed3D(OpenFallback::Ask)
+            OpenDefault::Sniffed {
+                kind: DetectedAppKind::ArtEditor,
+                fallback: OpenFallback::Ask,
+            }
         );
         assert_eq!(
             default_for(&registry(), &LauncherKey::Type("texture")),
-            OpenDefault::System(OpenFallback::SystemDefault)
+            OpenDefault::Sniffed {
+                kind: DetectedAppKind::ImageEditor,
+                fallback: OpenFallback::SystemDefault,
+            }
+        );
+        assert_eq!(
+            default_for(&registry(), &LauncherKey::Type("audio")),
+            OpenDefault::Internal(InternalOpen::Inspector)
+        );
+        assert_eq!(
+            default_for(&registry(), &LauncherKey::Type("audio_source")),
+            OpenDefault::Sniffed {
+                kind: DetectedAppKind::AudioEditor,
+                fallback: OpenFallback::SystemDefault,
+            }
         );
         assert_eq!(
             default_for(&registry(), &LauncherKey::Unknown),
             OpenDefault::System(OpenFallback::Ask)
         );
+    }
+
+    #[test]
+    fn texture_follows_the_declared_image_editor_group() {
+        let mut state = ExternalLaunchersState::default();
+        state.detected = vec![krita(), cursor()];
+        let effective = effective_launcher(&state, &registry(), LauncherKey::Type("texture"));
+        assert_eq!(effective.source, LauncherSource::Sniffed);
+        assert_eq!(effective.target, ResolvedTarget::Program(krita().program));
+    }
+
+    #[test]
+    fn audio_source_follows_the_declared_audio_editor_group() {
+        let mut state = ExternalLaunchersState::default();
+        state.detected = vec![audacity(), cursor()];
+        let effective = effective_launcher(&state, &registry(), LauncherKey::Type("audio_source"));
+        assert_eq!(effective.source, LauncherSource::Sniffed);
+        assert_eq!(
+            effective.target,
+            ResolvedTarget::Program(audacity().program)
+        );
+    }
+
+    #[test]
+    fn the_audio_asset_keeps_its_internal_view_even_with_audacity_detected() {
+        let mut state = ExternalLaunchersState::default();
+        state.detected = vec![audacity()];
+        let effective = effective_launcher(&state, &registry(), LauncherKey::Type("audio"));
+        assert_eq!(
+            effective.target,
+            ResolvedTarget::Internal(InternalOpen::Inspector),
+            "the .audio TOML asset is not a source clip Audacity can open"
+        );
+        assert_eq!(effective.source, LauncherSource::Internal);
+    }
+
+    #[test]
+    fn image_and_audio_source_keep_their_system_default_fallback() {
+        for family in ["texture", "audio_source"] {
+            let effective = effective_launcher(
+                &ExternalLaunchersState::default(),
+                &registry(),
+                LauncherKey::Type(family),
+            );
+            assert_eq!(effective.target, ResolvedTarget::SystemDefault, "{family}");
+            assert_eq!(effective.source, LauncherSource::TypeDefault, "{family}");
+        }
+    }
+
+    #[test]
+    fn the_installable_catalog_is_the_four_named_apps_in_their_groups() {
+        let actual: Vec<(&str, &str, DetectedAppKind)> = installable_apps()
+            .iter()
+            .map(|app| (app.id, app.label, app.kind))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("zed", "Zed", DetectedAppKind::ScriptEditor),
+                ("blender", "Blender", DetectedAppKind::ArtEditor),
+                ("krita", "Krita", DetectedAppKind::ImageEditor),
+                ("audacity", "Audacity", DetectedAppKind::AudioEditor),
+            ]
+        );
+        assert!(installable_app("zed").is_some());
+        assert!(installable_app("not-installed-and-not-in-catalog").is_none());
+    }
+
+    #[test]
+    fn each_editor_kind_has_a_distinct_settings_key() {
+        use strum::IntoEnumIterator;
+
+        let mut keys: Vec<String> = DetectedAppKind::iter()
+            .map(DetectedAppKind::settings_key)
+            .collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 4, "{keys:?}");
     }
 }

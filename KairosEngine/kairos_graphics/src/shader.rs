@@ -22,10 +22,9 @@ pub struct ShaderAsset {
     icon = "shader.png",
     thumbnail = false,
     delete_confirm = true,
-    open = sniffed_ask,
+    open = sniffed(ScriptEditor, ask),
     create = &[],
-    role = project_asset,
-    asset_type = "shader"
+    role = project_asset
 )]
 impl Asset for ShaderAsset {}
 impl VisitAssetDependencies for ShaderAsset {}

@@ -4,6 +4,10 @@
 > **取代**：本文取代 `README.md` §2.14 中与平台相关的实现细节（§2.14.4–§2.14.7）、§2.14.9 的 P1–P3，以及 M5a / M5b 的交付清单；§2.14 的问题分析、默认表与风险清单仍然有效。
 > **调研依据**：[rust-launcher-ecosystem.md](./research/rust-launcher-ecosystem.md)、[platform-launch-capabilities.md](./research/platform-launch-capabilities.md)。
 
+> **2026-12-24 晚，四组 Sniffed + 可安装软件（已落地）**：检测区改为 **Script Editor** / **3D Editor** / **Image Editor** / **Audio Editor**；
+> Image 与 Audio Source 通过 `#[file_family(open = sniffed(...))]` 参与 Sniffed；新增 Zed/Blender/Krita/Audacity 可安装目录与官方下载安装流程。
+> 详见 §15；§5.2、§8 的旧两组/默认描述以 §15 为准。
+>
 > **2026-12-24 UI 调整（已落地）**：检测区按应用类别分成 **Detected Script Editor** 与 **Detected 3D Editor**（Blender / 3ds Max / Maya）。
 > 两个区各有一个 `Default for Sniffed` 下拉（设置 `default_script_editor` / `default_art_editor`；未选择时直接显示并使用该类第一个已检测的软件，不提供
 > 「First detected」项）。脚本类 `Sniffed`（Script / Shader / Document / Toml）走前者，`.glb`（model）走后者并同样显示 `Sniffed` Source。
@@ -13,6 +17,17 @@
 >
 > **2026-12-24 Project 右键菜单补充（已拍板并落地）**：Project 的行菜单顶部新增 `Open` 与 `Open With ▸`，把
 > External Launchers 的生效打开方式带进一次性右键入口。详见 §14。
+>
+> **2026-12-24 追补（已落地）**：`.audio` 是 Kairos 的序列化资产，改成 `Internal`，只有 `.ogg` / `.wav`
+> 音源走 Audio Editor；`.glb` 的 source family 声明为导入意图，Blender 通过 glTF importer 打开；
+> 下载进度条抽成共享的 `ProgressBar` widget。详见 §16。
+>
+> **2026-12-24 晚，焦点与刷新（已落地）**：macOS `.app` 从 `open(1)` 改为进程内 `NSWorkspace`，
+> 由 active App 做协作式激活；External Launchers 每次重新可见 / 窗口重新激活自动 Detect。详见 §17。
+>
+> **2026-12-24 二轮追补（已落地）**：`NSWorkspace` 启动回调里补一次显式
+> `yieldActivation` → `activate`；家族显示名按 `_` 分词；同 id 的 `project_asset`
+> 可省略 `asset_type`。详见 §17.1、§17.3。
 
 ## 1. 需求与已拍板项
 
@@ -96,7 +111,11 @@ kind = "ask"
 pub struct FileType { /* id / label / extensions / icon / companion / thumbnail / delete_confirm */
     pub open: OpenDefault,
 }
-pub enum OpenDefault { Sniffed(OpenFallback), System(OpenFallback), Internal(InternalOpen) }
+pub enum OpenDefault {
+    Sniffed { kind: DetectedAppKind, fallback: OpenFallback }, // 见 §15
+    System(OpenFallback),
+    Internal(InternalOpen),
+}
 pub enum OpenFallback { SystemDefault, Ask }
 pub enum InternalOpen { Inspector, Preview } // v1 无类型使用，留给后续
 
@@ -131,7 +150,11 @@ pub struct EffectiveLauncher {
     pub warning: Option<String>,   // 配置程序缺失时的可见警告
 }
 
-pub struct LauncherSettings { pub overrides: BTreeMap<LauncherKey, LauncherTarget> }
+pub struct LauncherSettings {
+    pub overrides: BTreeMap<LauncherKey, LauncherTarget>,
+    pub default_editors: BTreeMap<DetectedAppKind, String>, // §15
+    pub installed_apps: BTreeMap<String, PathBuf>,           // §15
+}
 
 pub struct ExternalLaunchersState {
     pub settings: LauncherSettings,
@@ -148,8 +171,12 @@ pub struct PendingAsk { pub key: LauncherKey, pub path: RelPath }
 
 | 类型 | `OpenDefault` |
 |---|---|
-| script (.rs)、shader (.wgsl)、document (.md) | `Sniffed(Ask)` |
-| texture、mesh、material、audio | `System(SystemDefault)` |
+| script (.rs)、shader (.wgsl)、document (.md)、toml (.toml) | `Sniffed { ScriptEditor, Ask }` |
+| model (.glb) | `Sniffed { ArtEditor, Ask }` |
+| texture (.png) | `Sniffed { ImageEditor, SystemDefault }`（2026-12-24，§15） |
+| audio (.audio) | `Internal(Inspector)`（2026-12-24，§16） |
+| audio_source (.ogg .wav) | `Sniffed { AudioEditor, SystemDefault }`（2026-12-24，§15） |
+| mesh、material | `System(SystemDefault)` |
 | font | `System(SystemDefault)` |
 | companion (.meta) | 不显示、不参与解析 |
 | 未知类型 | `Ask`（固定默认） |
@@ -173,7 +200,7 @@ pub struct PendingAsk { pub key: LauncherKey, pub path: RelPath }
 ### 5.4 打开链路
 
 1. Project 面板双击/Enter → `ProjectAction::OpenRequested { path }`。
-2. project reducer 调 `foreign_launcher`：`target = Program | SystemDefault` → `Effect::Project(ProjectEffect::Open { root, path, target })`；`Ask` → 写 `pending_ask`，不发 effect；`Internal` → 可见错误（v1 无内部视图）。
+2. project reducer 调 `foreign_launcher`：`target = Program | SystemDefault` → `Effect::Project(ProjectEffect::Open { root, path, target, intent })`（`intent` 见 §16）；`Ask` → 写 `pending_ask`，不发 effect；`Internal` → 可见错误（v1 无内部视图）。
 3. 选择器里用户点选 → `ExternalLaunchersAction::AskResolved { target }` → reducer 发 `ProjectEffect::Open` 并清 `pending_ask`；`AskBrowseCompleted { program }` 直接发 Open；`AskCancelled` 清状态。
 4. app 执行 Open：失败 → `ProjectAction::Failed` + `ExternalLaunchersAction::LaunchFailed`。
 
@@ -217,11 +244,11 @@ pub enum ExternalLaunchersEffect {
 | 能力 | macOS | Windows | Linux |
 |---|---|---|---|
 | 默认打开 | `/usr/bin/open`（`open::that_detached`） | `ShellExecuteEx`（`open` 开 `shellexecute-on-windows`，或自调） | `xdg-open` → `gio open` → `kde-open*` |
-| 指定程序 | `.app` → `open -a`；其它直接 exec | `.exe` 直接 spawn；`.cmd/.bat` → `cmd /C` | 可执行文件直接 spawn |
+| 指定程序 | `.app` → 进程内 `NSWorkspace`；其它直接 exec | `.exe` 直接 spawn；`.cmd/.bat` → `cmd /C` | 可执行文件直接 spawn |
 | Ask 选择器 | **自绘** | **自绘** | **自绘** |
 | Browse | `rfd` NSOpenPanel，选 `.app` 或可执行文件 | `rfd` IFileDialog，过滤 `.exe/.cmd/.bat` | `rfd` portal/zenity，选可执行文件 |
 | 嗅探 | `.app` 固定路径优先 + 已知 bin 目录（GUI app 无 shell PATH） | PATH + `%LOCALAPPDATA%/%ProgramFiles%` 固定路径 | PATH + 固定路径 |
-| detached | `open` 自身秒退；直接 exec 用 Unix double-fork/setsid | `CREATE_NO_WINDOW\|CREATE_NEW_PROCESS_GROUP` | Unix double-fork/setsid |
+| detached | `.app` 用 `NSWorkspace` 异步 open；直接 exec 用 Unix double-fork/setsid | `CREATE_NO_WINDOW\|CREATE_NEW_PROCESS_GROUP` | Unix double-fork/setsid |
 
 ### 7.2 嗅探（`detect.rs`）
 
@@ -238,7 +265,7 @@ pub enum ExternalLaunchersEffect {
 | 目标 | 实现 |
 |---|---|
 | `SystemDefault` | `open::that_detached(absolute)` |
-| `Program` + macOS `.app`（目录且 `.app` 后缀） | `/usr/bin/open -a <bundle> -- <absolute>`；等 `open` 退出但不阻塞帧（后台 reap） |
+| `Program` + macOS `.app`（目录且 `.app` 后缀） | `NSWorkspace` 的 `openURLs:withApplicationAtURL:configuration:completionHandler:`，`activates = true`；从 Kairos 进程发起协作式激活 |
 | `Program` + macOS/Linux 可执行文件 | argv 替换后 spawn；Unix `pre_exec(setsid)`（双 fork）或后台线程 reap；stdout/stderr → null |
 | `Program` + Windows `.exe` | `Command::new(exe).args(..)` + `CREATE_NO_WINDOW` |
 | `Program` + Windows `.cmd/.bat` | `cmd /C <script> <args>`，`CREATE_NO_WINDOW`；文档标注引号限制 |
@@ -338,7 +365,7 @@ pub enum ExternalLaunchersEffect {
 
 - 全量应用枚举 / 系统关联写入 / 改 OS 默认应用；
 - Launcher 库（多行共享一个 launcher）、工程级覆盖；
-- 内部预览/Inspector 打开（`Internal` 留给后续类型任务）；
+- 内部预览/Inspector 的界面实现（`.audio` 已声明 `Internal`，但新的 EditorApp 尚未迁入该 Inspector；见 §16）；
 - `.desktop` 的 Exec 字段码启动（v1 拒绝并提示选可执行文件）；
 - 行号/列号参数模板、VCS diff/merge 工具、Unity 的其它 External Tools 区块；
 - 面板 tab 图标。
@@ -376,3 +403,206 @@ Open With 与 External Launchers 的行菜单都遍历 `DetectedAppKind::iter()`
 
 **测试**：core：显式目标只用一次且不改设置、文件限定、Browse 请求/完成、Ask 队列与取消推进；component：文件/文件夹/空白菜单、
 分组候选与一次性点击、多选 `Open`。`Open` 与双击共用 `OpenRequested`，无需第二条解析路径。
+
+
+## 15. 四组 Sniffed 与可安装软件（2026-12-24，已落地）
+
+### 15.1 四个编辑器组
+
+- `DetectedAppKind`：`ScriptEditor`（Zed）、`ArtEditor`（Blender）、`ImageEditor`（Krita）、`AudioEditor`（Audacity）；
+  `strum::EnumIter` 驱动分区标题和行菜单的子菜单，`Display` 提供 `Script Editor` / `3D Editor` / `Image Editor` / `Audio Editor`。
+- 分区标题不再带 `Detected`（未安装也会有条目）；检测到的应用在上，未检测到的目录条目在下。
+- `LauncherSettings.default_editors` 是 `BTreeMap<DetectedAppKind, String>`，不再为每个组各加一份字段；
+  `SetDefaultEditor` 和 `sniffed_editor()` 都不需要匹配 kind。
+- 设置 DTO 的 `[default_editors]` key 来自 `DetectedAppKind::settings_key()`（variant 名的 snake case），旧的
+  `default_script_editor` / `default_art_editor` 顶层字段只读迁移；`installed_apps` 记录本编辑器装过的应用路径。
+- 未检测到编辑器时：Script/3D 的 Sniffed 文件回落到 `Ask`，Image 与 Audio Source 回落到现有的 `SystemDefault`。
+  没有 `default_editors` 条目时，该组第一个已检测应用仍是默认（原有规则）。
+
+### 15.2 类型声明就是映射
+
+不维护 `extension -> DetectedAppKind` 的表：
+
+```rust
+#[kairos_file_family::file_family(
+    id = "texture", extensions = ["png"], ...
+    open = sniffed(ImageEditor, system_default),
+)]
+impl Asset for Texture {}
+```
+
+- `#[file_family]` 的 `open = sniffed(Kind, ask|system_default)` 直接写入
+  `OpenDefault::Sniffed { kind, fallback }`；`kind` 是 `kairos_file_family::DetectedAppKind` 的 variant。
+- `DetectedAppKind` 本体从 `kairos_editor_core` 迁到 `kairos_file_family`（core 再导出），因为类型声明需要拥有它。
+- 当前映射：`Texture (.png) -> ImageEditor`；`Audio Source`（`.ogg/.wav`） -> `AudioEditor`；`Audio`（`.audio`）是 `Internal(Inspector)`（§16）；
+  Script/3D 的既有文件族只改成同一语法。以后新增文件族只需写自己的 `#[file_family(open = sniffed(...))]`。
+- 默认编辑器的 tooltip 也从 `FileTypeRegistry` 的 `OpenDefault::Sniffed` 反查，不写「哪些类型属于哪一组」的文案表。
+
+### 15.3 可安装目录与交互
+
+目录（`INSTALLABLE_APPS`）只包含软件身份和固定信息：`id`、`label`、`kind`、macOS `bundle_name`、官方来源名、许可字样/链接。
+当前 4 条：Zed、Blender、Krita、Audacity；没有版本号、下载 URL 或校验值。
+
+- 目录条目未检测到：对应分区仍有该应用行，显示 `Not installed` 和 `Install…` 按钮；已检测到时不重复提供安装。
+  检测正在跑时显示 `Checking…`（避免把正在检测的已装应用误显示成可安装），手动 Detect 期间也不可点 Install。
+- 点 `Install…` → `InstallRequested` → core 进入 `InstallState::Preparing`，弹窗前先向该软件官方源查最新稳定版
+  （`ResolveInstall` effect、`external-launchers-install-release` 工作线程）。
+- 设置弹窗显示软件/组/官方来源、最新稳定版、下载大小、许可、最终 `.app` 路径；默认位置 `/Applications`，
+  `Choose…` 用 `rfd` 选目录。底部 `Cancel` / `Download and Install`；元数据失败显示原因、`Retry`、`Cancel`。
+- 点 `Download and Install` 后弹窗立即关闭，core 进入 `InstallState::Active`，效果 `Install` 启动
+  `external-launchers-install` 工作线程。对应行改为下载进度条（已下载/总大小/百分比）、`Verifying…`、`Installing…`，
+  始终可 `Cancel`。一次只能有一个 Preparing/Active；其他 `Install…` 按钮禁用。
+- 安装成功：自动使用选择或默认目的地，把 `.app` 复制到该目录，记录实际路径到 `settings.installed_apps`，
+  自动重新 Detect（`external-launchers-detect` 会把记录路径放在候选探测的第一位，重启后也能找到自定义位置），
+  弹出完成框（版本、最终路径）。`Done`/Esc 关闭，不修改任何默认打开方式。
+- 失败：行内保留失败阶段与原因，`Retry` 用新 generation 重来、`Dismiss` 关闭；下载/校验/安装失败都会清理临时 `.dmg`。
+  取消会设置取消信号并丢弃任务，旧 generation 的进度/完成 action 被忽略。
+- 任务状态在 `EditorState::external_launchers.install`，不在面板实例里：关闭 External Launchers 面板、切 tab、做别的事
+  都不影响下载；重新打开面板看到同一状态。退出编辑器会取消任务；v1 不跨重启续传，也不自动更新/卸载。
+- 平台范围：目录应用只在 `install_supported()`（当前 macOS）可安装；其他平台仍显示未安装条目但没有安装按钮。
+  Windows/Linux 的官方安装器/包格式未在本次交付中承诺。
+
+### 15.4 版本信息、官方源与校验
+
+不稳定/测试版不取；点安装时查一次，没有把任何版本号/下载 URL 硬编码进 Kairos：
+
+| 应用 | 版本信息与下载来源 | 校验 |
+|---|---|---|
+| Zed | `cloud.zed.dev/releases/stable/latest/asset?asset=zed&os=macos&arch=...` 返回同源 `version` + GitHub Release URL | GitHub expanded assets 的该 asset SHA-256 + macOS codesign + Gatekeeper |
+| Blender | `builder.blender.org/download/daily/?format=json&v=2` 中 `release_cycle=stable`、`risk_id=stable`、darwin/dmg，按本机架构取最新 semver | 该条 `checksum` + codesign + Gatekeeper；`size` 同条给出 |
+| Krita | `krita.org/en/download/` 的推荐稳定版（不能取最高目录名：5.3.5 推荐稳定，6.0.5 仍是测试版）→ `download.kde.org/stable/krita/<v>/krita-<v>-signed.dmg` | 官方 `.sha256` + codesign + Gatekeeper |
+| Audacity | `audacityteam.org/download/` 的 `Current version` + GitHub Release 的 `audacity-macOS-<v>-<arm64\|x86_64>.dmg` | Release `CHECKSUMS.txt` 对应行（含 size）+ codesign + Gatekeeper |
+
+安装 workers 的步骤：HTTPS 下载（临时目录、按 100 ms 节流发进度）→ 关闭流后流式 SHA-256 → 与官方值比较 →
+必要时核对 size → `hdiutil attach -nobrowse -readonly -mountpoint <temp>` → 只接受目录里 `app.bundle_name` 的 `.app` →
+`codesign --verify --deep --strict --verbose=2` → `/usr/sbin/spctl --assess --type execute`（Gatekeeper/notarization）→ `ditto` 到目的地 → unmount + 删除 scratch。
+Bundle 名称：`Zed.app`、`Blender.app`、`krita.app`、`Audacity 4.app`（Audacity 4 的官方镜像叫 `Audacity 4.app`）。
+只接受 HTTPS 和对应官方域名/官方发布元数据给出的 URL；元数据解析失败就不再猜 URL/版本。
+
+### 15.5 平台与测试
+
+- 平台：macOS 的下载/安装、签名校验本次实机跑通；Windows/Linux 只保留共享模型/目录 UI（无安装按钮），没有承诺安装。
+- 自动测试：
+  - core：四个组的 Sniffed 解析（Texture → Image Editor，Audio Source → Audio Editor；Audio 资产 → Internal）；`SetDefaultEditor` 的通用 map；
+    install 状态机的请求、元数据成功/失败、目录选择、启动、进度、阶段、成功记录路径、Detect、失败/重试、取消与 stale 防护。
+  - component：未检测到仍有 4 个 Install 行；检测中不可安装；设置弹窗字段和 Confirm/Choose/Cancel；进度行与 Cancel；失败行与 Retry；完成框。
+  - app：settings DTO 的新 map/旧字段迁移/`installed_apps` round-trip；四个官方源解析的纯函数/样例；官方哈希解析；
+    用本地临时目录做目标校验、SHA-256、真实 worker 的受控路径。
+  - 手工 live tests（`#[ignore]`）：`resolve_each_official_release`；`KAIROS_LIVE_INSTALL_APP=zed|blender|krita|audacity cargo test -p kairos_editor_app live_install_smoke -- --ignored`。
+    2026-12-24 四个 app 都已从各自官方源下载、校验并安装到临时目录成功（未覆盖系统 `/Applications`）。
+    网络层使用 ureq：非 Windows 用纯 Rust TLS（rustls），Windows 用 native-tls / SChannel（Windows 向交叉编译检查通过，Linux 未做目标实机检查）。
+
+## 16. 追补：进度条 widget、`.audio` 内部视图与 `.glb` 导入（2026-12-24）
+
+### 16.1 下载进度条是共享 widget
+
+`kairos_editor_widgets::progress::ProgressBar` 现在是唯一的进度条实现，External Launchers 不再直接
+`painter.rect_filled`：
+
+- `ProgressBar::new(0.0..=1.0)` 钳制进度（非有限值当 0）；`.track(color)` / `.fill(color)` 传当前皮肤的
+  `divider` / `accent`，`.height(..)` / `.corner_radius(..)` 控制形状。省略颜色时取 egui 主题色。
+- 实现 `Widget`（可 `ui.add` / `ui.place`，注册 `Role::ProgressIndicator` 和百分比值）并保留
+  `paint_in(ui, rect)` 给已手量行的 chrome 直接画。安装行用 `ui.place` 放进它算好的 3 px 轨道，不
+  移动当前行的光标；下载、文本和 `Cancel` 仍由 External Launchers 自己布局。
+- widget 单测覆盖：0.25 的填充宽度与颜色、非有限值/越界钳制、`place` 不改父 UI 光标。
+
+### 16.2 `.audio` 不是 Audacity 的输入
+
+`.audio` 是项目里的 TOML 序列化资产（引用 GUID 指向的 `audio_source` 原始 `.ogg` / `.wav`）。
+`AudioAsset` 的 `#[file_family]` 改为 `open = internal_inspector`，`effective_launcher()` 返回
+`ResolvedTarget::Internal(Inspector)`、`LauncherSource::Internal`，即使检测到 Audacity 也一样。
+`AudioSource` 保持 `open = sniffed(AudioEditor, system_default)`：`.ogg` / `.wav` 才交给 Audacity。
+
+当前 EditorApp 尚未迁入内部音频 Inspector，因此点击 `.audio` 仍显示既有的
+`this file type has no internal view yet`，不会再把 TOML 包装文件错误地交给 Audacity；内部视图
+本身属于后续类型任务，不在这次映射修正里。
+
+### 16.3 `.glb` 是导入，不是 Blender 文档
+
+- 新增 `kairos_file_family::OpenIntent { Open, Import }` 与 `FileType.open_intent`。它不是新的扩展名
+  表：直接来自已存在的 `FileFamilyRole::Source`（“source file an importer reads”），`Source` 为
+  `Import`，其余为 `Open`。`OpenDefault::Sniffed(ArtEditor, ask)` 不动。
+- `ProjectEffect::Open` 带 `intent`（由 reducer 的单一 `open_effect` 从 `FileTypeRegistry` 得出），
+  `launch::plan` 按 intent 选择 `program_plan` 或 `import_plan`。普通文档/脚本的打开链路不变。
+- Blender 的 importer adapter：给 Blender 传 glTF import operator，而不是把 `.glb` 当 `.blend` 文档参数：
+  `--python-exit-code 1 --python-expr "import bpy, sys; bpy.ops.wm.read_homefile(use_empty=True); bpy.ops.import_scene.gltf(filepath=sys.argv[sys.argv.index('--') + 1])" -- <absolute path>`（空场景后 import，不混入启动 Cube）。
+  路径永远走 argv 的 `--` 段，不拼进 Python 字符串。macOS 的 `.app` 用 `NSWorkspace`
+  `openApplicationAtURL:configuration:completionHandler:` 的 `createsNewApplicationInstance = true` + `arguments`
+  （新实例才会收到参数，见 §17）；CLI 可执行文件直接 spawn。
+  已用本机 Blender 5.2.2 LTS 实跑等价命令，成功把 `res/models/Cube.glb` 导入空场景。
+- 该 adapter 只按程序路径/名称识别 Blender（软件适配，不是文件类型映射）；其他程序被选为 `.glb`
+  的导入目标时给出可见错误而非再传一个必然失败的位置参数。`System default` 的 OS 关联语义不变。
+- 测试：`OpenIntent` 的来源/非来源映射；`OpenRequested` 打开 `.glb` 时 effect 的 intent 为 `Import`；
+  Blender CLI argv 的表达式与带引号路径、macOS `.app` 的 `--args` 分支、非 Blender 的显式拒绝。
+
+## 17. 追补：macOS 前台激活与列表自动刷新（2026-12-24）
+
+### 17.1 打开 Blender / Krita 后窗口落到后台
+
+原因不在 Blender/Krita，而在原 macOS 启动分支用 `/usr/bin/open` 子进程打开 `.app`。macOS 14 起
+激活是 cooperative activation：只有当前 active app 能给出有效的激活上下文。`open` 子进程发出的
+隐式激活请求会被系统忽略，于是文件确实打开了，但窗口可能留在 Kairos 后面。“有时”是因为已经在前台、
+Space/全屏状态不同、或启动较慢时窗口出现才发出激活，结果不一致。
+
+第一次修复：macOS `.app` 的打开不再跑 `open(1)`，改为 Kairos 进程内调用 `NSWorkspace`：
+
+- 普通文档打开：`openURLs:withApplicationAtURL:configuration:completionHandler:`，
+  `NSWorkspaceOpenConfiguration.activates = true`；
+- `.glb` 导入：`openApplicationAtURL:configuration:completionHandler:`，仍然 `createsNewApplicationInstance = true`
+  并传 `arguments`（glTF import expression 与文件路径），`activates = true`。
+
+Apple 的 [cooperative activation 文档](https://developer.apple.com/documentation/appkit/passing-control-from-one-app-to-another-with-cooperative-activation)
+说明 `NSWorkspace` 打开 URL/应用时自动处理交接（active app 先 yield，目标再 activate），因此不再经过
+会丢失激活上下文的子进程。`SystemDefault` 与只给可执行文件的 `Program` 分支保持原样。
+
+**用户实测说明只设置 `activates = true` 还不够**：Audacity 稳定前台，Blender 稳定留在 Kairos 后面，
+Krita 随机。`activates` 是异步的激活请求，不是保证；完成回调可能在 LaunchServices 已启动目标、但目标
+还没有成为 active 时返回。是否主动激活自己因 app 而异，于是表现为“Audacity 稳定、Blender 不置顶、
+Krita 随机”。
+
+二轮修复在 `NSWorkspace` 的完成回调里补一个一次性交接（`kairos_editor_app/src/external_launchers/launch.rs`）：
+
+- 回调在并发队列上执行；把 `NSRunningApplication` 持有后经 `dispatch2::run_on_main` 回到主线程；
+- 若目标已 active，跳过，不重复请求；
+- 否则由 Kairos 调 `yieldActivationToApplication`，再对目标调
+  `activateFromApplication:options:`（`ActivateAllWindows`）；旧系统或该请求返回 false 时退回
+  `activateWithOptions:`，仍失败才记 warn；
+- 不轮询、不重试。系统仍按 Space / 全屏策略决定哪个窗口在前；用户随后切到别的 app，Kairos 不会
+  反复抢焦点或把它拉回来。
+
+依据：[`NSWorkspaceOpenConfiguration.activates`](https://developer.apple.com/documentation/appkit/nsworkspace/openconfiguration/activates)
+只说明系统会把 app 置于前景；[`NSRunningApplication.activate(from:options:)`](https://developer.apple.com/documentation/appkit/nsrunningapplication/activate(from:options:))
+明确要求 cooperative activation 的发起方先 yield。本次补的就是这一步显式交接。
+
+### 17.2 打开/回到面板时自动刷新
+
+`ExternalLaunchersPanel` 记录最后一次 committed 绘制的 `egui` frame：fresh 实例的第一帧，或
+`cumulative_frame_nr` 比上一可见帧大 1 以上（即切走再切回 / 面板重开）时，如果没有正在跑的检测，
+会发一次 `DetectRequested`。另外 `WindowFocused(true)` 表示 App 重新被激活（例如刚从 Finder 删除
+app 后回来），也触发一次。连续可见的帧不轮询，用户之前接受的“打开着时不实时更新”保持不变；
+手工 `Detect` 仍在。丢弃的 egui pass 不消费自动刷新机会。
+
+行为取舍参考：同类工具通常把已发现列表当缓存，在面板/选择器打开时重新发现，并保留显式 Refresh 兜底；
+[VS Code 的 Python Environment Managers 文档](https://code.visualstudio.com/docs/python/environments)
+也把 discovery cache 可能 stale 时的 Refresh 作为排障手段。
+本实现做到“重新可见 + 回到 app 自动刷新”，没有做持续文件系统监听；这已经覆盖用户描述的场景，
+又不在后台每帧扫描。
+
+测试：component 的 `opening_the_panel_requests_fresh_detection_once_per_visible_session`、
+`returning_to_the_app_refreshes_a_visible_panel`、`a_visible_session_does_not_supersede_a_running_detection`；
+`Harness` 的 warm-up 只消费首个自动请求，其余控件测试从稳定画布开始。
+
+### 17.3 文件家族 id / asset_type 与显示名
+
+`audio_source` 的 `id` 和 `asset_type` 值相同，但它们是不同语义：`id` 是编辑器用的文件家族键
+（设置、搜索、打开策略），`asset_type` 是写进 `.meta` 的项目资产类型。不能把两个字段合并成
+一个：`.mesh` 的家族是 `mesh_asset`，资产类型是 `mesh`；`.glb` 是 `source` 家族，没有资产类型。
+
+但同值时不需要写两遍。`project_asset` 的 `asset_type` 现在是可选的：省略时宏把 `id` 作为
+`asset_type` 与 `ProjectAssetType::PROJECT_ASSET_TYPE`；只有两者不同才写显式覆盖（目前只剩
+`mesh_asset -> mesh`）。`audio` / `audio_source` / `texture` / `material` / `shader` / `font`
+已删掉重复的 `asset_type = "..."` 字面量。
+
+External Launchers 的家族显示名不再只把首字母大写：`family_label` 按 `_` 分词后逐词首字母大写，
+所以 `audio_source` 显示为 **Audio Source**，`mesh_asset` 显示为 **Mesh Asset**。id 保持稳定的
+snake_case 词汇，不增加第二份显示名表。

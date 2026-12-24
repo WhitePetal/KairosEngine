@@ -23,8 +23,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kairos_editor_core::project::FileTypeRegistry;
-use kairos_editor_core::{LauncherKey, LauncherProgram, LauncherSettings, LauncherTarget};
+use kairos_editor_core::{
+    DetectedAppKind, LauncherKey, LauncherProgram, LauncherSettings, LauncherTarget,
+};
 use serde::{Deserialize, Serialize};
+use strum::IntoEnumIterator;
 
 /// The file name every platform uses inside its user-config directory.
 const FILE_NAME: &str = "external_launchers.toml";
@@ -179,8 +182,28 @@ pub(crate) fn load_from(path: &Path, registry: &FileTypeRegistry) -> Loaded {
     }
 
     let mut settings = LauncherSettings::default();
-    settings.default_script_editor = file.default_script_editor.clone();
-    settings.default_art_editor = file.default_art_editor.clone();
+    for (key, id) in &file.default_editors {
+        let Some(kind) = DetectedAppKind::iter().find(|kind| kind.settings_key() == *key) else {
+            continue;
+        };
+        settings.default_editors.insert(kind, id.clone());
+    }
+    // Version 1 wrote the first two groups as top-level fields. Read them so
+    // an existing file keeps its choices; the new map form is the one this
+    // build writes.
+    if let Some(id) = file.default_script_editor.clone() {
+        settings
+            .default_editors
+            .entry(DetectedAppKind::ScriptEditor)
+            .or_insert(id);
+    }
+    if let Some(id) = file.default_art_editor.clone() {
+        settings
+            .default_editors
+            .entry(DetectedAppKind::ArtEditor)
+            .or_insert(id);
+    }
+    settings.installed_apps = file.installed_apps.clone();
     let mut warnings = Vec::new();
     for (key, target) in file.open {
         let Some(launcher_key) = parse_key(&key, registry) else {
@@ -354,14 +377,17 @@ impl SettingsWriter {
 struct SettingsFile {
     #[serde(default)]
     version: u32,
-    /// The detected script editor `Sniffed` families open with. Optional so a
-    /// file written before the choice existed still loads (the first detected
-    /// script editor is the default without it).
+    /// Per-group default editors, keyed by `DetectedAppKind::settings_key`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    default_editors: BTreeMap<String, String>,
+    /// Version-1 names, read for migration but never written again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_script_editor: Option<String>,
-    /// The detected 3D editor `Sniffed` 3D families (`.glb`) open with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_art_editor: Option<String>,
+    /// Paths chosen by previous installs. Detection probes these first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    installed_apps: BTreeMap<String, PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     open: BTreeMap<String, TargetFile>,
 }
@@ -375,10 +401,16 @@ impl SettingsFile {
                 TargetFile::from_target(target),
             );
         }
+        let mut default_editors = BTreeMap::new();
+        for (kind, id) in &settings.default_editors {
+            default_editors.insert(kind.settings_key(), id.clone());
+        }
         Self {
             version: VERSION,
-            default_script_editor: settings.default_script_editor.clone(),
-            default_art_editor: settings.default_art_editor.clone(),
+            default_editors,
+            default_script_editor: None,
+            default_art_editor: None,
+            installed_apps: settings.installed_apps.clone(),
             open,
         }
     }
@@ -444,8 +476,18 @@ mod tests {
         settings
             .overrides
             .insert(LauncherKey::Unknown, LauncherTarget::Ask);
-        settings.default_script_editor = Some(String::from("cursor"));
-        settings.default_art_editor = Some(String::from("blender"));
+        settings
+            .default_editors
+            .insert(DetectedAppKind::ScriptEditor, String::from("cursor"));
+        settings
+            .default_editors
+            .insert(DetectedAppKind::ArtEditor, String::from("blender"));
+        settings
+            .default_editors
+            .insert(DetectedAppKind::ImageEditor, String::from("krita"));
+        settings
+            .installed_apps
+            .insert(String::from("zed"), PathBuf::from("/Applications/Zed.app"));
         settings
     }
 
@@ -585,11 +627,67 @@ mod tests {
                 args: Vec::new(),
             }))
         );
+        assert_eq!(loaded.settings.default_editors.len(), 0);
         assert_eq!(
-            loaded.settings.default_script_editor, None,
+            loaded
+                .settings
+                .default_editors
+                .get(&DetectedAppKind::ScriptEditor),
+            None,
             "a file written before the choice existed keeps the first-detected default"
         );
-        assert_eq!(loaded.settings.default_art_editor, None);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_previous_top_level_default_editor_fields_are_still_read() {
+        let (dir, path) = temp_settings("legacy_defaults.toml");
+        std::fs::write(
+            &path,
+            "version = 1\ndefault_script_editor = \"code\"\ndefault_art_editor = \"blender\"\n",
+        )
+        .expect("write");
+        let loaded = load_from(&path, &registry());
+        assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+        assert_eq!(
+            loaded
+                .settings
+                .default_editors
+                .get(&DetectedAppKind::ScriptEditor)
+                .map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            loaded
+                .settings
+                .default_editors
+                .get(&DetectedAppKind::ArtEditor)
+                .map(String::as_str),
+            Some("blender")
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn the_generic_default_map_round_trips_all_editor_groups() {
+        let (dir, path) = temp_settings("defaults.toml");
+        let mut settings = LauncherSettings::default();
+        settings
+            .default_editors
+            .insert(DetectedAppKind::ScriptEditor, String::from("code"));
+        settings
+            .default_editors
+            .insert(DetectedAppKind::ImageEditor, String::from("krita"));
+        settings
+            .default_editors
+            .insert(DetectedAppKind::AudioEditor, String::from("audacity"));
+        save_to(&path, &settings).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("script_editor = \"code\""), "{text}");
+        assert!(text.contains("image_editor = \"krita\""), "{text}");
+        let loaded = load_from(&path, &registry());
+        assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+        assert_eq!(loaded.settings.default_editors, settings.default_editors);
         drop(dir);
     }
 

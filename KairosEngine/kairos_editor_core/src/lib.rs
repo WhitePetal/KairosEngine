@@ -56,9 +56,11 @@ pub use asset_libraries::{
 pub use effect::{AppEffect, Effect, LayoutEffect, SharedStyleEffect, StyleEffect};
 pub use external_launchers::{
     AskCandidate, BrowseTarget, DetectedApp, DetectedAppKind, DetectionState, EffectiveLauncher,
-    ExternalLaunchersAction, ExternalLaunchersEffect, ExternalLaunchersState, LauncherKey,
-    LauncherProgram, LauncherSettings, LauncherSource, LauncherTarget, MissingPrograms, PendingAsk,
-    ResolvedTarget, sniffed_editor,
+    ExternalLaunchersAction, ExternalLaunchersEffect, ExternalLaunchersState, INSTALLABLE_APPS,
+    InstallPhase, InstallPreparation, InstallRelease, InstallState, InstallTask, InstallableApp,
+    LauncherKey, LauncherProgram, LauncherSettings, LauncherSource, LauncherTarget,
+    MissingPrograms, PendingAsk, ResolvedTarget, default_install_directory, install_supported,
+    installable_app, installable_apps, installable_path, sniffed_editor,
 };
 pub use game::{GameAction, GameState, PlayMode};
 pub use panel::{PanelId, PanelInstanceId};

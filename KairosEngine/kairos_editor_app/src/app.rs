@@ -818,6 +818,61 @@ fn describe(action: &Action) -> String {
                 "external launchers default editor for {kind:?}: {}",
                 id.as_deref().unwrap_or("first detected")
             ),
+            ExternalLaunchersAction::InstallRequested { app_id } => {
+                format!("external launchers install requested: {app_id}")
+            }
+            ExternalLaunchersAction::InstallReleaseResolved {
+                app_id,
+                result: Ok(release),
+                ..
+            } => format!(
+                "external launchers install release: {app_id} {}",
+                release.version
+            ),
+            ExternalLaunchersAction::InstallReleaseResolved {
+                app_id,
+                result: Err(message),
+                ..
+            } => format!("external launchers release lookup failed for {app_id}: {message}"),
+            ExternalLaunchersAction::InstallLocationRequested { app_id, .. } => {
+                format!("external launchers choose install location for {app_id}")
+            }
+            ExternalLaunchersAction::InstallLocationChosen { directory, .. } => {
+                format!(
+                    "external launchers install location: {}",
+                    directory.display()
+                )
+            }
+            ExternalLaunchersAction::InstallStartRequested { app_id, .. } => {
+                format!("external launchers install started: {app_id}")
+            }
+            ExternalLaunchersAction::InstallProgress {
+                app_id,
+                downloaded,
+                total,
+                ..
+            } => format!(
+                "external launchers install download {app_id}: {downloaded}/{}",
+                total.unwrap_or(0)
+            ),
+            ExternalLaunchersAction::InstallStageChanged { app_id, phase, .. } => {
+                format!("external launchers install {app_id}: {:?}", phase)
+            }
+            ExternalLaunchersAction::InstallSucceeded { app_id, .. } => {
+                format!("external launchers installed: {app_id}")
+            }
+            ExternalLaunchersAction::InstallFailed {
+                app_id, message, ..
+            } => format!("external launchers install failed for {app_id}: {message}"),
+            ExternalLaunchersAction::InstallRetryRequested { app_id, .. } => {
+                format!("external launchers install retry: {app_id}")
+            }
+            ExternalLaunchersAction::InstallCancelRequested { app_id, .. } => {
+                format!("external launchers install cancel: {app_id}")
+            }
+            ExternalLaunchersAction::InstallDismissed { .. } => {
+                "external launchers install dialog dismissed".to_owned()
+            }
             ExternalLaunchersAction::ClearTarget { key } => {
                 format!("external launchers follow default: {}", key.persisted_id())
             }

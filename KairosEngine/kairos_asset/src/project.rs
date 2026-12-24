@@ -144,9 +144,10 @@ impl FromStr for AssetRef {
 /// project type: one asset, several views.
 ///
 /// A type that declares a `project_asset` file family gets this impl from
-/// `#[file_family(role = project_asset, asset_type = "...")]`; do not write the
-/// literal again by hand. A runtime view that is not itself a file family may
-/// still implement the trait directly.
+/// `#[file_family(role = project_asset)]` (the family id is the type id unless
+/// an explicit `asset_type` overrides it); do not write the literal again by
+/// hand. A runtime view that is not itself a file family may still implement
+/// the trait directly.
 pub trait ProjectAssetType: Asset {
     /// The stable project-asset type this runtime representation belongs to.
     const PROJECT_ASSET_TYPE: &'static str;

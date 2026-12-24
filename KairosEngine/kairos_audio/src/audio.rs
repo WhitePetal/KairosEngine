@@ -177,6 +177,11 @@ impl SerializedAudioAssetSettings {
 }
 
 /// An audio asset: the decoded runtime sound data.
+///
+/// The editable `.audio` file is Kairos's serialized wrapper around an
+/// [`AudioSource`] (a TOML record, not raw PCM), so it is an editor-internal
+/// asset view rather than a file Audacity can open. The raw `.ogg`/`.wav`
+/// [`AudioSource`] is the family the audio editor receives.
 #[derive(Debug, Clone)]
 pub struct AudioAsset {
     pub sound_data: StaticSoundData,
@@ -189,10 +194,9 @@ pub struct AudioAsset {
     icon = "audio.png",
     thumbnail = false,
     delete_confirm = true,
-    open = system_default,
+    open = internal_inspector,
     create = &[],
-    role = project_asset,
-    asset_type = "audio"
+    role = project_asset
 )]
 impl Asset for AudioAsset {}
 impl VisitAssetDependencies for AudioAsset {}
@@ -215,10 +219,9 @@ pub struct AudioSource {
     icon = "audio_source.png",
     thumbnail = false,
     delete_confirm = true,
-    open = system_default,
+    open = sniffed(AudioEditor, system_default),
     create = &[],
-    role = project_asset,
-    asset_type = "audio_source"
+    role = project_asset
 )]
 impl Asset for AudioSource {}
 impl VisitAssetDependencies for AudioSource {}

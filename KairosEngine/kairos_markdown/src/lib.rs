@@ -22,7 +22,7 @@ impl VisitAssetDependencies for MarkdownDocument {}
     icon = "document.png",
     thumbnail = false,
     delete_confirm = true,
-    open = sniffed_ask,
+    open = sniffed(ScriptEditor, ask),
     create = &[CreateEntry {
         menu: &["Document"],
         label: "Markdown",

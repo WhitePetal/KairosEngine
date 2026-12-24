@@ -12,7 +12,7 @@
 //!   sidecars are skipped unless `view.show_hidden`; a hidden directory's whole
 //!   subtree is skipped with it — exactly the rows the tree draws.
 //!
-//! The grammar is Unity's, with the forms the content-toolbar plan pins
+//! The grammar with the forms the content-toolbar plan pins
 //! (`docs/plan/project-panel/content-toolbar.md` §2.1):
 //!
 //! * whitespace separates terms; every term must match (AND);

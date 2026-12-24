@@ -16,8 +16,9 @@
 //!
 //! Every non-internal declaration is submitted to the link-section table; the
 //! editor collects those entries once to build its file-type view.
-//! A `project_asset` declaration's `asset_type` also generates the type's
-//! `ProjectAssetType` impl, so the durable type id is written only here.
+//! A `project_asset` declaration's optional `asset_type` also generates the
+//! type's `ProjectAssetType` impl. It defaults to `id`; spell it only when the
+//! family id and the durable type id differ (`.mesh` is `mesh_asset` -> `mesh`).
 
 use std::fmt;
 
@@ -50,20 +51,86 @@ impl fmt::Display for FileFamilyRole {
     }
 }
 
+/// Which detected-application group a file family follows when the user has
+/// not chosen an override.
+///
+/// The group is declared in the same `#[file_family(...)]` attribute as the
+/// type's extensions and icon, so a file type cannot silently miss a group
+/// entry: a new `Image Editor` variant is picked up by the editor's
+/// `EnumIter`-driven sections and Open With menus at once.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumIter, strum::Display,
+)]
+pub enum DetectedAppKind {
+    /// A code editor for source and text families.
+    #[strum(to_string = "Script Editor")]
+    ScriptEditor,
+    /// A 3D content editor for art families (Blender, 3ds Max, Maya).
+    #[strum(to_string = "3D Editor")]
+    ArtEditor,
+    /// A 2D image editor for painting and texture families (Krita).
+    #[strum(to_string = "Image Editor")]
+    ImageEditor,
+    /// An audio editor for source and asset families (Audacity).
+    #[strum(to_string = "Audio Editor")]
+    AudioEditor,
+}
+
+impl DetectedAppKind {
+    /// Stable key used only by the user settings DTO.
+    ///
+    /// Derived from the variant name rather than a hand-written table, so a
+    /// newly added kind participates in settings round-trips without another
+    /// match arm. The Debug name is not a display string; [`Display`] carries
+    /// the UI label.
+    pub fn settings_key(self) -> String {
+        let mut key = String::new();
+        for (index, character) in format!("{self:?}").chars().enumerate() {
+            if character.is_ascii_uppercase() {
+                if index > 0 {
+                    key.push('_');
+                }
+                key.push(character.to_ascii_lowercase());
+            } else {
+                key.push(character);
+            }
+        }
+        key
+    }
+}
+
 /// The default opening policy of a file family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenDefault {
-    /// Use the default detected script editor (the user's choice, else the
-    /// first detected one); `OpenFallback` answers when none is installed.
-    Sniffed(OpenFallback),
-    /// Use the default detected 3D editor (Blender, 3ds Max, Maya; the user's
-    /// choice, else the first detected one); `OpenFallback` answers when none
-    /// is installed.
-    Sniffed3D(OpenFallback),
+    /// Use the default detected editor for `kind` (the user's choice, else
+    /// the first detected one); `OpenFallback` answers when none is installed.
+    ///
+    /// The kind is part of the family's own `#[file_family]` declaration
+    /// (`open = sniffed(ImageEditor, system_default)`), not a lookup table in
+    /// the launcher. A new editor group therefore cannot forget an extension
+    /// map: the type declaration is the map.
+    Sniffed {
+        kind: DetectedAppKind,
+        fallback: OpenFallback,
+    },
     /// The OS association, or the editor's own chooser.
     System(OpenFallback),
     /// An editor-internal view (Inspector/Preview), added per type task.
     Internal(InternalOpen),
+}
+
+/// How a file is handed to the program its [`OpenDefault`] resolves to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenIntent {
+    /// Open the file as a document of the program (the ordinary path).
+    Open,
+    /// Import the file into a fresh document/scene.
+    ///
+    /// This is the meaning a source file already has in its
+    /// [`FileFamilyRole::Source`] declaration: an importer reads it, so an
+    /// editor's document loader must not mistake it for a native document
+    /// (Blender treats a `.glb` as a `.blend` when it is passed as one).
+    Import,
 }
 
 /// What a `Sniffed`/`System` family does when no program is available.
@@ -120,6 +187,9 @@ pub struct CreateEntry {
 /// policy use); it is deliberately separate from [`Self::asset_type`], which
 /// is the durable project-asset type recorded in `.meta`. They differ for
 /// `.mesh`: the family is `mesh_asset`, the project asset type is `mesh`.
+/// A `project_asset` declaration may omit `asset_type` when its type id is
+/// the family id; the macro fills that from `id` rather than storing a second
+/// literal that can drift.
 ///
 /// The display and workflow fields live here too, in the same declaration:
 /// there is no second table keyed by id. A family that needs a different icon
@@ -205,8 +275,8 @@ pub fn declared() -> impl Iterator<Item = &'static FileFamilyDef> {
 #[doc(hidden)]
 pub mod __macro {
     pub use crate::{
-        CreateEntry, CreateKind, FileFamily, FileFamilyDef, FileFamilyRole, InternalOpen,
-        OpenDefault, OpenFallback,
+        CreateEntry, CreateKind, DetectedAppKind, FileFamily, FileFamilyDef, FileFamilyRole,
+        InternalOpen, OpenDefault, OpenFallback,
     };
     pub use inventory;
 }

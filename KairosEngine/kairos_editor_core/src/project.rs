@@ -37,7 +37,9 @@ mod view;
 pub use file_type::{FileType, FileTypeRegistry, extension as file_extension};
 pub use fs::{FsOp, FsOpId, FsOpKind, FsOutcome};
 pub use ignore::{DEFAULT_IGNORE_LINES, IgnoreRules};
-pub use kairos_file_family::{CreateEntry, CreateKind, InternalOpen, OpenDefault, OpenFallback};
+pub use kairos_file_family::{
+    CreateEntry, CreateKind, InternalOpen, OpenDefault, OpenFallback, OpenIntent,
+};
 pub use move_plan::{Move, MovePlan, MoveRefusal, accepts_drop, plan_move};
 pub use name::{FileName, MAX_NAME_BYTES, NameError};
 pub use scan::{ScanEntry, ScanPolicy, ScanReason, ScanState};
@@ -351,13 +353,16 @@ pub enum ProjectEffect {
     /// The reducer resolves the user's override, the sniffed application and the
     /// type default to plain [`ResolvedTarget`] data (see
     /// [`crate::external_launchers::effective_launcher`]); the host only spawns
-    /// what it is handed. The effect carries the root because the executor has
-    /// no access to the state tree. A host failure is reported as
+    /// what it is handed. `intent` lets the file family decide whether that
+    /// target opens the path as a document or imports it (a source family is
+    /// importer input). The effect carries the root because the executor has no
+    /// access to the state tree. A host failure is reported as
     /// [`ProjectAction::Failed`].
     Open {
         root: PathBuf,
         path: RelPath,
         target: ResolvedTarget,
+        intent: OpenIntent,
     },
     /// Execute one file operation (M3); the answer is
     /// [`ProjectAction::FsCompleted`]. The effect carries the root for the same

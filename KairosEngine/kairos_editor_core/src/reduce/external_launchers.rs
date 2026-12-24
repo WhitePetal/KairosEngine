@@ -7,11 +7,14 @@
 //! [`ExternalLaunchersEffect::Persist`]; writing the file is the app's IO.
 
 use crate::external_launchers::{
-    BrowseTarget, DetectedAppKind, DetectionState, ExternalLaunchersAction,
-    ExternalLaunchersEffect, LauncherTarget, MissingPrograms, PendingAsk, ResolvedTarget,
+    BrowseTarget, DetectionState, ExternalLaunchersAction, ExternalLaunchersEffect, InstallPhase,
+    InstallPreparation, InstallState, InstallTask, LauncherTarget, MissingPrograms, PendingAsk,
+    ResolvedTarget, default_install_directory, installable_app, installable_path,
 };
 use crate::project::ProjectError;
-use crate::{EditorState, Effect, ProjectEffect};
+use crate::{EditorState, Effect};
+
+use super::project::open_effect;
 
 pub(super) fn reduce(state: &mut EditorState, action: ExternalLaunchersAction) -> Vec<Effect> {
     match action {
@@ -49,16 +52,290 @@ pub(super) fn reduce(state: &mut EditorState, action: ExternalLaunchersAction) -
         }
         ExternalLaunchersAction::SetDefaultEditor { kind, id } => {
             let slice = &mut state.external_launchers;
-            let slot = match kind {
-                DetectedAppKind::ScriptEditor => &mut slice.settings.default_script_editor,
-                DetectedAppKind::ArtEditor => &mut slice.settings.default_art_editor,
-            };
-            if *slot == id {
+            if !slice.settings.set_default_editor(kind, id) {
                 return Vec::new();
             }
-            *slot = id;
             slice.error = None;
             persist(state)
+        }
+        ExternalLaunchersAction::InstallRequested { app_id } => {
+            let slice = &mut state.external_launchers;
+            if slice.install.is_busy() {
+                return Vec::new();
+            }
+            let Some(app) = installable_app(app_id) else {
+                return Vec::new();
+            };
+            if slice.detected.iter().any(|app| app.id == app_id) {
+                return Vec::new();
+            }
+            slice.next_install_generation = slice.next_install_generation.saturating_add(1);
+            let generation = slice.next_install_generation;
+            slice.install = InstallState::Preparing(InstallPreparation {
+                generation,
+                app_id: app.id,
+                destination_dir: default_install_directory(),
+                release: None,
+                error: None,
+            });
+            slice.error = None;
+            vec![Effect::ExternalLaunchers(
+                ExternalLaunchersEffect::ResolveInstall {
+                    app_id: app.id,
+                    generation,
+                },
+            )]
+        }
+        ExternalLaunchersAction::InstallReleaseResolved {
+            app_id,
+            generation,
+            result,
+        } => {
+            let InstallState::Preparing(preparation) = &mut state.external_launchers.install else {
+                return Vec::new();
+            };
+            if preparation.app_id != app_id || preparation.generation != generation {
+                return Vec::new();
+            }
+            match result {
+                Ok(release) => {
+                    preparation.release = Some(release);
+                    preparation.error = None;
+                }
+                Err(message) => {
+                    preparation.release = None;
+                    preparation.error = Some(message);
+                }
+            }
+            Vec::new()
+        }
+        ExternalLaunchersAction::InstallLocationRequested { app_id, generation } => {
+            let InstallState::Preparing(preparation) = &state.external_launchers.install else {
+                return Vec::new();
+            };
+            if preparation.app_id != app_id || preparation.generation != generation {
+                return Vec::new();
+            }
+            let start_directory = preparation.destination_dir.clone();
+            vec![Effect::ExternalLaunchers(ExternalLaunchersEffect::Browse {
+                target: BrowseTarget::InstallLocation {
+                    app_id,
+                    generation,
+                    start_directory,
+                },
+            })]
+        }
+        ExternalLaunchersAction::InstallLocationChosen {
+            app_id,
+            generation,
+            directory,
+        } => {
+            let InstallState::Preparing(preparation) = &mut state.external_launchers.install else {
+                return Vec::new();
+            };
+            if preparation.app_id == app_id && preparation.generation == generation {
+                preparation.destination_dir = directory;
+            }
+            Vec::new()
+        }
+        ExternalLaunchersAction::InstallStartRequested { app_id, generation } => {
+            let slice = &mut state.external_launchers;
+            let next = match &slice.install {
+                InstallState::Preparing(preparation)
+                    if preparation.app_id == app_id
+                        && preparation.generation == generation
+                        && preparation.error.is_none() =>
+                {
+                    preparation.release.clone().map(|release| InstallTask {
+                        generation,
+                        app_id,
+                        destination_dir: preparation.destination_dir.clone(),
+                        phase: InstallPhase::Downloading,
+                        downloaded: 0,
+                        total: release.size,
+                        release,
+                    })
+                }
+                _ => None,
+            };
+            let Some(task) = next else {
+                return Vec::new();
+            };
+            let release = task.release.clone();
+            let destination_dir = task.destination_dir.clone();
+            slice.install = InstallState::Active(task);
+            slice.error = None;
+            vec![Effect::ExternalLaunchers(
+                ExternalLaunchersEffect::Install {
+                    app_id,
+                    generation,
+                    release,
+                    destination_dir,
+                },
+            )]
+        }
+        ExternalLaunchersAction::InstallProgress {
+            app_id,
+            generation,
+            downloaded,
+            total,
+        } => {
+            let InstallState::Active(task) = &mut state.external_launchers.install else {
+                return Vec::new();
+            };
+            if task.app_id == app_id && task.generation == generation {
+                task.downloaded = downloaded;
+                task.total = total.or(task.total);
+            }
+            Vec::new()
+        }
+        ExternalLaunchersAction::InstallStageChanged {
+            app_id,
+            generation,
+            phase,
+        } => {
+            let InstallState::Active(task) = &mut state.external_launchers.install else {
+                return Vec::new();
+            };
+            if task.app_id == app_id && task.generation == generation {
+                task.phase = phase;
+                if phase != InstallPhase::Downloading
+                    && let Some(total) = task.total
+                {
+                    task.downloaded = total;
+                }
+            }
+            Vec::new()
+        }
+        ExternalLaunchersAction::InstallSucceeded { app_id, generation } => {
+            let slice = &mut state.external_launchers;
+            let InstallState::Active(task) = &slice.install else {
+                return Vec::new();
+            };
+            if task.app_id != app_id || task.generation != generation {
+                return Vec::new();
+            }
+            let Some(app) = installable_app(app_id) else {
+                return Vec::new();
+            };
+            let destination = installable_path(app, &task.destination_dir);
+            let version = task.release.version.clone();
+            slice
+                .settings
+                .installed_apps
+                .insert(app.id.to_owned(), destination.clone());
+            slice.install = InstallState::Completed {
+                generation,
+                app_id: app.id,
+                version,
+                destination,
+            };
+            slice.detection = DetectionState::Running;
+            slice.error = None;
+            let mut effects = persist(state);
+            effects.push(Effect::ExternalLaunchers(ExternalLaunchersEffect::Detect));
+            effects
+        }
+        ExternalLaunchersAction::InstallFailed {
+            app_id,
+            generation,
+            message,
+        } => {
+            let InstallState::Active(task) = &state.external_launchers.install else {
+                return Vec::new();
+            };
+            if task.app_id != app_id || task.generation != generation {
+                return Vec::new();
+            }
+            let task = task.clone();
+            state.external_launchers.install = InstallState::Failed { task, message };
+            Vec::new()
+        }
+        ExternalLaunchersAction::InstallRetryRequested { app_id, generation } => {
+            let slice = &mut state.external_launchers;
+            match &slice.install {
+                InstallState::Preparing(preparation)
+                    if preparation.app_id == app_id
+                        && preparation.generation == generation
+                        && preparation.error.is_some() =>
+                {
+                    let destination_dir = preparation.destination_dir.clone();
+                    slice.next_install_generation = slice.next_install_generation.saturating_add(1);
+                    let next = slice.next_install_generation;
+                    slice.install = InstallState::Preparing(InstallPreparation {
+                        generation: next,
+                        app_id,
+                        destination_dir,
+                        release: None,
+                        error: None,
+                    });
+                    vec![Effect::ExternalLaunchers(
+                        ExternalLaunchersEffect::ResolveInstall {
+                            app_id,
+                            generation: next,
+                        },
+                    )]
+                }
+                InstallState::Failed { task, .. }
+                    if task.app_id == app_id && task.generation == generation =>
+                {
+                    slice.next_install_generation = slice.next_install_generation.saturating_add(1);
+                    let next = slice.next_install_generation;
+                    let task = InstallTask {
+                        generation: next,
+                        app_id,
+                        destination_dir: task.destination_dir.clone(),
+                        phase: InstallPhase::Downloading,
+                        downloaded: 0,
+                        total: task.release.size,
+                        release: task.release.clone(),
+                    };
+                    let release = task.release.clone();
+                    let destination_dir = task.destination_dir.clone();
+                    slice.install = InstallState::Active(task);
+                    slice.error = None;
+                    vec![Effect::ExternalLaunchers(
+                        ExternalLaunchersEffect::Install {
+                            app_id,
+                            generation: next,
+                            release,
+                            destination_dir,
+                        },
+                    )]
+                }
+                _ => Vec::new(),
+            }
+        }
+        ExternalLaunchersAction::InstallCancelRequested { app_id, generation } => {
+            let slice = &mut state.external_launchers;
+            match &slice.install {
+                InstallState::Preparing(preparation)
+                    if preparation.app_id == app_id && preparation.generation == generation =>
+                {
+                    slice.install = InstallState::Idle;
+                    vec![Effect::ExternalLaunchers(
+                        ExternalLaunchersEffect::CancelInstall { app_id, generation },
+                    )]
+                }
+                InstallState::Active(task)
+                    if task.app_id == app_id && task.generation == generation =>
+                {
+                    slice.install = InstallState::Idle;
+                    vec![Effect::ExternalLaunchers(
+                        ExternalLaunchersEffect::CancelInstall { app_id, generation },
+                    )]
+                }
+                _ => Vec::new(),
+            }
+        }
+        ExternalLaunchersAction::InstallDismissed { generation } => {
+            let slice = &mut state.external_launchers;
+            if !matches!(slice.install, InstallState::Active(_))
+                && slice.install.generation() == Some(generation)
+            {
+                slice.install = InstallState::Idle;
+            }
+            Vec::new()
         }
         ExternalLaunchersAction::ClearTarget { key } => {
             let slice = &mut state.external_launchers;
@@ -128,11 +405,7 @@ pub(super) fn reduce(state: &mut EditorState, action: ExternalLaunchersAction) -
                 .get(&path)
                 .is_some_and(|node| !node.is_folder())
             {
-                vec![Effect::Project(ProjectEffect::Open {
-                    root: state.project.root.clone(),
-                    path,
-                    target: ResolvedTarget::Program(program),
-                })]
+                vec![open_effect(state, path, ResolvedTarget::Program(program))]
             } else {
                 Vec::new()
             }
@@ -194,11 +467,7 @@ fn open_pending(state: &mut EditorState, target: ResolvedTarget) -> Vec<Effect> 
                 Some(ProjectError::new("this file type has no internal view yet"));
             Vec::new()
         }
-        target => vec![Effect::Project(ProjectEffect::Open {
-            root: state.project.root.clone(),
-            path: pending.path,
-            target,
-        })],
+        target => vec![open_effect(state, pending.path, target)],
     };
     promote_pending_ask(state);
     effects
@@ -217,12 +486,13 @@ fn persist(state: &EditorState) -> Vec<Effect> {
 mod tests {
     use super::*;
     use crate::external_launchers::{
-        DetectedApp, DetectedAppKind, ExternalLaunchersAction, LauncherKey, LauncherProgram,
-        PendingAsk,
+        DetectedApp, DetectedAppKind, ExternalLaunchersAction, InstallRelease, LauncherKey,
+        LauncherProgram, PendingAsk,
     };
+    use std::path::PathBuf;
 
-    use crate::project::RelPath;
-    use crate::{Action, EditorState};
+    use crate::project::{OpenIntent, RelPath};
+    use crate::{Action, EditorState, ProjectEffect};
 
     /// A canonical test path; `parse` is the only public constructor.
     fn rel(path: impl AsRef<str>) -> RelPath {
@@ -295,8 +565,9 @@ mod tests {
             state
                 .external_launchers
                 .settings
-                .default_script_editor
-                .as_deref(),
+                .default_editors
+                .get(&DetectedAppKind::ScriptEditor)
+                .map(String::as_str),
             Some("code")
         );
         assert_eq!(
@@ -327,9 +598,12 @@ mod tests {
                 id: None,
             },
         );
-        assert_eq!(
-            state.external_launchers.settings.default_script_editor,
-            None
+        assert!(
+            !state
+                .external_launchers
+                .settings
+                .default_editors
+                .contains_key(&DetectedAppKind::ScriptEditor)
         );
         assert_eq!(effects.len(), 1, "clearing the choice persists too");
     }
@@ -348,13 +622,18 @@ mod tests {
             state
                 .external_launchers
                 .settings
-                .default_art_editor
-                .as_deref(),
+                .default_editors
+                .get(&DetectedAppKind::ArtEditor)
+                .map(String::as_str),
             Some("blender")
         );
-        assert_eq!(
-            state.external_launchers.settings.default_script_editor, None,
-            "the two groups keep independent defaults"
+        assert!(
+            !state
+                .external_launchers
+                .settings
+                .default_editors
+                .contains_key(&DetectedAppKind::ScriptEditor),
+            "the groups keep independent defaults"
         );
         assert_eq!(
             effects,
@@ -419,6 +698,7 @@ mod tests {
                 root: std::path::PathBuf::from("/tmp/project"),
                 path: rel("notes.xyz"),
                 target: ResolvedTarget::SystemDefault,
+                intent: OpenIntent::Open,
             })]
         );
         assert_eq!(state.external_launchers.pending_ask, None);
@@ -456,6 +736,339 @@ mod tests {
             state.external_launchers.missing.is_empty(),
             "a warning must not outlive the override it described"
         );
+    }
+
+    fn release() -> InstallRelease {
+        InstallRelease {
+            version: String::from("1.33.0"),
+            download_url: String::from(
+                "https://github.com/zed-industries/zed/releases/download/v1.33.0/Zed-aarch64.dmg",
+            ),
+            sha256: "5d80497d046a802b9b9f418a35a3ff6ff31ccb691bcbba4328a8f0168e626938".into(),
+            size: Some(50_000_000),
+        }
+    }
+
+    /// Move a fresh editor through metadata resolution to an active task.
+    fn active_install(state: &mut EditorState) -> u64 {
+        let effects = apply(
+            state,
+            ExternalLaunchersAction::InstallRequested { app_id: "zed" },
+        );
+        let generation = match &effects[0] {
+            Effect::ExternalLaunchers(ExternalLaunchersEffect::ResolveInstall {
+                generation,
+                ..
+            }) => *generation,
+            other => panic!("expected ResolveInstall, got {other:?}"),
+        };
+        apply(
+            state,
+            ExternalLaunchersAction::InstallReleaseResolved {
+                app_id: "zed",
+                generation,
+                result: Ok(release()),
+            },
+        );
+        let effects = apply(
+            state,
+            ExternalLaunchersAction::InstallStartRequested {
+                app_id: "zed",
+                generation,
+            },
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::ExternalLaunchers(
+                ExternalLaunchersEffect::Install { .. }
+            )]
+        ));
+        generation
+    }
+
+    #[test]
+    fn install_request_opens_setup_and_resolves_the_release_in_the_host() {
+        let mut state = EditorState::new();
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::InstallRequested { app_id: "zed" },
+        );
+        let InstallState::Preparing(preparation) = &state.external_launchers.install else {
+            panic!("an install request opens the setup state");
+        };
+        assert_eq!(preparation.app_id, "zed");
+        assert_eq!(preparation.destination_dir, default_install_directory());
+        assert!(preparation.release.is_none());
+        assert!(preparation.error.is_none());
+        assert_eq!(state.external_launchers.next_install_generation, 1);
+        assert_eq!(
+            effects,
+            vec![Effect::ExternalLaunchers(
+                ExternalLaunchersEffect::ResolveInstall {
+                    app_id: "zed",
+                    generation: 1,
+                }
+            )]
+        );
+
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::InstallReleaseResolved {
+                app_id: "zed",
+                generation: 1,
+                result: Ok(release()),
+            },
+        );
+        assert!(effects.is_empty());
+        let InstallState::Preparing(preparation) = &state.external_launchers.install else {
+            panic!("the setup dialog is still open");
+        };
+        assert_eq!(preparation.release.as_ref(), Some(&release()));
+    }
+
+    #[test]
+    fn install_setup_cancel_clears_the_lookup_and_drops_the_pending_release() {
+        let mut state = EditorState::new();
+        apply(
+            &mut state,
+            ExternalLaunchersAction::InstallRequested { app_id: "zed" },
+        );
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::InstallCancelRequested {
+                app_id: "zed",
+                generation: 1,
+            },
+        );
+        assert_eq!(state.external_launchers.install, InstallState::Idle);
+        assert_eq!(
+            effects,
+            vec![Effect::ExternalLaunchers(
+                ExternalLaunchersEffect::CancelInstall {
+                    app_id: "zed",
+                    generation: 1,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn install_metadata_failure_retries_with_the_same_destination() {
+        let mut state = EditorState::new();
+        apply(
+            &mut state,
+            ExternalLaunchersAction::InstallRequested { app_id: "zed" },
+        );
+        apply(
+            &mut state,
+            ExternalLaunchersAction::InstallLocationChosen {
+                app_id: "zed",
+                generation: 1,
+                directory: PathBuf::from("/tmp/kairos-apps"),
+            },
+        );
+        apply(
+            &mut state,
+            ExternalLaunchersAction::InstallReleaseResolved {
+                app_id: "zed",
+                generation: 1,
+                result: Err(String::from("offline")),
+            },
+        );
+        let InstallState::Preparing(preparation) = &state.external_launchers.install else {
+            panic!("the failed lookup keeps the dialog up");
+        };
+        assert_eq!(preparation.error.as_deref(), Some("offline"));
+
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::InstallRetryRequested {
+                app_id: "zed",
+                generation: 1,
+            },
+        );
+        let InstallState::Preparing(preparation) = &state.external_launchers.install else {
+            panic!("retry asks for metadata again");
+        };
+        assert_eq!(preparation.generation, 2);
+        assert_eq!(
+            preparation.destination_dir,
+            PathBuf::from("/tmp/kairos-apps")
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::ExternalLaunchers(
+                ExternalLaunchersEffect::ResolveInstall {
+                    app_id: "zed",
+                    generation: 2,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn install_setup_starts_the_worker_and_success_records_the_installed_path() {
+        let mut state = EditorState::new();
+        let generation = active_install(&mut state);
+        let InstallState::Active(task) = &state.external_launchers.install else {
+            panic!("the install is active");
+        };
+        assert_eq!(task.phase, InstallPhase::Downloading);
+        assert_eq!(task.total, Some(50_000_000));
+
+        apply(
+            &mut state,
+            ExternalLaunchersAction::InstallProgress {
+                app_id: "zed",
+                generation,
+                downloaded: 12_000_000,
+                total: Some(50_000_000),
+            },
+        );
+        let InstallState::Active(task) = &state.external_launchers.install else {
+            panic!("still active");
+        };
+        assert_eq!(task.downloaded, 12_000_000);
+
+        apply(
+            &mut state,
+            ExternalLaunchersAction::InstallStageChanged {
+                app_id: "zed",
+                generation,
+                phase: InstallPhase::Verifying,
+            },
+        );
+        let InstallState::Active(task) = &state.external_launchers.install else {
+            panic!("still active");
+        };
+        assert_eq!(task.phase, InstallPhase::Verifying);
+        assert_eq!(
+            task.downloaded, 50_000_000,
+            "verification is the completed download"
+        );
+
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::InstallSucceeded {
+                app_id: "zed",
+                generation,
+            },
+        );
+        let destination = default_install_directory().join("Zed.app");
+        assert!(matches!(
+            state.external_launchers.install,
+            InstallState::Completed { generation: completed, .. } if completed == generation
+        ));
+        assert_eq!(
+            state.external_launchers.settings.installed_apps.get("zed"),
+            Some(&destination)
+        );
+        assert_eq!(state.external_launchers.detection, DetectionState::Running);
+        assert_eq!(effects.len(), 2, "{effects:?}");
+        assert!(matches!(
+            &effects[0],
+            Effect::ExternalLaunchers(ExternalLaunchersEffect::Persist { settings })
+                if settings.installed_apps.get("zed") == Some(&destination)
+        ));
+        assert_eq!(
+            effects[1],
+            Effect::ExternalLaunchers(ExternalLaunchersEffect::Detect)
+        );
+    }
+
+    #[test]
+    fn install_failure_keeps_the_task_and_retry_starts_a_new_generation() {
+        let mut state = EditorState::new();
+        let generation = active_install(&mut state);
+        apply(
+            &mut state,
+            ExternalLaunchersAction::InstallFailed {
+                app_id: "zed",
+                generation,
+                message: String::from("download interrupted"),
+            },
+        );
+        let InstallState::Failed { task, message } = &state.external_launchers.install else {
+            panic!("the failure remains visible");
+        };
+        assert_eq!(message, "download interrupted");
+        assert_eq!(task.generation, generation);
+
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::InstallRetryRequested {
+                app_id: "zed",
+                generation,
+            },
+        );
+        let InstallState::Active(task) = &state.external_launchers.install else {
+            panic!("retry starts a worker again");
+        };
+        assert_eq!(task.generation, generation + 1);
+        assert_eq!(task.downloaded, 0);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::ExternalLaunchers(ExternalLaunchersEffect::Install {
+                generation: next,
+                ..
+            })] if *next == generation + 1
+        ));
+    }
+
+    #[test]
+    fn install_cancel_stops_the_worker_and_a_stale_progress_cannot_revive_it() {
+        let mut state = EditorState::new();
+        let generation = active_install(&mut state);
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::InstallCancelRequested {
+                app_id: "zed",
+                generation,
+            },
+        );
+        assert_eq!(state.external_launchers.install, InstallState::Idle);
+        assert_eq!(
+            effects,
+            vec![Effect::ExternalLaunchers(
+                ExternalLaunchersEffect::CancelInstall {
+                    app_id: "zed",
+                    generation,
+                }
+            )]
+        );
+        assert!(
+            apply(
+                &mut state,
+                ExternalLaunchersAction::InstallProgress {
+                    app_id: "zed",
+                    generation,
+                    downloaded: 1,
+                    total: Some(50_000_000),
+                },
+            )
+            .is_empty()
+        );
+        assert_eq!(state.external_launchers.install, InstallState::Idle);
+    }
+
+    #[test]
+    fn a_second_install_request_is_ignored_while_one_is_busy() {
+        let mut state = EditorState::new();
+        apply(
+            &mut state,
+            ExternalLaunchersAction::InstallRequested { app_id: "zed" },
+        );
+        assert!(
+            apply(
+                &mut state,
+                ExternalLaunchersAction::InstallRequested { app_id: "krita" }
+            )
+            .is_empty()
+        );
+        let InstallState::Preparing(preparation) = &state.external_launchers.install else {
+            panic!("the first setup stays in charge");
+        };
+        assert_eq!(preparation.app_id, "zed");
     }
 
     #[test]

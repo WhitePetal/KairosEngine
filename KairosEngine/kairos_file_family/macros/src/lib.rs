@@ -5,7 +5,8 @@
 //! * `impl Asset for YourAsset {}` — an asset-backed family. The macro adds the
 //!   `FileFamily` impl, its seal and the inventory submission. A
 //!   `project_asset` also gets its `ProjectAssetType` impl from the same
-//!   `asset_type` literal.
+//!   `asset_type` literal; when that optional field is omitted the type id is
+//!   the family id, so a family whose two ids match writes it only once.
 //! * `impl FileFamily for YourFamily {}` — a family whose carrier is not an
 //!   `Asset` yet (an empty document marker, a source format such as glTF).
 //!   The macro fills in the associated `FAMILIES` constant and submits it.
@@ -89,6 +90,70 @@ fn string_array(expr: Expr, what: &str) -> syn::Result<Vec<LitStr>> {
 }
 
 fn open_expr(expr: Expr) -> syn::Result<TokenStream2> {
+    if let Expr::Call(call) = &expr
+        && let Expr::Path(path) = call.func.as_ref()
+        && let Some(ident) = path.path.get_ident()
+        && ident == "sniffed"
+    {
+        let mut args = call.args.iter();
+        let Some(kind) = args.next() else {
+            return Err(syn::Error::new_spanned(
+                &expr,
+                "sniffed takes an editor kind and a fallback, e.g. `sniffed(ImageEditor, system_default)`",
+            ));
+        };
+        let Some(fallback) = args.next() else {
+            return Err(syn::Error::new_spanned(
+                &expr,
+                "sniffed takes an editor kind and a fallback, e.g. `sniffed(ImageEditor, system_default)`",
+            ));
+        };
+        if let Some(extra) = args.next() {
+            return Err(syn::Error::new_spanned(
+                extra,
+                "sniffed takes exactly two arguments: an editor kind and a fallback",
+            ));
+        }
+        let Expr::Path(kind) = kind else {
+            return Err(syn::Error::new_spanned(
+                kind,
+                "the editor kind is a bare variant name, e.g. `ImageEditor`",
+            ));
+        };
+        let kind_ident = kind.path.get_ident().ok_or_else(|| {
+            syn::Error::new_spanned(
+                &kind.path,
+                "the editor kind is a bare variant name, e.g. `ImageEditor`",
+            )
+        })?;
+        let fallback_ident = match fallback {
+            Expr::Path(path) => path.path.get_ident(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            syn::Error::new_spanned(fallback, "the fallback is `system_default` or `ask`")
+        })?;
+        let fallback = match fallback_ident.to_string().as_str() {
+            "system_default" => quote! {
+                ::kairos_file_family::__macro::OpenFallback::SystemDefault
+            },
+            "ask" => quote! {
+                ::kairos_file_family::__macro::OpenFallback::Ask
+            },
+            other => {
+                return Err(syn::Error::new_spanned(
+                    fallback_ident,
+                    format!("unknown sniffed fallback `{other}`; use `system_default` or `ask`"),
+                ));
+            }
+        };
+        return Ok(quote! {
+            ::kairos_file_family::__macro::OpenDefault::Sniffed {
+                kind: ::kairos_file_family::__macro::DetectedAppKind::#kind_ident,
+                fallback: #fallback,
+            }
+        });
+    }
     if let Expr::Path(path) = &expr
         && let Some(ident) = path.path.get_ident()
     {
@@ -101,26 +166,6 @@ fn open_expr(expr: Expr) -> syn::Result<TokenStream2> {
             },
             "system_ask" => quote! {
                 ::kairos_file_family::__macro::OpenDefault::System(
-                    ::kairos_file_family::__macro::OpenFallback::Ask
-                )
-            },
-            "sniffed_default" => quote! {
-                ::kairos_file_family::__macro::OpenDefault::Sniffed(
-                    ::kairos_file_family::__macro::OpenFallback::SystemDefault
-                )
-            },
-            "sniffed_ask" => quote! {
-                ::kairos_file_family::__macro::OpenDefault::Sniffed(
-                    ::kairos_file_family::__macro::OpenFallback::Ask
-                )
-            },
-            "sniffed_3d_default" => quote! {
-                ::kairos_file_family::__macro::OpenDefault::Sniffed3D(
-                    ::kairos_file_family::__macro::OpenFallback::SystemDefault
-                )
-            },
-            "sniffed_3d_ask" => quote! {
-                ::kairos_file_family::__macro::OpenDefault::Sniffed3D(
                     ::kairos_file_family::__macro::OpenFallback::Ask
                 )
             },
@@ -138,7 +183,7 @@ fn open_expr(expr: Expr) -> syn::Result<TokenStream2> {
                 return Err(syn::Error::new_spanned(
                     ident,
                     format!(
-                        "unknown open policy `{other}`; use system_default, system_ask, sniffed_default, sniffed_ask, sniffed_3d_default, sniffed_3d_ask, internal_inspector or internal_preview"
+                        "unknown open policy `{other}`; use system_default, system_ask, sniffed(EditorKind, system_default|ask), internal_inspector or internal_preview"
                     ),
                 ));
             }
@@ -260,7 +305,10 @@ fn expand(args: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
             (decl.icon.is_none(), "icon = \"...\""),
             (decl.thumbnail.is_none(), "thumbnail = true|false"),
             (decl.delete_confirm.is_none(), "delete_confirm = true|false"),
-            (decl.open.is_none(), "open = system_default|sniffed_ask|..."),
+            (
+                decl.open.is_none(),
+                "open = system_default|sniffed(EditorKind, ...)|...",
+            ),
             (decl.create.is_none(), "create = &[...]"),
             (
                 decl.role.is_none(),
@@ -352,26 +400,22 @@ fn expand(args: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
         }
         None => unreachable!("checked above"),
     };
-    let asset_type = match (&decl.asset_type, decl.role.as_deref()) {
-        (Some(asset_type), Some("project_asset")) => {
+    let is_project_asset = decl.role.as_deref() == Some("project_asset");
+    let asset_type = match (&decl.asset_type, is_project_asset) {
+        (Some(asset_type), true) => {
             quote! { ::std::option::Option::Some(#asset_type) }
         }
-        (Some(_), _) => {
+        (None, true) => quote! { ::std::option::Option::Some(#id) },
+        (Some(_), false) => {
             return Err(syn::Error::new_spanned(
                 decl.asset_type.as_ref().unwrap(),
                 "`asset_type` belongs only to a project_asset family",
             ));
         }
-        (None, Some("project_asset")) => {
-            return Err(syn::Error::new(
-                proc_macro2::Span::call_site(),
-                "a project_asset family needs `asset_type = \"...\"`",
-            ));
-        }
-        (None, _) => quote! { ::std::option::Option::None },
+        (None, false) => quote! { ::std::option::Option::None },
     };
-    let project_asset_type_impl = if decl.role.as_deref() == Some("project_asset") {
-        let project_asset_type = decl.asset_type.as_ref().expect("checked above");
+    let project_asset_type_impl = if is_project_asset {
+        let project_asset_type = decl.asset_type.as_ref().unwrap_or(id);
         quote! {
             impl ::kairos_asset::project::ProjectAssetType for #self_ty {
                 const PROJECT_ASSET_TYPE: &'static str = #project_asset_type;

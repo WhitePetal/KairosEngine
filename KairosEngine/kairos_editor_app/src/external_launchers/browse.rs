@@ -34,6 +34,16 @@ pub(crate) fn choose_program() -> Result<Option<LauncherProgram>, String> {
     program_from_path(path).map(Some)
 }
 
+/// Ask for the folder that will contain the installed `.app` bundle. The
+/// folder picker only returns existing directories; the install worker still
+/// checks writability and that the final bundle does not already exist.
+pub(crate) fn choose_install_folder(start_directory: &Path) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Choose install location")
+        .set_directory(start_directory)
+        .pick_folder()
+}
+
 /// Turn one path into the program the settings store, or say why it cannot be
 /// one. Pure, so the validation rules are testable without a dialog.
 pub(crate) fn program_from_path(path: PathBuf) -> Result<LauncherProgram, String> {

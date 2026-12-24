@@ -19,7 +19,7 @@ impl VisitAssetDependencies for ScriptDocument {}
     icon = "script.png",
     thumbnail = false,
     delete_confirm = true,
-    open = sniffed_ask,
+    open = sniffed(ScriptEditor, ask),
     create = &[],
     role = document
 )]

@@ -316,9 +316,14 @@ impl ProjectService {
                     })],
                 }
             }
-            ProjectEffect::Open { root, path, target } => {
+            ProjectEffect::Open {
+                root,
+                path,
+                target,
+                intent,
+            } => {
                 let absolute = root.join(path.as_str());
-                crate::external_launchers::launch::open(&absolute, &target)
+                crate::external_launchers::launch::open(&absolute, &target, intent)
             }
         }
     }
