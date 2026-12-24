@@ -729,7 +729,7 @@ kairos_editor_component/src/
 
 新依赖（只进 app）：`notify-debouncer-full`、`toml`、`serde`、`trash`、`open`；外加 `native-dialog = "0.9.6"`（Browse 用，已在 workspace 锁文件里，旧编辑器同款）—— 其余版本与 `kairos_editor/Cargo.toml:39-49` 现有条目一致。M7 不引入新依赖：`kairos_asset` 已经依赖 `uuid`（`kairos_asset/Cargo.toml`）。
 
-**M0.5 会改到的 crate**：`kairos_asset`（成品根常量、processor 日志路径）、`kairos_engine`（`kairos_paths`/`kairos_game` 的加载字面量）、`kairos_graphics`（白纹理字面量）——只改常量与字面量，不改行为。
+**M0.5 会改到的 crate**：`kairos_asset`（成品根常量、processor 日志路径）、`kairos_engine`（`kairos_editor_paths`/`kairos_game` 的加载字面量）、`kairos_graphics`（白纹理字面量）——只改常量与字面量，不改行为。
 
 **M7 会改到的 crate（本计划唯一的跨层改动）**：`kairos_asset`（`.meta` 增加 `guid` + 读写 API）、`kairos_graphics`（材质引用变 `AssetRef`，向后兼容旧 `.mat`）、`kairos_editor_app`（索引）、`kairos_editor_component`（Inspector 三态显示）。
 

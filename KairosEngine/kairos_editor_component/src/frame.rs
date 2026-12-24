@@ -126,6 +126,16 @@ pub trait HostView {
         None
     }
 
+    /// The OS icon of the application at `path`, once the host has decoded it.
+    ///
+    /// Same host-resource seam as [`Self::project_thumbnail`]: the app extracts
+    /// and uploads the icon (and caches failures), while the panel only paints
+    /// the id. `None` until the extraction lands, or when the host has no icon
+    /// for the path; the panel keeps its generic placeholder in the meantime.
+    fn application_icon(&self, _ctx: &egui::Context, _path: &str) -> Option<egui::TextureId> {
+        None
+    }
+
     /// The Game panel's view texture for this frame, when the host has rendered
     /// one.
     ///

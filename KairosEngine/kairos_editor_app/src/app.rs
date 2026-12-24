@@ -34,7 +34,7 @@ use kairos_profile::{Category, Profiler};
 use crate::asset_library::AssetLibrariesService;
 use crate::consts;
 use crate::effects::EffectExecutor;
-use crate::external_launchers::ExternalLaunchersService;
+use crate::external_launchers::{AppIcons, ExternalLaunchersService};
 use crate::game_view::GameViewHost;
 use crate::layout::{self, LayoutFile, LayoutPersist};
 use crate::project::ProjectService;
@@ -60,6 +60,8 @@ struct AppHost {
     /// `HostScope` by Arc so the UI can fill it while the app's other fields are
     /// borrowed.
     thumbnails: Arc<Thumbnails>,
+    /// Extracted OS icons of the editors the External Launchers panel lists.
+    app_icons: Arc<AppIcons>,
     /// Keeps the console attached to the process logger; dropping the app
     /// detaches the sink.
     _console_sink: SinkHandle,
@@ -72,6 +74,7 @@ impl AppHost {
         Self {
             console,
             thumbnails: Arc::new(Thumbnails::default()),
+            app_icons: Arc::new(AppIcons::default()),
             _console_sink: console_sink,
         }
     }
@@ -86,6 +89,7 @@ impl AppHost {
 struct HostScope<'a> {
     console: Arc<ConsoleLog>,
     thumbnails: Arc<Thumbnails>,
+    app_icons: Arc<AppIcons>,
     profiler: Option<&'a Profiler>,
     game_view_texture: Option<egui::TextureId>,
 }
@@ -106,6 +110,10 @@ impl HostView for HostScope<'_> {
         relative: &str,
     ) -> Option<egui::TextureId> {
         self.thumbnails.get(ctx, root, relative)
+    }
+
+    fn application_icon(&self, ctx: &egui::Context, path: &str) -> Option<egui::TextureId> {
+        self.app_icons.get(ctx, path)
     }
 
     fn game_view_texture(&self) -> Option<egui::TextureId> {
@@ -800,6 +808,10 @@ fn describe(action: &Action) -> String {
             ExternalLaunchersAction::SetTarget { key, target } => {
                 format!("external launchers set {}: {target:?}", key.persisted_id())
             }
+            ExternalLaunchersAction::SetDefaultEditor { kind, id } => format!(
+                "external launchers default editor for {kind:?}: {}",
+                id.as_deref().unwrap_or("first detected")
+            ),
             ExternalLaunchersAction::ClearTarget { key } => {
                 format!("external launchers follow default: {}", key.persisted_id())
             }
@@ -1006,6 +1018,7 @@ impl EditorApp {
             let host_scope = HostScope {
                 console: self.host_view.console.clone(),
                 thumbnails: self.host_view.thumbnails.clone(),
+                app_icons: self.host_view.app_icons.clone(),
                 profiler: Some(engine.profiler()),
                 game_view_texture,
             };
@@ -1772,6 +1785,7 @@ mod tests {
         let scope = HostScope {
             console: host.console.clone(),
             thumbnails: host.thumbnails.clone(),
+            app_icons: host.app_icons.clone(),
             profiler: Some(engine.profiler()),
             game_view_texture: None,
         };
@@ -1787,6 +1801,7 @@ mod tests {
         let scope = HostScope {
             console: host.console.clone(),
             thumbnails: host.thumbnails.clone(),
+            app_icons: host.app_icons.clone(),
             profiler: None,
             game_view_texture: None,
         };
@@ -1842,6 +1857,7 @@ mod tests {
         let host_scope = HostScope {
             console: app.host_view.console.clone(),
             thumbnails: app.host_view.thumbnails.clone(),
+            app_icons: app.host_view.app_icons.clone(),
             profiler: Some(engine.profiler()),
             game_view_texture: None,
         };

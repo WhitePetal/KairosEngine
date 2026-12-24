@@ -29,7 +29,7 @@ use kairos_engine::{
             sampler::{AddressMode, AnisotropyLevel, BorderColor, FilterMode, MipmapFilter},
         },
     },
-    kairos_paths,
+    kairos_editor_paths,
     kairos_settings::EngineSettings,
 };
 
@@ -747,7 +747,7 @@ pub fn install(world: &mut World) {
 }
 
 fn load_compression_config() -> Result<TextureCompressionConfig, Box<dyn std::error::Error>> {
-    let bytes = std::fs::read(kairos_paths::PATH_KAIROS_SETTINGS)?;
+    let bytes = std::fs::read(kairos_editor_paths::PATH_KAIROS_SETTINGS)?;
     let engine_settings = toml::from_slice::<EngineSettings>(&bytes)?;
     Ok(engine_settings.texture_compression)
 }

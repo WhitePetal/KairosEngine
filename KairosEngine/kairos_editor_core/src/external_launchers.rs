@@ -110,12 +110,30 @@ impl LauncherProgram {
     }
 }
 
+/// Which group a detected application belongs to.
+///
+/// The groups are what the panel shows ("Detected Script Editor" and
+/// "Detected 3D Editor") and each has its own default that a `Sniffed` file
+/// family of that group resolves through. The two groups never cross: a
+/// script family only ever falls back to a script editor, a 3D family only to
+/// a 3D editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DetectedAppKind {
+    /// A code editor for source and text families.
+    ScriptEditor,
+    /// A 3D content editor for art families (Blender, 3ds Max, Maya).
+    ArtEditor,
+}
+
 /// One application the host found installed, in sniffing priority order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedApp {
     /// Stable candidate id ("cursor", "code", ...); also the dedupe key.
     pub id: &'static str,
     pub label: &'static str,
+    /// The group the application is shown in and the default choice it takes
+    /// part in.
+    pub kind: DetectedAppKind,
     pub program: LauncherProgram,
 }
 
@@ -124,7 +142,8 @@ pub struct DetectedApp {
 pub enum LauncherSource {
     /// The user's override.
     User,
-    /// The first detected application for a `Sniffed` family.
+    /// The default detected editor for a `Sniffed` family: the user's chosen
+    /// editor of that group, or the first detected one when they chose none.
     Sniffed,
     /// The type table's fallback (or the unknown-type default).
     TypeDefault,
@@ -172,6 +191,13 @@ pub struct EffectiveLauncher {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LauncherSettings {
     pub overrides: BTreeMap<LauncherKey, LauncherTarget>,
+    /// The [`DetectedApp::id`] a script `Sniffed` family should use. `None`
+    /// keeps the historic rule: the first detected script editor in priority
+    /// order.
+    pub default_script_editor: Option<String>,
+    /// The [`DetectedApp::id`] a 3D `Sniffed` family should use. `None` keeps
+    /// the first detected 3D editor in priority order.
+    pub default_art_editor: Option<String>,
 }
 
 /// Configured programs the host could not find, keyed by the row they belong to.
@@ -300,13 +326,12 @@ fn default_launcher(
         LauncherKey::Type(id) => match registry.types().find(|kind| kind.id == *id) {
             None => (ask(), LauncherSource::TypeDefault),
             Some(kind) => match kind.open {
-                OpenDefault::Sniffed(fallback) => match state.detected.first() {
-                    Some(app) => (
-                        ResolvedTarget::Program(app.program.clone()),
-                        LauncherSource::Sniffed,
-                    ),
-                    None => (fallback_target(fallback), LauncherSource::TypeDefault),
-                },
+                OpenDefault::Sniffed(fallback) => {
+                    sniffed_target(state, DetectedAppKind::ScriptEditor, fallback)
+                }
+                OpenDefault::Sniffed3D(fallback) => {
+                    sniffed_target(state, DetectedAppKind::ArtEditor, fallback)
+                }
                 OpenDefault::System(fallback) => {
                     (fallback_target(fallback), LauncherSource::TypeDefault)
                 }
@@ -321,6 +346,50 @@ fn default_launcher(
         target,
         source,
         warning: None,
+    }
+}
+
+/// The detected editor a `Sniffed` family of `kind` should use.
+///
+/// The user's chosen default for that group wins while the application is
+/// still detected; otherwise the first detected editor of the group keeps the
+/// historic priority order. The two groups never answer for each other.
+pub fn sniffed_editor(
+    state: &ExternalLaunchersState,
+    kind: DetectedAppKind,
+) -> Option<&DetectedApp> {
+    let chosen = match kind {
+        DetectedAppKind::ScriptEditor => state.settings.default_script_editor.as_deref(),
+        DetectedAppKind::ArtEditor => state.settings.default_art_editor.as_deref(),
+    };
+    let mut first = None;
+    for app in &state.detected {
+        if app.kind != kind {
+            continue;
+        }
+        if chosen == Some(app.id) {
+            return Some(app);
+        }
+        if first.is_none() {
+            first = Some(app);
+        }
+    }
+    first
+}
+
+/// The effective target and source of a `Sniffed` family with `fallback`: its
+/// group's default editor while one is detected, else the declared fallback.
+fn sniffed_target(
+    state: &ExternalLaunchersState,
+    kind: DetectedAppKind,
+    fallback: OpenFallback,
+) -> (ResolvedTarget, LauncherSource) {
+    match sniffed_editor(state, kind) {
+        Some(app) => (
+            ResolvedTarget::Program(app.program.clone()),
+            LauncherSource::Sniffed,
+        ),
+        None => (fallback_target(fallback), LauncherSource::TypeDefault),
     }
 }
 
@@ -391,6 +460,12 @@ pub enum ExternalLaunchersAction {
     SetTarget {
         key: LauncherKey,
         target: LauncherTarget,
+    },
+    /// Choose which detected editor of `kind` its `Sniffed` families use;
+    /// `None` restores the first-detected priority order.
+    SetDefaultEditor {
+        kind: DetectedAppKind,
+        id: Option<String>,
     },
     /// Drop the override and follow the type default.
     ClearTarget {
@@ -469,6 +544,7 @@ mod tests {
         DetectedApp {
             id: "cursor",
             label: "Cursor",
+            kind: DetectedAppKind::ScriptEditor,
             program: LauncherProgram::new("Cursor", "/Applications/Cursor.app"),
         }
     }
@@ -501,6 +577,90 @@ mod tests {
         );
         assert_eq!(effective.source, LauncherSource::Sniffed);
         assert_eq!(effective.target, ResolvedTarget::Program(cursor().program));
+    }
+
+    fn code() -> DetectedApp {
+        DetectedApp {
+            id: "code",
+            label: "VS Code",
+            kind: DetectedAppKind::ScriptEditor,
+            program: LauncherProgram::new("VS Code", "/Applications/Visual Studio Code.app"),
+        }
+    }
+
+    fn blender() -> DetectedApp {
+        DetectedApp {
+            id: "blender",
+            label: "Blender",
+            kind: DetectedAppKind::ArtEditor,
+            program: LauncherProgram::new("Blender", "/Applications/Blender.app"),
+        }
+    }
+
+    #[test]
+    fn the_chosen_default_script_editor_answers_sniffed_families() {
+        let mut state = state_with_detected();
+        state.detected.push(code());
+        state.settings.default_script_editor = Some(String::from("code"));
+
+        let effective = effective_launcher(&state, &registry(), LauncherKey::Type("script"));
+        assert_eq!(effective.target, ResolvedTarget::Program(code().program));
+        assert_eq!(effective.source, LauncherSource::Sniffed);
+    }
+
+    #[test]
+    fn a_default_that_is_no_longer_detected_falls_back_to_the_first_script_editor() {
+        let mut state = state_with_detected();
+        state.detected.push(code());
+        state.settings.default_script_editor = Some(String::from("gone"));
+
+        let effective = effective_launcher(&state, &registry(), LauncherKey::Type("script"));
+        assert_eq!(effective.target, ResolvedTarget::Program(cursor().program));
+        assert_eq!(effective.source, LauncherSource::Sniffed);
+    }
+
+    #[test]
+    fn art_editors_never_answer_a_script_sniffed_family() {
+        let mut state = ExternalLaunchersState::default();
+        state.detected = vec![blender()];
+
+        assert!(sniffed_editor(&state, DetectedAppKind::ScriptEditor).is_none());
+        let effective = effective_launcher(&state, &registry(), LauncherKey::Type("script"));
+        assert_eq!(effective.source, LauncherSource::TypeDefault);
+        assert_eq!(effective.target, ResolvedTarget::Ask);
+    }
+
+    #[test]
+    fn the_glb_source_family_sniffs_the_3d_editor_default() {
+        let mut state = ExternalLaunchersState::default();
+        state.detected = vec![cursor(), blender()];
+
+        let effective = effective_launcher(&state, &registry(), LauncherKey::Type("model"));
+        assert_eq!(effective.source, LauncherSource::Sniffed);
+        assert_eq!(effective.target, ResolvedTarget::Program(blender().program));
+
+        state.settings.default_art_editor = Some(String::from("blender"));
+        assert_eq!(
+            effective_launcher(&state, &registry(), LauncherKey::Type("model")).source,
+            LauncherSource::Sniffed
+        );
+    }
+
+    #[test]
+    fn the_two_defaults_are_independent() {
+        let mut state = ExternalLaunchersState::default();
+        state.detected = vec![cursor(), code(), blender()];
+        state.settings.default_script_editor = Some(String::from("code"));
+        state.settings.default_art_editor = Some(String::from("blender"));
+
+        assert_eq!(
+            effective_launcher(&state, &registry(), LauncherKey::Type("script")).target,
+            ResolvedTarget::Program(code().program)
+        );
+        assert_eq!(
+            effective_launcher(&state, &registry(), LauncherKey::Type("model")).target,
+            ResolvedTarget::Program(blender().program)
+        );
     }
 
     #[test]
@@ -646,6 +806,10 @@ mod tests {
         assert_eq!(
             default_for(&registry(), &LauncherKey::Type("document")),
             OpenDefault::Sniffed(OpenFallback::Ask)
+        );
+        assert_eq!(
+            default_for(&registry(), &LauncherKey::Type("model")),
+            OpenDefault::Sniffed3D(OpenFallback::Ask)
         );
         assert_eq!(
             default_for(&registry(), &LauncherKey::Type("texture")),

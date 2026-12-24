@@ -16,6 +16,7 @@ use kairos_editor_core::{
     Action, SourceConflict, SourceConflictDetail, SourceSyncAction, SourceSyncChoice,
     SourceSyncDialog,
 };
+use kairos_editor_paths::LIBRARY_DIR;
 use kairos_engine::asset::import::{
     ConflictDecision, ImportRecord, LocalAssetIndex, MatchConflictReason, ReimportDisposition,
     ReimportPlan, SourceFormat, apply_reimport, export_source, import_source, plan_reimport,
@@ -23,7 +24,6 @@ use kairos_engine::asset::import::{
 };
 use kairos_engine::asset::project::PROJECT_RECORD_SUFFIX;
 use kairos_engine::graphics::gltf_import::GltfFormat;
-use kairos_paths::LIBRARY_DIR;
 
 /// The source format this editor build imports.
 const GLTF: GltfFormat = GltfFormat;

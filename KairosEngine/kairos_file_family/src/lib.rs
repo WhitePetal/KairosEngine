@@ -53,9 +53,13 @@ impl fmt::Display for FileFamilyRole {
 /// The default opening policy of a file family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenDefault {
-    /// Use the first detected application; `OpenFallback` answers when none is
-    /// installed.
+    /// Use the default detected script editor (the user's choice, else the
+    /// first detected one); `OpenFallback` answers when none is installed.
     Sniffed(OpenFallback),
+    /// Use the default detected 3D editor (Blender, 3ds Max, Maya; the user's
+    /// choice, else the first detected one); `OpenFallback` answers when none
+    /// is installed.
+    Sniffed3D(OpenFallback),
     /// The OS association, or the editor's own chooser.
     System(OpenFallback),
     /// An editor-internal view (Inspector/Preview), added per type task.

@@ -23,9 +23,12 @@
 
 mod browse;
 mod detect;
+mod icons;
 // The effect executor calls the launcher platform layer for `ProjectEffect::Open`.
 pub(crate) mod launch;
 mod settings;
+
+pub(crate) use icons::AppIcons;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};

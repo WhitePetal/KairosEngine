@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use kairos_paths::{LIBRARY_DIR, TARGET_DIR};
+use kairos_editor_paths::{LIBRARY_DIR, TARGET_DIR};
 use petgraph::{
     Directed, Graph,
     graph::{Edges, NodeIndex},

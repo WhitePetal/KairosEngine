@@ -193,7 +193,7 @@ mint 方向（float3/quaternion → mint，kira 0.12 的 `ListenerHandle::set_po
 | **inputs.rs** | `float2`（`Input::Mouse(float2)` 变体 + `inject_mouse_position`） | 轻（当前无上游填充） |
 | **physics** — `physics.rs`/`rigid_body.rs`/`collider.rs` | `float3`（gravity/positions）、`.into()` rapier、`Transform`（注释回写） | 中 |
 | **spatial** — 定义（`spatial.rs/aabb.rs/transform.rs`） | 依赖 `math::{float3,float4x4,quaternion}` | 定义侧 |
-| **asset_loader / log / main / kairos_paths / kairos_settings / kairos_ui / kairos_dialog** | 无直接引用（asset 管线通过 `Vertex` 的 serde/rkyv 间接依赖 wrapper） | — |
+| **asset_loader / log / main / kairos_editor_paths / kairos_settings / kairos_ui / kairos_dialog** | 无直接引用（asset 管线通过 `Vertex` 的 serde/rkyv 间接依赖 wrapper） | — |
 | **benches** — `vec_benchmark.rs` | `kairos_engine::math::{self, Vector}`，bench `float4` new/copy/dot/cross/normalize（对照手写 struct 与裸 glam） | 只读消费 |
 | **benches** — `texture_encode_decode.rs` | 无 math wrapper（只走 graphics texture API + half::f16） | — |
 | **kairos_engine 之外**（kairos_ecs/kairos_collections/kairos_ptr/kairos_supervisor/kairos_tasks/kairos_time/prototypes） | **无任何引用**（仅 kairos_ecs 文档示例里出现虚构 `Transform`） | — |

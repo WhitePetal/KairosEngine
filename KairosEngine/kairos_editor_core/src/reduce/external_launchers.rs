@@ -7,8 +7,8 @@
 //! [`ExternalLaunchersEffect::Persist`]; writing the file is the app's IO.
 
 use crate::external_launchers::{
-    BrowseTarget, DetectionState, ExternalLaunchersAction, ExternalLaunchersEffect, LauncherTarget,
-    MissingPrograms, ResolvedTarget,
+    BrowseTarget, DetectedAppKind, DetectionState, ExternalLaunchersAction,
+    ExternalLaunchersEffect, LauncherTarget, MissingPrograms, ResolvedTarget,
 };
 use crate::project::ProjectError;
 use crate::{EditorState, Effect, ProjectEffect};
@@ -45,6 +45,19 @@ pub(super) fn reduce(state: &mut EditorState, action: ExternalLaunchersAction) -
             slice.missing.remove(&key);
             slice.error = None;
             slice.settings.overrides.insert(key, target);
+            persist(state)
+        }
+        ExternalLaunchersAction::SetDefaultEditor { kind, id } => {
+            let slice = &mut state.external_launchers;
+            let slot = match kind {
+                DetectedAppKind::ScriptEditor => &mut slice.settings.default_script_editor,
+                DetectedAppKind::ArtEditor => &mut slice.settings.default_art_editor,
+            };
+            if *slot == id {
+                return Vec::new();
+            }
+            *slot = id;
+            slice.error = None;
             persist(state)
         }
         ExternalLaunchersAction::ClearTarget { key } => {
@@ -161,8 +174,10 @@ fn persist(state: &EditorState) -> Vec<Effect> {
 mod tests {
     use super::*;
     use crate::external_launchers::{
-        DetectedApp, ExternalLaunchersAction, LauncherKey, LauncherProgram, PendingAsk,
+        DetectedApp, DetectedAppKind, ExternalLaunchersAction, LauncherKey, LauncherProgram,
+        PendingAsk,
     };
+
     use crate::project::RelPath;
     use crate::{Action, EditorState};
 
@@ -175,6 +190,7 @@ mod tests {
         DetectedApp {
             id: "cursor",
             label: "Cursor",
+            kind: DetectedAppKind::ScriptEditor,
             program: LauncherProgram::new("Cursor", "/Applications/Cursor.app"),
         }
     }
@@ -211,6 +227,91 @@ mod tests {
                 .overrides
                 .get(&LauncherKey::Type("script")),
             Some(&LauncherTarget::SystemDefault)
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::ExternalLaunchers(
+                ExternalLaunchersEffect::Persist {
+                    settings: state.external_launchers.settings.clone(),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn setting_the_default_script_editor_persists_it() {
+        let mut state = EditorState::new();
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::SetDefaultEditor {
+                kind: DetectedAppKind::ScriptEditor,
+                id: Some(String::from("code")),
+            },
+        );
+        assert_eq!(
+            state
+                .external_launchers
+                .settings
+                .default_script_editor
+                .as_deref(),
+            Some("code")
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::ExternalLaunchers(
+                ExternalLaunchersEffect::Persist {
+                    settings: state.external_launchers.settings.clone(),
+                }
+            )]
+        );
+
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::SetDefaultEditor {
+                kind: DetectedAppKind::ScriptEditor,
+                id: Some(String::from("code")),
+            },
+        );
+        assert!(
+            effects.is_empty(),
+            "choosing the same default again writes nothing"
+        );
+
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::SetDefaultEditor {
+                kind: DetectedAppKind::ScriptEditor,
+                id: None,
+            },
+        );
+        assert_eq!(
+            state.external_launchers.settings.default_script_editor,
+            None
+        );
+        assert_eq!(effects.len(), 1, "clearing the choice persists too");
+    }
+
+    #[test]
+    fn the_default_3d_editor_is_a_separate_setting() {
+        let mut state = EditorState::new();
+        let effects = apply(
+            &mut state,
+            ExternalLaunchersAction::SetDefaultEditor {
+                kind: DetectedAppKind::ArtEditor,
+                id: Some(String::from("blender")),
+            },
+        );
+        assert_eq!(
+            state
+                .external_launchers
+                .settings
+                .default_art_editor
+                .as_deref(),
+            Some("blender")
+        );
+        assert_eq!(
+            state.external_launchers.settings.default_script_editor, None,
+            "the two groups keep independent defaults"
         );
         assert_eq!(
             effects,

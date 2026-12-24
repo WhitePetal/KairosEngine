@@ -65,10 +65,11 @@ pub struct FileType {
     pub delete_confirm: bool,
     /// What opens this family when the user has no override (M5).
     ///
-    /// The policy is type data, not user settings: `Sniffed` means "the first
-    /// detected IDE" and falls back when none is installed; `System` means the
-    /// OS association or the editor's chooser; `Internal` reserves the
-    /// editor's own view for a type task that has not landed yet.
+    /// The policy is type data, not user settings: `Sniffed` means "the
+    /// default detected script editor" (the user's chosen one, else the first
+    /// detected script editor) and falls back when none is installed; `System`
+    /// means the OS association or the editor's chooser; `Internal` reserves
+    /// the editor's own view for a type task that has not landed yet.
     pub open: OpenDefault,
 }
 

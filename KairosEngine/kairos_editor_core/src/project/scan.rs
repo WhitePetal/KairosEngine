@@ -9,7 +9,7 @@
 
 use super::ignore::IgnoreRules;
 use super::{NodeKind, RelPath};
-use kairos_paths::LIBRARY_DIR;
+use kairos_editor_paths::LIBRARY_DIR;
 
 /// One directory entry as the scanner saw it.
 ///

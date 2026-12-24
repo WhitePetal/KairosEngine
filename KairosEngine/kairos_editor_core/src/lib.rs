@@ -55,10 +55,10 @@ pub use asset_libraries::{
 };
 pub use effect::{AppEffect, Effect, LayoutEffect, SharedStyleEffect, StyleEffect};
 pub use external_launchers::{
-    AskCandidate, BrowseTarget, DetectedApp, DetectionState, EffectiveLauncher,
+    AskCandidate, BrowseTarget, DetectedApp, DetectedAppKind, DetectionState, EffectiveLauncher,
     ExternalLaunchersAction, ExternalLaunchersEffect, ExternalLaunchersState, LauncherKey,
     LauncherProgram, LauncherSettings, LauncherSource, LauncherTarget, MissingPrograms, PendingAsk,
-    ResolvedTarget,
+    ResolvedTarget, sniffed_editor,
 };
 pub use game::{GameAction, GameState, PlayMode};
 pub use panel::{PanelId, PanelInstanceId};

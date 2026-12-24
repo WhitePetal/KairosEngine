@@ -33,7 +33,7 @@ pub struct GltfFormat;
     icon = "model.png",
     thumbnail = false,
     delete_confirm = true,
-    open = system_default,
+    open = sniffed_3d_ask,
     create = &[],
     role = source
 )]

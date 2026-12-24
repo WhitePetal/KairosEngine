@@ -114,6 +114,16 @@ fn open_expr(expr: Expr) -> syn::Result<TokenStream2> {
                     ::kairos_file_family::__macro::OpenFallback::Ask
                 )
             },
+            "sniffed_3d_default" => quote! {
+                ::kairos_file_family::__macro::OpenDefault::Sniffed3D(
+                    ::kairos_file_family::__macro::OpenFallback::SystemDefault
+                )
+            },
+            "sniffed_3d_ask" => quote! {
+                ::kairos_file_family::__macro::OpenDefault::Sniffed3D(
+                    ::kairos_file_family::__macro::OpenFallback::Ask
+                )
+            },
             "internal_inspector" => quote! {
                 ::kairos_file_family::__macro::OpenDefault::Internal(
                     ::kairos_file_family::__macro::InternalOpen::Inspector
@@ -128,7 +138,7 @@ fn open_expr(expr: Expr) -> syn::Result<TokenStream2> {
                 return Err(syn::Error::new_spanned(
                     ident,
                     format!(
-                        "unknown open policy `{other}`; use system_default, system_ask, sniffed_default, sniffed_ask, internal_inspector or internal_preview"
+                        "unknown open policy `{other}`; use system_default, system_ask, sniffed_default, sniffed_ask, sniffed_3d_default, sniffed_3d_ask, internal_inspector or internal_preview"
                     ),
                 ));
             }

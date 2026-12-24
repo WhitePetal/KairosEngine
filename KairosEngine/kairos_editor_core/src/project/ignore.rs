@@ -21,7 +21,7 @@
 //! a rescan").
 
 use super::RelPath;
-use kairos_paths::TARGET_DIR;
+use kairos_editor_paths::TARGET_DIR;
 
 /// The rules that apply when a project has no `.kairosignore`: every dot entry
 /// and the Cargo build directory.

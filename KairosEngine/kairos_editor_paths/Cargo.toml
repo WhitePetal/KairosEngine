@@ -1,5 +1,5 @@
 [package]
-name = "kairos_paths"
+name = "kairos_editor_paths"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

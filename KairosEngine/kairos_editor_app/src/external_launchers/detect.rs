@@ -1,11 +1,15 @@
 //! Finding the applications the editor can hand a file to (plan §7.2).
 //!
-//! The candidate table is **data**: one [`AppSpec`] per IDE, in priority order
-//! (Cursor, VS Code, VS Code Insiders, Zed, Windsurf, IntelliJ IDEA, Fleet,
-//! RustRover). Each row lists, per platform, the places a program may be:
-//! macOS application bundles and the known Homebrew/local bin directories before
-//! `PATH`; Windows fixed `%LOCALAPPDATA%`/`%ProgramFiles%` locations before
-//! `PATH`+`PATHEXT`; Linux the freedesktop install directories before `PATH`.
+//! There are two groups, in this priority order: **script editors**
+//! ([`APPS`]: Cursor, VS Code, VS Code Insiders, Zed, Windsurf, IntelliJ IDEA,
+//! Fleet, RustRover) and **3D editors** ([`ART_APPS`]: Blender, 3ds Max, Maya).
+//! The script table is **data** — one [`AppSpec`] per IDE with its per-platform
+//! locations. The 3D editors install into versioned vendor folders, so their
+//! probes are built per platform and only the id/label table is shared.
+//! Wherever a program may be, the fixed locations come first: macOS application
+//! bundles and the known Homebrew/local bin directories before `PATH`; Windows
+//! `%LOCALAPPDATA%`/`%ProgramFiles%` locations before `PATH`+`PATHEXT`; Linux
+//! the freedesktop install directories before `PATH`.
 //!
 //! Sniffing does **not** run `--version` or any other child process: it only
 //! checks that a path exists and is executable (or is a macOS `.app` bundle).
@@ -22,7 +26,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use kairos_editor_core::{
-    DetectedApp, LauncherProgram, LauncherSettings, LauncherTarget, MissingPrograms,
+    DetectedApp, DetectedAppKind, LauncherProgram, LauncherSettings, LauncherTarget,
+    MissingPrograms,
 };
 
 /// Where a bare command name is looked up: the `PATH` directories plus, on
@@ -174,6 +179,8 @@ pub(crate) struct Candidate {
     /// Stable id ("cursor", "code", ...); the detection dedupe key.
     pub id: &'static str,
     pub label: &'static str,
+    /// Which group the panel shows this application in.
+    pub kind: DetectedAppKind,
     /// In lookup order; the first probe that resolves is the installed copy.
     pub probes: Vec<Probe>,
 }
@@ -192,6 +199,7 @@ pub(crate) fn detect(candidates: &[Candidate], search: &SearchPaths) -> Vec<Dete
         detected.push(DetectedApp {
             id: candidate.id,
             label: candidate.label,
+            kind: candidate.kind,
             program: LauncherProgram {
                 label: String::from(candidate.label),
                 path,
@@ -205,6 +213,39 @@ pub(crate) fn detect(candidates: &[Candidate], search: &SearchPaths) -> Vec<Dete
 /// The applications this platform knows about, in priority order.
 pub(crate) fn candidates() -> Vec<Candidate> {
     platform_candidates()
+}
+
+/// Child directories of `root` whose name starts with `prefix`, newest version
+/// first.
+///
+/// The 3D editors install into one directory per release (`maya2025`,
+/// `Blender 4.5`, `3ds Max 2026`), so the newest install is the first probe.
+/// Numeric components order the names, which keeps "4.10" newer than "4.9".
+fn versioned_child_dirs(root: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let prefix = prefix.to_ascii_lowercase();
+    let mut found: Vec<(Vec<u32>, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !name.to_ascii_lowercase().starts_with(&prefix) {
+                return None;
+            }
+            let path = entry.path();
+            path.is_dir().then(|| (version_numbers(&name), name, path))
+        })
+        .collect();
+    found.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    found.into_iter().map(|(_, _, path)| path).collect()
+}
+
+fn version_numbers(name: &str) -> Vec<u32> {
+    name.split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse().ok())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -329,10 +370,36 @@ const APPS: [AppSpec; 8] = [
     },
 ];
 
+/// One 3D content editor: only the stable id and the display name are shared
+/// data. Install locations are versioned and vendor-specific, so the probes
+/// are built in the platform sections below.
+struct ArtAppSpec {
+    id: &'static str,
+    label: &'static str,
+}
+
+/// The 3D content editors, in priority order. An application this platform
+/// cannot install simply gets no probes there; the candidate stays in the
+/// table so the order is identical on every platform.
+const ART_APPS: [ArtAppSpec; 3] = [
+    ArtAppSpec {
+        id: "blender",
+        label: "Blender",
+    },
+    ArtAppSpec {
+        id: "3dsmax",
+        label: "3ds Max",
+    },
+    ArtAppSpec {
+        id: "maya",
+        label: "Autodesk Maya",
+    },
+];
+
 /// The ids in priority order, fixed by the plan and independent of platform
 /// data: a test pins this so reordering the table is a deliberate change.
 #[cfg(test)]
-const EXPECTED_ORDER: [&str; 8] = [
+const EXPECTED_ORDER: [&str; 11] = [
     "cursor",
     "code",
     "code-insiders",
@@ -341,6 +408,9 @@ const EXPECTED_ORDER: [&str; 8] = [
     "intellij-idea",
     "fleet",
     "rustrover",
+    "blender",
+    "3dsmax",
+    "maya",
 ];
 
 // --- macOS ---------------------------------------------------------------
@@ -364,10 +434,12 @@ fn platform_candidates() -> Vec<Candidate> {
         // a PATH directory; a GUI process has no shell PATH to find them.
         bin_dirs.push(home.join("Library/Application Support/JetBrains/Toolbox/scripts"));
     }
-    APPS.iter()
+    let mut candidates: Vec<Candidate> = APPS
+        .iter()
         .map(|app| Candidate {
             id: app.id,
             label: app.label,
+            kind: DetectedAppKind::ScriptEditor,
             probes: bundle_roots
                 .iter()
                 .flat_map(|root| {
@@ -378,6 +450,51 @@ fn platform_candidates() -> Vec<Candidate> {
                 .chain(bin_dirs.iter().map(|dir| Probe::Path(dir.join(app.cli))))
                 .chain(std::iter::once(Probe::Command(app.cli)))
                 .collect(),
+        })
+        .collect();
+    candidates.extend(art_candidates(&bundle_roots, &bin_dirs));
+    candidates
+}
+
+/// macOS 3D editors live in `/Applications` (or `~/Applications`) or in
+/// versioned Autodesk folders below them. Maya and Blender also ship a CLI
+/// launcher; the fixed bin directories come before `PATH` for the same reason
+/// the script editors do.
+#[cfg(target_os = "macos")]
+fn art_candidates(bundle_roots: &[PathBuf], bin_dirs: &[PathBuf]) -> Vec<Candidate> {
+    ART_APPS
+        .iter()
+        .map(|app| Candidate {
+            id: app.id,
+            label: app.label,
+            kind: DetectedAppKind::ArtEditor,
+            probes: match app.id {
+                "blender" => {
+                    let mut probes: Vec<Probe> = bundle_roots
+                        .iter()
+                        .map(|root| Probe::Path(root.join("Blender.app")))
+                        .collect();
+                    probes.extend(bin_dirs.iter().map(|dir| Probe::Path(dir.join("blender"))));
+                    probes.push(Probe::Command("blender"));
+                    probes
+                }
+                "maya" => {
+                    let mut probes = Vec::new();
+                    for root in bundle_roots {
+                        probes.push(Probe::Path(root.join("Maya.app")));
+                        let autodesk = root.join("Autodesk");
+                        probes.push(Probe::Path(autodesk.join("Maya.app")));
+                        for install in versioned_child_dirs(&autodesk, "maya") {
+                            probes.push(Probe::Path(install.join("Maya.app")));
+                        }
+                    }
+                    probes.extend(bin_dirs.iter().map(|dir| Probe::Path(dir.join("maya"))));
+                    probes.push(Probe::Command("maya"));
+                    probes
+                }
+                // 3ds Max has no macOS build.
+                _ => Vec::new(),
+            },
         })
         .collect()
 }
@@ -391,7 +508,8 @@ fn platform_candidates() -> Vec<Candidate> {
 fn platform_candidates() -> Vec<Candidate> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
-    APPS.iter()
+    let mut candidates: Vec<Candidate> = APPS
+        .iter()
         .map(|app| {
             let mut probes = Vec::new();
             if let Some(base) = &local {
@@ -412,6 +530,56 @@ fn platform_candidates() -> Vec<Candidate> {
             Candidate {
                 id: app.id,
                 label: app.label,
+                kind: DetectedAppKind::ScriptEditor,
+                probes,
+            }
+        })
+        .collect();
+    candidates.extend(art_candidates(local.as_deref(), program_files.as_deref()));
+    candidates
+}
+
+/// Windows 3D editors install below `%ProgramFiles%` in versioned folders:
+/// `Blender Foundation\Blender <version>\blender.exe`,
+/// `Autodesk\3ds Max <year>\3dsmax.exe` and
+/// `Autodesk\Maya<year>\bin\maya.exe`.
+#[cfg(target_os = "windows")]
+fn art_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<Candidate> {
+    let _ = local;
+    let program_files = program_files.unwrap_or_else(|| Path::new(""));
+    ART_APPS
+        .iter()
+        .map(|app| {
+            let mut probes = Vec::new();
+            match app.id {
+                "blender" => {
+                    for install in
+                        versioned_child_dirs(&program_files.join("Blender Foundation"), "Blender")
+                    {
+                        probes.push(Probe::Path(install.join("blender.exe")));
+                    }
+                    probes.push(Probe::Command("blender"));
+                }
+                "3dsmax" => {
+                    for install in versioned_child_dirs(&program_files.join("Autodesk"), "3ds Max")
+                    {
+                        probes.push(Probe::Path(install.join("3dsmax.exe")));
+                    }
+                    probes.push(Probe::Command("3dsmax"));
+                }
+                "maya" => {
+                    for install in versioned_child_dirs(&program_files.join("Autodesk"), "Maya") {
+                        probes.push(Probe::Path(install.join("bin").join("maya.exe")));
+                        probes.push(Probe::Path(install.join("bin").join("maya.bat")));
+                    }
+                    probes.push(Probe::Command("maya"));
+                }
+                _ => {}
+            }
+            Candidate {
+                id: app.id,
+                label: app.label,
+                kind: DetectedAppKind::ArtEditor,
                 probes,
             }
         })
@@ -423,7 +591,8 @@ fn platform_candidates() -> Vec<Candidate> {
 /// Linux: the freedesktop install directories first, then `PATH`.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn platform_candidates() -> Vec<Candidate> {
-    APPS.iter()
+    let mut candidates: Vec<Candidate> = APPS
+        .iter()
         .map(|app| {
             let mut probes = Vec::new();
             for root in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
@@ -436,6 +605,47 @@ fn platform_candidates() -> Vec<Candidate> {
             Candidate {
                 id: app.id,
                 label: app.label,
+                kind: DetectedAppKind::ScriptEditor,
+                probes,
+            }
+        })
+        .collect();
+    candidates.extend(art_candidates());
+    candidates
+}
+
+/// Linux 3D editors: Blender from the distro packages, snap, Flatpak or the
+/// `/opt` tarball; Maya from Autodesk's `/usr/autodesk` versioned installs.
+/// 3ds Max has no Linux build.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn art_candidates() -> Vec<Candidate> {
+    ART_APPS
+        .iter()
+        .map(|app| {
+            let mut probes = Vec::new();
+            match app.id {
+                "blender" => {
+                    for root in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
+                        probes.push(Probe::Path(Path::new(root).join("blender")));
+                    }
+                    probes.push(Probe::Path(PathBuf::from("/opt/blender/blender")));
+                    probes.push(Probe::Path(PathBuf::from(
+                        "/var/lib/flatpak/exports/bin/org.blender.Blender",
+                    )));
+                    probes.push(Probe::Command("blender"));
+                }
+                "maya" => {
+                    for install in versioned_child_dirs(Path::new("/usr/autodesk"), "maya") {
+                        probes.push(Probe::Path(install.join("bin").join("maya")));
+                    }
+                    probes.push(Probe::Command("maya"));
+                }
+                _ => {}
+            }
+            Candidate {
+                id: app.id,
+                label: app.label,
+                kind: DetectedAppKind::ArtEditor,
                 probes,
             }
         })
@@ -503,15 +713,56 @@ mod tests {
 
     #[cfg(unix)]
     fn candidate(id: &'static str, label: &'static str, probes: Vec<Probe>) -> Candidate {
-        Candidate { id, label, probes }
+        Candidate {
+            id,
+            label,
+            kind: DetectedAppKind::ScriptEditor,
+            probes,
+        }
     }
 
     #[test]
     fn the_candidate_order_is_the_plans_priority_order() {
-        let ids: Vec<&str> = APPS.iter().map(|app| app.id).collect();
-        assert_eq!(ids, EXPECTED_ORDER);
         let detected_order: Vec<&str> = candidates().iter().map(|candidate| candidate.id).collect();
         assert_eq!(detected_order, EXPECTED_ORDER);
+        assert!(
+            candidates().iter().all(|candidate| candidate.kind
+                == if matches!(candidate.id, "blender" | "3dsmax" | "maya") {
+                    DetectedAppKind::ArtEditor
+                } else {
+                    DetectedAppKind::ScriptEditor
+                }),
+            "each candidate carries the group it is shown in"
+        );
+    }
+
+    #[test]
+    fn versioned_install_folders_sort_newest_first() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in ["maya2024", "maya2025", "Maya2023", "notes"] {
+            std::fs::create_dir(dir.path().join(name)).expect("fixture dir");
+        }
+        std::fs::write(dir.path().join("maya2026"), "a file, not an install").expect("fixture");
+
+        let installs = versioned_child_dirs(dir.path(), "maya");
+        let names: Vec<&str> = installs
+            .iter()
+            .map(|path| path.file_name().and_then(OsStr::to_str).expect("utf-8"))
+            .collect();
+        assert_eq!(names, ["maya2025", "maya2024", "Maya2023"]);
+    }
+
+    #[test]
+    fn numeric_versions_do_not_sort_lexically() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in ["Blender 4.9", "Blender 4.10"] {
+            std::fs::create_dir(dir.path().join(name)).expect("fixture dir");
+        }
+        let installs = versioned_child_dirs(dir.path(), "Blender");
+        assert_eq!(
+            installs[0].file_name().and_then(OsStr::to_str),
+            Some("Blender 4.10")
+        );
     }
 
     #[cfg(unix)]

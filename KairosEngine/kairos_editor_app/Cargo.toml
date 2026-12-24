@@ -34,7 +34,7 @@ kairos_editor_core = { path = "../kairos_editor_core" }
 # Asset Libraries: editor-only domain types, digests and pure rules. The host
 # code in `src/asset_library` reads the file system and runs the scan.
 kairos_editor_asset_library = { path = "../kairos_editor_asset_library" }
-kairos_paths = { path = "../kairos_paths" }
+kairos_editor_paths = { path = "../kairos_editor_paths" }
 # The Game view's egui-texture bind is a one-shot channel (the graphics graph
 # sends the handle after present); the same channel type the graphics crate
 # uses for `GraphicsCommand::bind_attachment_to_egui`.
@@ -84,9 +84,11 @@ tempfile = "3"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -112,6 +114,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSScreen",
     "NSCursor",
     "NSImage",
+    "NSImageRep",
+    "NSBitmapImageRep",
+    "NSWorkspace",
     "NSColor",
     "NSColorSampler",
     "NSColorSpace",
@@ -132,6 +137,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSArray",
     "NSDictionary",
     "NSAttributedString",
+    "NSData",
     "NSError",
 ] }
 objc2-core-foundation = "0.3.2"

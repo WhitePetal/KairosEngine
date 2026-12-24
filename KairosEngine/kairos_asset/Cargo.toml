@@ -43,7 +43,7 @@ futures-util = "0.3"
 hashbrown = "0.17.1"
 kairos_collections = { path = "../kairos_collections" }
 kairos_ecs = { path = "../kairos_ecs" }
-kairos_paths = { path = "../kairos_paths" }
+kairos_editor_paths = { path = "../kairos_editor_paths" }
 kairos_tasks = { path = "../kairos_tasks" }
 # The file-watcher backend, only compiled with the `file_watcher` feature.
 notify-debouncer-full = { version = "0.7.0", default-features = false, optional = true }

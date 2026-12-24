@@ -11,7 +11,7 @@
 //! appearance; keeping it out of the skin is what lets one skin serve every
 //! machine, and one settings file serve every skin.
 
-use egui::{Color32, CornerRadius, Vec2};
+use egui::{CornerRadius, Vec2};
 use kairos_color::Color;
 use kairos_editor_widgets::button::ButtonStyle;
 use kairos_editor_widgets::color::ColorExt;
@@ -21,14 +21,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::style_row::StyleRow;
 
-/// Appearance tokens for the External Launchers panel: the section/table palette,
-/// the row metrics and the one button shape the panel reuses for its header
-/// controls and the per-row target trigger.
+/// Appearance tokens for the External Launchers panel: the page/section palette,
+/// the table metrics, the filled chrome buttons and the icon roots. The
+/// per-row dropdown controls and their menus deliberately project
+/// `EditorFieldStyle` instead — a dropdown looks the same in every panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, StyleRow)]
 pub struct ExternalLaunchersPanelStyle {
     /// Panel background behind the sections.
     pub background: Color,
-    /// Background strip of a section header ("Detected applications", "Open with").
+    /// Background strip of a section header ("Detected Script Editor", "Open with").
     pub section_bar: Color,
     /// Section header text.
     pub section_text: Color,
@@ -38,20 +39,33 @@ pub struct ExternalLaunchersPanelStyle {
     pub row_text: Color,
     /// Secondary text: extensions, detected paths, the source badge, hints.
     pub secondary_text: Color,
-    /// Hover fill of a button (the row target trigger, the header controls).
+    /// Fill under the pointer in the `Open with` table.
     pub hover: Color,
-    /// Active fill for the row whose menu is open.
+    /// Fill of the `Open with` row whose target menu is open.
     pub selected: Color,
     /// Warning glyph and the missing-program message.
     pub warning: Color,
-    /// Error text in the bottom status line.
+    /// Error text in the bottom problem line.
     pub error: Color,
     /// Rules between the sections and under the table header.
     pub divider: Color,
-    /// Background strip of the bottom status line.
+    /// Background strip of the bottom problem line (only drawn when there is
+    /// a problem to report).
     pub status_bar: Color,
+    /// Page title ("External Launchers").
+    pub title_text: Color,
+    /// The accent that marks the default editor and an active field outline.
+    pub accent: Color,
+    /// Filled chrome button (Detect, Reset all) — the same contrast as the
+    /// Preferences panel's buttons, not a bare text label.
+    pub button_fill: Color,
+    pub button_hover: Color,
+    pub button_active: Color,
+    pub button_border: Color,
+    pub button_text: Color,
 
     pub text_size: f32,
+    pub title_size: f32,
     pub secondary_text_size: f32,
     /// Height of one list/table row.
     pub row_height: f32,
@@ -69,6 +83,20 @@ pub struct ExternalLaunchersPanelStyle {
     pub status_height: f32,
     /// Height of the argv text box under a custom program row.
     pub args_height: f32,
+    /// Edge of the application and file-family icons.
+    pub icon_size: f32,
+    /// Gap between an icon and the text it introduces.
+    pub icon_gap: f32,
+    /// Width of the "Default for Sniffed" dropdown.
+    pub field_width: f32,
+    /// Space between two sections (after the preceding block).
+    pub section_gap: f32,
+    pub button_border_width: f32,
+    pub button_corner_radius: u8,
+    /// Folder holding the per-family row icons (FileType::icon file names).
+    pub type_icon_root: String,
+    /// The generic file icon, for "Other files" (the unknown-type row).
+    pub file_icon: String,
 }
 
 impl Default for ExternalLaunchersPanelStyle {
@@ -83,8 +111,8 @@ impl Style for ExternalLaunchersPanelStyle {
     fn dark() -> Self {
         Self {
             background: Color::from_srgb8([0x38, 0x38, 0x38, 255]),
-            section_bar: Color::from_srgb8([0x2F, 0x2F, 0x2F, 255]),
-            section_text: Color::from_srgb8([0xC8, 0xC8, 0xC8, 255]),
+            section_bar: Color::from_srgb8([0x3C, 0x3C, 0x3C, 255]),
+            section_text: Color::from_srgb8([0xDC, 0xDC, 0xDC, 255]),
             table_header: Color::from_srgb8([0x8C, 0x8C, 0x8C, 255]),
             row_text: Color::from_srgb8([0xC8, 0xC8, 0xC8, 255]),
             secondary_text: Color::from_srgb8([0x8C, 0x8C, 0x8C, 255]),
@@ -94,17 +122,33 @@ impl Style for ExternalLaunchersPanelStyle {
             error: Color::from_srgb8([0xE0, 0x6A, 0x60, 255]),
             divider: Color::from_srgb8([0x2B, 0x2B, 0x2B, 255]),
             status_bar: Color::from_srgb8([0x2B, 0x2B, 0x2B, 255]),
+            title_text: Color::from_srgb8([0xEE, 0xEE, 0xEE, 255]),
+            accent: Color::from_srgb8([0x4A, 0x90, 0xD9, 255]),
+            button_fill: Color::from_srgb8([0x45, 0x45, 0x45, 255]),
+            button_hover: Color::from_srgb8([0x56, 0x56, 0x56, 255]),
+            button_active: Color::from_srgb8([0x33, 0x33, 0x33, 255]),
+            button_border: Color::from_srgb8([0x6E, 0x6E, 0x6E, 255]),
+            button_text: Color::from_srgb8([0xDC, 0xDC, 0xDC, 255]),
 
             text_size: 12.0,
+            title_size: 15.0,
             secondary_text_size: 11.0,
-            row_height: 22.0,
-            header_height: 22.0,
-            padding: 10.0,
-            type_width: 150.0,
-            source_width: 90.0,
-            status_width: 28.0,
+            row_height: 24.0,
+            header_height: 24.0,
+            padding: 12.0,
+            type_width: 170.0,
+            source_width: 84.0,
+            status_width: 24.0,
             status_height: 20.0,
             args_height: 48.0,
+            icon_size: 18.0,
+            icon_gap: 6.0,
+            field_width: 160.0,
+            section_gap: 10.0,
+            button_border_width: 1.0,
+            button_corner_radius: 2,
+            type_icon_root: String::from("Preferences/Textures/project/types"),
+            file_icon: String::from("Preferences/Textures/project/file.png"),
         }
     }
 
@@ -122,28 +166,39 @@ impl Style for ExternalLaunchersPanelStyle {
             error: Color::from_srgb8([0xA3, 0x3A, 0x2E, 255]),
             divider: Color::from_srgb8([0xA6, 0xA6, 0xA6, 255]),
             status_bar: Color::from_srgb8([0xB4, 0xB4, 0xB4, 255]),
+            title_text: Color::from_srgb8([0x1E, 0x1E, 0x1E, 255]),
+            accent: Color::from_srgb8([0x2C, 0x5D, 0x87, 255]),
+            button_fill: Color::from_srgb8([0xE0, 0xE0, 0xE0, 255]),
+            button_hover: Color::from_srgb8([0xF0, 0xF0, 0xF0, 255]),
+            button_active: Color::from_srgb8([0xD5, 0xD5, 0xD5, 255]),
+            button_border: Color::from_srgb8([0xA8, 0xA8, 0xA8, 255]),
+            button_text: Color::from_srgb8([0x1E, 0x1E, 0x1E, 255]),
+            type_icon_root: String::from("Preferences/Textures/project/types/light"),
+            file_icon: String::from("Preferences/Textures/project/light/file.png"),
             ..Self::dark()
         }
     }
 }
 
 impl ExternalLaunchersPanelStyle {
-    /// The flat chrome button the panel reuses for its header controls and for
-    /// the target trigger in each row.
-    ///
-    /// One shape for both roles on purpose: the panel has no accent action, and a
-    /// second button look would be a token set the Preferences page has to edit
-    /// for no visible gain. The row trigger differs only by its caret.
+    /// The filled chrome button the panel uses for its header controls
+    /// (`Detect`, `Reset all`). The Preferences panel's `Reset` is the same
+    /// shape: a shaded box with a 1 px outline, not a bare label that appears
+    /// only on hover.
     pub fn button_style(&self) -> ButtonStyle {
-        ButtonStyle::new(TextStyle::sized(self.row_text.to_egui(), self.text_size))
+        ButtonStyle::new(TextStyle::sized(self.button_text.to_egui(), self.text_size))
             .fills(
-                Color32::TRANSPARENT,
-                self.hover.to_egui(),
-                self.selected.to_egui(),
+                self.button_fill.to_egui(),
+                self.button_hover.to_egui(),
+                self.button_active.to_egui(),
             )
-            .corner_radius(CornerRadius::same(2))
-            .height(self.row_height - 4.0)
-            .padding(Vec2::new(6.0, 0.0))
+            .stroke(egui::Stroke::new(
+                self.button_border_width,
+                self.button_border.to_egui(),
+            ))
+            .corner_radius(CornerRadius::same(self.button_corner_radius))
+            .padding(Vec2::new(10.0, 0.0))
+            .height(self.header_height - 4.0)
     }
 }
 
@@ -154,18 +209,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_row_button_projects_the_hover_and_selected_tokens() {
+    fn the_chrome_button_uses_the_filled_state_tokens() {
         let style = ExternalLaunchersPanelStyle::dark();
         let button = style.button_style();
 
-        assert_eq!(button.fill, Color32::TRANSPARENT);
-        assert_eq!(button.hover_fill, style.hover.to_egui());
-        assert_eq!(button.active_fill, style.selected.to_egui());
+        assert_eq!(button.fill, style.button_fill.to_egui());
+        assert_eq!(button.hover_fill, style.button_hover.to_egui());
+        assert_eq!(button.active_fill, style.button_active.to_egui());
         assert_eq!(
             button.text.font_id(&egui::Style::default()).size,
             style.text_size
         );
-        assert_eq!(button.height, style.row_height - 4.0);
+        assert_eq!(button.height, style.header_height - 4.0);
     }
 
     /// The checked-in reference skin and the code defaults are one skin.

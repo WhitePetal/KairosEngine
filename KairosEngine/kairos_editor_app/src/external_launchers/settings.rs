@@ -179,6 +179,8 @@ pub(crate) fn load_from(path: &Path, registry: &FileTypeRegistry) -> Loaded {
     }
 
     let mut settings = LauncherSettings::default();
+    settings.default_script_editor = file.default_script_editor.clone();
+    settings.default_art_editor = file.default_art_editor.clone();
     let mut warnings = Vec::new();
     for (key, target) in file.open {
         let Some(launcher_key) = parse_key(&key, registry) else {
@@ -352,6 +354,14 @@ impl SettingsWriter {
 struct SettingsFile {
     #[serde(default)]
     version: u32,
+    /// The detected script editor `Sniffed` families open with. Optional so a
+    /// file written before the choice existed still loads (the first detected
+    /// script editor is the default without it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_script_editor: Option<String>,
+    /// The detected 3D editor `Sniffed` 3D families (`.glb`) open with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_art_editor: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     open: BTreeMap<String, TargetFile>,
 }
@@ -367,6 +377,8 @@ impl SettingsFile {
         }
         Self {
             version: VERSION,
+            default_script_editor: settings.default_script_editor.clone(),
+            default_art_editor: settings.default_art_editor.clone(),
             open,
         }
     }
@@ -432,6 +444,8 @@ mod tests {
         settings
             .overrides
             .insert(LauncherKey::Unknown, LauncherTarget::Ask);
+        settings.default_script_editor = Some(String::from("cursor"));
+        settings.default_art_editor = Some(String::from("blender"));
         settings
     }
 
@@ -571,6 +585,11 @@ mod tests {
                 args: Vec::new(),
             }))
         );
+        assert_eq!(
+            loaded.settings.default_script_editor, None,
+            "a file written before the choice existed keeps the first-detected default"
+        );
+        assert_eq!(loaded.settings.default_art_editor, None);
         drop(dir);
     }
 

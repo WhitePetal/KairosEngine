@@ -204,7 +204,9 @@ mod tests {
     use crate::frame::HostView;
     use crate::shared_style::SharedStyles;
     use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect};
-    use kairos_editor_core::external_launchers::{DetectedApp, LauncherProgram, PendingAsk};
+    use kairos_editor_core::external_launchers::{
+        DetectedApp, DetectedAppKind, LauncherProgram, PendingAsk,
+    };
     use kairos_editor_core::project::RelPath;
     use kairos_editor_core::{EditorState, LauncherKey, ResolvedTarget};
 
@@ -218,6 +220,7 @@ mod tests {
         DetectedApp {
             id: "cursor",
             label: "Cursor",
+            kind: DetectedAppKind::ScriptEditor,
             program: LauncherProgram::new("Cursor", "/Applications/Cursor.app"),
         }
     }

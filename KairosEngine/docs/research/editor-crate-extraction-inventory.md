@@ -1117,7 +1117,7 @@ GUID 与 path 是**绑定**的（GUID 是身份、path 是位置），所以搬�
 | `:19`(`ColorAttachmentBind`)、`:325`(`ColorAttachmentBind::new`) | `graphics_graph.rs:3` `pub mod graphics_node`；`graphics_node.rs:16` `pub struct`，`pub fn new` :21 | **pub** | ✅ | — |
 | `:18`(`Attachment`/`AttachmentLoadAction`/`AttachmentStoreAction`/`InternalAttachmentId`)、`:320`、`:325` | `kairos_graphics/src/lib.rs:32` `pub mod attachment`；`attachment.rs:6,12,21,38`（枚举/结构），`pub fn new` :47、`pub fn from_internal_id` :62 | **pub** | ✅ | — |
 | `:21`(`use crate::math::float4x4`)、`:331`(`float4x4::IDENTITY`) | `kairos_engine/src/lib.rs:3` `pub mod math`；`math.rs:3` `pub use kairos_math::*;`；`kairos_math/src/matrix.rs:13` `pub struct float4x4(pub(crate) glam::Mat4)`、`:16` `pub const IDENTITY` | 类型/常量 **pub**；内部 tuple 字段 `pub(crate)`（底层 `glam::Mat4`） | ✅（仅用 `IDENTITY`） | 若需从原始 `glam::Mat4` 构造/取内层则不可（当前未使用）；可直接依赖 `kairos_math` |
-| `:24`(`use crate::kairos_paths`)、`:44`(`PATH_KAIROS_SETTINGS`) | `kairos_engine/src/lib.rs:11` `pub mod kairos_paths`；`kairos_paths.rs:1` `pub const` | **pub** | ✅（`kairos_engine::kairos_paths`） | — |
+| `:24`(`use crate::kairos_editor_paths`)、`:44`(`PATH_KAIROS_SETTINGS`) | `kairos_engine/src/lib.rs:11` `pub mod kairos_editor_paths`；`kairos_paths.rs:1` `pub const` | **pub** | ✅（`kairos_engine::kairos_paths`） | — |
 | `:25`(`EngineSettings`)、`:45`(`toml::from_slice::<…>`)、`:189-192`(`settings.texture_compression`) | `kairos_engine/src/lib.rs:12` `pub mod kairos_settings`；`kairos_settings.rs:11` `pub struct EngineSettings`、`:12` `pub texture_compression`；字段类型 `TextureCompressionConfig`：`kairos_graphics/src/texture/format.rs:1156` `pub struct` | **pub** | ✅ | — |
 | `:29`(`use … kairos_dialog`)、`:467`(`error_message_window`) | `kairos_engine/src/lib.rs:5` `pub mod kairos_dialog`；`kairos_dialog.rs:6` `pub fn` | **pub** | 若 `kairos_dialog.rs` 随编辑器走 → 本地 `crate::kairos_dialog`；若留下 → `kairos_engine::kairos_dialog` 可达 | 两种均可，但调用处路径须相应改写；不可并存同名模块 |
 | `:30`(`use … kairos_editor::{KairosEngine, consts, ui::paths}`)、`:118`、`:193,355`(`.engine.world`)、`:237,245,268,270,272,451`(私有方法)、`:36,157`(`consts`)、`:36,177`(`paths::PATH_ENGINE_ICON`) | `kairos_editor.rs:139` `pub struct KairosEngine`（字段 `engine` **私有** :140）；`consts.rs:1-2` `pub const`；`ui/paths.rs:1` `pub const` | struct/const **pub**；字段与方法 **私有** | 随编辑器搬入同 crate → 本地 `crate::{…}` 可达 | `KairosEngine` 必须与 `runtime` 同 crate（见 7.7-4） |
@@ -1126,7 +1126,7 @@ GUID 与 path 是**绑定**的（GUID 是身份、path 是位置），所以搬�
 
 ### 8.2 整个 `kairos_editor/**` 的外部 crate 引用扫描
 
-针对 `crate::graphics::` / `crate::asset::` / `crate::audio::` / `crate::physics::` / `crate::math::` / `crate::kairos_paths` / `crate::kairos_settings` / `crate::kairos_game` / `crate::kairos_ui` / `crate::inputs` / `crate::log` / `crate::time` 的命中，逐条核对目标可见性：
+针对 `crate::graphics::` / `crate::asset::` / `crate::audio::` / `crate::physics::` / `crate::math::` / `crate::kairos_editor_paths` / `crate::kairos_settings` / `crate::kairos_game` / `crate::kairos_ui` / `crate::inputs` / `crate::log` / `crate::time` 的命中，逐条核对目标可见性：
 
 | 前缀 | 目标可见性 | 编辑器是否引用到 `pub(crate)`/私有 |
 |---|---|---|
@@ -1135,7 +1135,7 @@ GUID 与 path 是**绑定**的（GUID 是身份、path 是位置），所以搬�
 | `crate::audio::*` | 全部 `pub`（`lib.rs:47,84,195,224`、`audio.rs:225`、`audio_ext.rs:91`、`pcm.rs:237`） | 否。`kairos_audio` 的 `pub(crate)`（`pcm.rs:246`、`driver.rs:22`、`lib.rs:102,175`）编辑器未引用；`ui/inspector/audio/test.rs:103` 的 `write_wav_bytes` 是自建同名函数 |
 | `crate::physics::*` | 编辑器**无命中**；`kairos_physics` 的 `pub(crate)`（`collider.rs:25`、`rigid_body.rs:15`、`lib.rs:171`）编辑器未引用 | 否 |
 | `crate::math::*` | `math.rs:3` `pub use kairos_math::*`，成员均 `pub` | 否 |
-| `crate::kairos_paths` / `crate::kairos_settings` / `crate::kairos_ui::font::Font` | 均 `pub mod` + `pub` 项（`kairos_ui.rs:1`、`font.rs:15`） | 否 |
+| `crate::kairos_editor_paths` / `crate::kairos_settings` / `crate::kairos_ui::font::Font` | 均 `pub mod` + `pub` 项（`kairos_ui.rs:1`、`font.rs:15`） | 否 |
 | `crate::inputs` | 仅 `kairos_editor.rs:4`（随编辑器搬）；`InputEngine`/`Input` 均 `pub` | 否 |
 | `crate::log` | `pub mod log`；`Log`/`Log::new` 均 `pub`（`log.rs:25,30`） | 否 |
 | `crate::time` | `pub use kairos_time as time`（`lib.rs:46`）；`Time`/`delta_time`/`delta_time_secs` 均 `pub` | 否 |
@@ -1208,4 +1208,3 @@ GUID 与 path 是**绑定**的（GUID 是身份、path 是位置），所以搬�
 3. §2.1 建议的 `emath` / `epaint` 显式依赖是否真的必需（`egui` 会再导出它们；**直接写 `emath::` / `epaint::` 路径时通常必须显式声明**，但需编译确认）。
 4. `kairos_collections` 是否只被编辑器使用（`ui.rs:2` 一处；引擎侧 0 命中）—— 若是，它应成为 `kairos_editor` 的直接依赖，引擎可摘。
 5. §8 表格中「搬迁后可达」的结论逐条编译确认（尤其是 `graphics_graph` 的 `pub use` 再导出路径）。
-

@@ -4,6 +4,13 @@
 > **取代**：本文取代 `README.md` §2.14 中与平台相关的实现细节（§2.14.4–§2.14.7）、§2.14.9 的 P1–P3，以及 M5a / M5b 的交付清单；§2.14 的问题分析、默认表与风险清单仍然有效。
 > **调研依据**：[rust-launcher-ecosystem.md](./research/rust-launcher-ecosystem.md)、[platform-launch-capabilities.md](./research/platform-launch-capabilities.md)。
 
+> **2026-12-24 UI 调整（已落地）**：检测区按应用类别分成 **Detected Script Editor** 与 **Detected 3D Editor**（Blender / 3ds Max / Maya）。
+> 两个区各有一个 `Default for Sniffed` 下拉（设置 `default_script_editor` / `default_art_editor`；未选择时直接显示并使用该类第一个已检测的软件，不提供
+> 「First detected」项）。脚本类 `Sniffed`（Script / Shader / Document / Toml）走前者，`.glb`（model）走后者并同样显示 `Sniffed` Source。
+> 检测到的应用与 Open with 的文件族行都带图标（应用图标由 host 经系统 API 提取，文件族图标复用 Project 的 `type_icon_root`）；
+> Open with 的行菜单把检测到的应用收进 `Script Editor` / `3D Editor` 二级菜单。底部 `N detected application(s)` 计数行移除，
+> 仅在错误/缺失程序时才画问题条；Status 改为矢量对勾 + 悬停说明。
+
 ## 1. 需求与已拍板项
 
 **需求原文**（2026-11-25）：

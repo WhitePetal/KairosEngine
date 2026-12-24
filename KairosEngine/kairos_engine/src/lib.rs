@@ -20,10 +20,10 @@ pub mod kairos_settings;
 pub mod kairos_ui;
 pub mod project_assets;
 
-// Project-layout path constants live in the leaf `kairos_paths` crate so the
+// Project-layout path constants live in the leaf `kairos_editor_paths` crate so the
 // asset layer and the editor core can share them. Re-exported under the path
 // engine and editor code already uses.
-pub use kairos_paths;
+pub use kairos_editor_paths;
 
 // The content asset crates declare their file families at the type (and the
 // link-section table only sees linked crates). Engine is the umbrella that

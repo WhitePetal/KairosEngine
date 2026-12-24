@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::graphics::texture::format::TextureCompressionConfig;
-use crate::kairos_paths::PATH_KAIROS_SETTINGS;
+use crate::kairos_editor_paths::PATH_KAIROS_SETTINGS;
 
 /// Top-level engine configuration loaded from `Preferences/Engine/KairosSettings.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,7 +23,7 @@ impl EngineSettings {
     ///
     /// Lives with the type, not in a host: every host reads the same file the
     /// same way, and the path constant is already the engine's
-    /// ([`crate::kairos_paths::PATH_KAIROS_SETTINGS`]).
+    /// ([`crate::kairos_editor_paths::PATH_KAIROS_SETTINGS`]).
     ///
     /// The working directory *is* the project root (ADR 0004) until the editor
     /// grows a project chooser, so a process started somewhere else fails here.

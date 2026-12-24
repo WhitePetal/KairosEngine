@@ -27,7 +27,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use kairos_paths::{LIBRARY_DIR, TARGET_DIR};
+use kairos_editor_paths::{LIBRARY_DIR, TARGET_DIR};
 
 use crate::asset::Asset;
 use crate::import::{AssetGuid, ImportRecord};
