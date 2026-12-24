@@ -516,7 +516,9 @@ impl EditorApp {
                 ..
             }) = action
             {
-                self.host_view.thumbnails.rename(&root, &outcome.moved);
+                self.host_view
+                    .thumbnails
+                    .rename(&root, outcome.moved_pairs());
             }
         }
         if !changed_paths.is_empty() {
@@ -1403,10 +1405,10 @@ mod tests {
         app.inbox
             .push_back(Action::Project(ProjectAction::FsCompleted {
                 op: FsOpId::default(),
-                result: Ok(FsOutcome::renamed(
+                result: Ok(FsOutcome::Moved(vec![(
                     old_relative.clone(),
                     new_relative.clone(),
-                )),
+                )])),
             }));
         app.begin_frame(&ctx);
 

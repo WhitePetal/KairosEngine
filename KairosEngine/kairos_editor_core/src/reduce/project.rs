@@ -18,19 +18,19 @@
 //!   in place would race the watcher for no benefit, since a rescan is cheap.
 //!
 //! Every mutation request runs the same entry checks before it becomes host
-//! work: the [`name table`](crate::project::validate_name), sibling collisions,
-//! moving a folder into its own subtree, and de-duplicating a selection that
-//! names both a folder and something inside it. A failed check is a visible
-//! error ([`ProjectState::error`]) and **no** effect — the file system is never
-//! asked to do something the editor already knows is wrong.
+//! work: the [`FileName`] rules, sibling collisions, moving a folder into its
+//! own subtree, and de-duplicating a selection that names both a folder and
+//! something inside it. A failed check is a visible error
+//! ([`ProjectState::error`]) and **no** effect — the file system is never asked
+//! to do something the editor already knows is wrong.
 
 use std::collections::BTreeSet;
 
 use crate::external_launchers::{PendingAsk, ResolvedTarget, effective_launcher, key_for_path};
 use crate::project::{
-    CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FsOp, FsOpId, FsOpKind, FsOutcome, Node,
-    ProjectError, ProjectState, ProjectTree, ProjectView, RelPath, RelPathError, ScanReason,
-    ScanState, SelectMode, name_collides, validate_name,
+    CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, FsOp, FsOpId, FsOpKind,
+    FsOutcome, MovePlan, MoveRefusal, Node, ProjectError, ProjectState, ProjectTree, ProjectView,
+    RelPath, ScanReason, ScanState, SelectMode, plan_move,
 };
 use crate::{EditorState, Effect, ProjectAction, ProjectEffect};
 
@@ -546,36 +546,6 @@ fn directory_label(project: &ProjectState, directory: &RelPath) -> String {
     }
 }
 
-/// Whether `parent` has a child named `name`, case-insensitively, ignoring the
-/// entry being renamed.
-fn has_sister(tree: &ProjectTree, parent: &RelPath, name: &str, except: Option<&str>) -> bool {
-    let Some(parent_id) = tree.find(parent) else {
-        return false;
-    };
-    let sisters = tree
-        .children(parent_id)
-        .iter()
-        .filter_map(|id| tree.node(*id))
-        .map(Node::name);
-    name_collides(name, sisters, except)
-}
-
-/// The entry name a create should use: the template's extension is appended
-/// unless the user already typed it.
-///
-/// The panel passes the default stem ("New Document"), which has no extension;
-/// a user who types "notes.md" must not be given "notes.md.md".
-fn with_extension(name: &str, extension: &str) -> String {
-    let suffix = format!(".{extension}");
-    if name.len() >= suffix.len()
-        && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
-    {
-        name.to_owned()
-    } else {
-        format!("{name}{suffix}")
-    }
-}
-
 fn create_requested(
     project: &mut ProjectState,
     parent: RelPath,
@@ -587,30 +557,20 @@ fn create_requested(
     if !project.tree.get(&parent).is_some_and(Node::is_folder) {
         return Vec::new();
     }
-    let full_name = match kind {
-        CreateKind::Folder => name.to_owned(),
-        CreateKind::File { extension, .. } => with_extension(name, extension),
+    let name = match FileName::for_create(name, kind) {
+        Ok(name) => name,
+        Err(error) => return fail(project, error.message()),
     };
-    if let Err(error) = validate_name(&full_name) {
-        return fail(project, error.message());
-    }
-    if has_sister(&project.tree, &parent, &full_name, None) {
+    if project.tree.has_sister(&parent, name.as_str(), None) {
         return fail(
             project,
             format!(
-                "\"{full_name}\" already exists in {}",
+                "\"{name}\" already exists in {}",
                 directory_label(project, &parent)
             ),
         );
     }
-    push_fs(
-        project,
-        FsOpKind::Create {
-            parent,
-            name: full_name,
-            kind,
-        },
-    )
+    push_fs(project, FsOpKind::Create { parent, name, kind })
 }
 
 fn rename_requested(project: &mut ProjectState, path: RelPath, name: &str) -> Vec<Effect> {
@@ -622,10 +582,11 @@ fn rename_requested(project: &mut ProjectState, path: RelPath, name: &str) -> Ve
     if path.is_root() {
         return Vec::new();
     }
-    if let Err(error) = validate_name(name) {
-        return fail(project, error.message());
-    }
-    if name == node.name() {
+    let name = match FileName::parse(name) {
+        Ok(name) => name,
+        Err(error) => return fail(project, error.message()),
+    };
+    if name.as_str() == node.name() {
         // Renaming to the name it already has is a no-op, not an error: the
         // inline editor is pre-filled, so Enter on an untouched name lands here.
         return Vec::new();
@@ -635,7 +596,10 @@ fn rename_requested(project: &mut ProjectState, path: RelPath, name: &str) -> Ve
     };
     // Case-only renames are allowed: `Node::name` is excluded from the sister
     // set, so `READ.png` -> `read.png` is not a collision with itself.
-    if has_sister(&project.tree, &parent, name, Some(node.name())) {
+    if project
+        .tree
+        .has_sister(&parent, name.as_str(), Some(node.name()))
+    {
         return fail(
             project,
             format!(
@@ -644,66 +608,26 @@ fn rename_requested(project: &mut ProjectState, path: RelPath, name: &str) -> Ve
             ),
         );
     }
-    // validate_name already refused separators, so this cannot fail; the branch
-    // keeps the reducer from building a path the type would not accept.
-    let Ok(to) = parent.child(name) else {
-        return fail(project, RelPathError::Separator.message());
-    };
-    push_fs(project, FsOpKind::Rename { from: path, to })
+    push_fs(project, FsOpKind::Rename { from: path, name })
 }
 
 fn move_requested(project: &mut ProjectState, paths: &[RelPath], target: RelPath) -> Vec<Effect> {
-    if !project.tree.get(&target).is_some_and(Node::is_folder) {
-        return Vec::new();
+    match plan_move(&project.tree, paths, &target) {
+        MovePlan::Ready(plan) => push_fs(project, FsOpKind::Move(plan)),
+        MovePlan::NoChange => Vec::new(),
+        MovePlan::Refused(MoveRefusal::IntoItself(path)) => fail(
+            project,
+            format!("\"{}\" cannot be moved into itself", path.name()),
+        ),
+        MovePlan::Refused(MoveRefusal::NameTaken(path)) => fail(
+            project,
+            format!(
+                "\"{}\" already exists in {}",
+                path.name(),
+                directory_label(project, &target)
+            ),
+        ),
     }
-    let selected = top_level(&project.tree, paths);
-    if selected.is_empty() {
-        return Vec::new();
-    }
-    // Moving a folder into its own subtree would destroy it: the OS reports
-    // either an error or (on some platforms) succeeds halfway, and either way
-    // the result is not what the user can have meant.
-    for path in &selected {
-        if *path == target || target.is_under(path) {
-            return fail(
-                project,
-                format!("\"{}\" cannot be moved into itself", path.name()),
-            );
-        }
-    }
-    // Entries already directly inside the target are no-ops in a mixed
-    // selection (search results can select a target child and an entry from
-    // elsewhere together). Drop them before the collision checks so a target
-    // child does not collide with itself and block the real moves; an entirely
-    // in-place selection then has nothing left to do.
-    let selected: Vec<RelPath> = selected
-        .into_iter()
-        .filter(|path| path.parent().as_ref() != Some(&target))
-        .collect();
-    if selected.is_empty() {
-        return Vec::new();
-    }
-    // The panel pre-checks this and shows a blocking dialog (T7); the reducer
-    // repeats it because a stale snapshot must never let a move overwrite.
-    for path in &selected {
-        if has_sister(&project.tree, &target, path.name(), None) {
-            return fail(
-                project,
-                format!(
-                    "\"{}\" already exists in {}",
-                    path.name(),
-                    directory_label(project, &target)
-                ),
-            );
-        }
-    }
-    push_fs(
-        project,
-        FsOpKind::Move {
-            from: selected,
-            to: target,
-        },
-    )
 }
 
 /// Ask the host to move the selection to the recycle bin.
@@ -723,32 +647,11 @@ fn delete_requested(project: &mut ProjectState, paths: &[RelPath]) -> Vec<Effect
         .filter(|path| !path.is_root())
         .cloned()
         .collect();
-    let selected = top_level(&project.tree, &paths);
+    let selected = project.tree.top_level_paths(&paths);
     if selected.is_empty() {
         return Vec::new();
     }
     push_fs(project, FsOpKind::Trash { paths: selected })
-}
-
-/// Drop the entries of a selection that another entry already contains, and any
-/// path that is no longer in the tree.
-///
-/// Selecting a folder and a file inside it and moving both would move the file
-/// twice (or race with itself); the folder is the operation the user means.
-fn top_level(tree: &ProjectTree, paths: &[RelPath]) -> Vec<RelPath> {
-    let mut kept: Vec<RelPath> = Vec::new();
-    for path in paths {
-        if tree.find(path).is_none() || kept.contains(path) {
-            continue;
-        }
-        if kept.iter().any(|kept| path.is_under(kept)) {
-            continue;
-        }
-        // A later path may be an ancestor of one already kept.
-        kept.retain(|kept| !kept.is_under(path));
-        kept.push(path.clone());
-    }
-    kept
 }
 
 /// Apply the result of one host operation.
@@ -763,7 +666,7 @@ fn fs_completed(
             // A successful host operation is the only thing that clears a host
             // error; a clean scan must not (its completion always follows).
             project.error = None;
-            for (from, to) in &outcome.moved {
+            for (from, to) in outcome.moved_pairs() {
                 rewrite_prefixes(&mut project.view, from, to);
             }
             request_scan(project, ScanReason::Manual, outcome.focus())

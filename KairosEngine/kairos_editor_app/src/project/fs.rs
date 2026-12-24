@@ -22,7 +22,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use kairos_editor_core::project::{CreateKind, FsOpKind, FsOutcome, RelPath};
+use kairos_editor_core::project::{CreateKind, FileName, FsOpKind, FsOutcome, RelPath};
 
 /// Execute one operation under [`root`].
 ///
@@ -35,8 +35,8 @@ pub(crate) fn execute(
 ) -> Result<FsOutcome, String> {
     match kind {
         FsOpKind::Create { parent, name, kind } => create(root, parent, name, *kind),
-        FsOpKind::Rename { from, to } => rename(root, companions, from, to),
-        FsOpKind::Move { from, to } => move_entries(root, companions, from, to),
+        FsOpKind::Rename { from, name } => rename(root, companions, from, name),
+        FsOpKind::Move(plan) => move_entries(root, companions, plan.from(), plan.to()),
         FsOpKind::Trash { paths } => trash(root, companions, paths),
     }
 }
@@ -86,14 +86,12 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 fn create(
     root: &Path,
     parent: &RelPath,
-    name: &str,
+    name: &FileName,
     kind: CreateKind,
 ) -> Result<FsOutcome, String> {
-    // The name is joined through the path type, so a separator or a `..` cannot
-    // reach the OS even if a caller skipped the reducer's name rules.
-    let created = parent
-        .child(name)
-        .map_err(|error| format!("cannot create \"{name}\": {error}"))?;
+    // `FileName` already carries the reducer's name validation, so joining it
+    // cannot fail; what is left is the file system's answer.
+    let created = parent.child_name(name);
     let target = absolute(root, &created);
     match kind {
         CreateKind::Folder => fs::create_dir(&target)
@@ -110,17 +108,21 @@ fn create(
                 .map_err(|error| format!("cannot write \"{name}\": {error}"))?;
         }
     }
-    Ok(FsOutcome::created(created))
+    Ok(FsOutcome::Created(created))
 }
 
 fn rename(
     root: &Path,
     companions: &[&str],
     from: &RelPath,
-    to: &RelPath,
+    name: &FileName,
 ) -> Result<FsOutcome, String> {
     let source = existing(root, from)?;
-    let target = absolute(root, to);
+    let Some(parent) = from.parent() else {
+        return Err(String::from("cannot rename the project root"));
+    };
+    let to = parent.child_name(name);
+    let target = absolute(root, &to);
     // Sidecars belong to files (see [`trash`]): a directory is one entry, even
     // when a sibling happens to be named like its sidecar. Decided before the
     // rename, while the source still has the kind it was asked about.
@@ -134,7 +136,7 @@ fn rename(
             }
         }
     }
-    Ok(FsOutcome::renamed(from.clone(), to.clone()))
+    Ok(FsOutcome::Moved(vec![(from.clone(), to)]))
 }
 
 fn move_entries(
@@ -168,7 +170,7 @@ fn move_entries(
             .map_err(|error| format!("cannot move \"{path}\": {error}"))?;
         pairs.push((path.clone(), new_path));
     }
-    Ok(FsOutcome::moved(pairs))
+    Ok(FsOutcome::Moved(pairs))
 }
 
 /// Move entries and their sidecars to the OS recycle bin (D5).
@@ -210,7 +212,7 @@ fn trash(root: &Path, companions: &[&str], paths: &[RelPath]) -> Result<FsOutcom
             )
         })?;
     }
-    Ok(FsOutcome::trashed(paths.to_vec()))
+    Ok(FsOutcome::Trashed(paths.to_vec()))
 }
 
 /// Rename one entry, refusing to overwrite and routing a case-only change
@@ -257,6 +259,7 @@ mod tests {
     use super::*;
     use std::fs;
 
+    use kairos_editor_core::project::{MovePlan, NodeKind, ProjectTree, ScanEntry, plan_move};
     use tempfile::TempDir;
 
     fn project() -> TempDir {
@@ -272,6 +275,28 @@ mod tests {
         RelPath::parse(path).expect("test path is canonical")
     }
 
+    fn file_name(name: &str) -> FileName {
+        FileName::parse(name).expect("test name is valid")
+    }
+
+    fn move_kind(entries: &[(&str, NodeKind)], from: &[&str], to: &str) -> FsOpKind {
+        let entries: Vec<ScanEntry> = entries
+            .iter()
+            .map(|(path, kind)| ScanEntry {
+                path: rel(path),
+                kind: *kind,
+            })
+            .collect();
+        let mut tree = ProjectTree::default();
+        tree.assemble(&entries, &[], false);
+        let from: Vec<RelPath> = from.iter().map(|path| rel(path)).collect();
+        let to = rel(to);
+        match plan_move(&tree, &from, &to) {
+            MovePlan::Ready(plan) => FsOpKind::Move(plan),
+            other => panic!("expected a ready move, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_folder_is_created_inside_the_parent() {
         let project = project();
@@ -280,12 +305,12 @@ mod tests {
             &["meta"],
             &FsOpKind::Create {
                 parent: rel("res"),
-                name: String::from("New Folder"),
+                name: file_name("New Folder"),
                 kind: CreateKind::Folder,
             },
         )
         .expect("created");
-        assert_eq!(outcome.created, Some(rel("res/New Folder")));
+        assert_eq!(outcome, FsOutcome::Created(rel("res/New Folder")));
         assert!(project.path().join("res/New Folder").is_dir());
     }
 
@@ -294,7 +319,7 @@ mod tests {
         let project = project();
         let kind = FsOpKind::Create {
             parent: rel("res"),
-            name: String::from("New Document.md"),
+            name: file_name("New Document.md"),
             kind: CreateKind::File {
                 extension: "md",
                 contents: "# ",
@@ -323,12 +348,15 @@ mod tests {
             &["meta"],
             &FsOpKind::Rename {
                 from: rel("res/a.png"),
-                to: rel("res/b.png"),
+                name: file_name("b.png"),
             },
         )
         .expect("renamed");
 
-        assert_eq!(outcome.moved, vec![(rel("res/a.png"), rel("res/b.png"))]);
+        assert_eq!(
+            outcome,
+            FsOutcome::Moved(vec![(rel("res/a.png"), rel("res/b.png"))])
+        );
         assert!(project.path().join("res/b.png").is_file());
         assert!(project.path().join("res/b.png.meta").is_file());
         assert!(!project.path().join("res/a.png").exists());
@@ -343,7 +371,7 @@ mod tests {
             &["meta"],
             &FsOpKind::Rename {
                 from: rel("res/a.png"),
-                to: rel("res/A.PNG"),
+                name: file_name("A.PNG"),
             },
         )
         .expect("case-only rename");
@@ -371,7 +399,7 @@ mod tests {
             &["meta"],
             &FsOpKind::Rename {
                 from: rel("res/a.png"),
-                to: rel("res/b.png"),
+                name: file_name("b.png"),
             },
         );
         assert!(outcome.is_err(), "POSIX would clobber; the editor refuses");
@@ -381,19 +409,20 @@ mod tests {
     #[test]
     fn a_move_moves_every_entry_and_its_sidecar() {
         let project = project();
-        let outcome = execute(
-            project.path(),
-            &["meta"],
-            &FsOpKind::Move {
-                from: vec![rel("res/a.png")],
-                to: rel("res/models"),
-            },
-        )
-        .expect("moved");
+        let kind = move_kind(
+            &[
+                ("res", NodeKind::Folder),
+                ("res/a.png", NodeKind::File),
+                ("res/models", NodeKind::Folder),
+            ],
+            &["res/a.png"],
+            "res/models",
+        );
+        let outcome = execute(project.path(), &["meta"], &kind).expect("moved");
 
         assert_eq!(
-            outcome.moved,
-            vec![(rel("res/a.png"), rel("res/models/a.png"))]
+            outcome,
+            FsOutcome::Moved(vec![(rel("res/a.png"), rel("res/models/a.png"))])
         );
         assert!(project.path().join("res/models/a.png").is_file());
         assert!(project.path().join("res/models/a.png.meta").is_file());
@@ -402,15 +431,19 @@ mod tests {
     #[test]
     fn a_move_into_a_taken_name_is_refused_before_anything_moves() {
         let project = project();
-        fs::write(project.path().join("res/models/a.png"), b"taken").expect("taken");
-        let outcome = execute(
-            project.path(),
-            &["meta"],
-            &FsOpKind::Move {
-                from: vec![rel("res/a.png")],
-                to: rel("res/models"),
-            },
+        let kind = move_kind(
+            &[
+                ("res", NodeKind::Folder),
+                ("res/a.png", NodeKind::File),
+                ("res/models", NodeKind::Folder),
+            ],
+            &["res/a.png"],
+            "res/models",
         );
+        // The target name appears after the plan was made: the host must
+        // still refuse to overwrite, because a race can create it.
+        fs::write(project.path().join("res/models/a.png"), b"taken").expect("taken");
+        let outcome = execute(project.path(), &["meta"], &kind);
         assert!(outcome.is_err());
         assert!(project.path().join("res/a.png").is_file());
     }
@@ -427,7 +460,7 @@ mod tests {
             &["meta"],
             &FsOpKind::Rename {
                 from: rel("res/models"),
-                to: rel("res/renamed"),
+                name: file_name("renamed"),
             },
         )
         .expect("renamed");
@@ -466,27 +499,8 @@ mod tests {
             return;
         };
 
-        assert_eq!(outcome.trashed, vec![rel("res/a.png")]);
+        assert_eq!(outcome, FsOutcome::Trashed(vec![rel("res/a.png")]));
         assert!(!entry.exists(), "the entry left the project");
         assert!(!sidecar.exists(), "the sidecar travelled with it");
-    }
-
-    /// `RelPath` cannot name something outside the root, so the only way a
-    /// create can still reach out is the name: it goes through `child`.
-    #[test]
-    fn a_create_name_cannot_reach_outside_the_parent() {
-        let project = project();
-        for name in ["../outside", "a/b", "..", ""] {
-            let outcome = execute(
-                project.path(),
-                &["meta"],
-                &FsOpKind::Create {
-                    parent: RelPath::default(),
-                    name: String::from(name),
-                    kind: CreateKind::Folder,
-                },
-            );
-            assert!(outcome.is_err(), "{name:?} must be refused");
-        }
     }
 }

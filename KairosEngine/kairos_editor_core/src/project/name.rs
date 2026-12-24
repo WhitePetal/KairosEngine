@@ -14,6 +14,10 @@
 //! The messages are user-facing: they are what the panel shows in its status bar
 //! or under the inline rename editor, so each one names the rule that failed.
 
+use std::fmt;
+
+use kairos_file_family::CreateKind;
+
 /// Why a proposed name cannot become a project entry name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameError {
@@ -60,6 +64,81 @@ impl NameError {
                 format!("a name is limited to {MAX_NAME_BYTES} bytes, not {bytes}")
             }
         }
+    }
+}
+
+/// A proposed entry name that has passed the whole name-rule table.
+///
+/// The field is private and [`FileName::parse`] / [`FileName::for_create`] are
+/// the only constructors, so a value of this type proves that the editor may
+/// try the name on every platform. This is for names about to be introduced by
+/// an operation, not for arbitrary names read from disk: an existing entry on
+/// Unix can contain characters Windows forbids, and remains a `RelPath` name
+/// string.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileName(String);
+
+impl FileName {
+    /// Validate one proposed entry name.
+    ///
+    /// This is the only way to turn text into a `FileName`; the rule table and
+    /// the order its errors are reported in live in `validate` below.
+    pub fn parse(name: &str) -> Result<Self, NameError> {
+        validate(name)?;
+        Ok(Self(name.to_owned()))
+    }
+
+    /// The entry name a create should use for this kind of entry.
+    ///
+    /// The panel passes the template's default stem ("New Document"), which has
+    /// no extension; a user who types "notes.md" must not be given
+    /// "notes.md.md". The template extension is appended exactly when the input
+    /// does not already end with it (case-insensitively), then the completed
+    /// name goes through the same validation as every other proposed name.
+    pub fn for_create(input: &str, kind: CreateKind) -> Result<Self, NameError> {
+        match kind {
+            CreateKind::Folder => Self::parse(input),
+            CreateKind::File { extension, .. } => {
+                Self::parse(&with_template_extension(input, extension))
+            }
+        }
+    }
+
+    /// The validated name as it will be passed to the file system.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this proposed name is already used by a sister entry.
+    ///
+    /// Case-insensitive on every platform for the same reason the tree sorts
+    /// that way: a project authored on Linux must not become two files on
+    /// Windows. `except` is the entry being renamed, which must not collide
+    /// with itself.
+    pub fn collides_with<'a>(
+        &self,
+        sisters: impl Iterator<Item = &'a str>,
+        except: Option<&str>,
+    ) -> bool {
+        collides(self.as_str(), sisters, except)
+    }
+}
+
+impl fmt::Display for FileName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The template's extension appended unless the input already ends with it.
+fn with_template_extension(name: &str, extension: &str) -> String {
+    let suffix = format!(".{extension}");
+    if name.len() >= suffix.len()
+        && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    {
+        name.to_owned()
+    } else {
+        format!("{name}{suffix}")
     }
 }
 
@@ -128,7 +207,7 @@ fn is_reserved(name: &str) -> bool {
 ///
 /// Everything else is accepted: non-ASCII names, interior spaces and dots,
 /// leading dots and leading spaces.
-pub fn validate(name: &str) -> Result<(), NameError> {
+pub(crate) fn validate(name: &str) -> Result<(), NameError> {
     // [`all`] is true for the empty string too, which is the point: an empty
     // name and a blank one are the same user mistake.
     if name
@@ -177,7 +256,7 @@ pub fn validate(name: &str) -> Result<(), NameError> {
 /// Case-insensitive on every platform for the same reason the tree sorts that
 /// way: a project authored on Linux must not become two files on Windows.
 /// [`except`] is the entry being renamed, which must not collide with itself.
-pub fn collides<'a>(
+pub(crate) fn collides<'a>(
     name: &str,
     sisters: impl Iterator<Item = &'a str>,
     except: Option<&str>,
@@ -372,5 +451,43 @@ mod tests {
         assert!(collides("RES", sisters.into_iter(), None));
         assert!(!collides("res", sisters.into_iter(), Some("res")));
         assert!(!collides("models", sisters.into_iter(), None));
+    }
+
+    #[test]
+    fn file_name_parse_is_the_checked_constructor() {
+        let name = FileName::parse("New Folder").expect("an ordinary name");
+        assert_eq!(name.as_str(), "New Folder");
+        assert_eq!(FileName::parse("bad/name"), Err(NameError::Separator));
+        assert_eq!(FileName::parse("CON.txt"), Err(NameError::Reserved));
+    }
+
+    #[test]
+    fn for_create_appends_the_template_extension_once() {
+        let markdown = CreateKind::File {
+            extension: "md",
+            contents: "# ",
+        };
+        for (input, expected) in [
+            ("New Document", "New Document.md"),
+            ("notes.md", "notes.md"),
+            ("NOTES.MD", "NOTES.MD"),
+        ] {
+            assert_eq!(
+                FileName::for_create(input, markdown)
+                    .expect("valid completed name")
+                    .as_str(),
+                expected
+            );
+        }
+        assert_eq!(
+            FileName::for_create("New Folder", CreateKind::Folder)
+                .expect("valid folder name")
+                .as_str(),
+            "New Folder"
+        );
+        assert_eq!(
+            FileName::for_create("bad/name", CreateKind::Folder),
+            Err(NameError::Separator)
+        );
     }
 }

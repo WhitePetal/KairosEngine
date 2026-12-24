@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use super::view::ProjectView;
-use super::{FileTypeRegistry, ScanEntry};
+use super::{FileName, FileTypeRegistry, ScanEntry};
 
 /// One node of the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -166,6 +166,17 @@ impl RelPath {
         } else {
             RelPath(format!("{}/{name}", self.0))
         })
+    }
+
+    /// This path with one more validated entry name below it.
+    ///
+    /// Unlike [`RelPath::child`], this cannot fail: a [`FileName`] has already
+    /// passed rules that refuse every structural defect `child` checks. It is
+    /// the construction for a name the editor is about to introduce; `child`
+    /// remains for names read from disk, which need only be canonical.
+    pub fn child_name(&self, name: &FileName) -> RelPath {
+        self.child(name.as_str())
+            .expect("a FileName is a valid path component")
     }
 
     /// This path with an already-canonical path below it.
@@ -373,6 +384,45 @@ impl ProjectTree {
         self.nodes
             .get(id.index())
             .map_or(&[], |node| &node.children)
+    }
+
+    /// Drop entries of a selection that another entry already contains, and any
+    /// path the tree no longer has.
+    ///
+    /// Selecting a folder and a file inside it and moving both would move the
+    /// file twice (or race with itself); the folder is the operation the user
+    /// means. A later ancestor replaces a kept descendant, and duplicates keep
+    /// only their first occurrence.
+    pub fn top_level_paths(&self, paths: &[RelPath]) -> Vec<RelPath> {
+        let mut kept: Vec<RelPath> = Vec::new();
+        for path in paths {
+            if self.find(path).is_none() || kept.contains(path) {
+                continue;
+            }
+            if kept.iter().any(|kept| path.is_under(kept)) {
+                continue;
+            }
+            kept.retain(|kept| !kept.is_under(path));
+            kept.push(path.clone());
+        }
+        kept
+    }
+
+    /// Whether a direct child of `parent` already uses `name`, case-insensitively.
+    ///
+    /// `except` is the entry being considered for a rename, which must not
+    /// collide with itself. A missing parent answers false: there is no sister
+    /// set to collide with.
+    pub(crate) fn has_sister(&self, parent: &RelPath, name: &str, except: Option<&str>) -> bool {
+        let Some(parent_id) = self.find(parent) else {
+            return false;
+        };
+        let sisters = self
+            .children(parent_id)
+            .iter()
+            .filter_map(|id| self.node(*id))
+            .map(Node::name);
+        super::name::collides(name, sisters, except)
     }
 
     /// The directory the content pane shows when `path` is selected: a folder
@@ -643,6 +693,13 @@ mod tests {
         assert_eq!(root.child("."), Err(RelPathError::DotSegment));
         assert_eq!(root.child(".."), Err(RelPathError::DotSegment));
         assert_eq!(root.child("a/b"), Err(RelPathError::Separator));
+    }
+
+    #[test]
+    fn child_name_joins_a_validated_name_without_a_result() {
+        let name = FileName::parse("notes.md").expect("valid name");
+        assert_eq!(RelPath::default().child_name(&name).as_str(), "notes.md");
+        assert_eq!(rel("res").child_name(&name).as_str(), "res/notes.md");
     }
 
     #[test]

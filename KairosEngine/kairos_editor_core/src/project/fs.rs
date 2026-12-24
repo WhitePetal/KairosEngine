@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use kairos_file_family::CreateKind;
 
-use super::RelPath;
+use super::{FileName, Move, RelPath};
 
 /// Identity of one requested file operation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -60,17 +60,24 @@ pub struct FsOp {
 pub enum FsOpKind {
     /// Make one entry below the parent.
     ///
-    /// The name is the full name (extension included): the reducer appends the
-    /// template's extension before asking.
+    /// The name is the full name (extension included), already checked by
+    /// [`FileName::for_create`]: the reducer appends the template's extension
+    /// before asking.
     Create {
         parent: RelPath,
-        name: String,
+        name: FileName,
         kind: CreateKind,
     },
-    /// Rename one entry in place; the target is a sibling path, never a move.
-    Rename { from: RelPath, to: RelPath },
+    /// Rename one entry in place.
+    ///
+    /// The target is an entry name, not a path: the reducer derives it from
+    /// `from`'s parent, so a rename can never also change directory.
+    Rename { from: RelPath, name: FileName },
     /// Move entries below one directory, keeping their names.
-    Move { from: Vec<RelPath>, to: RelPath },
+    ///
+    /// The [`Move`] is a planned, normalized source list and destination for
+    /// one tree snapshot; the host still reports any file-system failure.
+    Move(Move),
     /// Move entries to the OS recycle bin (M3, D5).
     ///
     /// Delete is never a permanent removal: the host's implementation is the
@@ -83,53 +90,35 @@ pub enum FsOpKind {
 
 /// What an operation actually changed.
 ///
-/// Fields rather than an enum because the reducer's work is the same whatever
-/// happened: reveal the new path, rewrite the view's prefixes, ask for a scan.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FsOutcome {
+/// Exactly one shape per operation: a request is one gesture (a create followed
+/// by an inline rename is two requests, never one compound change). The enum
+/// replaces a record whose optional fields allowed a success with no change, or
+/// a create and a delete at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FsOutcome {
     /// The entry a create produced (extension included).
-    pub created: Option<RelPath>,
+    Created(RelPath),
     /// Every entry whose path changed, as `(from, to)`.
     ///
     /// A rename reports one pair, a move of several entries reports each of
     /// them: the reducer rewrites the view's prefixes per pair, which is what
     /// keeps a moved folder expanded and its selection alive.
-    pub moved: Vec<(RelPath, RelPath)>,
+    Moved(Vec<(RelPath, RelPath)>),
     /// Every entry that went to the recycle bin.
     ///
-    /// Unlike [`Self::moved`] a trashed path has no successor to rewrite the
-    /// view to: the follow-up scan prunes the selection and falls the active
-    /// directory back to the nearest surviving ancestor. The list is still worth
-    /// carrying — it is what the operation log says was removed.
-    pub trashed: Vec<RelPath>,
+    /// A trashed path has no successor to rewrite the view to: the follow-up
+    /// scan prunes the selection and falls the active directory back to the
+    /// nearest surviving ancestor. The list is still worth carrying — it is what
+    /// the operation log says was removed.
+    Trashed(Vec<RelPath>),
 }
 
 impl FsOutcome {
-    pub fn created(path: RelPath) -> Self {
-        Self {
-            created: Some(path),
-            ..Self::default()
-        }
-    }
-
-    pub fn renamed(from: RelPath, to: RelPath) -> Self {
-        Self {
-            moved: vec![(from, to)],
-            ..Self::default()
-        }
-    }
-
-    pub fn moved(pairs: Vec<(RelPath, RelPath)>) -> Self {
-        Self {
-            moved: pairs,
-            ..Self::default()
-        }
-    }
-
-    pub fn trashed(paths: Vec<RelPath>) -> Self {
-        Self {
-            trashed: paths,
-            ..Self::default()
+    /// Every entry whose path changed, as `(from, to)`; empty for other shapes.
+    pub fn moved_pairs(&self) -> &[(RelPath, RelPath)] {
+        match self {
+            Self::Moved(pairs) => pairs,
+            Self::Created(_) | Self::Trashed(_) => &[],
         }
     }
 
@@ -144,9 +133,10 @@ impl FsOutcome {
     /// and `settle` would then *select* a folder the user did not ask for. The
     /// pruned selection is the right feedback.
     pub fn focus(&self) -> Option<RelPath> {
-        if let Some(created) = &self.created {
-            return Some(created.clone());
+        match self {
+            Self::Created(created) => Some(created.clone()),
+            Self::Moved(pairs) => pairs.last().map(|(_, to)| to.clone()),
+            Self::Trashed(_) => None,
         }
-        self.moved.last().map(|(_, to)| to.clone())
     }
 }

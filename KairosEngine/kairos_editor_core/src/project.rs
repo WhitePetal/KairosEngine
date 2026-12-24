@@ -27,6 +27,7 @@
 mod file_type;
 mod fs;
 mod ignore;
+mod move_plan;
 mod name;
 mod scan;
 pub mod search;
@@ -37,7 +38,8 @@ pub use file_type::{FileType, FileTypeRegistry, extension as file_extension};
 pub use fs::{FsOp, FsOpId, FsOpKind, FsOutcome};
 pub use ignore::{DEFAULT_IGNORE_LINES, IgnoreRules};
 pub use kairos_file_family::{CreateEntry, CreateKind, InternalOpen, OpenDefault, OpenFallback};
-pub use name::{MAX_NAME_BYTES, NameError, collides as name_collides, validate as validate_name};
+pub use move_plan::{Move, MovePlan, MoveRefusal, accepts_drop, plan_move};
+pub use name::{FileName, MAX_NAME_BYTES, NameError};
 pub use scan::{ScanEntry, ScanPolicy, ScanReason, ScanState};
 pub use search::{SearchQuery, SearchScope, search};
 pub use tree::{AssembleReport, Node, NodeId, NodeKind, ProjectTree, RelPath, RelPathError};

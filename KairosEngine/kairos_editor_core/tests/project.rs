@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use kairos_editor_core::project::{
     CONTENT_ICON_DEFAULT, CONTENT_ICON_LIST, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind,
-    FsOutcome, IgnoreRules, NodeKind, ProjectError, ProjectView, RelPath, ScanEntry, ScanPolicy,
-    ScanReason, ScanState, SelectMode,
+    FileName, FsOutcome, IgnoreRules, NodeKind, ProjectError, ProjectView, RelPath, ScanEntry,
+    ScanPolicy, ScanReason, ScanState, SelectMode,
 };
 use kairos_editor_core::{
     Action, EditorState, Effect, ExternalLaunchersAction, LauncherKey, LauncherProgram,
@@ -29,6 +29,10 @@ use kairos_editor_core::{
 /// A canonical test path; `parse` is the only public constructor.
 fn rel(path: impl AsRef<str>) -> RelPath {
     RelPath::parse(path.as_ref()).expect("test path is canonical")
+}
+
+fn file_name(name: &str) -> FileName {
+    FileName::parse(name).expect("test name is valid")
 }
 
 fn dir(path: &str) -> ScanEntry {
@@ -1000,7 +1004,16 @@ fn a_host_failure_lands_in_the_visible_error() {
 // M3: selection gestures and the file-operation protocol
 // ---------------------------------------------------------------------------
 
-use kairos_editor_core::project::{FileTypeRegistry, FsOpId, FsOpKind};
+use kairos_editor_core::project::{
+    FileTypeRegistry, FsOpId, FsOpKind, Move, MovePlan, ProjectTree, plan_move,
+};
+
+fn ready_move(tree: &ProjectTree, paths: &[RelPath], target: &RelPath) -> Move {
+    match plan_move(tree, paths, target) {
+        MovePlan::Ready(plan) => plan,
+        other => panic!("expected a ready move, got {other:?}"),
+    }
+}
 
 /// The file operation an effect asks for, if it asks for one.
 fn fs_kind(effects: &[Effect]) -> Option<&FsOpKind> {
@@ -1583,7 +1596,7 @@ fn a_create_reveal_moves_the_selection_and_the_anchor_to_the_new_row() {
         },
     );
 
-    let effects = fs_completed(&mut state, Ok(FsOutcome::created(rel("res/New Folder"))));
+    let effects = fs_completed(&mut state, Ok(FsOutcome::Created(rel("res/New Folder"))));
     assert!(asks_for_a_scan(&effects));
     let generation = state.project.scan.generation;
     reduce(
@@ -1629,7 +1642,7 @@ fn shift_clicking_after_creating_a_nested_folder_selects_the_two_folders() {
     );
 
     // Create `parent/A/B`; the create's reveal selects and anchors it.
-    fs_completed(&mut state, Ok(FsOutcome::created(rel("parent/A/B"))));
+    fs_completed(&mut state, Ok(FsOutcome::Created(rel("parent/A/B"))));
     let generation = state.project.scan.generation;
     reduce(
         &mut state,
@@ -1690,7 +1703,7 @@ fn a_move_of_a_multi_selection_keeps_every_entry_selected() {
 
     let effects = fs_completed(
         &mut state,
-        Ok(FsOutcome::moved(vec![
+        Ok(FsOutcome::Moved(vec![
             (rel("res/a.png"), rel("Library/a.png")),
             (rel("res/b.png"), rel("Library/b.png")),
         ])),
@@ -1748,7 +1761,7 @@ fn a_trashed_anchor_falls_back_to_the_surviving_selection() {
     );
     assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
 
-    fs_completed(&mut state, Ok(FsOutcome::trashed(vec![rel("res/a.png")])));
+    fs_completed(&mut state, Ok(FsOutcome::Trashed(vec![rel("res/a.png")])));
     let generation = state.project.scan.generation;
     reduce(
         &mut state,
@@ -1798,7 +1811,7 @@ fn a_create_asks_for_host_work_with_the_template_extension() {
         fs_kind(&effects),
         Some(&FsOpKind::Create {
             parent: rel("res"),
-            name: String::from("New Document.md"),
+            name: file_name("New Document.md"),
             kind: CreateKind::File {
                 extension: "md",
                 contents: "# "
@@ -1828,7 +1841,7 @@ fn a_create_without_a_template_makes_a_folder() {
         fs_kind(&effects),
         Some(&FsOpKind::Create {
             parent: rel("res"),
-            name: String::from("New Folder"),
+            name: file_name("New Folder"),
             kind: CreateKind::Folder
         })
     );
@@ -1933,7 +1946,7 @@ fn a_case_only_rename_asks_for_host_work() {
         fs_kind(&effects),
         Some(&FsOpKind::Rename {
             from: rel("res/a.png"),
-            to: rel("res/A.PNG"),
+            name: file_name("A.PNG"),
         })
     );
 }
@@ -1993,10 +2006,11 @@ fn a_move_of_a_folder_and_its_child_moves_only_the_folder() {
     );
     assert_eq!(
         fs_kind(&effects),
-        Some(&FsOpKind::Move {
-            from: vec![rel("res/a.png"), rel("res/models")],
-            to: rel("Library"),
-        })
+        Some(&FsOpKind::Move(ready_move(
+            &state.project.tree,
+            &[rel("res/a.png"), rel("res/models"), rel("res/models/a.png")],
+            &rel("Library"),
+        )))
     );
 }
 
@@ -2038,10 +2052,11 @@ fn a_mixed_move_skips_entries_already_in_the_target() {
     );
     assert_eq!(
         fs_kind(&effects),
-        Some(&FsOpKind::Move {
-            from: vec![rel("res/models/b.png")],
-            to: rel("res"),
-        })
+        Some(&FsOpKind::Move(ready_move(
+            &state.project.tree,
+            &[rel("res/a.png"), rel("res/models/b.png")],
+            &rel("res"),
+        )))
     );
     assert_eq!(state.project.error, None);
 }
@@ -2106,7 +2121,7 @@ fn a_successful_delete_rescans_without_revealing_anything() {
     state.project.view.selection.insert(rel("res/a.png"));
     state.project.view.active = Some(rel("res"));
 
-    let effects = fs_completed(&mut state, Ok(FsOutcome::trashed(vec![rel("res/a.png")])));
+    let effects = fs_completed(&mut state, Ok(FsOutcome::Trashed(vec![rel("res/a.png")])));
 
     assert!(asks_for_a_scan(&effects));
     assert_eq!(
@@ -2145,7 +2160,7 @@ fn deleting_the_active_directory_falls_back_to_its_parent() {
     state.project.view.active = Some(rel("res/models"));
     state.project.view.selection.insert(rel("res/models"));
 
-    fs_completed(&mut state, Ok(FsOutcome::trashed(vec![rel("res/models")])));
+    fs_completed(&mut state, Ok(FsOutcome::Trashed(vec![rel("res/models")])));
     let generation = state.project.scan.generation;
     reduce(
         &mut state,
@@ -2174,7 +2189,10 @@ fn a_successful_rename_rewrites_the_view_and_asks_for_a_scan() {
 
     let effects = fs_completed(
         &mut state,
-        Ok(FsOutcome::renamed(rel("res/models"), rel("res/renamed"))),
+        Ok(FsOutcome::Moved(vec![(
+            rel("res/models"),
+            rel("res/renamed"),
+        )])),
     );
 
     assert!(asks_for_a_scan(&effects));
@@ -2239,7 +2257,7 @@ fn a_host_error_survives_the_clean_scan_that_follows_it() {
 fn a_successful_operation_clears_the_host_error() {
     let mut state = scanned_state();
     fs_completed(&mut state, Err(String::from("access denied")));
-    fs_completed(&mut state, Ok(FsOutcome::created(rel("res/b.png"))));
+    fs_completed(&mut state, Ok(FsOutcome::Created(rel("res/b.png"))));
     assert_eq!(state.project.error, None);
 }
 

@@ -36,9 +36,9 @@ use egui::{
 };
 use kairos_editor_core::project::search::{SearchQuery, SearchScope};
 use kairos_editor_core::project::{
-    CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateEntry, CreateKind, Node,
-    NodeId, ProjectState, ProjectTree, ProjectView, RelPath, SelectMode, name_collides,
-    validate_name,
+    CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateEntry, CreateKind,
+    FileName, MovePlan, MoveRefusal, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath,
+    SelectMode, accepts_drop, plan_move,
 };
 use kairos_editor_core::{Action, ProjectAction};
 use kairos_editor_widgets::button::{Button, ButtonStyle};
@@ -118,8 +118,9 @@ struct DeleteDialog {
 /// directory the pointer would drop them into (validated against the tree).
 ///
 /// It can start on a tree row or on a content cell; either way the payload, the
-/// ghost and the move rules are the panel's, because the widgets have no domain
-/// types (T2). `target_pane` says which pane owns the highlighted target.
+/// ghost and the hit testing are the panel's, because the widgets have no
+/// domain types (T2). The move legality comes from the core's `plan_move`;
+/// `target_pane` says which pane owns the highlighted target.
 struct DragMove {
     sources: Vec<RelPath>,
     pos: Pos2,
@@ -1399,14 +1400,14 @@ fn apply_menu_command(
             // produces a row and asks for no rescan, so the wait would never
             // end — and the path it watches is the very sister that made the
             // name unavailable.
-            if let Some(path) = created_path(&parent, name, kind) {
-                if create_can_produce_row(project, &parent, &path) {
-                    *pending_create = Some(PendingCreate {
-                        path,
-                        generation: project.scan.generation,
-                        pane,
-                    });
-                }
+            if let Ok(file_name) = FileName::for_create(name, kind)
+                && create_can_produce_row(project, &parent, &file_name)
+            {
+                *pending_create = Some(PendingCreate {
+                    path: parent.child_name(&file_name),
+                    generation: project.scan.generation,
+                    pane,
+                });
             }
             // The request goes out either way: a refused name is the reducer's
             // message to show in the status bar.
@@ -1455,34 +1456,20 @@ fn delete_targets(project: &ProjectState, path: &RelPath) -> Vec<RelPath> {
     }
 }
 
-/// The path a create of this name will produce: the reducer appends the
-/// template's extension exactly when it is missing.
-fn created_path(parent: &RelPath, name: &str, kind: CreateKind) -> Option<RelPath> {
-    parent
-        .child(&match kind {
-            CreateKind::Folder => name.to_owned(),
-            CreateKind::File { extension, .. } => format!("{name}.{extension}"),
-        })
-        .ok()
-}
-
-/// Whether a create of `path` under `parent` can produce a row at all.
+/// Whether a create of this validated name under `parent` can produce a row.
 ///
-/// The reducer refuses a create whose parent is gone, whose name a sister
-/// already uses, or whose name the naming rules reject, and a refused create
-/// asks for no host work: no row and no rescan. Arming the pending wait for one
-/// would leave it watching a row that cannot appear, and the sister that owns
-/// the name is exactly the row the rename must not steal. The reducer repeats
-/// these checks — this one is what keeps the wait honest (the split T7 uses for
-/// a move).
-fn create_can_produce_row(project: &ProjectState, parent: &RelPath, path: &RelPath) -> bool {
+/// The caller has already turned the input into a [`FileName`], so only the
+/// tree can still refuse the create: the parent is gone or a sister uses the
+/// name. A refused create asks for no host work — no row and no rescan — and
+/// arming the pending wait for one would leave it watching a row that cannot
+/// appear. The sister that owns the name is exactly the row the rename must not
+/// steal. The reducer repeats these checks — this one is what keeps the wait
+/// honest (the split T7 uses for a move).
+fn create_can_produce_row(project: &ProjectState, parent: &RelPath, name: &FileName) -> bool {
     let Some(parent_id) = project.tree.find(parent) else {
         return false;
     };
     if !project.tree.node(parent_id).is_some_and(Node::is_folder) {
-        return false;
-    }
-    if validate_name(path.name()).is_err() {
         return false;
     }
     let sisters = project
@@ -1491,7 +1478,7 @@ fn create_can_produce_row(project: &ProjectState, parent: &RelPath, path: &RelPa
         .iter()
         .filter_map(|id| project.tree.node(*id))
         .map(Node::name);
-    !name_collides(path.name(), sisters, None)
+    !name.collides_with(sisters, None)
 }
 
 /// Start the inline rename of a freshly created row once it exists.
@@ -1582,7 +1569,7 @@ fn edit_actions(
     // The buffer is the name without its extension, so it is validated as a name
     // on its own: an empty buffer would otherwise build ".png", which is a valid
     // hidden file name rather than the error the user made.
-    if let Err(error) = validate_name(&buffer) {
+    if let Err(error) = FileName::parse(&buffer) {
         if let Some(edit) = rename.as_mut() {
             edit.error = Some(error.message());
         }
@@ -1594,12 +1581,21 @@ fn edit_actions(
         (false, Some(extension)) => format!("{buffer}.{extension}"),
         _ => buffer,
     };
-    let unchanged = node.name() == name;
+    let name = match FileName::parse(&name) {
+        Ok(name) => name,
+        Err(error) => {
+            if let Some(edit) = rename.as_mut() {
+                edit.error = Some(error.message());
+            }
+            return;
+        }
+    };
+    let unchanged = node.name() == name.as_str();
     *rename = None;
     if !unchanged {
         out.push(Action::Project(ProjectAction::RenameRequested {
             path,
-            name,
+            name: name.to_string(),
         }));
     }
 }
@@ -2108,12 +2104,13 @@ fn content_keyboard(
 /// release into one move action or the blocked dialog.
 ///
 /// The widgets report drag_started / dragging / drop_target / drag_stopped; the
-/// payload, the ghost and the rules (a directory, not inside the moved entry,
-/// not the same parent, no name collision) are the panel's (T2/T7). A tree row
-/// resolves to the nearest folder owning it ([`drop_directory`]); a content item
-/// is a target only when it is itself a folder ([`content_drop_directory`]).
-/// Either pane can be the source or the target, so a content item can be
-/// dropped on a tree folder and a tree row on a content folder.
+/// payload and the ghost are the panel's (T2/T7). Whether a target accepts the
+/// move comes from the core's [`plan_move`] — the same answer the reducer gets
+/// for its own snapshot. A tree row resolves to the nearest folder owning it
+/// ([`drop_directory`]); a content item is a target only when it is itself a
+/// folder ([`content_drop_directory`]). Either pane can be the source or the
+/// target, so a content item can be dropped on a tree folder and a tree row on
+/// a content folder.
 fn drag_actions(
     ui: &Ui,
     project: &ProjectState,
@@ -2168,31 +2165,25 @@ fn drag_actions(
         && let Some(state) = drag.take()
         && let Some(target) = state.target
     {
-        // Entries that already sit directly in the target are no-ops within a
-        // mixed selection (search results make this reachable); dropping them
-        // before the collision check keeps them from blocking the real moves.
-        let sources: Vec<RelPath> = state
-            .sources
-            .into_iter()
-            .filter(|source| source.parent().as_ref() != Some(&target))
-            .collect();
-        if sources.is_empty() {
-            return;
-        }
-        if let Some(path) = move_conflict(&project.tree, &sources, &target) {
+        match plan_move(&project.tree, &state.sources, &target) {
+            MovePlan::Ready(plan) => {
+                let (paths, target) = plan.into_parts();
+                out.push(Action::Project(ProjectAction::MoveRequested {
+                    paths,
+                    target,
+                }));
+            }
             // T7: a name that already exists in the target is a blocking dialog,
-            // not a half-done move; the reducer repeats the check for a stale
-            // snapshot, but the panel must not ask it to.
-            *move_blocked = Some(MoveBlockedDialog {
-                path,
-                target,
-                offset: Vec2::ZERO,
-            });
-        } else {
-            out.push(Action::Project(ProjectAction::MoveRequested {
-                paths: sources,
-                target,
-            }));
+            // not a half-done move. A stale snapshot only makes this check
+            // stricter; the reducer plans again before it asks the host.
+            MovePlan::Refused(MoveRefusal::NameTaken(path)) => {
+                *move_blocked = Some(MoveBlockedDialog {
+                    path,
+                    target,
+                    offset: Vec2::ZERO,
+                });
+            }
+            MovePlan::NoChange | MovePlan::Refused(MoveRefusal::IntoItself(_)) => {}
         }
     }
 }
@@ -2206,7 +2197,7 @@ fn begin_drag(ui: &Ui, project: &ProjectState, id: NodeId) -> Option<DragMove> {
     let node = project.tree.node(id)?;
     let sources = if project.view.selection.contains(&node.path) {
         let selected: Vec<RelPath> = project.view.selection.iter().cloned().collect();
-        top_level_paths(&project.tree, selected)
+        project.tree.top_level_paths(&selected)
     } else {
         vec![node.path.clone()]
     };
@@ -2232,25 +2223,6 @@ fn pointer_position(ui: &Ui) -> Option<Pos2> {
     ui.input(|input| input.pointer.interact_pos())
 }
 
-/// Drop the entries of a selection that another selected entry contains.
-///
-/// The reducer applies the same rule; the panel needs it too, because the ghost
-/// promises "N items" and the blocked dialog names one entry.
-fn top_level_paths(tree: &ProjectTree, paths: Vec<RelPath>) -> Vec<RelPath> {
-    let mut kept: Vec<RelPath> = Vec::new();
-    for path in paths {
-        if tree.find(&path).is_none() {
-            continue;
-        }
-        if kept.iter().any(|kept| path.is_under(kept)) {
-            continue;
-        }
-        kept.retain(|kept| !kept.is_under(&path));
-        kept.push(path);
-    }
-    kept
-}
-
 /// The directory a drag would drop into, when the drop is a real move.
 ///
 /// The target is the **nearest folder owning the hovered row**, not the row
@@ -2265,7 +2237,7 @@ fn drop_directory(tree: &ProjectTree, sources: &[RelPath], hovered: NodeId) -> O
     while let Some(id) = cursor {
         let node = tree.node(id)?;
         if node.is_folder() {
-            return drop_into_folder(sources, node);
+            return drop_into_folder(tree, sources, node);
         }
         cursor = node.parent;
     }
@@ -2286,50 +2258,23 @@ fn content_drop_directory(
 ) -> Option<RelPath> {
     let node = tree.node(hovered)?;
     if node.is_folder() {
-        drop_into_folder(sources, node)
+        drop_into_folder(tree, sources, node)
     } else {
         None
     }
 }
 
-/// Validate one folder as a drop target, or `None` when the drop is not a move.
+/// Whether the hovered folder should be highlighted for this drag.
 ///
-/// Rejected here, before anything is highlighted: the dragged entry itself or
-/// a descendant of one (that would destroy it), and the directory every entry
-/// already lives in (a no-op).
-fn drop_into_folder(sources: &[RelPath], folder: &Node) -> Option<RelPath> {
-    // `is_under` is inclusive: this also rejects dropping a folder on itself or
-    // on one of its own children.
-    if sources.iter().any(|source| folder.path.is_under(source)) {
-        return None;
+/// A name collision still highlights: the blocking dialog belongs to the
+/// release, not to the hover. Self-nesting and an all-in-place selection are
+/// not move gestures at all, so they do not highlight and never open a dialog.
+fn drop_into_folder(tree: &ProjectTree, sources: &[RelPath], folder: &Node) -> Option<RelPath> {
+    if accepts_drop(tree, sources, &folder.path) {
+        Some(folder.path.clone())
+    } else {
+        None
     }
-    if sources
-        .iter()
-        .all(|source| source.parent().as_ref() == Some(&folder.path))
-    {
-        return None;
-    }
-    Some(folder.path.clone())
-}
-
-/// The first dragged entry whose name is already taken in the target directory,
-/// case-insensitively (the reducer's rule, applied before the action).
-fn move_conflict(tree: &ProjectTree, sources: &[RelPath], target: &RelPath) -> Option<RelPath> {
-    let target_id = tree.find(target)?;
-    let names: Vec<&str> = tree
-        .children(target_id)
-        .iter()
-        .filter_map(|id| tree.node(*id))
-        .map(Node::name)
-        .collect();
-    sources
-        .iter()
-        .find(|source| {
-            names
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(source.name()))
-        })
-        .cloned()
 }
 
 /// What the drag ghost draws in its icon slot.
