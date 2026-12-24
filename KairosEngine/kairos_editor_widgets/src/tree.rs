@@ -2716,6 +2716,7 @@ mod tests {
     /// (`warn_if_rect_changes_id`). A virtualized list changes the widget at a
     /// screen rect on purpose when its visible window moves, so the tree must
     /// never draw one of these.
+    #[cfg(debug_assertions)]
     fn id_change_warning_rects(output: &FullOutput) -> Vec<Rect> {
         output
             .shapes
@@ -2733,6 +2734,7 @@ mod tests {
     /// between passes" debug check: the visible window updates every frame, and
     /// rows scrolled out of it are replaced by the rows that enter it.
     #[test]
+    #[cfg(debug_assertions)]
     fn scrolling_does_not_trip_the_id_change_warning() {
         let ctx = Context::default();
         // egui 0.38 ships the check off by default; it is the check this test is
@@ -2781,6 +2783,7 @@ mod tests {
     /// rect holds a different row afterwards. That is a deliberate content
     /// change, not an unstable widget id.
     #[test]
+    #[cfg(debug_assertions)]
     fn expanding_or_collapsing_does_not_trip_the_id_change_warning() {
         let ctx = Context::default();
         ctx.global_style_mut(|style| style.debug.warn_if_rect_changes_id = true);

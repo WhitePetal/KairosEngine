@@ -424,6 +424,13 @@ impl<'a> FormRows<'a> {
         self.seed.with(("list.handle", path))
     }
 
+    /// The selection band of one list element. It needs its own namespace: a
+    /// leaf element (`Vec<Color>`) draws its field row at the element path
+    /// itself, so sharing the field-label id would put two widgets on one id.
+    fn band_id(&self, path: &str) -> Id {
+        self.seed.with(("list.band", path))
+    }
+
     /// Lay out one leaf row and hand its label gesture back to the caller.
     fn begin_row(&mut self, name: &str, is_number: bool, is_text: bool) -> Row {
         let path = self.child(name);
@@ -918,7 +925,7 @@ impl<'a> FormRows<'a> {
     ) {
         let band_ids = ListBandIds {
             fold: self.group_id(element_path),
-            select: self.label_id(element_path),
+            select: self.band_id(element_path),
             handle: self.handle_id(element_path),
         };
         let band = ListChrome::band(
@@ -1232,7 +1239,7 @@ mod tests {
             }
         }
 
-        fn frame(&mut self, style: &mut TestStyle, events: Vec<Event>) {
+        fn frame(&mut self, style: &mut TestStyle, events: Vec<Event>) -> egui::FullOutput {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 620.0))),
                 events,
@@ -1247,11 +1254,11 @@ mod tests {
                 state,
                 seed,
             } = self;
-            let _ = crate::test_util::run_ui(&ctx, input, |ui| {
+            crate::test_util::run_ui(&ctx, input, |ui| {
                 let mut rows =
                     FormRows::new(ui, *seed, form, field, chrome, picker, state, 360.0);
                 StyleRow::row(style, "", &mut rows);
-            });
+            })
         }
     }
 
@@ -1271,6 +1278,30 @@ mod tests {
             pressed: false,
             modifiers: Modifiers::default(),
         }
+    }
+
+    /// Every text the pass painted, egui's debug painter included (an id
+    /// clash is reported there).
+    fn painted_text(output: &egui::FullOutput) -> String {
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut text);
+        }
+        text
     }
 
     #[test]
@@ -1304,6 +1335,23 @@ mod tests {
 
         assert!(!style.enabled, "the copy took the click");
         assert!(rig.state.dirty, "the caller is told the copy changed");
+    }
+
+    /// A leaf list (`Vec<f32>`) has no field path below its element: the band
+    /// and the value row are both addressed at `items.N`, so they must not
+    /// share a widget id or egui paints a clash warning over each element.
+    #[test]
+    fn a_leaf_list_draws_without_an_id_clash() {
+        let mut rig = Rig::new();
+        let mut style = style();
+        let output = rig.frame(&mut style, Vec::new());
+        let text = painted_text(&output);
+
+        assert!(
+            !text.contains('🔥'),
+            "a leaf list row reuses the band's widget id: {text}"
+        );
+        assert!(text.contains("Element 0"), "{text}");
     }
 
     #[test]

@@ -3,8 +3,9 @@ use std::ops::{Mul, MulAssign};
 use glam::{EulerRot, Mat3A, Quat};
 use serde::{Deserialize, Serialize};
 
+use crate::Vector;
 #[cfg(debug_assertions)]
-use crate::{Vector, direction};
+use crate::direction;
 use crate::{Dir3, float3, float4x4};
 
 #[repr(transparent)]

@@ -66,7 +66,8 @@ impl<T, U> DebugCheckedUnwrap for Result<T, U> {
         if let Ok(inner) = self {
             inner
         } else {
-            core::hint::unreachable_unchecked()
+            // SAFETY: The caller guarantees this is not an `Err` value (see the trait contract).
+            unsafe { core::hint::unreachable_unchecked() }
         }
     }
 }
@@ -80,7 +81,8 @@ impl<T> DebugCheckedUnwrap for Option<T> {
         if let Some(inner) = self {
             inner
         } else {
-            core::hint::unreachable_unchecked()
+            // SAFETY: The caller guarantees this is not a `None` value (see the trait contract).
+            unsafe { core::hint::unreachable_unchecked() }
         }
     }
 }

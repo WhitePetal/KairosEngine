@@ -363,11 +363,9 @@ impl Context {
     }
 
     pub fn darw(&mut self, ui: &mut egui::Ui, engine: &Engine, log: &mut Log) {
+        #[cfg(debug_assertions)]
         ui.ctx().all_styles_mut(|style| {
-            #[cfg(debug_assertions)]
-            {
-                style.debug.warn_if_rect_changes_id = false;
-            }
+            style.debug.warn_if_rect_changes_id = false;
         });
 
         let reader = UIReader {

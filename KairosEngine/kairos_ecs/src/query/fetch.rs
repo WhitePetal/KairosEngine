@@ -2009,9 +2009,11 @@ impl<T: Component> ContiguousQueryData for &T {
             |_| {
                 #[cfg(debug_assertions)]
                 unreachable!();
-                // SAFETY: The caller ensures query is dense
                 #[cfg(not(debug_assertions))]
-                core::hint::unreachable_unchecked();
+                // SAFETY: The caller ensures query is dense.
+                unsafe {
+                    core::hint::unreachable_unchecked();
+                }
             },
         )
     }

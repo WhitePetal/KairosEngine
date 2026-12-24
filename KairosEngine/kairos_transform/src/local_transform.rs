@@ -1,7 +1,6 @@
 use std::ops::Mul;
 
 use kairos_ecs::component::Component;
-#[cfg(debug_assertions)]
 use kairos_math::Vector;
 use kairos_math::{Dir3, affine, float3, float4x4, quaternion};
 use serde::{Deserialize, Serialize};

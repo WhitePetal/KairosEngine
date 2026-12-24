@@ -2,7 +2,6 @@ use std::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic
 
 use nonmax::{NonMaxU32, NonMaxUsize};
 
-#[cfg(debug_assertions)]
 use crate::entity::Entity;
 use crate::{
     change_detection::{CheckChangeTicks, ComponentTickCells, ComponentTicks, Tick},

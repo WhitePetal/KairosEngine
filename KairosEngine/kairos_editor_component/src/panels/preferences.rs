@@ -969,6 +969,10 @@ mod tests {
         seed(key).with(("list.handle", path))
     }
 
+    fn list_band(key: impl Into<SkinId>, path: &str) -> Id {
+        seed(key).with(("list.band", path))
+    }
+
     fn list_chrome(key: impl Into<SkinId>, path: &str) -> Id {
         seed(key).with(("list", path))
     }
@@ -2154,7 +2158,7 @@ mod tests {
 
         harness.frame(Vec::new());
         // The remove cell acts on the selected element.
-        harness.click(label(key, "proportional.1"));
+        harness.click(list_band(key, "proportional.1"));
         harness.frame(Vec::new());
         let (_, _) = harness.click(list_remove(key, "proportional"));
         assert_eq!(
@@ -2216,7 +2220,7 @@ mod tests {
         open_fonts(&mut harness);
         let key = SkinId::Shared(FONTS);
         let handle = harness.rect_of(list_handle(key, "proportional.0")).center();
-        let target = harness.rect_of(label(key, "proportional.1")).center();
+        let target = harness.rect_of(list_band(key, "proportional.1")).center();
 
         harness.frame(vec![egui::Event::PointerMoved(handle)]);
         harness.frame(vec![pointer(handle, true)]);
@@ -2242,8 +2246,8 @@ mod tests {
         open_fonts(&mut harness);
         let key = SkinId::Shared(FONTS);
         let handle = harness.rect_of(list_handle(key, "proportional.0")).center();
-        let first = harness.rect_of(label(key, "proportional.0"));
-        let second = harness.rect_of(label(key, "proportional.1"));
+        let first = harness.rect_of(list_band(key, "proportional.0"));
+        let second = harness.rect_of(list_band(key, "proportional.1"));
 
         // Resting positions of the block band and one of its field rows.
         let (before, _) = harness.frame(Vec::new());
@@ -2312,7 +2316,7 @@ mod tests {
         );
 
         // The neighbour slides up into the slot the ghost would drop into.
-        let moved = harness.rect_of(label(key, "proportional.1"));
+        let moved = harness.rect_of(list_band(key, "proportional.1"));
         assert!(
             moved.top() < second.top() - 1.0,
             "the neighbour slides to its preview slot: was {second:?}, now {moved:?}"
@@ -2351,13 +2355,13 @@ mod tests {
             "the count box is at the far right: {count:?}"
         );
         let handle = harness.rect_of(list_handle(key, "proportional.0"));
-        let band = harness.rect_of(label(key, "proportional.0"));
+        let band = harness.rect_of(list_band(key, "proportional.0"));
         assert!(
             handle.right() <= band.left(),
             "the drag handle is the leftmost cell: handle {handle:?}, band {band:?}"
         );
         let add = harness.rect_of(list_add(key, "proportional"));
-        let last = harness.rect_of(label(key, "proportional.1"));
+        let last = harness.rect_of(list_band(key, "proportional.1"));
         assert!(
             add.top() >= last.bottom(),
             "the add/remove pair sits under the rows: add {add:?}, last band {last:?}"
@@ -2549,5 +2553,32 @@ mod tests {
             list_chrome(SkinId::Shared(FONTS), "proportional"),
             list_chrome(SkinId::Shared(FONTS), "monospace")
         );
+    }
+
+    /// The Profiler's category palette is a leaf list (`Vec<Color>`): an
+    /// element has no field path below its own, so its band and its colour
+    /// row must not share the field-label id (`category_palette.N`). egui
+    /// paints an ID clash over every entry when they do.
+    #[test]
+    fn the_profiler_category_palette_draws_without_an_id_clash() {
+        let mut harness = Harness::with_size(Vec::new(), vec2(700.0, 700.0));
+        harness.pages = vec![page_skin(
+            SkinId::Panel(panels::PROFILER),
+            "Profiler",
+            "Profiler.ron",
+            crate::panels::profiler::style::ProfilerStyle::dark(),
+        )];
+
+        harness.frame(Vec::new());
+        harness.click(nav_id(panels::PROFILER));
+        let (output, _) = harness.frame(Vec::new());
+        let text = painted_text(&output);
+
+        assert!(
+            !text.contains('🔥'),
+            "egui painted an id clash over the Profiler page: {text}"
+        );
+        assert!(text.contains("Category palette"), "{text}");
+        assert!(text.contains("Element 0"), "{text}");
     }
 }

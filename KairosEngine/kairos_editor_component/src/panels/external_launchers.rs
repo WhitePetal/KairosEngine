@@ -1060,7 +1060,7 @@ mod tests {
             "Shader",
             "Document",
             "Texture",
-            "Mesh",
+            "Mesh_asset",
             "Material",
             "Audio",
             "Font",

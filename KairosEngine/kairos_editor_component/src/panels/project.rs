@@ -3979,6 +3979,7 @@ mod tests {
     /// egui's debug check paints a red rect for a screen rect claimed by a
     /// different widget id two passes in a row. A virtualized list does that on
     /// purpose when its window moves: the tree must not trip the check.
+    #[cfg(debug_assertions)]
     fn id_change_warning_rects(output: &FullOutput) -> Vec<Rect> {
         output
             .shapes
@@ -3997,6 +3998,7 @@ mod tests {
     /// Scrolling a folder tree: the warning the widget-level regression test
     /// covers, driven through the panel the user actually scrolls.
     #[test]
+    #[cfg(debug_assertions)]
     fn scrolling_the_tree_does_not_trip_the_id_change_warning() {
         let mut harness = ProjectHarness::new(&[]);
         harness
