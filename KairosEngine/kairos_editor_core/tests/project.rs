@@ -21,9 +21,9 @@ use kairos_editor_core::project::{
     ScanPolicy, ScanReason, ScanState, SelectMode,
 };
 use kairos_editor_core::{
-    Action, EditorState, Effect, ExternalLaunchersAction, LauncherKey, LauncherProgram,
-    LauncherTarget, MissingPrograms, ProjectAction, ProjectEffect, ProjectState, ResolvedTarget,
-    reduce,
+    Action, BrowseTarget, EditorState, Effect, ExternalLaunchersAction, ExternalLaunchersEffect,
+    LauncherKey, LauncherProgram, LauncherTarget, MissingPrograms, ProjectAction, ProjectEffect,
+    ProjectState, ResolvedTarget, reduce,
 };
 
 /// A canonical test path; `parse` is the only public constructor.
@@ -831,6 +831,263 @@ fn open_requested_ignores_a_missing_path() {
     );
 
     assert!(effects.is_empty(), "there is nothing to open");
+}
+
+#[test]
+fn open_with_uses_its_target_once_without_touching_the_launcher_settings() {
+    let mut state = scanned_state();
+    state.project.root = PathBuf::from("res/project");
+    state
+        .external_launchers
+        .settings
+        .overrides
+        .insert(LauncherKey::Type("texture"), LauncherTarget::SystemDefault);
+    let before = state.external_launchers.settings.clone();
+    let program = LauncherProgram::new("My Editor", "/opt/my-editor");
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::OpenWithRequested {
+            path: rel("res/a.png"),
+            target: ResolvedTarget::Program(program.clone()),
+        },
+    );
+
+    assert_eq!(
+        effects,
+        vec![Effect::Project(ProjectEffect::Open {
+            root: PathBuf::from("res/project"),
+            path: rel("res/a.png"),
+            target: ResolvedTarget::Program(program),
+        })],
+        "the chosen program is the target even when the settings point elsewhere"
+    );
+    assert_eq!(
+        state.external_launchers.settings, before,
+        "Open With opens once instead of writing a default"
+    );
+    assert_eq!(state.external_launchers.pending_ask, None);
+}
+
+#[test]
+fn open_with_ignores_folders_missing_paths_and_does_not_look_up_defaults() {
+    let mut state = scanned_state();
+
+    for path in [rel("res"), rel("res/gone.png")] {
+        let effects = view_action(
+            &mut state,
+            ProjectAction::OpenWithRequested {
+                path,
+                target: ResolvedTarget::SystemDefault,
+            },
+        );
+        assert!(effects.is_empty(), "Open With is a file-row command");
+    }
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::OpenWithRequested {
+            path: rel("res/a.png"),
+            target: ResolvedTarget::SystemDefault,
+        },
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::Project(ProjectEffect::Open {
+            root: PathBuf::new(),
+            path: rel("res/a.png"),
+            target: ResolvedTarget::SystemDefault,
+        })]
+    );
+}
+
+#[test]
+fn open_with_browse_requests_the_one_time_picker_for_a_file_only() {
+    let mut state = scanned_state();
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::OpenWithBrowseRequested {
+            path: rel("res/a.png"),
+        },
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::ExternalLaunchers(ExternalLaunchersEffect::Browse {
+            target: BrowseTarget::OpenWith(rel("res/a.png")),
+        })]
+    );
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::OpenWithBrowseRequested { path: rel("res") },
+    );
+    assert!(effects.is_empty(), "folders have no Open With picker");
+}
+
+#[test]
+fn a_one_time_picker_result_opens_the_file_and_keeps_the_defaults() {
+    let mut state = scanned_state();
+    let before = state.external_launchers.settings.clone();
+
+    let effects = reduce(
+        &mut state,
+        Action::ExternalLaunchers(ExternalLaunchersAction::OpenWithBrowseCompleted {
+            path: rel("res/a.png"),
+            program: LauncherProgram::new("My Editor", "/opt/my-editor"),
+        }),
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::Project(ProjectEffect::Open {
+            root: PathBuf::new(),
+            path: rel("res/a.png"),
+            target: ResolvedTarget::Program(LauncherProgram::new("My Editor", "/opt/my-editor")),
+        })]
+    );
+    assert_eq!(
+        state.external_launchers.settings, before,
+        "the picker opens this file once; it does not become a saved override"
+    );
+}
+
+/// Opening a multi-selection asks the chooser once per file. The next question
+/// waits its turn: a second Ask must not overwrite the first pending chooser.
+#[test]
+fn open_requests_queue_each_ask_and_promote_it_after_the_previous_answer() {
+    let mut state = EditorState::new();
+    state.project = ProjectState::at(Path::new("res/project"));
+    scan_with(
+        &mut state,
+        vec![dir("res"), file("res/a.rs"), file("res/b.rs")],
+    );
+
+    assert!(
+        view_action(
+            &mut state,
+            ProjectAction::OpenRequested {
+                path: rel("res/a.rs")
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        state
+            .external_launchers
+            .pending_ask
+            .as_ref()
+            .map(|pending| pending.path.clone()),
+        Some(rel("res/a.rs"))
+    );
+
+    assert!(
+        view_action(
+            &mut state,
+            ProjectAction::OpenRequested {
+                path: rel("res/b.rs")
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        state
+            .external_launchers
+            .pending_ask
+            .as_ref()
+            .map(|pending| pending.path.clone()),
+        Some(rel("res/a.rs")),
+        "the second Ask stays queued behind the question already on screen"
+    );
+    assert_eq!(
+        state
+            .external_launchers
+            .pending_ask_queue
+            .iter()
+            .map(|pending| pending.path.clone())
+            .collect::<Vec<_>>(),
+        vec![rel("res/b.rs")]
+    );
+
+    let effects = reduce(
+        &mut state,
+        Action::ExternalLaunchers(ExternalLaunchersAction::AskResolved {
+            target: ResolvedTarget::SystemDefault,
+        }),
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::Project(ProjectEffect::Open {
+            root: PathBuf::from("res/project"),
+            path: rel("res/a.rs"),
+            target: ResolvedTarget::SystemDefault,
+        })]
+    );
+    assert_eq!(
+        state
+            .external_launchers
+            .pending_ask
+            .as_ref()
+            .map(|pending| pending.path.clone()),
+        Some(rel("res/b.rs")),
+        "the queued Ask is the next question"
+    );
+    assert!(state.external_launchers.pending_ask_queue.is_empty());
+
+    let effects = reduce(
+        &mut state,
+        Action::ExternalLaunchers(ExternalLaunchersAction::AskResolved {
+            target: ResolvedTarget::SystemDefault,
+        }),
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::Project(ProjectEffect::Open {
+            root: PathBuf::from("res/project"),
+            path: rel("res/b.rs"),
+            target: ResolvedTarget::SystemDefault,
+        })]
+    );
+    assert_eq!(state.external_launchers.pending_ask, None);
+}
+
+#[test]
+fn cancelling_one_queued_ask_moves_on_to_the_next_file() {
+    let mut state = EditorState::new();
+    state.project = ProjectState::at(Path::new("res/project"));
+    scan_with(
+        &mut state,
+        vec![dir("res"), file("res/a.rs"), file("res/b.rs")],
+    );
+    view_action(
+        &mut state,
+        ProjectAction::OpenRequested {
+            path: rel("res/a.rs"),
+        },
+    );
+    view_action(
+        &mut state,
+        ProjectAction::OpenRequested {
+            path: rel("res/b.rs"),
+        },
+    );
+
+    let effects = reduce(
+        &mut state,
+        Action::ExternalLaunchers(ExternalLaunchersAction::AskCancelled),
+    );
+    assert!(
+        effects.is_empty(),
+        "Cancel opens nothing for the current file"
+    );
+    assert_eq!(
+        state
+            .external_launchers
+            .pending_ask
+            .as_ref()
+            .map(|pending| pending.path.clone()),
+        Some(rel("res/b.rs")),
+        "only the current question is cancelled; the queued file still asks"
+    );
 }
 
 #[test]

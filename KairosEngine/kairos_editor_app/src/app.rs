@@ -765,6 +765,12 @@ fn describe(action: &Action) -> String {
             ProjectAction::ToggleFolder { path } => format!("project toggle folder: {path}"),
             ProjectAction::Navigate { path } => format!("project navigate: {path}"),
             ProjectAction::OpenRequested { path } => format!("project open: {path}"),
+            ProjectAction::OpenWithRequested { path, target } => {
+                format!("project open with {target:?}: {path}")
+            }
+            ProjectAction::OpenWithBrowseRequested { path } => {
+                format!("project open with picker: {path}")
+            }
             ProjectAction::SetShowHidden(show_hidden) => {
                 format!("project show hidden: {show_hidden}")
             }
@@ -855,6 +861,10 @@ fn describe(action: &Action) -> String {
                     program.path.display()
                 )
             }
+            ExternalLaunchersAction::OpenWithBrowseCompleted { path, program } => format!(
+                "project open with picker: {path} -> {}",
+                program.path.display()
+            ),
             ExternalLaunchersAction::AskCancelled => {
                 "external launchers chooser cancelled".to_owned()
             }

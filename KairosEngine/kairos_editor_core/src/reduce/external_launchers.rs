@@ -8,7 +8,7 @@
 
 use crate::external_launchers::{
     BrowseTarget, DetectedAppKind, DetectionState, ExternalLaunchersAction,
-    ExternalLaunchersEffect, LauncherTarget, MissingPrograms, ResolvedTarget,
+    ExternalLaunchersEffect, LauncherTarget, MissingPrograms, PendingAsk, ResolvedTarget,
 };
 use crate::project::ProjectError;
 use crate::{EditorState, Effect, ProjectEffect};
@@ -119,8 +119,27 @@ pub(super) fn reduce(state: &mut EditorState, action: ExternalLaunchersAction) -
         ExternalLaunchersAction::AskBrowseCompleted { program } => {
             open_pending(state, ResolvedTarget::Program(program))
         }
+        ExternalLaunchersAction::OpenWithBrowseCompleted { path, program } => {
+            // The picker only completes while the file still exists: the
+            // one-time Program target then opens exactly that file once.
+            if state
+                .project
+                .tree
+                .get(&path)
+                .is_some_and(|node| !node.is_folder())
+            {
+                vec![Effect::Project(ProjectEffect::Open {
+                    root: state.project.root.clone(),
+                    path,
+                    target: ResolvedTarget::Program(program),
+                })]
+            } else {
+                Vec::new()
+            }
+        }
         ExternalLaunchersAction::AskCancelled => {
             state.external_launchers.pending_ask = None;
+            promote_pending_ask(state);
             Vec::new()
         }
     }
@@ -136,17 +155,39 @@ fn apply_missing(state: &mut EditorState, missing: MissingPrograms) {
         .collect();
 }
 
+/// Queue a one-time chooser question behind the one already on screen.
+///
+/// A multi-selection Open walks its files in path order. Files whose target is
+/// immediate open without waiting; these wait for a previous chooser answer so
+/// a second `Ask` cannot overwrite a question the user is still looking at.
+pub(super) fn enqueue_pending_ask(state: &mut EditorState, pending: PendingAsk) {
+    let slice = &mut state.external_launchers;
+    if slice.pending_ask.is_none() {
+        slice.pending_ask = Some(pending);
+    } else {
+        slice.pending_ask_queue.push_back(pending);
+    }
+}
+
+/// Put the next queued question on screen once the current one is answered.
+fn promote_pending_ask(state: &mut EditorState) {
+    let slice = &mut state.external_launchers;
+    if slice.pending_ask.is_none() {
+        slice.pending_ask = slice.pending_ask_queue.pop_front();
+    }
+}
+
 /// Resolve the chooser for the path it was opened for.
 fn open_pending(state: &mut EditorState, target: ResolvedTarget) -> Vec<Effect> {
     let Some(pending) = state.external_launchers.pending_ask.take() else {
         return Vec::new();
     };
-    match target {
+    let effects = match target {
         // Asking again would reopen the chooser forever; a chooser entry never
         // resolves to Ask, but stale UI input must not loop.
         ResolvedTarget::Ask => {
             state.external_launchers.pending_ask = Some(pending);
-            Vec::new()
+            return Vec::new();
         }
         ResolvedTarget::Internal(_) => {
             state.project.error =
@@ -158,7 +199,9 @@ fn open_pending(state: &mut EditorState, target: ResolvedTarget) -> Vec<Effect> 
             path: pending.path,
             target,
         })],
-    }
+    };
+    promote_pending_ask(state);
+    effects
 }
 
 /// The settings changed: ask the app to write them (it debounces the write).

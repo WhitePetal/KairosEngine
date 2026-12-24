@@ -37,7 +37,7 @@ use std::time::Instant;
 use kairos_editor_core::project::FileTypeRegistry;
 use kairos_editor_core::{
     Action, BrowseTarget, DetectedApp, ExternalLaunchersAction, ExternalLaunchersEffect,
-    LauncherSettings, MissingPrograms,
+    LauncherSettings, MissingPrograms, ProjectAction,
 };
 
 use settings::SettingsWriter;
@@ -243,13 +243,24 @@ impl ExternalLaunchersService {
                 BrowseTarget::Ask => vec![Action::ExternalLaunchers(
                     ExternalLaunchersAction::AskBrowseCompleted { program },
                 )],
+                BrowseTarget::OpenWith(path) => vec![Action::ExternalLaunchers(
+                    ExternalLaunchersAction::OpenWithBrowseCompleted { path, program },
+                )],
             },
             // Cancelling a dialog is not an error: it closes nothing and opens
             // nothing.
             Ok(None) => Vec::new(),
-            Err(message) => vec![Action::ExternalLaunchers(
-                ExternalLaunchersAction::BrowseFailed { message },
-            )],
+            // Open With was started from the Project panel, which is the only
+            // surface that should carry its picker error. The panel-level
+            // picker keeps using the External Launchers error line as before.
+            Err(message) => match target {
+                BrowseTarget::OpenWith(_) => {
+                    vec![Action::Project(ProjectAction::Failed { message })]
+                }
+                _ => vec![Action::ExternalLaunchers(
+                    ExternalLaunchersAction::BrowseFailed { message },
+                )],
+            },
         }
     }
 

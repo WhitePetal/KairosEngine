@@ -23,7 +23,7 @@
 //! and carries a visible warning. The override itself is kept — the user may only
 //! have moved/uninstalled the app, and the choice is theirs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::project::{FileTypeRegistry, InternalOpen, OpenDefault, OpenFallback, RelPath};
@@ -117,11 +117,15 @@ impl LauncherProgram {
 /// family of that group resolves through. The two groups never cross: a
 /// script family only ever falls back to a script editor, a 3D family only to
 /// a 3D editor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumIter, strum::Display,
+)]
 pub enum DetectedAppKind {
     /// A code editor for source and text families.
+    #[strum(to_string = "Script Editor")]
     ScriptEditor,
     /// A 3D content editor for art families (Blender, 3ds Max, Maya).
+    #[strum(to_string = "3D Editor")]
     ArtEditor,
 }
 
@@ -227,7 +231,18 @@ pub struct ExternalLaunchersState {
     pub detected: Vec<DetectedApp>,
     pub detection: DetectionState,
     pub missing: MissingPrograms,
+    /// The chooser currently on screen. It leaves through `AskResolved`, the
+    /// picker's completion or `AskCancelled`; when it does, `pending_ask_queue`
+    /// supplies the next question.
     pub pending_ask: Option<PendingAsk>,
+    /// Files an `Open` of a multi-selection asked to open with the chooser,
+    /// waiting behind `pending_ask`.
+    ///
+    /// They are FIFO in the selection's path order. A multi-selection may mix
+    /// families whose effective target is immediate with others that are
+    /// `Ask`; the immediate ones open right away, while each `Ask` becomes one
+    /// chooser round in turn instead of overwriting the previous question.
+    pub pending_ask_queue: VecDeque<PendingAsk>,
     pub error: Option<String>,
 }
 
@@ -236,6 +251,10 @@ pub struct ExternalLaunchersState {
 pub struct AskCandidate {
     pub label: String,
     pub target: ResolvedTarget,
+    /// The detected editors' group. `None` covers the system default and
+    /// programs the user configured themselves (the flat Ask chooser ignores
+    /// the distinction; the Project panel's Open With submenu groups by it).
+    pub kind: Option<DetectedAppKind>,
 }
 
 /// The type table's default for a key.
@@ -411,6 +430,7 @@ pub fn ask_candidates(state: &ExternalLaunchersState) -> Vec<AskCandidate> {
     candidates.push(AskCandidate {
         label: String::from("System default"),
         target: ResolvedTarget::SystemDefault,
+        kind: None,
     });
 
     let mut seen = BTreeSet::new();
@@ -419,6 +439,7 @@ pub fn ask_candidates(state: &ExternalLaunchersState) -> Vec<AskCandidate> {
             candidates.push(AskCandidate {
                 label: app.label.to_owned(),
                 target: ResolvedTarget::Program(app.program.clone()),
+                kind: Some(app.kind),
             });
         }
     }
@@ -429,6 +450,7 @@ pub fn ask_candidates(state: &ExternalLaunchersState) -> Vec<AskCandidate> {
             candidates.push(AskCandidate {
                 label: program.label.clone(),
                 target: ResolvedTarget::Program(program.clone()),
+                kind: None,
             });
         }
     }
@@ -510,6 +532,13 @@ pub enum ExternalLaunchersAction {
     AskBrowseCompleted {
         program: LauncherProgram,
     },
+    /// The native picker launched from the Project menu's Open With submenu
+    /// returned a program. This is a one-time open: nothing is persisted and no
+    /// external-launcher override is written.
+    OpenWithBrowseCompleted {
+        path: RelPath,
+        program: LauncherProgram,
+    },
     AskCancelled,
 }
 
@@ -529,6 +558,9 @@ pub enum ExternalLaunchersEffect {
 pub enum BrowseTarget {
     Panel(LauncherKey),
     Ask,
+    /// The Project menu's Open With -> Choose program…: a one-time picker for
+    /// this file, with no pending ask and no saved override.
+    OpenWith(RelPath),
 }
 
 #[cfg(test)]
@@ -791,6 +823,51 @@ mod tests {
         let candidates = ask_candidates(&state);
         assert_eq!(candidates[0].label, "System default");
         assert_eq!(candidates.len(), 2, "the duplicated Cursor is dropped");
+    }
+
+    #[test]
+    fn ask_candidates_keep_the_group_for_the_open_with_submenu() {
+        let mut state = state_with_detected();
+        state.detected.push(blender());
+        state.settings.overrides.insert(
+            LauncherKey::Unknown,
+            LauncherTarget::Program(LauncherProgram::new("Custom", "/opt/custom")),
+        );
+
+        let candidates = ask_candidates(&state);
+        assert_eq!(candidates[0].label, "System default");
+        assert_eq!(candidates[0].kind, None);
+        let cursor = candidates
+            .iter()
+            .find(|candidate| candidate.label == "Cursor")
+            .expect("the detected Cursor is offered");
+        assert_eq!(cursor.kind, Some(DetectedAppKind::ScriptEditor));
+        let blender = candidates
+            .iter()
+            .find(|candidate| candidate.label == "Blender")
+            .expect("the detected Blender is offered");
+        assert_eq!(blender.kind, Some(DetectedAppKind::ArtEditor));
+        let custom = candidates
+            .iter()
+            .find(|candidate| candidate.label == "Custom")
+            .expect("the configured custom program is offered too");
+        assert_eq!(custom.kind, None, "custom programs have no detected group");
+    }
+
+    #[test]
+    fn detected_kinds_iterate_with_their_menu_labels() {
+        use strum::IntoEnumIterator;
+
+        let labels: Vec<String> = DetectedAppKind::iter()
+            .map(|kind| kind.to_string())
+            .collect();
+        assert_eq!(labels, ["Script Editor", "3D Editor"]);
+
+        let kinds: Vec<DetectedAppKind> = DetectedAppKind::iter().collect();
+        assert_eq!(
+            kinds,
+            [DetectedAppKind::ScriptEditor, DetectedAppKind::ArtEditor]
+        );
     }
 
     #[test]

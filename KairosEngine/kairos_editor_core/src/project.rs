@@ -259,6 +259,20 @@ pub enum ProjectAction {
     /// answers with [`ProjectEffect::Open`] (or a pending chooser when the
     /// target is `Ask`); a host failure comes back as [`Self::Failed`].
     OpenRequested { path: RelPath },
+    /// Open `path` with an explicitly chosen target for this one time (the
+    /// Project menu's `Open With` submenu). The one-time target is used
+    /// as-is: the settings table is not consulted or changed, and a missing
+    /// program is not silently replaced. Files only; a folder or stale path is
+    /// ignored. `Ask` is never offered by that menu; receiving it follows the
+    /// same pending-chooser rule as [`Self::OpenRequested`].
+    OpenWithRequested {
+        path: RelPath,
+        target: ResolvedTarget,
+    },
+    /// Ask the host for the native program picker behind the Project menu's
+    /// `Open With ▸ Choose program…`. The choice opens the file once and is
+    /// never written as an External Launchers override. Files only.
+    OpenWithBrowseRequested { path: RelPath },
     /// Show or hide dot files and `.meta` companions. They are in the tree
     /// either way; this only decides whether the panel draws them.
     SetShowHidden(bool),

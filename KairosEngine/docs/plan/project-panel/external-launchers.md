@@ -10,6 +10,9 @@
 > 检测到的应用与 Open with 的文件族行都带图标（应用图标由 host 经系统 API 提取，文件族图标复用 Project 的 `type_icon_root`）；
 > Open with 的行菜单把检测到的应用收进 `Script Editor` / `3D Editor` 二级菜单。底部 `N detected application(s)` 计数行移除，
 > 仅在错误/缺失程序时才画问题条；Status 改为矢量对勾 + 悬停说明。
+>
+> **2026-12-24 Project 右键菜单补充（已拍板并落地）**：Project 的行菜单顶部新增 `Open` 与 `Open With ▸`，把
+> External Launchers 的生效打开方式带进一次性右键入口。详见 §14。
 
 ## 1. 需求与已拍板项
 
@@ -345,3 +348,31 @@ pub enum ExternalLaunchersEffect {
 - [rust-launcher-ecosystem.md](./research/rust-launcher-ecosystem.md)：`open` / `rfd` / `native-dialog` / 枚举 API 的一手对比。
 - [platform-launch-capabilities.md](./research/platform-launch-capabilities.md)：三平台能力矩阵、SHOpenWithDialog、NSWorkspace、portal ask、detached、macOS PATH。
 - 关键一手源：<https://docs.rs/open/5.4.5/open/>、<https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shopenwithdialog>、<https://developer.apple.com/documentation/appkit/nsworkspace/urlsforapplications(toopen:)-ualk>、<https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html>。
+
+## 14. Project 右键菜单：Open / Open With（2026-12-24）
+
+**用户确认的交互**
+
+1. 行菜单顶部（`Create` 之前）放 `Open`、`Open With`；`Open With` **直接展开子菜单**，不是再弹一个选择窗。
+2. `Open With` 与现有 Ask 一次性选择器用**同一份候选**：`System default`、检测到的应用（按 `Script Editor` / `3D Editor` 分组）、
+   已配置的自定义程序、`Choose program…`。不放 `Ask every time` / `Follow default`（它们是在改默认设置）。
+3. `Open` 的语义就是「当前生效的打开方式」，与双击 / Enter 相同：用户覆盖 → Sniffed 默认 → 类型默认；`Ask` 调出现有选择器，
+   缺失程序的嗅探兜底与警告也沿用。文件夹的 `Open` 等同于双击进入目录；`Open With` 只给文件。
+4. 多选可以用 `Open`（`Open With` 不出现）：对选区里的每个文件各发一次 `OpenRequested`，各按自己的生效目标打开。
+   选区含文件夹时不批量导航；只有单个文件夹的 `Open` 进入它。空白内容区的菜单与根目录不提供 `Open`。
+
+**一次性语义**：`Open With` 选中的目标只用于这一次，不修改 External Launchers 的 override / 默认编辑器，不落盘。
+- `ProjectAction::OpenWithRequested { path, target }` 直接把用户选的 `ResolvedTarget` 交给现有的 `ProjectEffect::Open`；
+  不查设置、不套缺失兜底（显式选择失败就按启动失败报错）。
+- `Open With ▸ Choose program…` 走新的一次性原生 picker：`ProjectAction::OpenWithBrowseRequested` → `BrowseTarget::OpenWith(path)`
+  → `ExternalLaunchersAction::OpenWithBrowseCompleted { path, program }`。取消不产生 action / 状态，失败写 Project 状态栏。
+- 菜单的候选来源仍是 core 的 `ask_candidates()`；`AskCandidate.kind` 记录应用在哪个检测分组，Ask 选择器保持原来的平铺列表。
+
+**多选逐个 Ask**：`ExternalLaunchersState.pending_ask_queue` 保证多选里有多个目标解析为 `Ask` 时按选择顺序依次询问：
+当前选择器回答（或取消）一个后，下一个才成为 `pending_ask`，不会覆盖屏幕上正显示的问题。直接可启动的文件立即发射 `ProjectEffect::Open`。
+
+**分组来源**：`DetectedAppKind` 派生 `strum::EnumIter` + `strum::Display`，组名写在 variant 的 `#[strum(to_string = ...)]` 上；
+Open With 与 External Launchers 的行菜单都遍历 `DetectedAppKind::iter()`，以后新增 kind 会自动出现在菜单里，不再维护手写数组。
+
+**测试**：core：显式目标只用一次且不改设置、文件限定、Browse 请求/完成、Ask 队列与取消推进；component：文件/文件夹/空白菜单、
+分组候选与一次性点击、多选 `Open`。`Open` 与双击共用 `OpenRequested`，无需第二条解析路径。

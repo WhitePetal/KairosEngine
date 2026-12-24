@@ -2749,6 +2749,7 @@ dependencies = [
  "kairos_editor_paths",
  "kairos_engine",
  "kairos_file_family",
+ "strum 0.28.0",
 ]
 
 [[package]]

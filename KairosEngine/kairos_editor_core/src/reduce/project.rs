@@ -26,13 +26,18 @@
 
 use std::collections::BTreeSet;
 
-use crate::external_launchers::{PendingAsk, ResolvedTarget, effective_launcher, key_for_path};
+use crate::external_launchers::{
+    BrowseTarget, ExternalLaunchersEffect, PendingAsk, ResolvedTarget, effective_launcher,
+    key_for_path,
+};
 use crate::project::{
     CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, FsOp, FsOpId, FsOpKind,
     FsOutcome, MovePlan, MoveRefusal, Node, ProjectError, ProjectState, ProjectTree, ProjectView,
     RelPath, ScanReason, ScanState, SelectMode, plan_move,
 };
 use crate::{EditorState, Effect, ProjectAction, ProjectEffect};
+
+use super::external_launchers::enqueue_pending_ask;
 
 pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effect> {
     match action {
@@ -133,33 +138,43 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 return Vec::new();
             }
             let key = key_for_path(&state.project.file_types, &path);
-            let effective = effective_launcher(
-                &state.external_launchers,
-                &state.project.file_types,
-                key.clone(),
-            );
+            let effective =
+                effective_launcher(&state.external_launchers, &state.project.file_types, key);
             // A missing user program falls back to sniffing, but the fallback
             // is never silent: the Project status bar (the panel that was
             // double-clicked) carries the same warning the launcher row shows.
             if let Some(warning) = &effective.warning {
                 state.project.error = Some(ProjectError::new(warning.clone()));
             }
-            match effective.target {
-                ResolvedTarget::Ask => {
-                    state.external_launchers.pending_ask = Some(PendingAsk { key, path });
-                    Vec::new()
-                }
-                ResolvedTarget::Internal(_) => {
-                    state.project.error =
-                        Some(ProjectError::new("this file type has no internal view yet"));
-                    Vec::new()
-                }
-                target => vec![Effect::Project(ProjectEffect::Open {
-                    root: state.project.root.clone(),
-                    path,
-                    target,
-                })],
+            open_resolved(state, path, effective.target)
+        }
+        ProjectAction::OpenWithRequested { path, target } => {
+            // Open With is a file-row command. The panel only shows it for a
+            // single file; the check here also rejects a stale folder/path.
+            if !state
+                .project
+                .tree
+                .get(&path)
+                .is_some_and(|node| !node.is_folder())
+            {
+                return Vec::new();
             }
+            // Use the explicit one-time target as-is: no settings lookup, no
+            // override, no fallback. This is what makes it "this time only".
+            open_resolved(state, path, target)
+        }
+        ProjectAction::OpenWithBrowseRequested { path } => {
+            if !state
+                .project
+                .tree
+                .get(&path)
+                .is_some_and(|node| !node.is_folder())
+            {
+                return Vec::new();
+            }
+            vec![Effect::ExternalLaunchers(ExternalLaunchersEffect::Browse {
+                target: BrowseTarget::OpenWith(path),
+            })]
         }
         ProjectAction::SetShowHidden(show_hidden) => {
             state.project.view.show_hidden = show_hidden;
@@ -222,6 +237,31 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 path,
             })]
         }
+    }
+}
+
+/// Carry out an already-decided open target, without resolving settings.
+///
+/// Both the normal Open path (after [`effective_launcher`]) and Open With
+/// (after the user picked one candidate) end here. Callers have checked that
+/// `path` is in the tree. Ask joins the chooser queue; Internal has no view yet.
+fn open_resolved(state: &mut EditorState, path: RelPath, target: ResolvedTarget) -> Vec<Effect> {
+    match target {
+        ResolvedTarget::Ask => {
+            let key = key_for_path(&state.project.file_types, &path);
+            enqueue_pending_ask(state, PendingAsk { key, path });
+            Vec::new()
+        }
+        ResolvedTarget::Internal(_) => {
+            state.project.error =
+                Some(ProjectError::new("this file type has no internal view yet"));
+            Vec::new()
+        }
+        target => vec![Effect::Project(ProjectEffect::Open {
+            root: state.project.root.clone(),
+            path,
+            target,
+        })],
     }
 }
 

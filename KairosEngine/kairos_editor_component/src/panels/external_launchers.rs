@@ -88,6 +88,7 @@ use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
 use kairos_editor_widgets::style::StyleFile;
 use kairos_editor_widgets::text::TextStyle;
 use kairos_editor_widgets::ui_image;
+use strum::IntoEnumIterator;
 
 use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
@@ -1043,30 +1044,18 @@ fn row_menu(ui: &mut Ui, frame: &Frame, menu: &mut Option<RowMenu>, out: &mut Ui
         // The detected applications live one level down, grouped the same way
         // the panel's two "Detected … Editor" sections group them. The submenu
         // labels are the group names without the "Detected" prefix.
-        let script_editors: Vec<&DetectedApp> = state
-            .detected
-            .iter()
-            .filter(|app| app.kind == DetectedAppKind::ScriptEditor)
-            .collect();
-        if !script_editors.is_empty() {
-            let _ = menu::submenu(ui, "Script Editor", |ui| {
-                for app in script_editors {
-                    if menu::menu_item(ui, app.label).clicked() {
-                        command = Some(MenuCommand::SetTarget(LauncherTarget::Program(
-                            app.program.clone(),
-                        )));
-                    }
-                }
-            });
-        }
-        let art_editors: Vec<&DetectedApp> = state
-            .detected
-            .iter()
-            .filter(|app| app.kind == DetectedAppKind::ArtEditor)
-            .collect();
-        if !art_editors.is_empty() {
-            let _ = menu::submenu(ui, "3D Editor", |ui| {
-                for app in art_editors {
+        for kind in DetectedAppKind::iter() {
+            let editors: Vec<&DetectedApp> = state
+                .detected
+                .iter()
+                .filter(|app| app.kind == kind)
+                .collect();
+            if editors.is_empty() {
+                continue;
+            }
+            let label = kind.to_string();
+            let _ = menu::submenu(ui, &label, |ui| {
+                for app in editors {
                     if menu::menu_item(ui, app.label).clicked() {
                         command = Some(MenuCommand::SetTarget(LauncherTarget::Program(
                             app.program.clone(),

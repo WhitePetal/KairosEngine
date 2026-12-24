@@ -34,13 +34,16 @@ mod style;
 use egui::{
     Align2, Context, CornerRadius, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, WidgetText, pos2, vec2,
 };
+use kairos_editor_core::external_launchers::ask_candidates;
 use kairos_editor_core::project::search::{SearchQuery, SearchScope};
 use kairos_editor_core::project::{
     CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateEntry, CreateKind,
     FileName, MovePlan, MoveRefusal, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath,
     SelectMode, accepts_drop, plan_move,
 };
-use kairos_editor_core::{Action, ProjectAction};
+use kairos_editor_core::{
+    Action, AskCandidate, DetectedAppKind, ExternalLaunchersState, ProjectAction, ResolvedTarget,
+};
 use kairos_editor_widgets::button::{Button, ButtonStyle};
 use kairos_editor_widgets::color::ColorExt;
 use kairos_editor_widgets::menu::{self, MenuStyle};
@@ -52,6 +55,7 @@ use kairos_editor_widgets::style::StyleFile;
 use kairos_editor_widgets::text::TextStyle;
 use kairos_editor_widgets::tree::{TreeOutput, TreeView};
 use kairos_editor_widgets::ui_image;
+use strum::IntoEnumIterator;
 
 use self::content::{ContentOutput, ContentState};
 use self::rows::{Icons, ProjectRows};
@@ -834,6 +838,7 @@ impl Panel for ProjectPanel {
         row_context_menu(
             ui,
             project,
+            &frame.state.external_launchers,
             menu,
             search,
             rename,
@@ -1214,6 +1219,19 @@ fn row_actions(
 /// command instead of mutating panel state mid-popup; the panel applies it once
 /// the menu has closed.
 enum MenuCommand {
+    /// The selection this menu should open: files, or one folder to enter.
+    Open {
+        targets: Vec<RelPath>,
+    },
+    /// One chosen application for one file, this time only.
+    OpenWith {
+        path: RelPath,
+        target: ResolvedTarget,
+    },
+    /// The native picker behind Open With -> Choose program….
+    OpenWithBrowse {
+        path: RelPath,
+    },
     Create {
         parent: RelPath,
         name: &'static str,
@@ -1242,6 +1260,7 @@ enum MenuCommand {
 fn row_context_menu(
     ui: &mut Ui,
     project: &ProjectState,
+    external: &ExternalLaunchersState,
     menu: &mut Option<RowMenu>,
     search: &mut SearchState,
     rename: &mut Option<RenameEdit>,
@@ -1270,6 +1289,38 @@ fn row_context_menu(
         path.parent().unwrap_or_default()
     };
     let is_root = path.is_root();
+    // The menu's Open commands act on the selection when the clicked row is
+    // already part of it (the same rule Delete follows), otherwise just the
+    // clicked row. Open With is the exception: it is only offered for one file.
+    let open_targets = if background {
+        // The content background's menu belongs to the active folder, not a
+        // selected row: there is nothing new for Open to do there.
+        Vec::new()
+    } else {
+        selection_targets(project, &path)
+    };
+    let single_file = open_targets.len() == 1
+        && project
+            .tree
+            .get(&open_targets[0])
+            .is_some_and(|node| !node.is_folder());
+    let single_folder = open_targets.len() == 1
+        && !is_root
+        && project
+            .tree
+            .get(&open_targets[0])
+            .is_some_and(Node::is_folder);
+    // A multi-selection may contain files and folders. The files open (each by
+    // its own effective target); folders are not batch-navigated — only the
+    // one-folder case has an unambiguous "enter it" meaning.
+    let can_open = single_file
+        || single_folder
+        || open_targets.iter().any(|target| {
+            project
+                .tree
+                .get(target)
+                .is_some_and(|node| !node.is_folder())
+        });
 
     let mut command: Option<MenuCommand> = None;
     let mut open = state.open;
@@ -1277,6 +1328,27 @@ fn row_context_menu(
     // Whether the popup was shown this pass is egui's business; the caller only
     // reads the open flag back.
     let _ = menu::context_menu(ui, &menu_style, &path, pos, &mut open, |ui| {
+        if can_open && menu::menu_item(ui, "Open").clicked() {
+            command = Some(MenuCommand::Open {
+                targets: open_targets.clone(),
+            });
+        }
+        if single_file {
+            let file = open_targets[0].clone();
+            let mut chosen = None;
+            let mut browse = false;
+            let _ = menu::submenu(ui, "Open With", |ui| {
+                open_with_menu(ui, external, &mut chosen, &mut browse);
+            });
+            if let Some(target) = chosen {
+                command = Some(MenuCommand::OpenWith { path: file, target });
+            } else if browse {
+                command = Some(MenuCommand::OpenWithBrowse { path: file });
+            }
+        }
+        if can_open {
+            menu::menu_separator(ui);
+        }
         menu::submenu(ui, "Create", |ui| {
             create_menu(
                 ui,
@@ -1324,6 +1396,71 @@ fn row_context_menu(
             delete_confirm,
             out,
         );
+    }
+}
+
+/// The paths a selection-scoped menu command targets: the whole selection when
+/// the clicked row is part of it, otherwise only the clicked row.
+fn selection_targets(project: &ProjectState, path: &RelPath) -> Vec<RelPath> {
+    if project.view.selection.contains(path) {
+        project.view.selection.iter().cloned().collect()
+    } else {
+        vec![path.clone()]
+    }
+}
+
+/// One file's `Open With` submenu: the same candidate set as the Ask chooser,
+/// with the detected editors grouped the way External Launchers groups them.
+///
+/// `System default`, every detected app, every configured program not already
+/// in that list, and `Choose program…`. These are the Ask chooser's candidates
+/// exactly (`ask_candidates`), so the one-time menu offers no fewer choices;
+/// `Ask every time` and `Follow default` are settings, not one-open choices.
+fn open_with_menu(
+    ui: &mut Ui,
+    state: &ExternalLaunchersState,
+    chosen: &mut Option<ResolvedTarget>,
+    browse: &mut bool,
+) {
+    let candidates = ask_candidates(state);
+
+    if let Some(system) = candidates
+        .iter()
+        .find(|candidate| matches!(&candidate.target, ResolvedTarget::SystemDefault))
+        && menu::menu_item(ui, &system.label).clicked()
+    {
+        *chosen = Some(system.target.clone());
+    }
+
+    for kind in DetectedAppKind::iter() {
+        let group: Vec<&AskCandidate> = candidates
+            .iter()
+            .filter(|candidate| candidate.kind == Some(kind))
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        let label = kind.to_string();
+        let _ = menu::submenu(ui, &label, |ui| {
+            for candidate in group {
+                if menu::menu_item(ui, &candidate.label).clicked() {
+                    *chosen = Some(candidate.target.clone());
+                }
+            }
+        });
+    }
+
+    for candidate in candidates.iter().filter(|candidate| {
+        candidate.kind.is_none() && !matches!(&candidate.target, ResolvedTarget::SystemDefault)
+    }) {
+        if menu::menu_item(ui, &candidate.label).clicked() {
+            *chosen = Some(candidate.target.clone());
+        }
+    }
+
+    menu::menu_separator(ui);
+    if menu::menu_item(ui, "Choose program…").clicked() {
+        *browse = true;
     }
 }
 
@@ -1383,6 +1520,40 @@ fn apply_menu_command(
     out: &mut UiOut,
 ) {
     match command {
+        MenuCommand::Open { targets } => {
+            if let [only] = targets.as_slice()
+                && project.tree.get(only).is_some_and(Node::is_folder)
+            {
+                // A single folder's Open is Enter: the same Navigate as a
+                // double-click. Batch navigation would have no unambiguous
+                // current folder, so only selected files are opened in a
+                // multi-selection (the menu only offers it for one folder).
+                out.push(Action::Project(ProjectAction::Navigate {
+                    path: only.clone(),
+                }));
+            } else {
+                for path in targets {
+                    if project
+                        .tree
+                        .get(&path)
+                        .is_some_and(|node| !node.is_folder())
+                    {
+                        out.push(Action::Project(ProjectAction::OpenRequested { path }));
+                    }
+                }
+            }
+        }
+        MenuCommand::OpenWith { path, target } => {
+            out.push(Action::Project(ProjectAction::OpenWithRequested {
+                path,
+                target,
+            }));
+        }
+        MenuCommand::OpenWithBrowse { path } => {
+            out.push(Action::Project(ProjectAction::OpenWithBrowseRequested {
+                path,
+            }));
+        }
         MenuCommand::Create { parent, name, kind } => {
             if pane == Pane::Content {
                 // Creating from the content pane leaves the search so the new
@@ -2609,6 +2780,7 @@ mod tests {
     use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput};
     use kairos_editor_core::EditorState;
     use kairos_editor_core::project::{NodeKind, ScanEntry};
+    use kairos_editor_core::{DetectedApp, LauncherKey, LauncherProgram, LauncherTarget};
     use kairos_editor_widgets::modal::ModalStyle;
     use kairos_editor_widgets::style::Style;
 
@@ -3052,6 +3224,20 @@ mod tests {
         actions
             .iter()
             .any(|action| action == &Action::Project(wanted.clone()))
+    }
+
+    fn detected_app(
+        id: &'static str,
+        label: &'static str,
+        kind: DetectedAppKind,
+        path: &'static str,
+    ) -> DetectedApp {
+        DetectedApp {
+            id,
+            label,
+            kind,
+            program: LauncherProgram::new(label, path),
+        }
     }
 
     #[test]
@@ -3999,6 +4185,226 @@ mod tests {
                 "the row menu is missing {label}: {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_file_context_menu_offers_open_and_open_with_before_create() {
+        let mut harness = ProjectHarness::new(&["res"]);
+        let actions = harness.right_click(row_center(2));
+        harness.apply(&actions);
+        harness.time += 2.0;
+
+        let texts = harness.texts();
+        for label in ["Open", "Open With", "Create"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the file menu is missing {label}: {texts:?}"
+            );
+        }
+        let open = harness
+            .text_rect(Vec::new(), "Open")
+            .expect("the file menu paints Open");
+        let create = harness
+            .text_rect(Vec::new(), "Create")
+            .expect("the file menu paints Create");
+        assert!(
+            open.top() < create.top(),
+            "Open and Open With lead the menu: open={open:?}, create={create:?}"
+        );
+
+        let actions = harness.click_text("Open");
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::OpenRequested {
+                    path: rel("res/readme.md"),
+                }
+            ),
+            "Open is the same request as double-click: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_folder_gets_open_but_not_open_with_and_background_gets_neither() {
+        let mut harness = ProjectHarness::new(&[]);
+        let actions = harness.right_click(row_center(0));
+        harness.apply(&actions);
+        harness.time += 2.0;
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "Open"));
+        assert!(
+            !texts.iter().any(|text| text == "Open With"),
+            "Open With is the file-only command: {texts:?}"
+        );
+        let actions = harness.click_text("Open");
+        assert!(
+            has(&actions, &ProjectAction::Navigate { path: rel("res") }),
+            "a folder's Open is the double-click's Enter: {actions:?}"
+        );
+
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.frame_output(Vec::new());
+        let _ = harness.right_click(pos2(600.0, 400.0));
+        harness.time += 2.0;
+        let texts = harness.texts();
+        for label in ["Open", "Open With"] {
+            assert!(
+                !texts.iter().any(|text| text == label),
+                "the active-folder background has no item to open for {label}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_with_lists_every_ask_candidate_in_its_editor_group() {
+        let mut harness = ProjectHarness::new(&["res"]);
+        let cursor = detected_app(
+            "cursor",
+            "Cursor",
+            DetectedAppKind::ScriptEditor,
+            "/Applications/Cursor.app",
+        );
+        let blender = detected_app(
+            "blender",
+            "Blender",
+            DetectedAppKind::ArtEditor,
+            "/Applications/Blender.app",
+        );
+        let custom = LauncherProgram::new("My Editor", "/opt/my-editor");
+        harness.state.external_launchers.detected = vec![cursor.clone(), blender.clone()];
+        harness.state.external_launchers.settings.overrides.insert(
+            LauncherKey::Type("script"),
+            LauncherTarget::Program(custom.clone()),
+        );
+        let settings_before = harness.state.external_launchers.settings.clone();
+
+        let actions = harness.right_click(row_center(2));
+        harness.apply(&actions);
+        harness.time += 2.0;
+        let _ = harness.click_text("Open With");
+        harness.time += 2.0;
+
+        let texts = harness.texts();
+        for label in [
+            "System default",
+            "Script Editor",
+            "3D Editor",
+            "My Editor",
+            "Choose program…",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "Open With is missing the Ask candidate {label}: {texts:?}"
+            );
+        }
+        for label in ["Ask every time", "Follow default"] {
+            assert!(
+                !texts.iter().any(|text| text == label),
+                "Open With must not offer a settings change: {texts:?}"
+            );
+        }
+
+        let _ = harness.click_text("Script Editor");
+        harness.time += 2.0;
+        assert!(harness.texts().iter().any(|text| text == "Cursor"));
+        let actions = harness.click_text("Cursor");
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::OpenWithRequested {
+                    path: rel("res/readme.md"),
+                    target: ResolvedTarget::Program(cursor.program.clone()),
+                }
+            ),
+            "picking a detected app opens the file once with it: {actions:?}"
+        );
+        assert_eq!(
+            harness.state.external_launchers.settings, settings_before,
+            "a one-time Open With must not rewrite the launcher default"
+        );
+    }
+
+    #[test]
+    fn open_with_system_default_and_choose_program_are_one_time_project_actions() {
+        let mut harness = ProjectHarness::new(&["res"]);
+        let actions = harness.right_click(row_center(2));
+        harness.apply(&actions);
+        harness.time += 2.0;
+        let _ = harness.click_text("Open With");
+        harness.time += 2.0;
+        let actions = harness.click_text("System default");
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::OpenWithRequested {
+                    path: rel("res/readme.md"),
+                    target: ResolvedTarget::SystemDefault,
+                }
+            ),
+            "System default in Open With is still a one-time target: {actions:?}"
+        );
+
+        let mut harness = ProjectHarness::new(&["res"]);
+        let actions = harness.right_click(row_center(2));
+        harness.apply(&actions);
+        harness.time += 2.0;
+        let _ = harness.click_text("Open With");
+        harness.time += 2.0;
+        let actions = harness.click_text("Choose program…");
+        assert!(
+            has(
+                &actions,
+                &ProjectAction::OpenWithBrowseRequested {
+                    path: rel("res/readme.md"),
+                }
+            ),
+            "Choose program… requests the one-time picker for this file: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_multi_selection_opens_each_selected_file_and_has_no_open_with() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        harness.state.project.view.selection = [
+            rel("res/models"),
+            rel("res/readme.md"),
+            rel("res/models/Suzanne.png"),
+        ]
+        .into_iter()
+        .collect();
+        let readme = harness
+            .content_text_rect("readme")
+            .expect("the readme cell is painted");
+        let _ = harness.right_click(readme.center());
+        harness.time += 2.0;
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "Open"));
+        assert!(
+            !texts.iter().any(|text| text == "Open With"),
+            "a multi-selection has no single-file Open With: {texts:?}"
+        );
+
+        let actions = harness.click_text("Open");
+        assert!(has(
+            &actions,
+            &ProjectAction::OpenRequested {
+                path: rel("res/readme.md"),
+            }
+        ));
+        assert!(has(
+            &actions,
+            &ProjectAction::OpenRequested {
+                path: rel("res/models/Suzanne.png"),
+            }
+        ));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Project(ProjectAction::Navigate { .. }))),
+            "a mixed selection only opens its files; folders are not batch-navigated: {actions:?}"
+        );
     }
 
     /// The Create submenu is the type table's data, not a hardcoded list: the
