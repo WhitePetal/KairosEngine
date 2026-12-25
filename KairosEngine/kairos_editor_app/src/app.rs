@@ -988,6 +988,12 @@ fn describe(action: &Action) -> String {
             AssetLibrariesAction::AddLocalCompleted { binding, .. } => {
                 format!("asset library added: {}", binding.id)
             }
+            AssetLibrariesAction::CreateLocalLibraryRequested { name } => {
+                format!("asset libraries: create local library requested: {name}")
+            }
+            AssetLibrariesAction::CreateLocalLibraryCompleted { binding, .. } => {
+                format!("asset library created: {}", binding.id)
+            }
             AssetLibrariesAction::Failed { message } => {
                 format!("asset libraries failed: {message}")
             }

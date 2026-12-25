@@ -66,12 +66,13 @@ impl FromStr for LibraryId {
     }
 }
 
-/// A slash-separated path relative to a library's content root.
+/// A slash-separated path relative to a library-owned base directory.
 ///
 /// The index format is portable text: `/` is the only separator, the path is
 /// never absolute, and `.`/`..`/empty segments are rejected. The type is the
 /// narrow waist that keeps a library's index from naming a file outside its
-/// content root. Filesystem lookup still has to reject symlink escapes — a
+/// content root. In a manifest, `icon` uses the library root as its base.
+/// Filesystem lookup still has to reject symlink escapes — a
 /// lexical path cannot know what a link points at.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
@@ -187,6 +188,11 @@ pub struct LibraryManifest {
     pub id: LibraryId,
     /// Human-readable display name.
     pub name: String,
+    /// Optional display icon, relative to the library root (for example
+    /// `icon.png`). The editor shows it in the library list and detail pane;
+    /// when it is absent or unreadable the engine icon is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<LibraryPath>,
     /// Optional one-line description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -257,6 +263,7 @@ mod tests {
 format_version = 1
 id = "7f4e0a4e-0e23-4a8e-9d6d-3a6c1f5b8c21"
 name = "Harbor Kit"
+icon = "icon.png"
 description = "Docks, crates and lanterns."
 content_root = "assets"
 "#;
@@ -265,6 +272,7 @@ content_root = "assets"
     fn manifest_round_trips_and_validates() {
         let manifest = LibraryManifest::parse(SAMPLE).expect("sample manifest");
         assert_eq!(manifest.name, "Harbor Kit");
+        assert_eq!(manifest.icon.as_ref().unwrap().as_str(), "icon.png");
         assert_eq!(
             manifest.id.to_string(),
             "7f4e0a4e-0e23-4a8e-9d6d-3a6c1f5b8c21"
@@ -304,6 +312,24 @@ content_root = "assets"
                 "content_root = \"assets\"",
                 &format!("content_root = \"{bad}\""),
             );
+            assert!(
+                LibraryManifest::parse(&text).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn icon_is_optional_but_must_be_a_library_root_relative_path() {
+        let without = SAMPLE.replace("icon = \"icon.png\"\n", "");
+        assert_eq!(
+            LibraryManifest::parse(&without)
+                .expect("icon is optional")
+                .icon,
+            None
+        );
+        for bad in ["", "/icon.png", "../icon.png", "icons\\icon.png"] {
+            let text = SAMPLE.replace("icon = \"icon.png\"", &format!("icon = \"{bad}\""));
             assert!(
                 LibraryManifest::parse(&text).is_err(),
                 "{bad:?} must be rejected"

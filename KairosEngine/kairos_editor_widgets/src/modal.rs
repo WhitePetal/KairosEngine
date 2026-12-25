@@ -233,7 +233,8 @@ impl ModalStyle {
     }
 }
 
-/// One dialog: title, one paragraph of body text and a button row.
+/// One dialog: title, a body (one paragraph or caller-drawn content) and a
+/// button row.
 pub struct Modal<'a> {
     id_salt: &'a str,
     title: &'a str,
@@ -268,7 +269,7 @@ impl<'a> Modal<'a> {
     /// The dialog is centred and cannot be moved; use
     /// [`Self::show_draggable`] when it should behave like a window.
     pub fn show(self, ui: &mut Ui, style: &ModalStyle) -> Option<ModalChoice> {
-        self.show_with(ui, style, None)
+        self.show_with(ui, style, None, None)
     }
 
     /// Draw the dialog and let its title strip drag it away from the centre.
@@ -284,7 +285,27 @@ impl<'a> Modal<'a> {
         style: &ModalStyle,
         offset: &mut Vec2,
     ) -> Option<ModalChoice> {
-        self.show_with(ui, style, Some(offset))
+        self.show_with(ui, style, Some(offset), None)
+    }
+
+    /// Draw the dialog with caller-drawn content in place of the body text.
+    ///
+    /// This is the form-dialog entry point: the caller fills the fixed-width
+    /// body with fields and its own inline messages, while the title strip,
+    /// Escape dismissal, backdrop blocking and the button row still come from
+    /// this shared widget. The `body` passed to [`Self::new`] is ignored.
+    ///
+    /// The content is drawn before the button row, so a text field can own the
+    /// keyboard and a caller can still react to the returned [`ModalChoice`].
+    /// It is `FnMut` because egui may run a pass more than once; callers must
+    /// not treat one call as exactly one frame.
+    pub fn show_ui(
+        self,
+        ui: &mut Ui,
+        style: &ModalStyle,
+        mut add_contents: impl FnMut(&mut Ui),
+    ) -> Option<ModalChoice> {
+        self.show_with(ui, style, None, Some(&mut add_contents))
     }
 
     fn show_with(
@@ -292,6 +313,7 @@ impl<'a> Modal<'a> {
         ui: &mut Ui,
         style: &ModalStyle,
         mut drag_offset: Option<&mut Vec2>,
+        mut add_contents: Option<&mut dyn FnMut(&mut Ui)>,
     ) -> Option<ModalChoice> {
         let ctx = ui.ctx().clone();
         let id = ui.scope_id().with(("kairos.modal", self.id_salt));
@@ -410,10 +432,14 @@ impl<'a> Modal<'a> {
                             ui.add_space(style.body_gap);
                         }
 
-                        let text = TextStyle::sized(style.text, style.text_size);
-                        let galley = text.layout_wrapped(ui, self.body, width);
-                        let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-                        ui.painter().galley(rect.min, galley, style.text);
+                        if let Some(add_contents) = add_contents.as_deref_mut() {
+                            add_contents(ui);
+                        } else {
+                            let text = TextStyle::sized(style.text, style.text_size);
+                            let galley = text.layout_wrapped(ui, self.body, width);
+                            let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                            ui.painter().galley(rect.min, galley, style.text);
+                        }
                         ui.add_space(style.footer_gap);
 
                         choice = self.button_row(ui, style);
@@ -490,7 +516,7 @@ impl<'a> Modal<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Vec2};
+    use egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 
     const CANVAS: Vec2 = vec2(640.0, 420.0);
     const BUTTONS: [ModalButton<'static>; 2] = [
@@ -631,6 +657,41 @@ mod tests {
     fn a_shown_dialog_reports_no_choice() {
         let mut harness = Harness::new();
         assert_eq!(harness.frame_output(Vec::new()).1, None);
+    }
+
+    #[test]
+    fn custom_content_replaces_the_body_text_and_keeps_the_buttons() {
+        let harness = Harness::new();
+        let style = harness.style.clone();
+        let mut content_drawn = 0;
+        let mut choice = None;
+        let mut run = |time: f64| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, CANVAS)),
+                time: Some(time),
+                ..Default::default()
+            };
+            crate::test_util::run_ui(&harness.ctx, input, |ui| {
+                choice = Modal::new("custom", "Create", "ignored body")
+                    .buttons(&[
+                        ModalButton::new("Cancel", ModalRole::Default),
+                        ModalButton::new("OK", ModalRole::Default),
+                    ])
+                    .show_ui(ui, &style, |ui| {
+                        ui.label("Custom field label");
+                        content_drawn += 1;
+                    });
+            })
+        };
+        // The first pass registers the modal's area and starts its fade; the
+        // second pass paints the settled content.
+        let _ = run(10.0);
+        let output = run(11.0);
+        assert!(painted_text_rect(&output, "Custom field label").is_some());
+        assert!(painted_text_rect(&output, "ignored body").is_none());
+        assert!(painted_text_rect(&output, "OK").is_some());
+        assert_eq!(choice, None);
+        assert!(content_drawn > 0);
     }
 
     #[test]

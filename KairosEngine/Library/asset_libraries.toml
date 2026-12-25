@@ -1,0 +1,22 @@
+version = 1
+
+[[libraries]]
+id = "2c823e38-32dd-478a-8df5-c363f97da1f9"
+
+[libraries.source]
+type = "local"
+path = "/Users/baiaoxiang/Downloads/TestLocalLibrary"
+
+[[libraries]]
+id = "397ee1df-86fc-4365-b148-caedc7487396"
+
+[libraries.source]
+type = "local"
+path = "/Users/baiaoxiang/Downloads/TestLocalLibrary/TestLocalLibrary2"
+
+[[libraries]]
+id = "6e5acdbd-dd81-4bbb-8936-b0ac30f9e224"
+
+[libraries.source]
+type = "local"
+path = "/Users/baiaoxiang/Downloads/TestLocalLibrary3"

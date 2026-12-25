@@ -99,11 +99,18 @@ Status: accepted
 - `Cargo.toml` 新增 workspace 成员 `kairos_editor_asset_library`；app、core、component
   各加一个单向依赖（domain/material 既有方向不变）；没有修改 `kairos_asset`、
   `AssetMeta`、`AssetRef`、`ProjectAssetResolver`。
-- 新管理面板 `Assets ▸ Asset Libraries…`：列出绑定、名称、来源、revision、条目/
-  可导入计数、诊断与可折叠条目；提供 `Add Local Folder…`、`Refresh`、`Remove`。
-  绑定与扫描在 boot 进入 inbox；扫描完成按 generation 合并。
-- 目前只有 M0 契约与 M1 本地库/绑定；搜索（M2）、Import（M3）、Update/Publish
-  本地库（M4）、Git 来源（M5）仍未实现。`kairos.library.index` 的生成动作
-  （Initialize as Library…）留到后续；本阶段能读、能核对，测试构造索引验证 stale。
+- 新管理面板 `Assets ▸ Asset Libraries…`：单列可选列表（`+` / `−` 贴在列表右下角，
+  同一共享 List 控件的页脚样式；`+` 菜单直接是 `Add Local Library…` / `Create Local
+  Library…`，两项用分隔线隔开，`−` 只解除选中绑定），下方是
+  选中库的来源/scope、LibraryId、revision、条目/可导入计数、诊断与可折叠条目；
+  `Refresh` 在详情里。`Create Local Library…` 在用户选定的父目录下以库名新建文件夹，
+  写 manifest、空索引、`res` 内容根、`scripts/` 和作为默认 `icon.png` 的引擎图标，
+  再自动写本机绑定；不复制引擎工程。库列表和详情都显示 manifest 的 `icon`（相对库根，
+  可选），缺失时回退引擎图标。绑定文件问题、操作失败和扫描/索引错误都通过模态错误弹窗
+  报告，确认后在错误仍存在期间不再重复弹出。绑定与扫描在 boot 进入 inbox；扫描完成按
+  generation 合并。
+- 目前只有 M0 契约与 M1 本地库/绑定，以及 Create Local Library；搜索（M2）、Import（M3）、
+  Update/Publish 本地库（M4）、Git 来源（M5）仍未实现。对已有目录的
+  `Initialize as Library…` 仍留到后续；本阶段能读、能核对索引，测试构造索引验证 stale。
 - ADR 0021/0022 的资产身份、`AssetRef` 与单一 `.meta` 模型保持有效；本决定只加
   编辑器侧的发现/导入来源，不改变运行时资产模型。

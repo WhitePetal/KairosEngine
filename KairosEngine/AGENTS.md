@@ -15,3 +15,5 @@ Multi-context layout: `CONTEXT-MAP.md` at the repo root points at one `CONTEXT.m
 ### Testing after implementation
 
 Test only the crate you changed: `cargo test-crate <crate>`. Never run bare `cargo test` from the workspace root, and do not run `cargo test-full` (~183s) — the full suite is the merge gate, not your verification step. If you changed a crate that others depend on, add `cargo check --workspace --all-targets`. See `docs/agents/testing.md`.
+
+### Type-Driven Design (TDD)

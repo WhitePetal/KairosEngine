@@ -8,11 +8,19 @@
 > editor crate，来源记录不再写 `.meta`；⑤ 为避免与 Blender Link 混淆，原 `LibraryLink`
 > 改称 `LibraryBinding`（资产库绑定），「链接资产库」一律叫「绑定资产库」。
 >
-> **进展（2026-12-22）**：R1–R4 已拍板，系统级决定见
+> **进展（2026-12-25）**：R1–R4 已拍板，系统级决定见
 > [ADR 0023](../../adr/0023-editor-only-asset-libraries.md)。已落地 **M0 契约冻结**与
 > **M1 本地库与绑定**：`kairos_editor_asset_library`（摘要/依赖契约/碰撞与更新状态机）、
-> 本地目录容错扫描 + 索引核对、共享/本机绑定文件，以及最小管理器
-> （`Assets ▸ Asset Libraries…`：Add Local Folder / Refresh / Remove）。M2–M5 与
+> 本地目录容错扫描 + 索引核对、共享/本机绑定文件。管理器（`Assets ▸ Asset
+> Libraries…`）是 Blender 式的单列可选列表 + 选中项详情；`+` / `−` 是贴在列表
+> 右下角的两个相邻格子（同共享 List 控件），
+> `+` 菜单只有 `Add Local Library…` / `Create Local Library…`，`−` 只解除选中绑定；
+> 绑定文件的读取问题、操作失败和扫描/索引错误用同一个明确的模态弹窗报告，不再在面板
+> 里塞警告行（输入框的即时校验仍在表单字段下）。
+> Refresh 在详情里。`Create Local Library…` 输入名称后选一个父目录，自动建
+> `<父目录>/<名称>/`（manifest、空索引、`res` 内容根、`scripts/`、默认的引擎图标
+> `icon.png`）并建立本机绑定；不复制引擎工程。库的 `icon` 可选字段（相对库根）用于
+> 列表和详情的图标，缺失时回退引擎图标。M2–M5 与对已有目录的
 > `Initialize as Library…` 尚未实现。
 >
 > **第三轮补充**：v1 仍不做代码模块 / Prefab 脚本组件，但把它们要用的依赖边、versioned
@@ -196,6 +204,7 @@ harbor-kit/
 format_version = 1
 id = "7f4e0a4e-0e23-4a8e-9d6d-3a6c1f5b8c21"   # LibraryId，创建后永不变
 name = "Harbor Kit"
+icon = "icon.png"                                # 可选；相对库根，缺失回退引擎图标
 description = "码头与港湾题材的材质、模型和贴图。"
 content_root = "assets"                          # 相对库根；可指向现有项目的 res
 ```
@@ -204,6 +213,9 @@ content_root = "assets"                          # 相对库根；可指向现�
   依赖边、源文件产物组、文件 → 摘要表放在 `kairos.library.index`；它**不含文件字节**。
   这份索引由发布者/`Initialize as Library…` 生成，让远端只需要取这份小元数据就能搜索、
   展示和出计划。
+- 可选的 `icon` 是库根相对路径（如 `icon.png`），只用于资产管理器列表与详情里的图标；
+  文件缺失/不可读或字段未写时显示引擎图标。新建本地库会复制引擎图标为库根的
+  `icon.png` 并把字段指向它，所以库搬家或复制后图标仍属于库自己。
 - **`.meta` + 文件字节才是权威，索引是派生物。** 用完整本地内容重新扫描时，结果必须
   与索引一致；不一致（比如作者改了文件却忘了重新生成索引）报 `IndexStale`，不悄悄相信
   索引，也不拿 stale 快照导入。搜索可以展示索引里有什么，但取内容时还要按摘要验证。

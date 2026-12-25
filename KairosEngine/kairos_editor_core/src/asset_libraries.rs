@@ -106,6 +106,15 @@ pub enum AssetLibrariesAction {
         binding: LibraryBinding,
         snapshot: LibrarySnapshot,
     },
+    /// The user asked to create a new local library. The host picks a parent
+    /// folder, creates a new folder named after the library (manifest, index,
+    /// `res` and `scripts`) there, then binds it.
+    CreateLocalLibraryRequested { name: String },
+    /// The host created and bound a new local library.
+    CreateLocalLibraryCompleted {
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+    },
     /// A host operation outside a single row failed (binding-file write, ...).
     Failed { message: String },
     /// The user asked to rescan one library from its source.
@@ -128,6 +137,9 @@ pub enum AssetLibrariesEffect {
     /// Open the native folder picker; on selection the host validates and scans
     /// the library before it writes a binding. Cancelling produces no action.
     ChooseLocalFolder { root: PathBuf },
+    /// Open the native folder picker for the new library's parent. After a
+    /// folder is chosen, the host creates `<parent>/<name>/` and binds it.
+    CreateLocalLibrary { root: PathBuf, name: String },
     /// Scan one local binding's source for `generation`.
     Scan {
         root: PathBuf,
@@ -140,6 +152,36 @@ pub enum AssetLibrariesEffect {
         library: LibraryId,
         scope: BindingScope,
     },
+}
+
+/// Install a local binding's freshly scanned snapshot into the live state.
+///
+/// Add and Create produce the same row: a machine-local binding with one
+/// successful snapshot and no in-flight scan. Replacing an existing row keeps
+/// the "one binding per LibraryId" invariant the merge rule relies on.
+fn install_local_snapshot(
+    libraries: &mut AssetLibrariesState,
+    binding: LibraryBinding,
+    snapshot: LibrarySnapshot,
+) {
+    let generation = libraries.next_generation;
+    let row = LibraryBindingState {
+        binding: binding.clone(),
+        scope: BindingScope::Local,
+        snapshot: Some(snapshot),
+        scanning: false,
+        error: None,
+        generation,
+    };
+    if let Some(existing) = libraries
+        .libraries
+        .iter_mut()
+        .find(|state| state.binding.id == binding.id)
+    {
+        *existing = row;
+    } else {
+        libraries.libraries.push(row);
+    }
 }
 
 /// Applies one Asset Libraries action to the state tree and returns host work.
@@ -202,24 +244,24 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 ));
                 return effects;
             }
-            let generation = libraries.next_generation;
-            let row = LibraryBindingState {
-                binding: binding.clone(),
-                scope: BindingScope::Local,
-                snapshot: Some(snapshot),
-                scanning: false,
-                error: None,
-                generation,
-            };
-            if let Some(existing) = libraries
-                .libraries
-                .iter_mut()
-                .find(|state| state.binding.id == binding.id)
-            {
-                *existing = row;
-            } else {
-                libraries.libraries.push(row);
+            install_local_snapshot(libraries, binding, snapshot);
+        }
+        AssetLibrariesAction::CreateLocalLibraryRequested { name } => {
+            libraries.notice = None;
+            effects.push(Effect::AssetLibraries(
+                AssetLibrariesEffect::CreateLocalLibrary { root, name },
+            ));
+        }
+        AssetLibrariesAction::CreateLocalLibraryCompleted { binding, snapshot } => {
+            libraries.notice = None;
+            if snapshot.manifest.id != binding.id {
+                libraries.notice = Some(format!(
+                    "the created library snapshot names {}, not the binding's {}",
+                    snapshot.manifest.id, binding.id
+                ));
+                return effects;
             }
+            install_local_snapshot(libraries, binding, snapshot);
         }
         AssetLibrariesAction::Failed { message } => {
             libraries.notice = Some(message);
@@ -339,6 +381,7 @@ mod tests {
                 format_version: 1,
                 id,
                 name: name.to_owned(),
+                icon: None,
                 description: None,
                 content_root: LibraryPath::parse("assets").unwrap(),
                 authors: vec![],
@@ -504,6 +547,44 @@ mod tests {
         assert!(row.snapshot.is_some(), "the last snapshot stays visible");
         assert_eq!(row.error.as_deref(), Some("disk offline"));
         assert!(!row.scanning);
+    }
+
+    #[test]
+    fn create_local_library_asks_the_host_and_installs_the_completed_binding() {
+        let mut state = state("/project");
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::CreateLocalLibraryRequested {
+                name: "Harbor Kit".into(),
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::CreateLocalLibrary { root, name }) =
+            &effects[0]
+        else {
+            panic!("expected a create effect: {effects:?}");
+        };
+        assert_eq!(root, &PathBuf::from("/project"));
+        assert_eq!(name, "Harbor Kit");
+        assert!(state.asset_libraries.libraries.is_empty());
+
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::CreateLocalLibraryCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot(id, "Harbor Kit"),
+            },
+        );
+        assert_eq!(state.asset_libraries.libraries.len(), 1);
+        assert_eq!(
+            state.asset_libraries.libraries[0].scope,
+            BindingScope::Local
+        );
+        assert_eq!(
+            state.asset_libraries.libraries[0].display_name(),
+            "Harbor Kit"
+        );
+        assert!(!state.asset_libraries.libraries[0].scanning);
     }
 
     #[test]

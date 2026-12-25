@@ -13,13 +13,28 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use kairos_editor_asset_library::{
-    AssetTypeRegistry, LibraryBinding, LibrarySnapshot, LibrarySource,
+    AssetTypeRegistry, LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE, LibraryBinding, LibraryManifest,
+    LibraryPath, LibrarySnapshot, LibrarySource,
 };
 use kairos_editor_core::{Action, AssetLibrariesAction, AssetLibrariesEffect, LibraryScanFailure};
 
 use super::bindings;
 use super::contracts::builtin_contracts;
 use super::scan;
+
+/// File name of the icon copied into every newly created local library. The
+/// icon is library-owned content, so moving or copying the library carries its
+/// avatar with it; the manifest points at this file relative to the library
+/// root.
+const DEFAULT_LIBRARY_ICON_FILE: &str = "icon.png";
+
+/// The engine icon that seeds a new library, embedded so creation does not
+/// depend on where the editor was launched from (and so tests get the same
+/// bytes). The user may replace the copied `icon.png` later.
+const ENGINE_ICON_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../Preferences/Textures/engine_icon.png"
+));
 
 /// Host side of the Asset Libraries slice.
 pub(crate) struct AssetLibrariesService {
@@ -79,6 +94,12 @@ impl AssetLibrariesService {
             AssetLibrariesEffect::ChooseLocalFolder { root } => {
                 if let Some(path) = pick_folder() {
                     self.spawn_add_local(root, path);
+                }
+                Vec::new()
+            }
+            AssetLibrariesEffect::CreateLocalLibrary { root, name } => {
+                if let Some(path) = pick_create_folder() {
+                    self.spawn_create_local(root, path, name);
                 }
                 Vec::new()
             }
@@ -158,6 +179,27 @@ impl AssetLibrariesService {
             }
         }
     }
+
+    fn spawn_create_local(&mut self, root: PathBuf, directory: PathBuf, name: String) {
+        let contracts = self.contracts.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-create"))
+            .spawn(move || {
+                let action = create_local_library(&root, &directory, &name, &contracts);
+                let _ = sender.send(action);
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job { result: receiver }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::Failed {
+                    message: format!("cannot start the Asset Library create worker: {error}"),
+                });
+                self.jobs.push(Job { result: receiver });
+            }
+        }
+    }
 }
 
 #[cfg(not(test))]
@@ -169,6 +211,18 @@ fn pick_folder() -> Option<PathBuf> {
 
 #[cfg(test)]
 fn pick_folder() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(test))]
+fn pick_create_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Create Local Asset Library: Choose Where to Put It")
+        .pick_folder()
+}
+
+#[cfg(test)]
+fn pick_create_folder() -> Option<PathBuf> {
     None
 }
 
@@ -256,6 +310,111 @@ fn try_add_local_folder(
     };
     bindings::add_local_binding(root, binding.clone())?;
     Ok((binding, snapshot))
+}
+
+/// Creates a new local Asset Library as `<parent>/<name>/` and binds it to the
+/// project.
+///
+/// The new folder holds the library manifest, a fresh (empty) index, the `res`
+/// content root, a `scripts` folder and a copy of the engine icon as its
+/// default `icon.png`. The manifest is written first, then the ordinary add
+/// transaction validates, scans and writes the machine-local binding. Any
+/// failure removes only the `<parent>/<name>/` folder this call created; the
+/// chosen parent directory is never touched.
+fn create_local_library(
+    root: &Path,
+    parent: &Path,
+    name: &str,
+    contracts: &AssetTypeRegistry,
+) -> AssetLibrariesAction {
+    match try_create_local_library(root, parent, name, contracts) {
+        Ok((binding, snapshot)) => {
+            AssetLibrariesAction::CreateLocalLibraryCompleted { binding, snapshot }
+        }
+        Err(message) => AssetLibrariesAction::Failed {
+            message: format!("Create Local Library: {message}"),
+        },
+    }
+}
+
+fn try_create_local_library(
+    root: &Path,
+    parent: &Path,
+    name: &str,
+    contracts: &AssetTypeRegistry,
+) -> Result<(LibraryBinding, LibrarySnapshot), String> {
+    let name = name.trim();
+    // The directory and the manifest display name are the same text, so the
+    // editor's one file-name rule table applies (separators, reserved names,
+    // trailing dots and so on).
+    let folder =
+        kairos_editor_core::project::FileName::parse(name).map_err(|error| error.message())?;
+
+    let parent = fs::canonicalize(parent)
+        .map_err(|error| format!("cannot resolve {}: {error}", parent.display()))?;
+    if !parent.is_dir() {
+        return Err(format!("{} is not a directory", parent.display()));
+    }
+    let project = fs::canonicalize(root)
+        .map_err(|error| format!("cannot resolve {}: {error}", root.display()))?;
+    if parent.starts_with(&project) {
+        return Err(format!(
+            "the new library would be inside the current project root ({})",
+            parent.display()
+        ));
+    }
+
+    let directory = parent.join(folder.as_str());
+    match fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "{} already exists; choose another folder or name",
+                directory.display()
+            ));
+        }
+        Err(error) => {
+            return Err(format!("cannot create {}: {error}", directory.display()));
+        }
+    }
+
+    let manifest = LibraryManifest {
+        format_version: 1,
+        id: kairos_editor_asset_library::LibraryId::new(),
+        name: name.to_owned(),
+        icon: Some(
+            LibraryPath::parse(DEFAULT_LIBRARY_ICON_FILE)
+                .expect("the default icon file name is a valid library path"),
+        ),
+        description: None,
+        content_root: LibraryPath::parse("res").expect("res is a valid content root"),
+        authors: Vec::new(),
+        license: None,
+    };
+    let manifest_path = directory.join(LIBRARY_MANIFEST_FILE);
+    let index_path = directory.join(LIBRARY_INDEX_FILE);
+
+    let result = (|| -> Result<(LibraryBinding, LibrarySnapshot), String> {
+        for folder in ["res", "scripts"] {
+            let path = directory.join(folder);
+            fs::create_dir(&path)
+                .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+        }
+        let icon_path = directory.join(DEFAULT_LIBRARY_ICON_FILE);
+        fs::write(&icon_path, ENGINE_ICON_PNG)
+            .map_err(|error| format!("cannot write {}: {error}", icon_path.display()))?;
+        fs::write(&manifest_path, manifest.to_toml())
+            .map_err(|error| format!("cannot write {}: {error}", manifest_path.display()))?;
+        let snapshot = scan::scan_local_library(root, &directory, None, contracts)?;
+        fs::write(&index_path, snapshot.to_index().serialize())
+            .map_err(|error| format!("cannot write {}: {error}", index_path.display()))?;
+        try_add_local_folder(root, &directory, contracts)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&directory);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -364,5 +523,121 @@ pub(crate) mod tests {
         assert!(
             matches!(second, AssetLibrariesAction::Failed { message } if message.contains("already bound"))
         );
+    }
+
+    #[test]
+    fn create_local_library_writes_the_named_folder_manifest_index_and_binding() {
+        let project = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        // The chosen parent is an ordinary folder; its existing files are not
+        // touched. The new library is a child named after the library.
+        fs::write(parent.path().join("notes.txt"), "hello").unwrap();
+        let action = create_local_library(
+            project.path(),
+            parent.path(),
+            "  Harbor Kit  ",
+            &builtin_contracts(),
+        );
+        let AssetLibrariesAction::CreateLocalLibraryCompleted { binding, snapshot } = action else {
+            panic!("create should complete: {action:?}");
+        };
+        let directory = parent.path().join("Harbor Kit");
+        assert_eq!(snapshot.manifest.name, "Harbor Kit");
+        assert_eq!(snapshot.manifest.id, binding.id);
+        assert_eq!(snapshot.manifest.content_root.as_str(), "res");
+        assert_eq!(
+            snapshot.manifest.icon.as_ref().map(|icon| icon.as_str()),
+            Some("icon.png"),
+            "a new library gets the engine icon by default"
+        );
+        assert_eq!(
+            snapshot.index_state,
+            kairos_editor_asset_library::IndexState::Fresh,
+            "a new library has a generated index that matches its empty content"
+        );
+        assert!(snapshot.entries.is_empty());
+        assert!(directory.join("kairos.library.toml").is_file());
+        assert!(directory.join("kairos.library.index").is_file());
+        assert!(directory.join("res").is_dir());
+        assert!(directory.join("scripts").is_dir());
+        assert_eq!(
+            fs::read(directory.join(DEFAULT_LIBRARY_ICON_FILE)).unwrap(),
+            ENGINE_ICON_PNG,
+            "the default icon is a library-owned copy, not a reference to the editor install"
+        );
+        assert_eq!(
+            fs::read_to_string(parent.path().join("notes.txt")).unwrap(),
+            "hello",
+            "the chosen parent's existing content is untouched"
+        );
+        let loaded = bindings::load_binding_files(project.path());
+        assert_eq!(loaded.bindings.len(), 1);
+        assert_eq!(loaded.bindings[0].1.id, binding.id);
+    }
+
+    #[test]
+    fn create_local_library_refuses_an_existing_name_and_a_parent_inside_the_project() {
+        let project = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let first = create_local_library(
+            project.path(),
+            parent.path(),
+            "Harbor Kit",
+            &builtin_contracts(),
+        );
+        assert!(matches!(
+            first,
+            AssetLibrariesAction::CreateLocalLibraryCompleted { .. }
+        ));
+        let manifest = fs::read_to_string(parent.path().join("Harbor Kit/kairos.library.toml"))
+            .expect("the first manifest");
+        let second = create_local_library(
+            project.path(),
+            parent.path(),
+            "Harbor Kit",
+            &builtin_contracts(),
+        );
+        assert!(
+            matches!(second, AssetLibrariesAction::Failed { message } if message.contains("already exists"))
+        );
+        assert_eq!(
+            fs::read_to_string(parent.path().join("Harbor Kit/kairos.library.toml")).unwrap(),
+            manifest,
+            "refusing an existing name leaves the existing library untouched"
+        );
+
+        let inside = tempfile::tempdir_in(project.path()).unwrap();
+        let action = create_local_library(
+            project.path(),
+            inside.path(),
+            "Inside",
+            &builtin_contracts(),
+        );
+        assert!(
+            matches!(action, AssetLibrariesAction::Failed { message } if message.contains("inside the current project root"))
+        );
+        assert!(!inside.path().join("Inside").exists());
+    }
+
+    #[test]
+    fn create_local_library_rejects_an_empty_or_unsafe_name_without_touching_the_parent() {
+        let project = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let empty =
+            create_local_library(project.path(), parent.path(), "   ", &builtin_contracts());
+        assert!(
+            matches!(empty, AssetLibrariesAction::Failed { message } if message.contains("cannot be empty"))
+        );
+        let unsafe_name = create_local_library(
+            project.path(),
+            parent.path(),
+            "../Outside",
+            &builtin_contracts(),
+        );
+        assert!(
+            matches!(unsafe_name, AssetLibrariesAction::Failed { message } if message.contains("cannot contain"))
+        );
+        assert!(fs::read_dir(parent.path()).unwrap().next().is_none());
+        assert!(!project.path().join("Library/asset_libraries.toml").exists());
     }
 }
