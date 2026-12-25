@@ -25,7 +25,7 @@ use kairos_editor_asset_library::{
     BindingScope, LibraryBinding, LibraryId, LibrarySnapshot, LibrarySource,
 };
 
-use crate::project::{CreateKind, FileName, FileTypeRegistry, RelPath};
+use crate::project::{CreateKind, FileName, FileTypeRegistry, RelPath, TagPath};
 use crate::{EditorState, Effect};
 
 /// The Asset Libraries slice of [`EditorState`](crate::EditorState).
@@ -120,6 +120,12 @@ pub enum LibraryFileOperation {
     Rename { path: RelPath, name: FileName },
     /// Move entries and their sidecars to the OS recycle bin.
     Delete { paths: Vec<RelPath> },
+    /// Add one Tag to, or remove it from, every named file's `.meta`.
+    SetTag {
+        paths: Vec<RelPath>,
+        tag: TagPath,
+        attach: bool,
+    },
 }
 
 /// Intents produced by the Asset Libraries manager and by its host work.
@@ -187,6 +193,15 @@ pub enum AssetLibrariesAction {
     DeleteEntriesRequested {
         library: LibraryId,
         paths: Vec<RelPath>,
+    },
+    /// Add or remove one Tag on files in this local Library. It changes the
+    /// shared Library source through the same scanning/index gate as the other
+    /// browser edits, so other projects see it after a Refresh.
+    SetTagRequested {
+        library: LibraryId,
+        paths: Vec<RelPath>,
+        tag: TagPath,
+        attach: bool,
     },
     /// A file operation failed before a fresh snapshot could be installed.
     FileOperationFailed {
@@ -544,6 +559,20 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 LibraryFileOperation::Delete { paths },
             );
         }
+        AssetLibrariesAction::SetTagRequested {
+            library,
+            paths,
+            tag,
+            attach,
+        } => {
+            return request_file_operation(
+                libraries,
+                root,
+                file_types,
+                library,
+                LibraryFileOperation::SetTag { paths, tag, attach },
+            );
+        }
         AssetLibrariesAction::FileOperationFailed {
             library,
             generation,
@@ -611,6 +640,22 @@ fn validate_file_operation(
                 }
                 if !library_path_exists(snapshot, path) {
                     return Err(format!("\"{path}\" is not in the current library snapshot"));
+                }
+            }
+        }
+        LibraryFileOperation::SetTag { paths, .. } => {
+            if paths.is_empty() {
+                return Err(String::from("there is nothing selected to tag"));
+            }
+            for path in paths {
+                if !snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.path.as_str() == path.as_str())
+                {
+                    return Err(format!(
+                        "\"{path}\" is not a file in the current library snapshot"
+                    ));
                 }
             }
         }
@@ -770,6 +815,7 @@ mod tests {
         snapshot.files.push(LibraryFile {
             path: LibraryPath::parse("materials/brick.mat").unwrap(),
             digest: FileDigest::from_digest([7; 32]),
+            tags: Vec::new(),
         });
         snapshot
     }
@@ -1343,6 +1389,60 @@ mod tests {
         let row = &state.asset_libraries.libraries[0];
         assert!(row.scanning);
         assert_eq!(row.generation, *generation);
+    }
+
+    #[test]
+    fn setting_a_library_tag_uses_the_same_snapshot_and_scanning_gate() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+        let tag = TagPath::parse("CombatSystem/Buffer").unwrap();
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::SetTagRequested {
+                library: id,
+                paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
+                tag: tag.clone(),
+                attach: true,
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::ApplyFileOperation {
+            operation,
+            generation,
+            ..
+        }) = &effects[0]
+        else {
+            panic!("expected a file operation effect: {effects:?}");
+        };
+        assert_eq!(
+            operation,
+            &LibraryFileOperation::SetTag {
+                paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
+                tag,
+                attach: true,
+            }
+        );
+        assert!(state.asset_libraries.libraries[0].scanning);
+        assert_eq!(state.asset_libraries.libraries[0].generation, *generation);
+
+        // A second request while that operation is scanning is refused.
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::SetTagRequested {
+                library: id,
+                paths: vec![RelPath::parse("materials").unwrap()],
+                tag: TagPath::parse("CombatSystem/Buffer").unwrap(),
+                attach: true,
+            },
+        );
+        assert!(effects.is_empty());
+        assert!(state.asset_libraries.notice.is_some());
     }
 
     #[test]

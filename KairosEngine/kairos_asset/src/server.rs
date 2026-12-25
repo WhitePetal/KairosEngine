@@ -810,27 +810,36 @@ impl AssetServer {
                             error: Box::new(error),
                         }
                     })?;
-                    let loader_name = match minimal.asset {
-                        AssetActionMinimal::Load { loader } => loader,
-                        AssetActionMinimal::Process { .. } => {
+                    match minimal.asset {
+                        // A metadata-only sidecar (for example a tag on a
+                        // script) must behave exactly like no sidecar: use the
+                        // type/extension's default loader and settings.
+                        None => {
+                            let loader = self.find_loader(asset_type_id, asset_path).await?;
+                            let meta = loader.default_meta();
+                            (meta, loader)
+                        }
+                        Some(AssetActionMinimal::Load { loader }) => {
+                            let loader = self.get_asset_loader_with_type_name(&loader).await?;
+                            let meta = loader.deserialize_meta(&meta_bytes).map_err(|error| {
+                                AssetLoadError::DeserializeMeta {
+                                    path: asset_path.clone_owned(),
+                                    error: Box::new(error),
+                                }
+                            })?;
+                            (meta, loader)
+                        }
+                        Some(AssetActionMinimal::Process { .. }) => {
                             return Err(AssetLoadError::CannotLoadProcessedAsset {
                                 path: asset_path.clone_owned(),
                             });
                         }
-                        AssetActionMinimal::Ignore => {
+                        Some(AssetActionMinimal::Ignore) => {
                             return Err(AssetLoadError::CannotLoadIgnoredAsset {
                                 path: asset_path.clone_owned(),
                             });
                         }
-                    };
-                    let loader = self.get_asset_loader_with_type_name(&loader_name).await?;
-                    let meta = loader.deserialize_meta(&meta_bytes).map_err(|error| {
-                        AssetLoadError::DeserializeMeta {
-                            path: asset_path.clone_owned(),
-                            error: Box::new(error),
-                        }
-                    })?;
-                    (meta, loader)
+                    }
                 }
                 Err(AssetReaderError::NotFound(_)) => {
                     let loader = self.find_loader(asset_type_id, asset_path).await?;

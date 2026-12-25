@@ -22,7 +22,7 @@ use kairos_editor_asset_library::{
 };
 use kairos_editor_core::project::search::SearchScope;
 use kairos_editor_core::project::{
-    FileName, Node, NodeKind, ProjectState, ProjectTree, ProjectView, RelPath, ScanEntry,
+    FileName, Node, NodeKind, ProjectState, ProjectTree, ProjectView, RelPath, ScanEntry, TagIndex,
 };
 use kairos_editor_core::{Action, AssetLibrariesAction, LibraryBindingState};
 use kairos_editor_widgets::color::ColorExt;
@@ -38,6 +38,7 @@ use crate::panels::project::rows::{self, Icons, ProjectRows};
 use crate::panels::project::select_all_search_text;
 use crate::panels::project::selection::{SelectGesture, active_directory, selection_targets};
 use crate::panels::project::style::ProjectStyle;
+use crate::panels::project::tag_menu::{self, TagMenuState};
 use crate::panels::project::toolbar;
 use crate::panels::project::{
     ContentState, DeleteDialog, Pane, PendingCreate, RenameEdit, SearchState,
@@ -101,6 +102,7 @@ pub(crate) struct LibraryBrowser {
     rows: ProjectRows,
     content: ContentState,
     search: SearchState,
+    tag_menu: TagMenuState,
     menu: Option<BrowserMenu>,
     rename: Option<RenameEdit>,
     pending_create: Option<PendingCreate>,
@@ -124,6 +126,7 @@ impl Default for LibraryBrowser {
             rows: ProjectRows::default(),
             content: ContentState::default(),
             search,
+            tag_menu: TagMenuState::default(),
             menu: None,
             rename: None,
             pending_create: None,
@@ -148,6 +151,7 @@ impl LibraryBrowser {
         self.rows = ProjectRows::default();
         self.content = ContentState::default();
         self.search.clear();
+        self.tag_menu.reset();
         self.search.scope = SearchScope::All;
         self.menu = None;
         self.rename = None;
@@ -199,6 +203,8 @@ impl LibraryBrowser {
             // which invalidates the row/content caches even when a new
             // snapshot has the same number of nodes.
             self.model.tree.assemble(&entries, &[], false);
+            self.model.tags.index = snapshot_tag_index(snapshot);
+            self.model.tags.ready = true;
             self.prune_view();
             self.revision = Some(snapshot.revision.clone());
             self.directories.clone_from(&snapshot.directories);
@@ -467,13 +473,14 @@ impl LibraryBrowser {
             tree_style.bg = Color32::TRANSPARENT;
             let mut view =
                 TreeView::new("asset-libraries-browser-tree", row_ids, &tree_style, |id| {
-                    rows::row(
+                    rows::row_with_tags(
                         &self.model.tree,
                         &self.model.view,
                         &self.model.file_types,
                         &root_string,
                         icons,
                         id,
+                        &self.model.tags.index,
                     )
                     .unwrap_or_else(rows::missing_row)
                 });
@@ -860,9 +867,11 @@ impl LibraryBrowser {
 
     fn menu(&mut self, ui: &mut Ui, row: &LibraryBindingState, out: &mut UiOut) {
         let Some(menu_state) = self.menu.as_mut() else {
+            self.tag_menu.reset();
             return;
         };
         let mut command = None;
+        let mut tag_action = None;
         let mut open = menu_state.open;
         let target = menu_state.target.clone();
         let directory = menu_state.directory.clone();
@@ -871,6 +880,18 @@ impl LibraryBrowser {
             .as_ref()
             .map(|target| selection_targets(&self.model, target))
             .unwrap_or_default();
+        let tag_targets = delete_targets
+            .iter()
+            .filter(|path| {
+                self.model
+                    .tree
+                    .get(path)
+                    .is_some_and(|node| !node.is_folder())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let all_tags = self.model.tags.index.all_tags();
+        let counts = tag_menu::selected_counts(&self.model.tags.index, &tag_targets);
         let menu_style = MenuStyle::default();
         let mut create_choice = None;
         let _ = menu::context_menu(
@@ -889,6 +910,19 @@ impl LibraryBrowser {
                         &mut create_choice,
                     );
                 });
+                if !tag_targets.is_empty() {
+                    menu::submenu(ui, "Tag", |ui| {
+                        tag_action = tag_menu::contents(
+                            ui,
+                            &mut self.tag_menu,
+                            &all_tags,
+                            &counts,
+                            tag_targets.len(),
+                            true,
+                            row.scanning,
+                        );
+                    });
+                }
                 if let Some(target) = &target
                     && !target.is_root()
                 {
@@ -904,12 +938,24 @@ impl LibraryBrowser {
         if let Some(choice) = create_choice {
             command = Some(BrowserCommand::Create(choice));
         }
+        if let Some(tag_menu::TagMenuAction::Set { tag, attach }) = tag_action {
+            out.push(Action::AssetLibraries(
+                AssetLibrariesAction::SetTagRequested {
+                    library: row.binding.id,
+                    paths: tag_targets.clone(),
+                    tag,
+                    attach,
+                },
+            ));
+        }
         menu_state.open = open && command.is_none();
         if !menu_state.open {
             self.menu = None;
+            self.tag_menu.reset();
         }
         if let Some(command) = command {
             self.menu = None;
+            self.tag_menu.reset();
             self.apply_command(command, row, out);
         }
     }
@@ -1034,6 +1080,22 @@ fn snapshot_entries(snapshot: &LibrarySnapshot) -> Vec<ScanEntry> {
     }));
     entries.extend(files);
     entries
+}
+
+/// Build the browser-local Tag index from the same snapshot as its file tree.
+/// Only this selected Library participates: Tags in the project or in sibling
+/// Libraries never appear in this picker's "existing Tag" list.
+fn snapshot_tag_index(snapshot: &LibrarySnapshot) -> TagIndex {
+    let records = snapshot
+        .files
+        .iter()
+        .filter(|file| !file.tags.is_empty())
+        .filter_map(|file| {
+            let path = RelPath::parse(file.path.as_str()).ok()?;
+            Some((path, file.tags.clone()))
+        })
+        .collect::<Vec<_>>();
+    TagIndex::from_records(records, 1)
 }
 
 fn add_ancestors(set: &mut BTreeSet<RelPath>, path: &RelPath) {

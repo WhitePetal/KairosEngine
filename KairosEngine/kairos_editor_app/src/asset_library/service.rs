@@ -590,6 +590,15 @@ fn try_file_operation(
         ));
     }
 
+    if let LibraryFileOperation::SetTag { paths, tag, attach } = operation {
+        let (_, error) =
+            crate::project::tag_io::write_tags(&canonical_content, paths, tag, *attach);
+        if let Some(error) = error {
+            return Err(error);
+        }
+        return scan_after_edit(root, &canonical_library, binding.id, contracts);
+    }
+
     let kind = match operation {
         LibraryFileOperation::Create { parent, name, kind } => FsOpKind::Create {
             parent: parent.clone(),
@@ -603,6 +612,7 @@ fn try_file_operation(
         LibraryFileOperation::Delete { paths } => FsOpKind::Trash {
             paths: paths.clone(),
         },
+        LibraryFileOperation::SetTag { .. } => unreachable!("handled above"),
     };
     crate::project::fs::execute(&canonical_content, companions, &kind)?;
     scan_after_edit(root, &canonical_library, binding.id, contracts)
@@ -789,7 +799,7 @@ fn try_create_local_library(
 pub(crate) mod tests {
     use super::*;
     use kairos_editor_asset_library::LibraryId;
-    use kairos_editor_core::project::{CreateKind, FileName, RelPath};
+    use kairos_editor_core::project::{CreateKind, FileName, RelPath, TagPath};
     use kairos_engine::asset::import::AssetGuid;
 
     #[test]
@@ -1182,6 +1192,85 @@ pub(crate) mod tests {
             "{:?}",
             repaired.diagnostics
         );
+    }
+
+    #[test]
+    fn a_library_tag_edit_preserves_loader_settings_and_returns_a_fresh_tagged_snapshot() {
+        let project = tempfile::tempdir().unwrap();
+        let library_dir = tempfile::tempdir().unwrap();
+        let id = write_mini_library(library_dir.path());
+        let binding = LibraryBinding::local(id, library_dir.path());
+        fs::create_dir_all(library_dir.path().join("assets/scripts")).unwrap();
+        fs::write(
+            library_dir.path().join("assets/scripts/combat.rs"),
+            b"fn tick() {}",
+        )
+        .unwrap();
+
+        let action = file_operation_action(
+            project.path(),
+            &binding,
+            42,
+            &LibraryPath::parse("assets").unwrap(),
+            &LibraryFileOperation::SetTag {
+                paths: vec![RelPath::parse("scripts/combat.rs").unwrap()],
+                tag: TagPath::parse("CombatSystem/Buffer").unwrap(),
+                attach: true,
+            },
+            &["meta"],
+            &builtin_contracts(),
+        );
+        let AssetLibrariesAction::Scanned {
+            result: Ok(snapshot),
+            ..
+        } = action
+        else {
+            panic!("tagging a source file should succeed: {action:?}");
+        };
+        assert_eq!(snapshot.index_state, IndexState::Fresh);
+        let file = snapshot
+            .file(&LibraryPath::parse("scripts/combat.rs").unwrap())
+            .unwrap();
+        assert_eq!(file.tags, vec!["CombatSystem/Buffer".to_string()]);
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .all(|entry| entry.path.as_str() != "scripts/combat.rs")
+        );
+        let meta =
+            fs::read_to_string(library_dir.path().join("assets/scripts/combat.rs.meta")).unwrap();
+        assert!(meta.contains("CombatSystem/Buffer"));
+
+        let meta_path = library_dir.path().join("assets/materials/brick.mat.meta");
+        let before = fs::read_to_string(&meta_path).unwrap();
+        let action = file_operation_action(
+            project.path(),
+            &binding,
+            43,
+            &LibraryPath::parse("assets").unwrap(),
+            &LibraryFileOperation::SetTag {
+                paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
+                tag: TagPath::parse("CombatSystem/Buffer").unwrap(),
+                attach: true,
+            },
+            &["meta"],
+            &builtin_contracts(),
+        );
+        assert!(matches!(
+            action,
+            AssetLibrariesAction::Scanned { result: Ok(_), .. }
+        ));
+        let after = fs::read_to_string(&meta_path).unwrap();
+        assert!(
+            before.contains("kairos_graphics::material::MaterialLoader"),
+            "{before}"
+        );
+        assert!(
+            after.contains("kairos_graphics::material::MaterialLoader"),
+            "the loader settings must survive a Tag edit: {after}"
+        );
+        assert!(after.contains("CombatSystem/Buffer"));
     }
 
     #[test]

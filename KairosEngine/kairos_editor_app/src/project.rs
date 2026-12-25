@@ -19,6 +19,7 @@
 pub(crate) mod fs;
 pub(crate) mod ignore;
 pub(crate) mod scanner;
+pub(crate) mod tag_io;
 pub(crate) mod thumbnail;
 pub(crate) mod watcher;
 
@@ -29,7 +30,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use kairos_editor_core::project::{
-    FsOp, FsOpId, FsOpKind, FsOutcome, RelPath, ScanPolicy, ScanReason,
+    FileTags, FsOp, FsOpId, FsOpKind, FsOutcome, RelPath, ScanPolicy, ScanReason, TagPath,
 };
 use kairos_editor_core::{Action, ProjectAction, ProjectEffect};
 
@@ -78,6 +79,8 @@ pub(crate) struct ProjectService {
     mode: Mode,
     watcher: Option<watcher::Watcher>,
     scan: Option<ScanJob>,
+    tag_load: Option<TagLoadJob>,
+    tag_write: Option<TagWriteJob>,
     /// Deletes in flight, oldest first.
     ///
     /// A vector rather than the scan's single job: a newer delete must not
@@ -94,6 +97,19 @@ struct ScanJob {
     /// instead of finishing a result that will be discarded.
     cancel: Arc<AtomicBool>,
     result: Receiver<scanner::ScanResult>,
+}
+
+/// One Tag metadata read/write thread. Its worker sends its ready-to-reduce
+/// completion through the receiver, exactly like a finished scan sends
+/// [`ProjectAction::Scanned`].
+struct TagLoadJob {
+    generation: u64,
+    result: Receiver<(Vec<FileTags>, Vec<String>)>,
+}
+
+struct TagWriteJob {
+    generation: u64,
+    result: Receiver<(Vec<FileTags>, Option<String>)>,
 }
 
 /// One delete running on its own thread.
@@ -133,6 +149,8 @@ impl ProjectService {
             mode: Mode::Background,
             watcher,
             scan: None,
+            tag_load: None,
+            tag_write: None,
             trash: Vec::new(),
         };
         let actions = vec![
@@ -153,6 +171,8 @@ impl ProjectService {
             mode: Mode::Inline,
             watcher: None,
             scan: None,
+            tag_load: None,
+            tag_write: None,
             trash: Vec::new(),
         }
     }
@@ -188,6 +208,45 @@ impl ProjectService {
             }
         }
 
+        if let Some(job) = self.tag_load.take() {
+            match job.result.try_recv() {
+                Ok((files, errors)) => actions.push(Action::Project(ProjectAction::TagsLoaded {
+                    generation: job.generation,
+                    files,
+                    errors,
+                })),
+                Err(TryRecvError::Empty) => self.tag_load = Some(job),
+                Err(TryRecvError::Disconnected) => {
+                    actions.push(Action::Project(ProjectAction::TagsLoaded {
+                        generation: job.generation,
+                        files: Vec::new(),
+                        errors: vec![String::from("the tag-load thread stopped without a result")],
+                    }));
+                }
+            }
+        }
+        if let Some(job) = self.tag_write.take() {
+            match job.result.try_recv() {
+                Ok((updates, error)) => {
+                    actions.push(Action::Project(ProjectAction::TagWriteCompleted {
+                        generation: job.generation,
+                        updates,
+                        error,
+                    }))
+                }
+                Err(TryRecvError::Empty) => self.tag_write = Some(job),
+                Err(TryRecvError::Disconnected) => {
+                    actions.push(Action::Project(ProjectAction::TagWriteCompleted {
+                        generation: job.generation,
+                        updates: Vec::new(),
+                        error: Some(String::from(
+                            "the tag-write thread stopped without a result",
+                        )),
+                    }));
+                }
+            }
+        }
+
         // A delete finishes on its own thread; the answer is an ordinary
         // completion, so the reducer cannot tell it from a synchronous one.
         let mut still_running = Vec::with_capacity(self.trash.len());
@@ -207,11 +266,21 @@ impl ProjectService {
         if let Some(watcher) = &self.watcher
             && let Some(changed) = watcher.take_changes()
         {
+            let tag_files = changed
+                .iter()
+                .filter_map(|path| path.as_str().strip_suffix(".meta"))
+                .filter_map(|path| RelPath::parse(path).ok())
+                .collect::<Vec<_>>();
             changed_paths = changed;
             actions.push(Action::Project(ProjectAction::ScanRequested {
                 reason: ScanReason::ExternalChange,
                 focus: None,
             }));
+            if !tag_files.is_empty() {
+                actions.push(Action::Project(ProjectAction::TagFilesChanged {
+                    files: tag_files,
+                }));
+            }
         }
 
         ProjectPoll {
@@ -325,10 +394,105 @@ impl ProjectService {
                 let absolute = root.join(path.as_str());
                 crate::external_launchers::launch::open(&absolute, &target, intent)
             }
+            ProjectEffect::LoadTags {
+                root,
+                generation,
+                files,
+            } => self.execute_tag_load(root, generation, files),
+            ProjectEffect::WriteTags {
+                root,
+                generation,
+                files,
+                tag,
+                attach,
+            } => self.execute_tag_write(root, generation, files, tag, attach),
             // The drag-out is started by the app's EffectExecutor, which owns
             // the window handle the OS drag session needs; this service is
             // never handed it.
             ProjectEffect::DragOut { .. } => Vec::new(),
+        }
+    }
+
+    /// Read one batch of `.meta` files, answering through the normal reducer
+    /// action. Inline mode is what the ProjectService protocol tests use;
+    /// production puts the parse off the frame thread.
+    fn execute_tag_load(
+        &mut self,
+        root: PathBuf,
+        generation: u64,
+        files: Vec<RelPath>,
+    ) -> Vec<Action> {
+        match self.mode {
+            #[cfg(test)]
+            Mode::Inline => {
+                let (updates, errors) = tag_io::read_tags(&root, &files);
+                vec![Action::Project(ProjectAction::TagsLoaded {
+                    generation,
+                    files: updates,
+                    errors,
+                })]
+            }
+            Mode::Background => {
+                let (sender, result) = mpsc::channel();
+                let spawned = std::thread::Builder::new()
+                    .name(String::from("project-tag-load"))
+                    .spawn(move || {
+                        let (updates, errors) = tag_io::read_tags(&root, &files);
+                        let _ = sender.send((updates, errors));
+                    });
+                match spawned {
+                    Ok(_) => {
+                        self.tag_load = Some(TagLoadJob { generation, result });
+                        Vec::new()
+                    }
+                    Err(error) => vec![Action::Project(ProjectAction::TagsLoaded {
+                        generation,
+                        files: Vec::new(),
+                        errors: vec![format!("cannot start the tag-load thread: {error}")],
+                    })],
+                }
+            }
+        }
+    }
+
+    fn execute_tag_write(
+        &mut self,
+        root: PathBuf,
+        generation: u64,
+        files: Vec<RelPath>,
+        tag: TagPath,
+        attach: bool,
+    ) -> Vec<Action> {
+        match self.mode {
+            #[cfg(test)]
+            Mode::Inline => {
+                let (updates, error) = tag_io::write_tags(&root, &files, &tag, attach);
+                vec![Action::Project(ProjectAction::TagWriteCompleted {
+                    generation,
+                    updates,
+                    error,
+                })]
+            }
+            Mode::Background => {
+                let (sender, result) = mpsc::channel();
+                let spawned = std::thread::Builder::new()
+                    .name(String::from("project-tag-write"))
+                    .spawn(move || {
+                        let (updates, error) = tag_io::write_tags(&root, &files, &tag, attach);
+                        let _ = sender.send((updates, error));
+                    });
+                match spawned {
+                    Ok(_) => {
+                        self.tag_write = Some(TagWriteJob { generation, result });
+                        Vec::new()
+                    }
+                    Err(error) => vec![Action::Project(ProjectAction::TagWriteCompleted {
+                        generation,
+                        updates: Vec::new(),
+                        error: Some(format!("cannot start the tag-write thread: {error}")),
+                    })],
+                }
+            }
         }
     }
 
@@ -435,4 +599,65 @@ fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
         .arg(directory)
         .spawn()
         .map(drop)
+}
+
+#[cfg(test)]
+mod tag_service_tests {
+    use super::*;
+    use kairos_editor_core::project::TagPath;
+    use std::time::Instant;
+
+    #[test]
+    fn inline_tag_service_reads_and_writes_through_the_normal_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("combat.rs"), b"fn tick() {}").unwrap();
+        std::fs::write(
+            root.join("combat.rs.meta"),
+            b"(tags: [\"CombatSystem/Buffer\"])",
+        )
+        .unwrap();
+        let mut service = ProjectService::inline();
+        let path = RelPath::parse("combat.rs").unwrap();
+        let actions = service.execute(
+            ProjectEffect::LoadTags {
+                root: root.clone(),
+                generation: 9,
+                files: vec![path.clone()],
+            },
+            Instant::now(),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Project(ProjectAction::TagsLoaded {
+                generation: 9,
+                files,
+                errors,
+            })] if files[0].tags == vec![TagPath::parse("CombatSystem/Buffer").unwrap()]
+                && errors.is_empty()
+        ));
+
+        let actions = service.execute(
+            ProjectEffect::WriteTags {
+                root,
+                generation: 10,
+                files: vec![path],
+                tag: TagPath::parse("CombatSystem/Cooldown").unwrap(),
+                attach: true,
+            },
+            Instant::now(),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Project(ProjectAction::TagWriteCompleted {
+                generation: 10,
+                updates,
+                error: None,
+            })] if updates[0].tags
+                == vec![
+                    TagPath::parse("CombatSystem/Buffer").unwrap(),
+                    TagPath::parse("CombatSystem/Cooldown").unwrap(),
+                ]
+        ));
+    }
 }

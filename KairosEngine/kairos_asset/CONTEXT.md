@@ -187,6 +187,18 @@ record: one entry per asset with its asset guid, kind, source locator and base f
 Where an asset sits inside its source file (for example `mesh/0`). A hint for matching a reimport; never an asset's identity.
 *Avoid*: label, sub-asset id
 
+**File tag** (`TagPath`):
+A file-level label whose identity is its full `/`-separated path, for example
+`CombatSystem/Buffer`. It lives in the top-level `tags` list of the file's
+`.meta`; it is not asset identity, loader settings, or part of `EntryDigest`.
+A tag-only sidecar has no asset action and behaves like no sidecar to the
+asset server. *Avoid*: category, label, project tag table
+
+**Tag index**:
+The derived per-project or per-Library in-memory view of file tags. It is
+rebuilt from `.meta` metadata and is not a second persistent Tag definition
+store. *Avoid*: tag registry, tag database
+
 **Base fingerprint**:
 The `Fingerprint` of an imported asset's content at its last successful sync. Compared with the current source and asset fingerprints to tell which side moved.
 *Avoid*: checksum, version

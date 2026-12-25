@@ -31,9 +31,9 @@ use crate::external_launchers::{
     key_for_path,
 };
 use crate::project::{
-    CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, FsOp, FsOpId, FsOpKind,
-    FsOutcome, MovePlan, MoveRefusal, Node, OpenIntent, ProjectError, ProjectState, ProjectTree,
-    ProjectView, RelPath, ScanReason, ScanState, plan_move,
+    CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, FileTags, FsOp, FsOpId,
+    FsOpKind, FsOutcome, MovePlan, MoveRefusal, Node, OpenIntent, ProjectError, ProjectState,
+    ProjectTree, ProjectView, RelPath, ScanReason, ScanState, TagIndex, TagPath, plan_move,
 };
 use crate::{EditorState, Effect, ProjectAction, ProjectEffect};
 
@@ -65,9 +65,24 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 return Vec::new();
             }
 
+            let old_meta = tag_meta_bases(&project.tree);
             let report = project
                 .tree
                 .assemble(&entries, &project.policy.system_dirs, truncated);
+            let new_meta = tag_meta_bases(&project.tree);
+            for base in old_meta.symmetric_difference(&new_meta) {
+                project.tags.pending.insert(base.clone());
+            }
+            {
+                let tree = &project.tree;
+                project
+                    .tags
+                    .index
+                    .retain_files(|path| tree.find(path).is_some());
+            }
+            if !project.tags.ready && !project.tags.loading {
+                project.tags.pending_full = true;
+            }
             project.scan.running = false;
             project.scan.last_ms = elapsed_ms;
             project.scan.truncated = truncated;
@@ -84,7 +99,7 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 Some(error) => Some(error),
                 None => project.error.take().filter(|error| !error.clears_on_scan),
             };
-            Vec::new()
+            drive_tag_load(project)
         }
         ProjectAction::Select { paths, mode } => {
             state.project.select(&paths, mode);
@@ -154,6 +169,23 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             state.project.view.show_hidden = show_hidden;
             Vec::new()
         }
+        ProjectAction::TagFilesChanged { files } => {
+            state.project.tags.pending.extend(files);
+            drive_tag_load(&mut state.project)
+        }
+        ProjectAction::SetTagRequested { paths, tag, attach } => {
+            set_tag_requested(&mut state.project, paths, tag, attach)
+        }
+        ProjectAction::TagsLoaded {
+            generation,
+            files,
+            errors,
+        } => tags_loaded(&mut state.project, generation, files, errors),
+        ProjectAction::TagWriteCompleted {
+            generation,
+            updates,
+            error,
+        } => tag_write_completed(&mut state.project, generation, updates, error),
         ProjectAction::CollapseAll => {
             // Rows are what the toolbar collapses: the active directory and the
             // selection are the user's place in the project and survive.
@@ -305,6 +337,180 @@ fn request_scan(
         policy: project.policy.clone(),
         generation: project.scan.generation,
     })]
+}
+
+// ---------------------------------------------------------------------------
+// tag index and tag edits
+// ---------------------------------------------------------------------------
+
+/// Every file that currently has a `.meta` companion in the tree.
+///
+/// The set holds the base file path (what Tag reads/writes use); only the
+/// `.meta` suffix is implied, so the host derives the sidecar path exactly as
+/// the asset and library scans do.
+fn tag_meta_bases(tree: &ProjectTree) -> BTreeSet<RelPath> {
+    tree.paths()
+        .filter_map(|path| {
+            let name = path.name();
+            if !name.ends_with(".meta") {
+                return None;
+            }
+            if !tree.get(path).is_some_and(|node| !node.is_folder()) {
+                return None;
+            }
+            let base = path.as_str().strip_suffix(".meta")?;
+            let base = RelPath::parse(base).ok()?;
+            tree.get(&base)
+                .is_some_and(|node| !node.is_folder())
+                .then_some(base)
+        })
+        .collect()
+}
+
+/// Start the next queued Tag metadata read. The reducer only starts one at a
+/// time; a completion calls this again, so changes that landed while it was in
+/// flight cannot be lost.
+fn drive_tag_load(project: &mut ProjectState) -> Vec<Effect> {
+    if project.tags.loading {
+        return Vec::new();
+    }
+    if !project.tags.ready {
+        project.tags.pending_full = true;
+    }
+    if !project.tags.pending_full && project.tags.pending.is_empty() {
+        return Vec::new();
+    }
+    let full = project.tags.pending_full;
+    let files = if full {
+        project.tags.pending.clear();
+        tag_meta_bases(&project.tree)
+            .into_iter()
+            .collect::<Vec<_>>()
+    } else {
+        std::mem::take(&mut project.tags.pending)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    if full && files.is_empty() {
+        // Nothing on disk can contribute a Tag: the empty index is already
+        // the complete answer, so do not bounce an empty read through the host.
+        project.tags.pending_full = false;
+        project.tags.ready = true;
+        return Vec::new();
+    }
+    project.tags.pending_full = false;
+    project.tags.load_generation = project.tags.load_generation.wrapping_add(1);
+    project.tags.loading = true;
+    project.tags.loading_full = full;
+    vec![Effect::Project(ProjectEffect::LoadTags {
+        root: project.root.clone(),
+        generation: project.tags.load_generation,
+        files,
+    })]
+}
+
+fn tags_loaded(
+    project: &mut ProjectState,
+    generation: u64,
+    files: Vec<FileTags>,
+    errors: Vec<String>,
+) -> Vec<Effect> {
+    if !project.tags.loading || generation != project.tags.load_generation {
+        return Vec::new();
+    }
+    project.tags.loading = false;
+    if project.tags.loading_full {
+        let records = files.iter().map(|file| {
+            (
+                file.path.clone(),
+                file.tags.iter().map(ToString::to_string).collect(),
+            )
+        });
+        project.tags.index =
+            TagIndex::from_records(records, project.tags.index.revision().wrapping_add(1));
+        project.tags.ready = true;
+    } else {
+        for file in files {
+            project.tags.index.set_file_tags(file.path, file.tags);
+        }
+    }
+    if !errors.is_empty() {
+        project.error = Some(ProjectError::new(format!(
+            "tag metadata: {}",
+            errors.join("; ")
+        )));
+    }
+    {
+        let tree = &project.tree;
+        project
+            .tags
+            .index
+            .retain_files(|path| tree.find(path).is_some());
+    }
+    drive_tag_load(project)
+}
+
+fn set_tag_requested(
+    project: &mut ProjectState,
+    paths: Vec<RelPath>,
+    tag: TagPath,
+    attach: bool,
+) -> Vec<Effect> {
+    if !project.tags.ready || project.tags.loading {
+        return fail(
+            project,
+            "the Tag index is still loading; try again when it is ready",
+        );
+    }
+    if project.tags.writing {
+        return fail(project, "a Tag update is already in progress");
+    }
+    let tag = project.tags.index.canonical(&tag);
+    let mut files = BTreeSet::new();
+    for path in paths {
+        if !project
+            .tree
+            .get(&path)
+            .is_some_and(|node| !node.is_folder())
+        {
+            continue;
+        }
+        if project.tags.index.contains(&path, &tag) == attach {
+            continue;
+        }
+        files.insert(path);
+    }
+    if files.is_empty() {
+        return Vec::new();
+    }
+    project.tags.write_generation = project.tags.write_generation.wrapping_add(1);
+    project.tags.writing = true;
+    vec![Effect::Project(ProjectEffect::WriteTags {
+        root: project.root.clone(),
+        generation: project.tags.write_generation,
+        files: files.into_iter().collect(),
+        tag,
+        attach,
+    })]
+}
+
+fn tag_write_completed(
+    project: &mut ProjectState,
+    generation: u64,
+    updates: Vec<FileTags>,
+    error: Option<String>,
+) -> Vec<Effect> {
+    if !project.tags.writing || generation != project.tags.write_generation {
+        return Vec::new();
+    }
+    project.tags.writing = false;
+    for file in updates {
+        project.tags.index.set_file_tags(file.path, file.tags);
+    }
+    if let Some(message) = error {
+        project.error = Some(ProjectError::new(format!("Tag update: {message}")));
+    }
+    drive_tag_load(project)
 }
 
 /// Bring the view intent back in line with the new tree.

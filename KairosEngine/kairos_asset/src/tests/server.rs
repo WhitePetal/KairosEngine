@@ -1548,7 +1548,7 @@ fn write_default_loader_meta_file_writes_an_idempotent_sidecar() {
     // The sidecar names the loader that a path-only lookup resolves.
     let meta_bytes = std::fs::read(dir.join("data.bytes.meta")).expect("the sidecar exists");
     let minimal = AssetMetaMinimal::deserialize(&meta_bytes).expect("the sidecar parses");
-    let AssetActionMinimal::Load { loader } = minimal.asset else {
+    let Some(AssetActionMinimal::Load { loader }) = minimal.asset else {
         panic!("a default loader meta is a load action");
     };
     assert_eq!(loader, ByteLoader::loader_name());

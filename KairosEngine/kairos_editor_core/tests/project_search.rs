@@ -30,9 +30,9 @@
 // Link the crates whose file-family declarations the builtin view collects.
 use kairos_engine as _;
 
-use kairos_editor_core::project::search::{SearchQuery, SearchScope, search};
+use kairos_editor_core::project::search::{SearchQuery, SearchScope, search, search_with_tags};
 use kairos_editor_core::project::{
-    FileTypeRegistry, NodeId, NodeKind, ProjectTree, ProjectView, RelPath, ScanEntry,
+    FileTypeRegistry, NodeId, NodeKind, ProjectTree, ProjectView, RelPath, ScanEntry, TagIndex,
 };
 
 /// A canonical test path; `parse` is the only public constructor.
@@ -260,6 +260,85 @@ fn all(text: &str) -> Vec<String> {
 
 fn all_hidden(text: &str) -> Vec<String> {
     found(&tree(), &hidden_view(), text, SearchScope::All)
+}
+
+// ---------------------------------------------------------------------------
+// file Tags in search
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_bare_term_matches_a_tag_path_as_well_as_the_name() {
+    assert_eq!(tagged("buffer"), vec!["res/models/material.mat"]);
+    assert_eq!(tagged("BUFFER"), vec!["res/models/material.mat"]);
+    assert!(
+        !assets("buffer").contains(&String::from("res/models/material.mat")),
+        "the no-tag search keeps its old meaning"
+    );
+}
+
+#[test]
+fn a_tag_filter_matches_descendants_and_composes_with_exclusion() {
+    assert_eq!(
+        tagged("tag:CombatSystem"),
+        vec!["res/models/material.mat", "scripts/main.rs"]
+    );
+    assert_eq!(
+        tagged("tag:CombatSystem/Buffer"),
+        vec!["res/models/material.mat"]
+    );
+    assert_eq!(
+        tagged("tag:CombatSystem -tag:Cooldown"),
+        vec!["res/models/material.mat"]
+    );
+}
+
+#[test]
+fn tag_and_bare_terms_share_the_existing_and_semantics() {
+    assert_eq!(tagged("combat cooldown"), vec!["scripts/main.rs"]);
+    assert_eq!(tagged("tag:Gameplay"), vec!["scripts/main.rs"]);
+    assert_eq!(
+        tagged("tag:CombatSystem/Buffer,Gameplay"),
+        Vec::<String>::new(),
+        "tag: is one path substring, not t:'s comma-OR syntax"
+    );
+}
+
+#[test]
+fn the_path_and_type_filters_do_not_suddenly_read_tags() {
+    assert!(tagged("p:CombatSystem").is_empty());
+    assert!(tagged("t:CombatSystem").is_empty());
+}
+
+fn tagged(text: &str) -> Vec<String> {
+    let index = TagIndex::from_records(
+        [
+            (
+                rel("res/models/material.mat"),
+                vec![String::from("CombatSystem/Buffer")],
+            ),
+            (
+                rel("scripts/main.rs"),
+                vec![
+                    String::from("CombatSystem/Cooldown"),
+                    String::from("Gameplay"),
+                ],
+            ),
+            (rel("res/readme.md"), vec![String::from("Docs")]),
+        ],
+        1,
+    );
+    let tree = tree();
+    search_with_tags(
+        &tree,
+        &ProjectView::default(),
+        &FileTypeRegistry::builtin(),
+        &SearchQuery::parse(text),
+        SearchScope::Assets,
+        &index,
+    )
+    .iter()
+    .map(|id| tree.node(*id).unwrap().path.to_string())
+    .collect()
 }
 
 // ---------------------------------------------------------------------------

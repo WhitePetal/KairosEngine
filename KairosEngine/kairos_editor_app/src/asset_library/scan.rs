@@ -26,6 +26,7 @@ use kairos_editor_asset_library::{
     LibraryManifest, LibraryPath, LibraryRevision, LibrarySnapshot, SourceFamily,
     SourceFamilyDigest,
 };
+use kairos_editor_core::project::TagPath;
 use kairos_engine::asset::import::{AssetGuid, ImportRecord};
 use kairos_engine::asset::meta::AssetMetaMinimal;
 
@@ -93,6 +94,7 @@ pub(crate) fn scan_local_library(
     let (files, directories) = walk_files(&canonical_content, &mut diagnostics);
     let mut entries = Vec::new();
     let mut source_records = Vec::new();
+    let mut file_tags = BTreeMap::new();
 
     for (meta_path, _) in &files {
         if !meta_path.as_str().ends_with(".meta") {
@@ -121,19 +123,6 @@ pub(crate) fn scan_local_library(
                 continue;
             }
         };
-        let Some(record) = minimal.project else {
-            // Loader-only metadata is not a project record and not an entry.
-            continue;
-        };
-        if let Err(error) = record.validate() {
-            diagnostics.push(LibraryDiagnostic::new(
-                Some(meta_path.clone()),
-                DiagnosticKind::InvalidRecord,
-                format!("{meta_path}: {error}"),
-            ));
-            continue;
-        }
-
         let asset_path_text = &meta_path.as_str()[..meta_path.as_str().len() - ".meta".len()];
         let asset_path = match LibraryPath::parse(asset_path_text) {
             Ok(path) => path,
@@ -146,6 +135,42 @@ pub(crate) fn scan_local_library(
                 continue;
             }
         };
+        // Tags are file-level metadata: a `.meta` describes the file next to
+        // it, including a file that is not a project asset. Keep only valid,
+        // de-duplicated spellings, and attach them only when that file exists.
+        let mut seen = BTreeSet::new();
+        let mut tags = minimal
+            .tags
+            .iter()
+            .filter_map(|raw| TagPath::parse(raw).ok())
+            .filter(|tag| seen.insert(tag.key()))
+            .collect::<Vec<_>>();
+        tags.sort_by(|left, right| {
+            left.as_str()
+                .to_lowercase()
+                .cmp(&right.as_str().to_lowercase())
+                .then_with(|| left.as_str().cmp(right.as_str()))
+        });
+        let tags = tags
+            .iter()
+            .map(|tag| tag.as_str().to_owned())
+            .collect::<Vec<_>>();
+        if !tags.is_empty() && files.contains_key(&asset_path) {
+            file_tags.insert(asset_path.clone(), tags);
+        }
+        let Some(record) = minimal.project else {
+            // Metadata-only and loader-only sidecars are not entries; their
+            // tags above are still part of the browsing snapshot.
+            continue;
+        };
+        if let Err(error) = record.validate() {
+            diagnostics.push(LibraryDiagnostic::new(
+                Some(meta_path.clone()),
+                DiagnosticKind::InvalidRecord,
+                format!("{meta_path}: {error}"),
+            ));
+            continue;
+        }
 
         if let Some(import_record) = &record.import_record {
             source_records.push(SourceRecord {
@@ -191,18 +216,20 @@ pub(crate) fn scan_local_library(
     families.sort_by(|left, right| left.source.cmp(&right.source));
     diagnostics.sort();
 
+    let library_files = files
+        .iter()
+        .map(|(path, digest)| LibraryFile {
+            path: path.clone(),
+            digest: *digest,
+            tags: file_tags.get(path).cloned().unwrap_or_default(),
+        })
+        .collect::<Vec<_>>();
     let index = LibraryIndex {
         format_version: LIBRARY_INDEX_FORMAT_VERSION,
         library: manifest.id,
         entries: entries.clone(),
         source_families: families.clone(),
-        files: files
-            .iter()
-            .map(|(path, digest)| LibraryFile {
-                path: path.clone(),
-                digest: *digest,
-            })
-            .collect(),
+        files: library_files.clone(),
         diagnostics: diagnostics.clone(),
     };
 
@@ -242,27 +269,14 @@ pub(crate) fn scan_local_library(
     };
 
     diagnostics.sort();
-    let revision = LibraryRevision::local(
-        &manifest,
-        &files
-            .iter()
-            .map(|(path, digest)| LibraryFile {
-                path: path.clone(),
-                digest: *digest,
-            })
-            .collect::<Vec<_>>(),
-        &diagnostics,
-    );
+    let revision = LibraryRevision::local(&manifest, &library_files, &diagnostics);
 
     Ok(LibrarySnapshot {
         manifest,
         revision,
         entries,
         source_families: families,
-        files: files
-            .into_iter()
-            .map(|(path, digest)| LibraryFile { path, digest })
-            .collect(),
+        files: library_files,
         directories,
         diagnostics,
         index_state,
@@ -1140,7 +1154,8 @@ mod tests {
         });
         let meta = AssetMetaMinimal {
             project: Some(ProjectRecord::for_source(record)),
-            asset: AssetActionMinimal::Ignore,
+            tags: Vec::new(),
+            asset: Some(AssetActionMinimal::Ignore),
         };
         fixture.write("models/lantern.glb.meta", ron::to_string(&meta).unwrap());
         fixture.write("models/lantern.mesh", b"mesh bytes");
@@ -1279,6 +1294,59 @@ mod tests {
             }
             other => panic!("Harbor Kit should be a local binding, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tags_come_from_every_valid_sidecar_including_metadata_only_files() {
+        let fixture = Fixture::new();
+        let shader = AssetGuid::new();
+        let material = AssetGuid::new();
+        fixture.add_shader(shader, "light.wgsl");
+        fixture.add_material(material, shader, "brick.mat");
+
+        let meta_path = fixture.content().join("materials/brick.mat.meta");
+        let meta = fs::read_to_string(&meta_path).unwrap();
+        let action = meta.rfind("asset:").unwrap();
+        let meta = format!(
+            "{}tags: [\"CombatSystem/Buffer\", \"CombatSystem/Buffer\", \"bad tag\"],\n {}",
+            &meta[..action],
+            &meta[action..]
+        );
+        fs::write(&meta_path, meta).unwrap();
+        fixture.write("scripts/fight.rs", b"fn tick() {}");
+        fixture.write(
+            "scripts/fight.rs.meta",
+            b"(meta_format_version: \"1.0\", tags: [\"CombatSystem/Cooldown\", \"CombatSystem\"],)",
+        );
+
+        let snapshot = fixture.scan().unwrap();
+        let material = snapshot
+            .file(&LibraryPath::parse("materials/brick.mat").unwrap())
+            .unwrap();
+        assert_eq!(
+            material.tags,
+            vec!["CombatSystem/Buffer".to_string()],
+            "valid tags are de-duplicated and invalid paths are ignored"
+        );
+        let script = snapshot
+            .file(&LibraryPath::parse("scripts/fight.rs").unwrap())
+            .unwrap();
+        assert_eq!(
+            script.tags,
+            vec![
+                "CombatSystem".to_string(),
+                "CombatSystem/Cooldown".to_string()
+            ]
+        );
+        assert_eq!(
+            snapshot.entries.len(),
+            2,
+            "tag-only metadata is not an entry"
+        );
+
+        let round_trip =
+            LibraryIndex::parse(snapshot.to_index().serialize().as_bytes(), fixture.id).unwrap();
+        assert_eq!(round_trip, snapshot.to_index());
     }
 
     /// Rebuilds Harbor Kit's checked-in index from its `.meta` files and file

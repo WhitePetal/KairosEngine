@@ -805,6 +805,35 @@ fn describe(action: &Action) -> String {
             ProjectAction::SetShowHidden(show_hidden) => {
                 format!("project show hidden: {show_hidden}")
             }
+            ProjectAction::TagFilesChanged { files } => {
+                format!("project tag metadata changed: {} files", files.len())
+            }
+            ProjectAction::SetTagRequested { paths, tag, attach } => format!(
+                "project tag {} `{tag}` on {} files",
+                if *attach { "attach" } else { "detach" },
+                paths.len()
+            ),
+            ProjectAction::TagsLoaded {
+                generation,
+                files,
+                errors,
+            } => format!(
+                "project tag index #{generation}: {} files, {} errors",
+                files.len(),
+                errors.len()
+            ),
+            ProjectAction::TagWriteCompleted {
+                generation,
+                updates,
+                error,
+            } => format!(
+                "project tag write #{generation}: {} files{}",
+                updates.len(),
+                error
+                    .as_ref()
+                    .map(|error| format!(", failed: {error}"))
+                    .unwrap_or_default()
+            ),
             ProjectAction::CollapseAll => "project collapse all".to_owned(),
             ProjectAction::SetTreeSplit(tree_split) => format!("project tree split: {tree_split}"),
             ProjectAction::SetContentIconSize(size) => format!("project content icon size: {size}"),
@@ -1021,6 +1050,15 @@ fn describe(action: &Action) -> String {
             AssetLibrariesAction::DeleteEntriesRequested { library, .. } => {
                 format!("asset library delete entries requested: {library}")
             }
+            AssetLibrariesAction::SetTagRequested {
+                library,
+                tag,
+                attach,
+                ..
+            } => format!(
+                "asset library tag {} `{tag}` requested: {library}",
+                if *attach { "attach" } else { "detach" }
+            ),
             AssetLibrariesAction::FileOperationFailed {
                 library, message, ..
             } => format!("asset library file operation failed: {library}: {message}"),

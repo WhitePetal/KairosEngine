@@ -32,6 +32,7 @@ mod name;
 mod scan;
 pub mod search;
 mod selection;
+pub mod tag;
 mod tree;
 mod view;
 
@@ -44,7 +45,8 @@ pub use kairos_file_family::{
 pub use move_plan::{Move, MovePlan, MoveRefusal, accepts_drop, plan_move};
 pub use name::{FileName, MAX_NAME_BYTES, NameError};
 pub use scan::{ScanEntry, ScanPolicy, ScanReason, ScanState};
-pub use search::{SearchQuery, SearchScope, search};
+pub use search::{SearchQuery, SearchScope, search, search_with_tags};
+pub use tag::{FileTags, TagIndex, TagPath, TagPathError, TagState};
 pub use tree::{AssembleReport, Node, NodeId, NodeKind, ProjectTree, RelPath, RelPathError};
 pub use view::{
     CONTENT_ICON_DEFAULT, CONTENT_ICON_LIST, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, ProjectView,
@@ -92,6 +94,11 @@ pub struct ProjectState {
     pub view: ProjectView,
     /// Progress of the scan request/completion protocol.
     pub scan: ScanState,
+    /// The derived file-Tag index and its load/edit protocol.
+    ///
+    /// The index is rebuilt from `.meta` sidecars and patched incrementally;
+    /// it is a cache, never a second Tag table. See [`tag`] for the lifecycle.
+    pub tags: TagState,
     /// Id of the next file operation this slice will ask for.
     ///
     /// The reducer assigns it (the request names never come from the UI), the
@@ -279,6 +286,31 @@ pub enum ProjectAction {
     /// Show or hide dot files and `.meta` companions. They are in the tree
     /// either way; this only decides whether the panel draws them.
     SetShowHidden(bool),
+    /// Tag metadata that the project watcher saw change. Paths are files (not
+    /// their `.meta` companions) whose tags must be read again.
+    TagFilesChanged { files: Vec<RelPath> },
+    /// Add one Tag to, or remove it from, every listed file. The reducer checks
+    /// the paths against the current tree, then asks the host to edit their
+    /// `.meta` sidecars; completion is [`Self::TagWriteCompleted`].
+    SetTagRequested {
+        paths: Vec<RelPath>,
+        tag: TagPath,
+        attach: bool,
+    },
+    /// A batch of `.meta` reads from the initial or incremental Tag index load.
+    TagsLoaded {
+        generation: u64,
+        files: Vec<FileTags>,
+        errors: Vec<String>,
+    },
+    /// A tag write finished. `updates` lists the files whose sidecars were
+    /// changed (including unchanged-but-read files); a partial failure keeps
+    /// those updates and reports the error separately.
+    TagWriteCompleted {
+        generation: u64,
+        updates: Vec<FileTags>,
+        error: Option<String>,
+    },
     /// Collapse every folder (the toolbar's "collapse all"). `active` and
     /// `selection` survive: the user collapsed rows, not their place in the
     /// project.
@@ -392,5 +424,23 @@ pub enum ProjectEffect {
         root: PathBuf,
         paths: Vec<RelPath>,
         preview_icon: Option<PathBuf>,
+    },
+    /// Read the tags in the `.meta` sidecars of `files`. The completion is
+    /// [`ProjectAction::TagsLoaded`]; `generation` protects the index from a
+    /// late answer after the tree or another load superseded it.
+    LoadTags {
+        root: PathBuf,
+        generation: u64,
+        files: Vec<RelPath>,
+    },
+    /// Apply one tag attach/detach to each named file's `.meta` (creating a
+    /// metadata-only sidecar when the file has none). The completion is
+    /// [`ProjectAction::TagWriteCompleted`].
+    WriteTags {
+        root: PathBuf,
+        generation: u64,
+        files: Vec<RelPath>,
+        tag: TagPath,
+        attach: bool,
     },
 }

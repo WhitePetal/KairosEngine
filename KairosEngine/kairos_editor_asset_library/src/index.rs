@@ -39,6 +39,13 @@ pub struct LibraryFile {
     pub path: LibraryPath,
     /// BLAKE3 of the exact file bytes.
     pub digest: FileDigest,
+    /// The Tag paths authored in this file's `.meta` sidecar.
+    ///
+    /// They are a browsing/search index over metadata, not part of the byte
+    /// digest or `EntryDigest`: adding a Tag changes the snapshot/index but
+    /// never marks an asset's content definition as changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// One visible entry of a library snapshot: a file that carries a
@@ -473,6 +480,7 @@ content_root = "assets"
         LibraryFile {
             path: LibraryPath::parse(path).unwrap(),
             digest: FileDigest::from_digest([byte; 32]),
+            tags: Vec::new(),
         }
     }
 

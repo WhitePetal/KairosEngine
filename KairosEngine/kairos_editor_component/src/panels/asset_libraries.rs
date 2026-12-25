@@ -1253,6 +1253,7 @@ mod tests {
         LibraryFile {
             path: LibraryPath::parse(path).unwrap(),
             digest: FileDigest::from_digest([byte; 32]),
+            tags: Vec::new(),
         }
     }
 
@@ -2544,6 +2545,62 @@ mod tests {
             .test_set_search("definitely-no-such-file");
         let texts = harness.texts();
         assert!(texts.iter().any(|text| text == "No results"), "{texts:?}");
+    }
+
+    #[test]
+    fn browser_tags_come_from_the_selected_snapshot_for_search_and_editing() {
+        let (mut state, id) = state_with_browser_library();
+        let snapshot = state.asset_libraries.libraries[0]
+            .snapshot
+            .as_mut()
+            .unwrap();
+        for file in &mut snapshot.files {
+            match file.path.as_str() {
+                "materials/brick.mat" => {
+                    file.tags = vec![String::from("CombatSystem/Buffer")];
+                }
+                "materials/iron.mat" => {
+                    file.tags = vec![String::from("CombatSystem/Cooldown")];
+                }
+                _ => {}
+            }
+        }
+
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_search("cooldown");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "1 results"),
+            "a bare word should find a Library file by its Tag: {texts:?}"
+        );
+        harness.panel.browser.test_set_search("");
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let _ = harness.secondary_click_text("brick");
+        let _ = harness.click_text("Tag");
+        let texts = harness.texts();
+        for label in ["Create Tag…", "CombatSystem", "Buffer", "Cooldown"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the Library Tag picker should show {label:?}: {texts:?}"
+            );
+        }
+
+        let actions = harness.click_text("Cooldown");
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::AssetLibraries(AssetLibrariesAction::SetTagRequested {
+                    library,
+                    paths,
+                    tag,
+                    attach: true,
+                }) if *library == id
+                    && paths == &vec![RelPath::parse("materials/brick.mat").unwrap()]
+                    && tag.as_str() == "CombatSystem/Cooldown"
+            )),
+            "the selected file should receive the library-scoped Tag action: {actions:?}"
+        );
     }
 
     #[test]

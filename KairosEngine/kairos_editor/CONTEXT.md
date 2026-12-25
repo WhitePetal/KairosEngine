@@ -65,4 +65,23 @@ Copy the selected entries and their complete hard dependency closure from a libr
 An explicit three-way comparison (base / local / library current) for an asset with a `LibraryOrigin`. Never automatic, never a field-level merge. (M4; not in the current slice.)
 
 **Publish**:
-Write the project asset's closure into a library, preserving GUIDs, regenerating the library index and producing a new revision. (M4; not in the current slice.)
+  Write the project asset's closure into a library, preserving GUIDs, regenerating the library index and producing a new revision. (M4; not in the current slice.)
+
+## File Tags
+
+**TagIndex**:
+The in-memory index of Tag paths and file assignments derived from a project's
+`.meta` files or from one Library snapshot. It changes at a revision on every
+file tag change and is an index cache, not a Tag definition registry.
+
+**Tag picker**:
+The shared ProjectPanel / Library Browser `Tag` submenu: a filtered hierarchy
+of all existing tags with tri-state checkboxes, `Create Tag…`, and no editing
+of folders. ProjectPanel merges the current project with all bound Library
+snapshots; the Library Browser shows only the selected Library's snapshot.
+
+**Library Tag edit**:
+A local-Library file operation that edits the top-level `tags` list in a
+`.meta`, then rescans and rewrites `kairos.library.index` under that Library's
+existing single-operation gate. It is a file metadata change, not an asset
+content update and not part of `EntryDigest`.

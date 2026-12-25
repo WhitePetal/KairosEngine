@@ -18,7 +18,8 @@
 //! * whitespace separates terms; every term must match (AND);
 //! * a leading `-` negates a term (`-t:meta`, `-p:tmp`, `-readme`);
 //! * a bare term is a case-insensitive substring of the node's own name, or of
-//!   its project-relative path when the term contains `/`;
+//!   its project-relative path when the term contains `/`, and of any Tag path
+//!   on a file;
 //! * `t:` filters by file type: a [`FileType`](super::FileType) id,
 //!   extension or user-facing search alias (comma-separated alternatives are
 //!   ORed), or `folder` for directories. An unregistered extension still
@@ -29,7 +30,11 @@
 //! * `p:` filters by the directory path only — a file is matched through its
 //!   parent directory, a folder through its own path, so a file's name can
 //!   never satisfy `p:`;
-//! * `t:` and `p:` take the rest of their token, or the next whitespace-
+//! * `tag:` filters by a file's Tag paths only; a bare term also matches any
+//!   Tag path in addition to the name/path it has always matched. Both use
+//!   case-insensitive path substrings, so `tag:CombatSystem` covers every
+//!   descendant under that group;
+//! * `t:`, `p:` and `tag:` take the rest of their token, or the next whitespace-
 //!   separated token when nothing follows the colon (`t: Material`) — unless
 //!   that token starts with `-` or another `t:`/`p:` prefix (`t: -p:tmp`), which
 //!   is a new term rather than a value. An empty value (`t:`, `p:`) is ignored
@@ -41,7 +46,7 @@
 //! DFS — the same order [`ProjectTree::visible_rows`] uses).
 
 use super::file_type::extension as file_extension;
-use super::{FileTypeRegistry, Node, NodeId, ProjectTree, ProjectView, RelPath};
+use super::{FileTypeRegistry, Node, NodeId, ProjectTree, ProjectView, RelPath, TagIndex};
 
 /// Where a search looks. The default is [`SearchScope::Assets`] (the toolbar's
 /// `In Assets`).
@@ -84,7 +89,8 @@ impl SearchQuery {
     ///
     /// Never fails: malformed or empty terms are dropped rather than reported,
     /// because the box filters as the user types and a half-typed `t:` must not
-    /// make the list blink empty. `t:` / `p:` (the prefix is case-insensitive)
+    /// make the list blink empty. `t:` / `p:` / `tag:` (the prefix is
+    /// case-insensitive)
     /// take the rest of their token, or the next token when the colon ends the
     /// token — that is what lets `t: Material` mean the same as `t:Material`; a
     /// token starting with `-` or another prefix is never swallowed as a value.
@@ -142,6 +148,15 @@ impl SearchQuery {
                             });
                         }
                     }
+                    Prefix::Tag => {
+                        let value = value.trim();
+                        if !value.is_empty() {
+                            terms.push(Term {
+                                exclude,
+                                matcher: Matcher::Tag(value.to_lowercase()),
+                            });
+                        }
+                    }
                 }
                 continue;
             }
@@ -170,8 +185,10 @@ impl SearchQuery {
 
     /// Whether every term accepts `node` (AND: an exclusion accepts what it
     /// does not match).
-    fn matches(&self, types: &FileTypeRegistry, node: &Node) -> bool {
-        self.terms.iter().all(|term| term.matches(types, node))
+    fn matches(&self, types: &FileTypeRegistry, node: &Node, tags: &TagIndex) -> bool {
+        self.terms
+            .iter()
+            .all(|term| term.matches(types, node, tags))
     }
 }
 
@@ -181,11 +198,16 @@ enum Prefix {
     Type,
     /// `p:` — a directory-path filter.
     Path,
+    /// `tag:` — a Tag-path filter.
+    Tag,
 }
 
 /// Recognise a `t:` or `p:` prefix at the start of a token (case-insensitively)
 /// and return the rest of the token as its inline value.
 fn split_prefix(body: &str) -> Option<(Prefix, &str)> {
+    if body.len() >= 4 && body.is_char_boundary(4) && body[..4].eq_ignore_ascii_case("tag:") {
+        return Some((Prefix::Tag, &body[4..]));
+    }
     let bytes = body.as_bytes();
     // The first two bytes are checked as ASCII before slicing at 2, so the
     // slice is always on a character boundary.
@@ -215,8 +237,8 @@ struct Term {
 }
 
 impl Term {
-    fn matches(&self, types: &FileTypeRegistry, node: &Node) -> bool {
-        let matched = self.matcher.matches(types, node);
+    fn matches(&self, types: &FileTypeRegistry, node: &Node, tags: &TagIndex) -> bool {
+        let matched = self.matcher.matches(types, node, tags);
         if self.exclude { !matched } else { matched }
     }
 }
@@ -235,14 +257,20 @@ enum Matcher {
     /// `t:`: comma-separated alternatives (ORed), each an id, label, extension,
     /// search alias or `folder`.
     FileType(Vec<String>),
+    /// `tag:`: substring of any of this file's Tag paths.
+    Tag(String),
 }
 
 impl Matcher {
-    fn matches(&self, types: &FileTypeRegistry, node: &Node) -> bool {
+    fn matches(&self, types: &FileTypeRegistry, node: &Node, tags: &TagIndex) -> bool {
         match self {
-            Self::Name(needle) => node.name().to_lowercase().contains(needle.as_str()),
+            Self::Name(needle) => {
+                node.name().to_lowercase().contains(needle.as_str())
+                    || tags.any_tag_contains(&node.path, needle)
+            }
             Self::RelativePath(needle) => {
                 node.path.as_str().to_lowercase().contains(needle.as_str())
+                    || tags.any_tag_contains(&node.path, needle)
             }
             Self::DirectoryPath(needle) => {
                 let directory = if node.is_folder() {
@@ -261,6 +289,7 @@ impl Matcher {
                 directory.to_lowercase().contains(needle.as_str())
             }
             Self::FileType(any_of) => type_matches(types, node, any_of),
+            Self::Tag(needle) => tags.any_tag_contains(&node.path, needle),
         }
     }
 }
@@ -330,6 +359,22 @@ pub fn search(
     query: &SearchQuery,
     scope: SearchScope,
 ) -> Vec<NodeId> {
+    search_with_tags(tree, view, types, query, scope, &TagIndex::default())
+}
+
+/// [`search`], with the file Tag index that bare terms and `tag:` read.
+///
+/// Keeping this beside the no-tag entry point preserves every old caller's
+/// meaning: they explicitly opted out of file Tags rather than silently
+/// searching a global default.
+pub fn search_with_tags(
+    tree: &ProjectTree,
+    view: &ProjectView,
+    types: &FileTypeRegistry,
+    query: &SearchQuery,
+    scope: SearchScope,
+    tags: &TagIndex,
+) -> Vec<NodeId> {
     let mut hits = Vec::new();
     // Children are pushed reversed so they pop in display order. The explicit
     // stack keeps a deep project from growing the call stack.
@@ -344,7 +389,7 @@ pub fn search(
         if !view.show_hidden && types.is_hidden(node.name()) {
             continue;
         }
-        if in_scope(tree, view, scope, &node.path) && query.matches(types, node) {
+        if in_scope(tree, view, scope, &node.path) && query.matches(types, node, tags) {
             hits.push(id);
         }
         if node.is_folder() {

@@ -33,6 +33,7 @@ mod row_edit;
 pub(crate) mod rows;
 pub(crate) mod selection;
 pub(crate) mod style;
+pub(crate) mod tag_menu;
 pub(crate) mod toolbar;
 
 pub(crate) use self::row_edit::{DeleteDialog, Pane, PendingCreate, RenameEdit};
@@ -45,7 +46,7 @@ use kairos_editor_core::project::search::{SearchQuery, SearchScope};
 use kairos_editor_core::project::{
     CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, MovePlan,
     MoveRefusal, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath, SelectMode,
-    accepts_drop, plan_move,
+    TagPath, accepts_drop, plan_move,
 };
 use kairos_editor_core::{
     Action, AskCandidate, DetectedAppKind, ExternalLaunchersState, ProjectAction, ResolvedTarget,
@@ -217,6 +218,9 @@ pub(crate) struct ProjectPanel {
     move_blocked: Option<MoveBlockedDialog>,
     /// Search text, parsed query and scope tab (view state, not persisted).
     search: SearchState,
+    /// Transient state of the open Tag submenu (filter, expanded groups and
+    /// the inline Create Tag form). It resets with the context menu.
+    tag_menu: tag_menu::TagMenuState,
     /// The content pane's item list cache (directory children or search hits).
     content: ContentState,
     /// The content item to reveal on this pass (keyboard move / reopen).
@@ -246,6 +250,7 @@ impl Default for ProjectPanel {
             drag: None,
             move_blocked: None,
             search: SearchState::default(),
+            tag_menu: tag_menu::TagMenuState::default(),
             content: ContentState::new(),
             content_scroll_to: None,
             content_focused: false,
@@ -314,6 +319,7 @@ impl Panel for ProjectPanel {
             drag,
             move_blocked,
             search,
+            tag_menu,
             content: content_cache,
             content_scroll_to,
             content_focused,
@@ -597,13 +603,14 @@ impl Panel for ProjectPanel {
         ui.scope_builder(egui::UiBuilder::new().max_rect(tree_rect), |ui| {
             ui.shrink_clip_rect(tree_rect);
             let mut view = TreeView::new("project-tree", row_ids, &tree_style, |id| {
-                rows::row(
+                rows::row_with_tags(
                     project_tree,
                     project_view,
                     &project.file_types,
                     &root,
                     icons,
                     id,
+                    &project.tags.index,
                 )
                 .unwrap_or_else(rows::missing_row)
             });
@@ -765,7 +772,9 @@ impl Panel for ProjectPanel {
             ui,
             project,
             &frame.state.external_launchers,
+            &frame.state.asset_libraries,
             menu,
+            tag_menu,
             search,
             rename,
             pending_create,
@@ -962,6 +971,34 @@ enum MenuCommand {
     },
 }
 
+/// All Tags that the Project panel's picker can offer.
+///
+/// The project's own index and every bound Library's snapshot are merged:
+/// searching with `Asset Libraries` enabled covers them together, so a tag
+/// used only by a Library is still a real, selectable existing Tag here.
+/// Selecting it merely writes the same path to the project file's `.meta`; it
+/// never edits the Library. The Library Browser uses its own single-library
+/// index instead.
+fn project_tag_choices(
+    project: &ProjectState,
+    libraries: &kairos_editor_core::AssetLibrariesState,
+) -> Vec<TagPath> {
+    let mut tags = project.tags.index.all_tags();
+    for library in &libraries.libraries {
+        let Some(snapshot) = library.snapshot.as_ref() else {
+            continue;
+        };
+        for file in &snapshot.files {
+            for raw in &file.tags {
+                if let Ok(tag) = TagPath::parse(raw) {
+                    tags.push(tag);
+                }
+            }
+        }
+    }
+    tag_menu::merge_tags(tags.iter())
+}
+
 /// The row context menu, drawn where the right click landed.
 ///
 /// The widget reports secondary_clicked and the pointer position; the menu
@@ -972,7 +1009,9 @@ fn row_context_menu(
     ui: &mut Ui,
     project: &ProjectState,
     external: &ExternalLaunchersState,
+    libraries: &kairos_editor_core::AssetLibrariesState,
     menu: &mut Option<RowMenu>,
+    tag_menu: &mut tag_menu::TagMenuState,
     search: &mut SearchState,
     rename: &mut Option<RenameEdit>,
     pending_create: &mut Option<PendingCreate>,
@@ -981,6 +1020,7 @@ fn row_context_menu(
     out: &mut UiOut,
 ) {
     let Some(state) = menu.as_mut() else {
+        tag_menu.reset();
         return;
     };
     let path = state.path.clone();
@@ -990,6 +1030,7 @@ fn row_context_menu(
     let Some(node) = project.tree.get(&path) else {
         // The row vanished under the menu (a watcher rescan): drop it whole.
         *menu = None;
+        tag_menu.reset();
         return;
     };
     // A create lands in the right-clicked folder, or next to a right-clicked
@@ -1032,6 +1073,18 @@ fn row_context_menu(
                 .get(target)
                 .is_some_and(|node| !node.is_folder())
         });
+    // Tag is a file operation, not a folder operation. In a mixed selection it
+    // applies to the regular files and leaves folders alone; the picker header
+    // shows the count it will actually edit.
+    let tag_targets = if background {
+        Vec::new()
+    } else {
+        open_targets
+            .iter()
+            .filter(|path| project.tree.get(path).is_some_and(|node| !node.is_folder()))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
 
     let mut command: Option<MenuCommand> = None;
     let mut open = state.open;
@@ -1077,6 +1130,29 @@ fn row_context_menu(
                 kind: choice.kind,
             });
         }
+        let mut tag_action = None;
+        if !tag_targets.is_empty() {
+            let choices = project_tag_choices(project, libraries);
+            let counts = tag_menu::selected_counts(&project.tags.index, &tag_targets);
+            menu::submenu(ui, "Tag", |ui| {
+                tag_action = tag_menu::contents(
+                    ui,
+                    tag_menu,
+                    &choices,
+                    &counts,
+                    tag_targets.len(),
+                    project.tags.ready && !project.tags.loading,
+                    project.tags.writing,
+                );
+            });
+        }
+        if let Some(tag_menu::TagMenuAction::Set { tag, attach }) = tag_action {
+            out.push(Action::Project(ProjectAction::SetTagRequested {
+                paths: tag_targets.clone(),
+                tag,
+                attach,
+            }));
+        }
         menu::menu_separator(ui);
         if menu::menu_item_enabled(ui, "Rename", !is_root).clicked() {
             command = Some(MenuCommand::Rename { path: path.clone() });
@@ -1100,6 +1176,7 @@ fn row_context_menu(
     state.open = open && command.is_none();
     if !state.open {
         *menu = None;
+        tag_menu.reset();
     }
     if let Some(command) = command {
         apply_menu_command(
@@ -2275,6 +2352,9 @@ fn status_bar(
     browser_shell::status_chrome(ui, style, rect, boundary);
 
     let mut left = browser_shell::count_label(search.is_active(), item_count);
+    if search.is_active() && project.tags.loading {
+        left.push_str(" · tags loading…");
+    }
     if project.scan.truncated || project.tree.truncated() {
         left.push_str(" · truncated");
     }
@@ -2352,7 +2432,7 @@ mod tests {
     use crate::shared_style::SharedStyles;
     use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput};
     use kairos_editor_core::EditorState;
-    use kairos_editor_core::project::{NodeKind, ScanEntry};
+    use kairos_editor_core::project::{NodeKind, ScanEntry, TagIndex};
     use kairos_editor_core::{DetectedApp, LauncherKey, LauncherProgram, LauncherTarget};
     use kairos_editor_widgets::modal::ModalStyle;
     use kairos_editor_widgets::style::Style;
@@ -2360,6 +2440,17 @@ mod tests {
     /// A canonical test path; `parse` is the only public constructor.
     fn rel(path: impl AsRef<str>) -> RelPath {
         RelPath::parse(path.as_ref()).expect("test path is canonical")
+    }
+
+    fn install_tags(harness: &mut ProjectHarness, records: &[(&str, &[&str])]) {
+        let records = records.iter().map(|(path, tags)| {
+            (
+                rel(*path),
+                tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>(),
+            )
+        });
+        harness.state.project.tags.index = TagIndex::from_records(records, 1);
+        harness.state.project.tags.ready = true;
     }
 
     /// The panel never reads the host in M2; an empty host keeps the harness
@@ -5752,6 +5843,257 @@ mod tests {
                 "the content context menu paints {label:?}: {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_tag_submenu_lists_every_tag_and_sends_one_attach_action() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        install_tags(
+            &mut harness,
+            &[
+                ("res/readme.md", &["CombatSystem/Buffer"]),
+                ("res/materials/blue.png", &["CombatSystem/Cooldown"]),
+            ],
+        );
+        let readme = harness
+            .content_text_rect("readme")
+            .expect("the readme cell is painted");
+        let actions = harness.right_click(readme.center());
+        harness.apply(&actions);
+        harness.time += 2.0;
+        let _ = harness.click_text("Tag");
+        harness.time += 2.0;
+
+        let texts = harness.texts();
+        for label in [
+            "Create Tag…",
+            "Filter tags…",
+            "CombatSystem",
+            "Buffer",
+            "Cooldown",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the Tag submenu should show {label:?}: {texts:?}"
+            );
+        }
+
+        let actions = harness.click_text("Cooldown");
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SetTagRequested {
+                    paths,
+                    tag,
+                    attach: true,
+                }) if paths == &vec![rel("res/readme.md")]
+                    && tag.as_str() == "CombatSystem/Cooldown"
+            )),
+            "clicking a tag asks the reducer to attach it: {actions:?}"
+        );
+        assert!(
+            harness.panel.menu.is_some(),
+            "a Tag toggle leaves the picker open for a second tag"
+        );
+    }
+
+    #[test]
+    fn project_tag_choices_merge_the_project_and_all_bound_library_snapshots() {
+        use kairos_editor_asset_library::{
+            BindingScope, FileDigest, IndexState, LibraryBinding, LibraryFile, LibraryId,
+            LibraryManifest, LibraryPath, LibraryRevision, LibrarySnapshot,
+        };
+        use kairos_editor_core::asset_libraries::{AssetLibrariesState, LibraryBindingState};
+
+        let mut project = ProjectState::at("D:/project");
+        project.tags.index =
+            TagIndex::from_records([(rel("res/a.rs"), vec![String::from("Project/Buffer")])], 1);
+        let id = LibraryId::new();
+        let snapshot = LibrarySnapshot {
+            manifest: LibraryManifest {
+                format_version: 1,
+                id,
+                name: String::from("Test Library"),
+                icon: None,
+                description: None,
+                content_root: LibraryPath::parse("assets").unwrap(),
+                authors: Vec::new(),
+                license: None,
+            },
+            revision: LibraryRevision::new("rev"),
+            entries: Vec::new(),
+            source_families: Vec::new(),
+            files: vec![LibraryFile {
+                path: LibraryPath::parse("notes/readme.txt").unwrap(),
+                digest: FileDigest::from_digest([1; 32]),
+                tags: vec![String::from("LibraryOnly/Tag")],
+            }],
+            directories: Vec::new(),
+            diagnostics: Vec::new(),
+            index_state: IndexState::NotPresent,
+        };
+        let libraries = AssetLibrariesState {
+            libraries: vec![LibraryBindingState {
+                binding: LibraryBinding::local(id, "D:/library"),
+                scope: BindingScope::Local,
+                snapshot: Some(snapshot),
+                scanning: false,
+                error: None,
+                generation: 0,
+            }],
+            ..Default::default()
+        };
+        let choices = project_tag_choices(&project, &libraries);
+        assert!(choices.contains(&TagPath::parse("Project/Buffer").unwrap()));
+        assert!(choices.contains(&TagPath::parse("LibraryOnly/Tag").unwrap()));
+    }
+
+    #[test]
+    fn create_tag_validates_the_path_then_asks_to_attach_it() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        install_tags(&mut harness, &[]);
+        let readme = harness
+            .content_text_rect("readme")
+            .expect("the readme cell is painted");
+        let actions = harness.right_click(readme.center());
+        harness.apply(&actions);
+        harness.time += 2.0;
+        let _ = harness.click_text("Tag");
+        harness.time += 2.0;
+        assert!(harness.texts().iter().any(|text| text == "No tags yet"));
+        let _ = harness.click_text("Create Tag…");
+        harness.time += 2.0;
+        let _ = harness.frame_output(Vec::new());
+
+        let _ = harness.actions(vec![Event::Text(String::from("CombatSystem/Buffer"))]);
+        let actions = harness.key_with(egui::Key::Enter, Modifiers::NONE);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SetTagRequested {
+                    paths,
+                    tag,
+                    attach: true,
+                }) if paths == &vec![rel("res/readme.md")]
+                    && tag.as_str() == "CombatSystem/Buffer"
+            )),
+            "Create Tag should create and attach in one action: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn tagged_files_show_their_tags_in_grid_list_and_tree_tooltips() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        harness.state.project.view.expanded.insert(rel("res"));
+        install_tags(
+            &mut harness,
+            &[(
+                "res/readme.md",
+                &["CombatSystem/Buffer", "CombatSystem/Cooldown"],
+            )],
+        );
+        harness.ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let _ = harness.frame_output(Vec::new());
+        let readme = harness
+            .content_text_rect("readme")
+            .expect("the readme grid cell is painted");
+        let mut texts = harness.painted_text(vec![Event::PointerMoved(readme.center())]);
+        for _ in 0..10 {
+            if texts.iter().any(|text| text.contains("Tags\n")) {
+                break;
+            }
+            texts = harness.painted_text(Vec::new());
+        }
+        assert!(
+            texts.iter().any(|text| {
+                text.contains("readme.md") && text.contains("Tags\nCombatSystem / Buffer")
+            }),
+            "the grid tooltip lists the hierarchical path: {texts:?}"
+        );
+
+        let _ = harness.painted_text(vec![Event::PointerMoved(Pos2::ZERO)]);
+        harness.state.project.view.content_icon_size = 0.0;
+        let _ = harness.frame_output(Vec::new());
+        let row = harness
+            .content_text_rect("readme")
+            .expect("the readme list row is painted");
+        let mut texts = harness.painted_text(vec![Event::PointerMoved(row.center())]);
+        for _ in 0..10 {
+            if texts.iter().any(|text| text.contains("Tags\n")) {
+                break;
+            }
+            texts = harness.painted_text(Vec::new());
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Tags\nCombatSystem / Buffer")),
+            "tagged list rows need a Tag tooltip: {texts:?}"
+        );
+
+        let _ = harness.painted_text(vec![Event::PointerMoved(Pos2::ZERO)]);
+        harness.state.project.view.content_icon_size = 64.0;
+        let output = harness.frame_output(Vec::new());
+        let boundary = 0.28 * CANVAS.x;
+        let tree_row = text_rects(&output)
+            .into_iter()
+            .find(|(text, rect)| text == "readme" && rect.left() < boundary)
+            .expect("the expanded tree shows the readme row")
+            .1;
+        let mut texts = harness.painted_text(vec![Event::PointerMoved(tree_row.center())]);
+        for _ in 0..10 {
+            if texts.iter().any(|text| text.contains("Tags\n")) {
+                break;
+            }
+            texts = harness.painted_text(Vec::new());
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Tags\nCombatSystem / Buffer")),
+            "a tagged tree row also shows its Tags: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn search_matches_tag_paths_with_and_without_the_tag_prefix() {
+        for query in ["Docs", "tag:design/docs"] {
+            let mut harness = ProjectHarness::content_fixture();
+            harness.state.project.view.active = Some(rel("res"));
+            install_tags(&mut harness, &[("res/readme.md", &["Design/Docs"])]);
+            let _ = harness.type_search(query);
+
+            assert!(
+                harness.content_text_rect("readme").is_some(),
+                "{query:?} must match readme.md through its Tag"
+            );
+        }
+    }
+
+    #[test]
+    fn search_reports_that_the_tag_index_is_still_loading() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.tags.loading = true;
+        let _ = harness.type_search("docs");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text.contains("tags loading…")),
+            "a tag search must not silently look like 'no more matches' while loading: {texts:?}"
+        );
+
+        harness.state.project.tags.loading = false;
+        harness.state.project.tags.ready = true;
+        let texts = harness.texts();
+        assert!(
+            !texts.iter().any(|text| text.contains("tags loading…")),
+            "{texts:?}"
+        );
     }
 
     #[test]

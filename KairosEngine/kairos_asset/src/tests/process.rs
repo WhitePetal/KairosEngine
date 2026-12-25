@@ -375,14 +375,14 @@ fn default_meta_names_the_processor_and_carries_default_settings() {
     let minimal = AssetMetaMinimal::deserialize(&short.serialize()).expect("valid ron");
     assert!(matches!(
         minimal.asset,
-        AssetActionMinimal::Process { processor } if processor == "TextProcessor"
+        Some(AssetActionMinimal::Process { processor }) if processor == "TextProcessor"
     ));
 
     let long = processor.default_meta(MetaTypePathKind::Long);
     let minimal = AssetMetaMinimal::deserialize(&long.serialize()).expect("valid ron");
     assert!(matches!(
         minimal.asset,
-        AssetActionMinimal::Process { processor } if processor == type_name::<TextProcessor>()
+        Some(AssetActionMinimal::Process { processor }) if processor == type_name::<TextProcessor>()
     ));
 }
 
@@ -497,6 +497,6 @@ fn processed_output_meta_is_a_load_action_for_the_output_loader() {
     let minimal = AssetMetaMinimal::deserialize(&meta.serialize()).expect("valid ron");
     assert!(matches!(
         minimal.asset,
-        AssetActionMinimal::Load { loader } if loader == type_name::<TextLoader>()
+        Some(AssetActionMinimal::Load { loader }) if loader == type_name::<TextLoader>()
     ));
 }

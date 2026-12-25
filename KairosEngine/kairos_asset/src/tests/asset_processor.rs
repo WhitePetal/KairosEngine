@@ -596,7 +596,7 @@ fn initial_processing_processes_existing_assets() {
         .expect("the processor wrote a processed meta");
     let minimal = AssetMetaMinimal::deserialize(&meta).expect("the processed meta is valid ron");
     assert!(
-        matches!(minimal.asset, AssetActionMinimal::Load { .. }),
+        matches!(minimal.asset, Some(AssetActionMinimal::Load { .. })),
         "a processed meta's action is always a load"
     );
 }

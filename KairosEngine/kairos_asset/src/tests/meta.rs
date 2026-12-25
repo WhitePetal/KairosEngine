@@ -125,11 +125,23 @@ fn minimal_meta_names_the_loader_without_settings() {
 
     let minimal = AssetMetaMinimal::deserialize(&bytes).unwrap();
     match minimal.asset {
-        AssetActionMinimal::Load { loader } => {
+        Some(AssetActionMinimal::Load { loader }) => {
             assert_eq!(loader, TestLoader::loader_name());
         }
         _ => panic!("expected a Load action"),
     }
+}
+
+#[test]
+fn minimal_meta_reads_tags_and_allows_a_sidecar_without_an_asset_action() {
+    let bytes = b"(meta_format_version: \"1.0\", tags: [\"CombatSystem/Buffer\"],)";
+    let minimal = AssetMetaMinimal::deserialize(bytes).unwrap();
+    assert!(minimal.project.is_none());
+    assert!(
+        minimal.asset.is_none(),
+        "a tag-only sidecar must not turn into Ignore and disable an asset loader"
+    );
+    assert_eq!(minimal.tags, vec!["CombatSystem/Buffer".to_string()]);
 }
 
 #[test]

@@ -7,7 +7,11 @@
             asset_type: "texture",
         )),
     )),
-    asset: Load(
+    tags: [
+        "building/test/walll",
+        "building/wall",
+    ],
+    asset:     Load(
         loader: "kairos_graphics::texture::TextureAssetLoader",
         settings: (
             width: 128,

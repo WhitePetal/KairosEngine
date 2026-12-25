@@ -922,8 +922,26 @@ impl AssetProcessor {
             Ok(meta_bytes) => {
                 let minimal = AssetMetaMinimal::deserialize(&meta_bytes)
                     .map_err(ProcessError::DeserializeMetaError)?;
+                let metadata_only = minimal.asset.is_none();
                 let (meta, processor) = match minimal.asset {
-                    AssetActionMinimal::Load { loader } => {
+                    None => {
+                        // Tag-only metadata must behave like no sidecar: resolve
+                        // the extension's default processor, then loader, and
+                        // otherwise ignore the source.
+                        if let Some(processor) = asset_path
+                            .get_full_extension()
+                            .and_then(|extension| self.get_default_processor(extension))
+                        {
+                            let meta = processor.default_meta(MetaTypePathKind::Long);
+                            (meta, Some(processor))
+                        } else {
+                            match server.get_path_asset_loader(asset_path).await {
+                                Ok(loader) => (loader.default_meta(), None),
+                                Err(_) => return Ok(ProcessResult::Ignored),
+                            }
+                        }
+                    }
+                    Some(AssetActionMinimal::Load { loader }) => {
                         let loader = server
                             .get_asset_loader_with_type_name(&loader)
                             .await
@@ -933,18 +951,26 @@ impl AssetProcessor {
                             .map_err(ProcessError::DeserializeMetaError)?;
                         (meta, None)
                     }
-                    AssetActionMinimal::Process { processor } => {
+                    Some(AssetActionMinimal::Process { processor }) => {
                         let processor = self.get_processor(&processor)?;
                         let meta = processor
                             .deserialize_meta(&meta_bytes)
                             .map_err(ProcessError::DeserializeMetaError)?;
                         (meta, Some(processor))
                     }
-                    AssetActionMinimal::Ignore => {
+                    Some(AssetActionMinimal::Ignore) => {
                         return Ok(ProcessResult::Ignored);
                     }
                 };
-                (meta, meta_bytes, processor)
+                if metadata_only {
+                    // The hashes and the processing state belong to the
+                    // effective default definition, just as when no sidecar
+                    // existed; the Tag text is not a loader definition.
+                    let meta_bytes = meta.serialize();
+                    (meta, meta_bytes, processor)
+                } else {
+                    (meta, meta_bytes, processor)
+                }
             }
             Err(AssetReaderError::NotFound(_)) => {
                 // No meta: fall back to the extension's default processor, then
@@ -1350,11 +1376,7 @@ impl ProcessingState {
 
 /// The lazy default [`IoTaskPool`].
 fn io_task_pool() -> &'static IoTaskPool {
-    IoTaskPool::get_or_init(|| {
-        TaskPoolBuilder::new()
-            .thread_name("Io".to_owned())
-            .build()
-    })
+    IoTaskPool::get_or_init(|| TaskPoolBuilder::new().thread_name("Io".to_owned()).build())
 }
 
 #[cfg(test)]

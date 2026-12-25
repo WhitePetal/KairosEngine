@@ -327,7 +327,7 @@ pub struct ContentGridMetrics {
 ///
 /// Borrowed strings keep the per-frame cost to the visible cells only: nothing
 /// is materialised for the other 199,980 items.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ContentGridItem<'a> {
     /// Cell text (a file's stem or a folder's full name).
     pub label: &'a str,
@@ -337,6 +337,10 @@ pub struct ContentGridItem<'a> {
     /// name. The widget only displays this caller-supplied text — it does not
     /// reconstruct the name from `label` and `suffix`.
     pub tooltip: Option<&'a str>,
+    /// Extra detail appended to the grid tooltip and, by itself, shown as a
+    /// tooltip in list mode. The content panel uses it for Tag paths: list
+    /// rows normally show the full name inline and otherwise have no tooltip.
+    pub detail: Option<String>,
     /// Right-aligned trailing text, typically a file extension (list mode only;
     /// grid mode ignores it).
     pub suffix: Option<&'a str>,
@@ -752,10 +756,21 @@ impl<'a, Id: Copy + Eq + Hash> ContentGrid<'a, Id> {
                         // name and its suffix inline. The inline editor owns
                         // the label while renaming, so it suppresses the
                         // tooltip too.
-                        let response = if !metrics.list
-                            && !editing_this_item
-                            && let Some(tooltip) = data.tooltip
+                        let tooltip = if !editing_this_item
+                            && (data.detail.is_some() || (!metrics.list && data.tooltip.is_some()))
                         {
+                            let name = (!metrics.list).then_some(data.tooltip).flatten();
+                            let text = match (name, data.detail.as_deref()) {
+                                (Some(name), Some(detail)) => format!("{name}\n\n{detail}"),
+                                (Some(name), None) => name.to_owned(),
+                                (None, Some(detail)) => detail.to_owned(),
+                                (None, None) => String::new(),
+                            };
+                            Some(text)
+                        } else {
+                            None
+                        };
+                        let response = if let Some(tooltip) = tooltip {
                             response.on_hover_text(tooltip)
                         } else {
                             response
@@ -1524,6 +1539,7 @@ mod tests {
                 ContentGridItem {
                     label: spec.label,
                     tooltip: spec.tooltip,
+                    detail: None,
                     suffix: spec.suffix,
                     icon: spec.icon,
                     thumbnail: spec.thumbnail,

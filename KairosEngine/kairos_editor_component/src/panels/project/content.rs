@@ -147,6 +147,9 @@ enum ContentKey {
         show_hidden: bool,
         query: SearchQuery,
         scope: SearchScope,
+        /// The file Tag index's revision; a Tag change must invalidate a
+        /// cached result even when the tree and query did not change.
+        tags: u64,
         /// Only `SelectedFolder` resolves against the active directory; the
         /// other scopes ignore it, so their cache survives tree clicks.
         active: Option<RelPath>,
@@ -180,15 +183,17 @@ impl ContentState {
                 show_hidden,
                 query: search.query.clone(),
                 scope: search.scope,
+                tags: project.tags.index.revision(),
                 active,
             };
             if self.key.as_ref() != Some(&key) {
-                self.items = kairos_editor_core::project::search::search(
+                self.items = kairos_editor_core::project::search::search_with_tags(
                     &project.tree,
                     &project.view,
                     &project.file_types,
                     &search.query,
                     search.scope,
+                    &project.tags.index,
                 );
                 self.key = Some(key);
                 true
@@ -345,9 +350,19 @@ pub(crate) fn content(
             icon_size,
             &grid_style,
             |id| {
-                rows::content_item(tree, view, types, root, icons, id).unwrap_or(ContentGridItem {
+                rows::content_item_with_tags(
+                    tree,
+                    view,
+                    types,
+                    root,
+                    icons,
+                    id,
+                    &project.tags.index,
+                )
+                .unwrap_or(ContentGridItem {
                     label: "",
                     tooltip: None,
+                    detail: None,
                     suffix: None,
                     icon: None,
                     thumbnail: None,

@@ -220,18 +220,25 @@
         (
             path: "textures/brick.png",
             digest: "6b2c48dad4ff730b3e2fc946fe4fac1e09b3f33e31353f27181f5260ded3237f",
+            tags: [
+                "building/test/walll",
+                "building/wall",
+            ],
         ),
         (
             path: "textures/brick.png.meta",
-            digest: "abadb05995cd6afca03ea54e4d49c21799486c99fb5b422afe28e305b80c3d2c",
+            digest: "b4a773f5e8013d1cae45b2ded73227746926dfe44fe9d3e899676d4f7f20b749",
         ),
         (
             path: "textures/planks.png",
             digest: "7da0883eb94c5f41955bbfca7d46344a6740492e87cfd3354cfea5a6b52f4a6e",
+            tags: [
+                "building/wall",
+            ],
         ),
         (
             path: "textures/planks.png.meta",
-            digest: "7ff52258f406ef40c3e5ec76adcc152c32f384526d1e3c3320cdacb38c52e9c7",
+            digest: "13f7f08e90926c8dae026a2f68cc7853013300aea0ccb1f7fec38c7a80400390",
         ),
         (
             path: "textures/props/rope.png",

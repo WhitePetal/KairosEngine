@@ -11,6 +11,12 @@
 > 与 Shift-click 规则；任意重命名、移动、全套快捷键和文件打开不在本轮。细节见
 > [§8.6](#86-本地库内嵌浏览器2026-12-25-已落地)。
 >
+> **文件 Tag（2026-12-25，已落地）**：`.meta` 顶层可以带层级 Tag；ProjectPanel
+> 合并当前项目与已绑定库的 Tag 列表，Library Browser 只读当前库的快照 Tag。
+> Tag 索引是派生的内存数据，Tag 编辑不改变 `EntryDigest`。设计和落点见
+> [docs/plan/file-tags/README.md](../file-tags/README.md)。ProjectPanel 的跨库搜索
+> 尚未实现；接入时库结果沿用 `tag:` 与裸词的 Tag 匹配。
+>
 > **本轮修订**：① 不再要求整库镜像——索引与内容分离，远端只取元数据索引，导入时按闭包
 > 取内容；② 硬依赖闭包默认完整、一键导，只有库声明的可选内容才可裁；③ 明确 GUID
 > 碰撞不能假定「不存在」，按导入冲突处理；④ 资产库域移出 `kairos_asset`，进独立的
@@ -954,7 +960,8 @@ plan_publish(project_catalog, target_snapshot, selection, destination)         -
   内容、断库后引用语义——这是另一次模型设计。v1 只有 Import（Append）与 Publish。
 - 自动更新、自动合并、按资产类型的三方字段合并；版本求解（semver/依赖冲突求解）。
 - 服务端筛选/paginate 的远程索引服务、市场、评分、评论、许可证执行（v1 是取整份索引）。
-- 标签/分类树/预览图/全文搜索等库元数据；v1 只按路径、名字、类型。
+- 独立 Tag 注册表/分类树/预览图/全文搜索等库元数据；文件 Tag 已在
+  [file-tags](../file-tags/README.md) 单独实现。
 - 可编译/可执行的代码框架、插件包、Cargo 模块（见 §10.1）。
 - 把资产库当项目内目录树、当 named AssetSource 或把库内容自动加入项目 catalog。
 
@@ -1071,7 +1078,7 @@ hard edge），但必须先有 Code/Module 资产类型与运行时。另：Pref
 | **M3 Import** | 依赖声明图、硬闭包 + 可选 source family、按需取内容并校验摘要、路径映射、碰撞计划、staging 执行、来源账本写入、导入预览对话框 | 默认一键导入材质带 shader/texture；带 source 时整组带；导入后删掉库目录仍能加载；移动/改名后仍按同 GUID 加载；同 GUID 碰撞或同 GUID 无来源时文件一个字节不改。 |
 | **M4 Update / Publish（本地库）** | 三方摘要矩阵、冲突三选（另存副本不改引用）、结构变化转 re-import、批处理；发布计划/提交、发布后 base 推进 | 本地没改可快进；本地也改必须选；选 Keep Local 后不重复弹同版；新增依赖/换 loader 不被原地 update 猜路径；发布新资产在另一个项目 Refresh 后可见；同 GUID 发布更新而不是新增。 |
 | **M5 Git 来源** | 部分取回索引（不 clone 全库）、按需取 blob、commit revision、显式 Refresh；index 写回；branch 才可写、发布 commit/fetch/push 与保护分支/非快进失败的状态；离线 | 两个项目共享一个 Git 库；索引里能看到全部条目但不下载内容；导入只取闭包；发布后另一端能更新；push 被拒时不 force、不进快照、重试重算；搜索不访问网络。 |
-| 之后（可选） | 远程服务 adapter、标签/分类、索引服务、live Link 另行设计 | 不在本期承诺。 |
+| 之后（可选） | 远程服务 adapter、独立 Tag 注册表/分类树、索引服务、live Link 另行设计 | 不在本期承诺。 |
 
 验收时优先用真实库演练一遍 §8.5：绑定 → 开搜索 → 导入 → 改库 → 更新 → 改本地 →
 冲突 → 发布 → 另一项目更新 → 断库仍可用。并覆盖重复 GUID、缺依赖、坏快照、非快进 push。

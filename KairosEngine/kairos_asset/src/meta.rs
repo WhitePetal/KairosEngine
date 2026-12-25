@@ -230,6 +230,14 @@ pub struct AssetMeta<L: AssetLoader, P: Process> {
     /// ledger live. The loader/processing action stays in [`asset`](Self::asset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectRecord>,
+    /// User-authored file tags as full `/`-separated paths.
+    ///
+    /// Tags are file metadata, not asset identity or loader settings: they sit
+    /// beside `project` so a file without an asset record (a source file, a
+    /// script, ...) can still carry them. They do not participate in library
+    /// `EntryDigest` definitions. Empty keeps older sidecars byte-compatible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// How this asset should be handled.
     pub asset: AssetAction<L::Settings, P::Settings>,
 }
@@ -242,6 +250,7 @@ impl<L: AssetLoader, P: Process> AssetMeta<L, P> {
             meta_format_version: META_FORMAT_VERSION.to_string(),
             processed_info: None,
             project: None,
+            tags: Vec::new(),
             asset,
         }
     }
@@ -249,6 +258,12 @@ impl<L: AssetLoader, P: Process> AssetMeta<L, P> {
     /// Attaches the file's project-level record to this sidecar.
     pub fn with_project_record(mut self, project: ProjectRecord) -> Self {
         self.project = Some(project);
+        self
+    }
+
+    /// Attaches this file's tags to the sidecar.
+    pub fn with_tags(mut self, tags: Vec<String>) -> Self {
+        self.tags = tags;
         self
     }
 
@@ -330,8 +345,45 @@ pub struct AssetMetaMinimal {
     /// asset server reads.
     #[serde(default)]
     pub project: Option<ProjectRecord>,
+    /// The file's Tag paths. It is readable even when there is no project
+    /// record, which is what lets arbitrary files participate in tag search.
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// How the asset should be handled, without settings.
-    pub asset: AssetActionMinimal,
+    ///
+    /// `None` denotes a metadata-only sidecar (for example a `.rs` file the
+    /// editor tagged): its presence must not turn the asset into an ignored
+    /// asset. The asset server then follows the same path as for a file with
+    /// no sidecar at all.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_direct_asset_action",
+        serialize_with = "serialize_direct_asset_action"
+    )]
+    pub asset: Option<AssetActionMinimal>,
+}
+
+fn deserialize_direct_asset_action<'de, D>(
+    deserializer: D,
+) -> Result<Option<AssetActionMinimal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    AssetActionMinimal::deserialize(deserializer).map(Some)
+}
+
+fn serialize_direct_asset_action<S>(
+    value: &Option<AssetActionMinimal>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(action) => action.serialize(serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 impl AssetMetaMinimal {

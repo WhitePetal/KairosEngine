@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use kairos_editor_core::project::{
     CONTENT_ICON_DEFAULT, CONTENT_ICON_LIST, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind,
-    FileName, FsOutcome, IgnoreRules, NodeKind, OpenIntent, ProjectError, ProjectView, RelPath,
-    ScanEntry, ScanPolicy, ScanReason, ScanState, SelectMode,
+    FileName, FileTags, FsOutcome, IgnoreRules, NodeKind, OpenIntent, ProjectError, ProjectView,
+    RelPath, ScanEntry, ScanPolicy, ScanReason, ScanState, SelectMode, TagPath,
 };
 use kairos_editor_core::{
     Action, BrowseTarget, DetectedApp, DetectedAppKind, EditorState, Effect,
@@ -94,6 +94,10 @@ fn completion(
 /// Reduce one project action, without the aggregate `Action` wrapper.
 fn view_action(state: &mut EditorState, action: ProjectAction) -> Vec<Effect> {
     reduce(state, Action::Project(action))
+}
+
+fn tag(path: &str) -> TagPath {
+    TagPath::parse(path).expect("test tag is valid")
 }
 
 /// A state whose tree holds `res/models/a.png`, `res/a.png` and `Library`.
@@ -320,7 +324,17 @@ fn the_current_completion_assembles_the_tree_and_stops_the_scan() {
         ],
     );
 
-    assert!(effects.is_empty());
+    assert_eq!(
+        effects,
+        vec![Effect::Project(ProjectEffect::LoadTags {
+            root: state.project.root.clone(),
+            generation: 1,
+            files: vec![rel("res/a.png")],
+        })],
+        "the first scan schedules the single full Tag-index load"
+    );
+    assert!(state.project.tags.loading);
+    assert!(!state.project.tags.ready);
     assert!(!state.project.scan.running);
     assert_eq!(state.project.scan.last_ms, 7);
     assert_eq!(state.project.tree.revision(), 1);
@@ -2638,4 +2652,160 @@ fn a_new_project_has_the_builtin_type_table() {
     let state = EditorState::new();
     assert_eq!(state.project.file_types, FileTypeRegistry::builtin());
     assert_eq!(state.project.next_fs_op, FsOpId(0));
+}
+
+#[test]
+fn the_tag_index_loads_with_the_first_scan_and_patches_only_a_changed_meta() {
+    let mut state = EditorState::new();
+    let entries = vec![
+        dir("res"),
+        file("res/a.rs"),
+        file("res/a.rs.meta"),
+        file("res/b.rs"),
+    ];
+    let effects = scan_with(&mut state, entries.clone());
+    let (generation, files) = match effects.as_slice() {
+        [
+            Effect::Project(ProjectEffect::LoadTags {
+                generation, files, ..
+            }),
+        ] => (*generation, files.clone()),
+        other => panic!("the first scan should ask for one full Tag load: {other:?}"),
+    };
+    assert_eq!(files, vec![rel("res/a.rs")]);
+    assert!(state.project.tags.loading);
+    assert!(!state.project.tags.ready);
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::TagsLoaded {
+            generation,
+            files: vec![FileTags {
+                path: rel("res/a.rs"),
+                tags: vec![tag("CombatSystem/Buffer")],
+            }],
+            errors: Vec::new(),
+        },
+    );
+    assert!(effects.is_empty());
+    assert!(state.project.tags.ready);
+    assert!(!state.project.tags.loading);
+    assert!(
+        state
+            .project
+            .tags
+            .index
+            .contains(&rel("res/a.rs"), &tag("CombatSystem/Buffer"))
+    );
+
+    let effects = scan_with(&mut state, entries);
+    assert!(
+        effects.is_empty(),
+        "an ordinary rescan does not rebuild the Tag index"
+    );
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::TagFilesChanged {
+            files: vec![rel("res/a.rs")],
+        },
+    );
+    let generation = match effects.as_slice() {
+        [
+            Effect::Project(ProjectEffect::LoadTags {
+                generation, files, ..
+            }),
+        ] => {
+            assert_eq!(files, &vec![rel("res/a.rs")]);
+            *generation
+        }
+        other => panic!("a metadata change should read only that file: {other:?}"),
+    };
+    let effects = view_action(
+        &mut state,
+        ProjectAction::TagsLoaded {
+            generation,
+            files: vec![FileTags {
+                path: rel("res/a.rs"),
+                tags: vec![tag("CombatSystem/Cooldown")],
+            }],
+            errors: Vec::new(),
+        },
+    );
+    assert!(effects.is_empty());
+    assert!(
+        !state
+            .project
+            .tags
+            .index
+            .contains(&rel("res/a.rs"), &tag("CombatSystem/Buffer"))
+    );
+    assert!(
+        state
+            .project
+            .tags
+            .index
+            .contains(&rel("res/a.rs"), &tag("CombatSystem/Cooldown"))
+    );
+}
+
+#[test]
+fn setting_a_tag_waits_for_the_host_and_updates_the_index_from_its_answer() {
+    let mut state = scanned_state();
+    state.project.tags.ready = true;
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::SetTagRequested {
+            paths: vec![rel("res/a.png")],
+            tag: tag("CombatSystem/Buffer"),
+            attach: true,
+        },
+    );
+    let generation = match effects.as_slice() {
+        [
+            Effect::Project(ProjectEffect::WriteTags {
+                generation,
+                files,
+                tag: written_tag,
+                attach,
+                ..
+            }),
+        ] => {
+            assert_eq!(files, &vec![rel("res/a.png")]);
+            assert_eq!(written_tag, &tag("CombatSystem/Buffer"));
+            assert!(*attach);
+            *generation
+        }
+        other => panic!("a tag edit should reach the host once: {other:?}"),
+    };
+    assert!(state.project.tags.writing);
+    assert!(
+        !state
+            .project
+            .tags
+            .index
+            .contains(&rel("res/a.png"), &tag("CombatSystem/Buffer"))
+    );
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::TagWriteCompleted {
+            generation,
+            updates: vec![FileTags {
+                path: rel("res/a.png"),
+                tags: vec![tag("CombatSystem/Buffer")],
+            }],
+            error: None,
+        },
+    );
+    assert!(effects.is_empty());
+    assert!(!state.project.tags.writing);
+    assert!(
+        state
+            .project
+            .tags
+            .index
+            .contains(&rel("res/a.png"), &tag("CombatSystem/Buffer"))
+    );
 }

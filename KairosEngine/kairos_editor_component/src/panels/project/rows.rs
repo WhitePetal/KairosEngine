@@ -20,7 +20,9 @@
 
 use std::collections::BTreeSet;
 
-use kairos_editor_core::project::{FileTypeRegistry, NodeId, ProjectTree, ProjectView, RelPath};
+use kairos_editor_core::project::{
+    FileTypeRegistry, NodeId, ProjectTree, ProjectView, RelPath, TagIndex,
+};
 use kairos_editor_widgets::content_grid::ContentGridItem;
 use kairos_editor_widgets::tree::{Expander, TreeRow};
 
@@ -96,6 +98,7 @@ impl ProjectRows {
 }
 
 /// Widget props for one row, or `None` when the id is no longer in the tree.
+#[cfg(test)]
 pub(crate) fn row<'a>(
     tree: &'a ProjectTree,
     view: &ProjectView,
@@ -103,6 +106,19 @@ pub(crate) fn row<'a>(
     root: &'a str,
     icons: Icons<'a>,
     id: NodeId,
+) -> Option<TreeRow<'a>> {
+    row_with_tags(tree, view, types, root, icons, id, &TagIndex::default())
+}
+
+/// [`row`] with the file Tag index used for the optional hover detail.
+pub(crate) fn row_with_tags<'a>(
+    tree: &'a ProjectTree,
+    view: &ProjectView,
+    types: &'a FileTypeRegistry,
+    root: &'a str,
+    icons: Icons<'a>,
+    id: NodeId,
+    tags: &TagIndex,
 ) -> Option<TreeRow<'a>> {
     let node = tree.node(id)?;
     let path = &node.path;
@@ -118,6 +134,9 @@ pub(crate) fn row<'a>(
     Some(TreeRow {
         depth: depth(path),
         label: display_name(name, is_folder),
+        detail: (!is_folder)
+            .then(|| crate::panels::project::tag_menu::tooltip_detail(tags, path))
+            .flatten(),
         suffix: if is_folder { None } else { suffix(name) },
         icon,
         thumbnail,
@@ -147,6 +166,7 @@ pub(crate) fn row<'a>(
 /// and grid always highlight the same set. Registered families add their icon;
 /// a file no family claims still keeps the generic icon and its bare extension
 /// suffix.
+#[cfg(test)]
 pub(crate) fn content_item<'a>(
     tree: &'a ProjectTree,
     view: &'a ProjectView,
@@ -154,6 +174,19 @@ pub(crate) fn content_item<'a>(
     root: &'a str,
     icons: Icons<'a>,
     id: NodeId,
+) -> Option<ContentGridItem<'a>> {
+    content_item_with_tags(tree, view, types, root, icons, id, &TagIndex::default())
+}
+
+/// [`content_item`] with the file Tag index used for the optional hover detail.
+pub(crate) fn content_item_with_tags<'a>(
+    tree: &'a ProjectTree,
+    view: &'a ProjectView,
+    types: &'a FileTypeRegistry,
+    root: &'a str,
+    icons: Icons<'a>,
+    id: NodeId,
+    tags: &TagIndex,
 ) -> Option<ContentGridItem<'a>> {
     let node = tree.node(id)?;
     let path = &node.path;
@@ -172,6 +205,9 @@ pub(crate) fn content_item<'a>(
         // file's visible label drops the extension (the list's suffix column
         // carries it only in list mode).
         tooltip: Some(name),
+        detail: (!is_folder)
+            .then(|| crate::panels::project::tag_menu::tooltip_detail(tags, path))
+            .flatten(),
         suffix: if is_folder { None } else { suffix(name) },
         icon,
         thumbnail,
@@ -225,6 +261,7 @@ pub(crate) fn missing_row<'a>() -> TreeRow<'a> {
     TreeRow {
         depth: 0,
         label: "",
+        detail: None,
         suffix: None,
         icon: None,
         thumbnail: None,

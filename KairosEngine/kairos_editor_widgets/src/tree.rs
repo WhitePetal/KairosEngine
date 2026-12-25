@@ -229,12 +229,15 @@ impl Expander {
 ///
 /// Borrowed strings keep the per-frame cost to the rows that are actually
 /// visible: nothing is materialised for the other 199,980 rows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TreeRow<'a> {
     /// Nesting level; indented by `depth * TreeStyle::indent`.
     pub depth: u16,
     /// Row text (a file/folder name).
     pub label: &'a str,
+    /// Optional hover detail, used by the Project panel for Tag paths. It is
+    /// empty for rows without file Tags, keeping their old tooltip behaviour.
+    pub detail: Option<String>,
     /// Right-aligned trailing text, typically the file extension (`png`).
     pub suffix: Option<&'a str>,
     /// Icon file path relative to the editor root, e.g.
@@ -638,6 +641,12 @@ impl<'a, Id: Copy + Eq + Hash> TreeView<'a, Id> {
                         let expander_response = data.expander.map(|_| {
                             ui.interact(layout.expander, egui_row_id.with("expander"), Sense::CLICK)
                         });
+                        let response =
+                            if !editing_this_row && let Some(detail) = data.detail.as_deref() {
+                                response.on_hover_text(detail)
+                            } else {
+                                response
+                            };
 
                         let hovered = response.hovered()
                             || expander_response.as_ref().is_some_and(Response::hovered);
@@ -1399,6 +1408,7 @@ mod tests {
                 TreeRow {
                     depth: spec.depth,
                     label: spec.label,
+                    detail: None,
                     suffix: spec.suffix,
                     icon: spec.icon,
                     thumbnail: None,
