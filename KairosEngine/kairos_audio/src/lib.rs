@@ -1,8 +1,9 @@
 use std::fmt::Debug;
 
 use kairos_asset::Assets;
+use kairos_time::Time;
 use kira::{
-    AudioManager, AudioManagerSettings, Capacities, DefaultBackend,
+    AudioManager, AudioManagerSettings, Capacities, DefaultBackend, Tween,
     backend::Backend,
     listener::ListenerId,
     sound::{PlaybackState, static_sound::StaticSoundData},
@@ -95,6 +96,12 @@ impl<B: Backend> AudioEngine<B> {
     /// machine and the background-track state machine, both reading the
     /// [`Assets<AudioAsset>`] store from `world`.
     ///
+    /// The background state machine follows the world's [`Time`] clock: while
+    /// the editor's Play mode is stopped or paused, the clock is paused and a
+    /// background track must not auto-play (or must pause while playing, and
+    /// resume when the clock does). A world without a `Time` resource is
+    /// treated as running.
+    ///
     /// `AudioAsset` must be registered in `world` (the engine bootstrap does
     /// this); otherwise the driver has no store to resolve handles against.
     ///
@@ -102,6 +109,8 @@ impl<B: Backend> AudioEngine<B> {
     /// caller, and exposing it would invite callers to drive the engine by hand
     /// and bypass the schedule.
     pub(crate) fn update(&mut self, world: &mut World, delta_time: f32) {
+        let clock_paused = world.get_resource::<Time>().is_some_and(Time::is_paused);
+
         // The audio store is a World resource, but the per-frame driver needs
         // `&mut World` for its entity queries at the same time, so the store is
         // scoped out for the duration of the update (`World::resource_scope`) and
@@ -122,28 +131,48 @@ impl<B: Backend> AudioEngine<B> {
             if let Some(mut background) = background_query.iter_mut(&mut *world).next() {
                 match background.state {
                     AudioState::Created => {
-                        if background.auto_play {
+                        // "Play on awake" is tied to the game clock: the editor
+                        // assembles the demo scene while its clock is paused,
+                        // so Play — not editor boot — is what starts the track.
+                        if background.auto_play && !clock_paused {
                             background.state = AudioState::WaitLoading;
                         }
                     }
                     AudioState::WaitLoading => {
-                        // Polls every frame until the asset loader resolves the handle.
-                        let audio = background.audio.id();
-                        if let Some(audio) = audios.get(audio) {
-                            background.handle = self.manager.play(audio.sound_data.clone()).ok();
-                            background.state = AudioState::Playing;
+                        // Polls every frame until the asset loader resolves the
+                        // handle, but does not start the sound while the game
+                        // is paused.
+                        if !clock_paused {
+                            let audio = background.audio.id();
+                            if let Some(audio) = audios.get(audio) {
+                                background.handle =
+                                    self.manager.play(audio.sound_data.clone()).ok();
+                                background.state = AudioState::Playing;
+                            }
                         }
                     }
                     AudioState::Playing => {
-                        if let Some(handle) = &background.handle {
+                        if clock_paused {
+                            if let Some(handle) = &mut background.handle {
+                                handle.pause(Tween::default());
+                            }
+                            background.state = AudioState::Paused;
+                        } else if let Some(handle) = &background.handle {
                             if handle.state() == PlaybackState::Stopped {
                                 background.state = AudioState::Completed;
                             }
                         }
                     }
-                    // Same placeholder as the pre-fork code: nothing ever moves a
-                    // background audio into `Paused`, so this arm is unreachable today.
-                    AudioState::Paused => todo!(),
+                    AudioState::Paused => {
+                        // Paused by the game clock; pick the track back up once
+                        // the clock runs again.
+                        if !clock_paused {
+                            if let Some(handle) = &mut background.handle {
+                                handle.resume(Tween::default());
+                            }
+                            background.state = AudioState::Playing;
+                        }
+                    }
                     AudioState::Completed => {
                         // now do nothing
                     }

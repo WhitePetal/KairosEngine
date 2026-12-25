@@ -25,8 +25,9 @@ impl BackgroundAudio {
 
 impl BackgroundAudio {
     /// Stop the track that is playing (if any) and put the state machine back
-    /// at `Created`, so the next driver update starts the track again from its
-    /// start. The editor's stop/play reset uses this to restart the demo BGM.
+    /// at `Created`. The editor's stop/play reset uses this to rewind the demo
+    /// BGM; while the game clock is paused the track stays silent, and when
+    /// the clock runs again the next driver updates start it from its start.
     pub fn restart(&mut self) {
         if let Some(mut handle) = self.handle.take() {
             // Dropping a kira handle does not stop its sound; ask explicitly.

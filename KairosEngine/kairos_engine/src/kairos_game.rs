@@ -382,9 +382,9 @@ impl KairosGame {
     ///
     /// Balls go back to their starting heights with the same rolling launch
     /// velocities a fresh scene gets, the emblem's animation clock restarts,
-    /// and the background track rewinds to the beginning. The camera, the ECS
-    /// schedules and the audio listener stay — only what a run changed is
-    /// restored, so the editor can stop and play the same scene again.
+    /// and the background track stops and rewinds to the beginning. The camera,
+    /// the ECS schedules and the audio listener stay — only what a run changed
+    /// is restored, so the editor can stop and play the same scene again.
     pub fn reset(world: &mut World) {
         if !world.contains_resource::<DemoSceneInstalled>() {
             return;

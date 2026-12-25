@@ -1,5 +1,6 @@
 use kairos_asset::{Assets, Handle};
 use kairos_ecs::{component::Component, entity::Entity, world::World};
+use kairos_time::Time;
 use kira::{
     Frame,
     backend::mock::MockBackend,
@@ -100,6 +101,7 @@ fn test_audio_asset_handle() -> Handle<AudioAsset> {
 fn audio_world() -> World {
     let mut world = World::new();
     world.insert_resource(Assets::<AudioAsset>::with_capacity(0));
+    world.insert_resource(Time::new());
     world
 }
 
@@ -159,6 +161,114 @@ fn background_audio_plays_once_its_asset_is_loaded() {
     assert_eq!(playing.state(), PlaybackState::Playing);
 }
 
+/// The editor boots with its virtual clock paused (Play has not been pressed
+/// yet). A scene's `auto_play` background track must wait for that clock:
+/// otherwise the demo BGM starts as soon as the editor boots. The autoplay
+/// request survives the pause, so Play starts the track.
+#[test]
+fn paused_clock_holds_background_audio_until_play() {
+    let mut harness = Harness::with_loaded_asset(true);
+    harness.world.resource_mut::<Time>().pause();
+
+    harness.update();
+    harness.update();
+
+    assert_eq!(harness.state(), AudioState::Created);
+    assert!(
+        harness.background().handle.is_none(),
+        "no playback handle exists before Play"
+    );
+    assert!(
+        harness.background().auto_play,
+        "pausing must not consume the auto_play request"
+    );
+
+    harness.world.resource_mut::<Time>().resume();
+    harness.update();
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Playing);
+    assert_eq!(
+        harness.background().handle.as_ref().unwrap().state(),
+        PlaybackState::Playing
+    );
+}
+
+/// A world without a `Time` resource (an isolated audio fixture) has no clock
+/// to be paused: `auto_play` keeps its original meaning there.
+#[test]
+fn background_audio_without_a_time_resource_still_auto_plays() {
+    let mut harness = Harness::with_loaded_asset(true);
+    harness
+        .world
+        .remove_resource::<Time>()
+        .expect("the fixture installed a clock");
+
+    harness.update();
+    harness.update();
+
+    assert_eq!(harness.state(), AudioState::Playing);
+}
+
+/// Pause in the editor pauses the clock: the background track must pause with
+/// it and resume on Play again, instead of playing over the frozen game.
+#[test]
+fn pausing_and_resuming_the_clock_pauses_and_resumes_background_audio() {
+    // A long sound so draining the mock renderer to settle the pause/resume
+    // tween does not also run the track to its end.
+    let mut harness = Harness::with_loaded_asset_with_frames(true, 10_000);
+    harness.update();
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Playing);
+
+    harness.world.resource_mut::<Time>().pause();
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Paused);
+    harness.drain_renderer(2);
+    assert_eq!(
+        harness.background().handle.as_ref().unwrap().state(),
+        PlaybackState::Paused
+    );
+
+    harness.world.resource_mut::<Time>().resume();
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Playing);
+    harness.drain_renderer(2);
+    assert_eq!(
+        harness.background().handle.as_ref().unwrap().state(),
+        PlaybackState::Playing
+    );
+}
+
+/// Stopping the game pauses the clock and calls [`BackgroundAudio::restart`].
+/// The track must stay stopped (not auto-play again on the next frame); a
+/// later Play resumes the clock and starts it from the beginning.
+#[test]
+fn stopping_the_game_keeps_background_audio_stopped_until_play() {
+    let mut harness = Harness::with_loaded_asset(true);
+    harness.update();
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Playing);
+
+    harness.world.resource_mut::<Time>().pause();
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Paused);
+    harness
+        .world
+        .get_mut::<BackgroundAudio>(harness.entity)
+        .expect("the background entity keeps its component")
+        .restart();
+
+    harness.update();
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Created);
+    assert!(harness.background().handle.is_none());
+
+    harness.world.resource_mut::<Time>().resume();
+    harness.update();
+    harness.update();
+    assert_eq!(harness.state(), AudioState::Playing);
+}
+
 /// Restart stops the current handle and rewinds the state machine: the next
 /// two updates walk the normal `Created → WaitLoading → Playing` chain again.
 #[test]
@@ -214,9 +324,14 @@ impl Harness {
 
     /// The handle resolves to a loaded [`AudioAsset`] in the world's store.
     fn with_loaded_asset(auto_play: bool) -> Self {
+        Self::with_loaded_asset_with_frames(auto_play, 8)
+    }
+
+    /// The handle resolves to a loaded [`AudioAsset`] with `frames` samples.
+    fn with_loaded_asset_with_frames(auto_play: bool, frames: usize) -> Self {
         let mut world = audio_world();
         let handle = world.resource_mut::<Assets<AudioAsset>>().add(AudioAsset {
-            sound_data: test_sound_data(),
+            sound_data: test_sound_data_with_frames(frames),
         });
         Self::spawn(auto_play, world, handle)
     }
@@ -257,12 +372,13 @@ impl Harness {
     }
 }
 
-/// A very short sound so the mock renderer drains it within a few `process`
-/// calls.
-fn test_sound_data() -> StaticSoundData {
+/// A sound lasting `frames` seconds at the mock backend's sample rate. The
+/// default of 8 is short enough to drain within a few `process` calls; the
+/// pause/resume test needs a longer one so settling the tween does not end it.
+fn test_sound_data_with_frames(frames: usize) -> StaticSoundData {
     StaticSoundData {
         sample_rate: 1,
-        frames: (0..8).map(|_| Frame::ZERO).collect(),
+        frames: (0..frames).map(|_| Frame::ZERO).collect(),
         settings: StaticSoundSettings::default(),
         slice: None,
     }
