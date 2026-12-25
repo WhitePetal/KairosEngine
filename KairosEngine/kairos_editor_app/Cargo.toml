@@ -93,6 +93,13 @@ ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 # The same installer client, using SChannel so the Windows target needs no C
 # compiler solely for a bundled TLS stack.
 ureq = { version = "3.4.2", default-features = false, features = ["native-tls"] }
+# The Project panel's drag-out (src/native_drag.rs): starts an OS file drag
+# session so another application (Blender, Finder, ...) can accept the drop.
+# Windows is DoDragDrop through the crate. macOS uses its own
+# NSDraggingSession path in `native_drag` (the crate's backend sets the drag
+# image in window coordinates, which AppKit reads in the flipped content
+# view's coordinates, so the icon starts at a mirrored point).
+drag = "2.2.0"
 # The eyedropper's screen sampler (src/eyedropper/win32.rs): the OS pointer,
 # a 15x15 BitBlt of the desktop, and the GDI loupe overlay. The widget layer
 # stays pure egui; only this host crate touches the platform.
@@ -107,18 +114,13 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-# The Project panel's drag-out (src/native_drag.rs): starts an OS file drag
-# session so another application (Blender, Finder, ...) can accept the drop.
-# The crate covers macOS (NSDraggingSession) and Windows (DoDragDrop). Its
-# Linux backend needs a GTK window, which a winit app does not have, so the
-# Linux build keeps the in-window behaviour and a message from `native_drag`.
-drag = "2.2.0"
-
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS shows the *application* icon in the Dock, and winit's window icon is a
 # no-op there, so the app sets it through AppKit itself (src/branding.rs).
 objc2 = "0.6.4"
+# The raw NSView behind the winit window: the Project panel's macOS drag-out
+# (src/native_drag.rs) starts its NSDraggingSession on the content view.
+raw-window-handle = "0.6.2"
 # `NSResponder` is not used by name: it is `NSApplication`'s superclass, and
 # objc2-app-kit only exports the subclass when both features are on. The legacy
 # host compiles today only because native-dialog happens to enable it.
@@ -139,6 +141,10 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSImage",
     "NSImageRep",
     "NSBitmapImageRep",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
+    "NSPasteboard",
     "NSWorkspace",
     "NSRunningApplication",
     "NSColor",
@@ -164,6 +170,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSAttributedString",
     "NSData",
     "NSError",
+    "NSGeometry",
 ] }
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
