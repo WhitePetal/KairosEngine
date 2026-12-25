@@ -1,0 +1,10 @@
+version = 1
+
+# Development fixture: Harbor Kit is a checked-in local Asset Library beside the
+# Rust workspace, so the relative path works on every checkout.
+[[libraries]]
+id = "ffd2dea0-5003-4024-bf49-a40e1a290b56"
+
+[libraries.source]
+type = "local"
+path = "../asset-libraries/harbor-kit"

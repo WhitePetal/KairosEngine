@@ -1,0 +1,8 @@
+format_version = 1
+id = "ffd2dea0-5003-4024-bf49-a40e1a290b56"
+name = "Harbor Kit"
+icon = "icon.png"
+description = "A small harbor-themed local sample Asset Library for Asset Libraries development."
+content_root = "res"
+authors = ["Kairos Engine"]
+license = "CC0-1.0"

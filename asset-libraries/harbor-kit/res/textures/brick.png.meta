@@ -1,0 +1,32 @@
+(
+    meta_format_version: "1.0",
+    project: Some((
+        format_version: 1,
+        asset: Some((
+            guid: "8cf123bc-9c1e-4101-8863-0bc2bca7451e",
+            asset_type: "texture",
+        )),
+    )),
+    asset: Load(
+        loader: "kairos_graphics::texture::TextureAssetLoader",
+        settings: (
+            width: 128,
+            height: 128,
+            format: Rgba8UnormSrgb,
+            sampler: (
+                filter_mode: Linear,
+                address_mode_u: Repeat,
+                address_mode_v: Repeat,
+                address_mode_w: Repeat,
+                mipmap: Some((
+                    filter: Linear,
+                    anisotropy_clamp: 4,
+                    lod_min_clamp: 0.0,
+                    lod_max_clamp: 7.0,
+                )),
+                compare: None,
+                border_color: None,
+            ),
+        ),
+    ),
+)

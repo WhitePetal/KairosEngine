@@ -1,0 +1,14 @@
+(
+    meta_format_version: "1.0",
+    project: Some((
+        format_version: 1,
+        asset: Some((
+            guid: "605878fd-689f-4cc4-9752-1bed7a762793",
+            asset_type: "mesh",
+        )),
+    )),
+    asset: Load(
+        loader: "kairos_graphics::mesh::MeshLoader",
+        settings: (),
+    ),
+)

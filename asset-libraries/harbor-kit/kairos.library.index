@@ -1,0 +1,242 @@
+(
+    format_version: 1,
+    library: "ffd2dea0-5003-4024-bf49-a40e1a290b56",
+    entries: [
+        (
+            guid: "760a03d5-ab7b-4d2a-b34e-aeeecfc1495f",
+            asset_type: "audio",
+            path: "audio/bell.audio",
+            digest: Some("kairos.entry-digest.v1:e65bfa55423c97deb6b7ffe440720218147dbcb038b2a9796e5e222fa3f5bdc3"),
+            dependencies: [
+                (
+                    kind: "asset",
+                    guid: "b164fcef-2653-4661-a798-ee84378a93ff",
+                    expected_type: "audio_source",
+                ),
+            ],
+            importable: true,
+        ),
+        (
+            guid: "b164fcef-2653-4661-a798-ee84378a93ff",
+            asset_type: "audio_source",
+            path: "audio/bell.wav",
+            digest: Some("kairos.entry-digest.v1:6296ca599cfee663c8b2a5879cd710209db930d580e98d21bbe78b3861b84831"),
+            importable: true,
+        ),
+        (
+            guid: "03b578cd-55ce-4bbf-a40e-169ebfbfadfa",
+            asset_type: "material",
+            path: "materials/brick.mat",
+            digest: Some("kairos.entry-digest.v1:743fb771303ba50c9dbc25714373f5caf491f3edaeb23fe9dd646042d7044bec"),
+            dependencies: [
+                (
+                    kind: "asset",
+                    guid: "6d9ff028-b76b-4721-ba5c-324fb2cdd040",
+                    expected_type: "shader",
+                ),
+                (
+                    kind: "asset",
+                    guid: "8cf123bc-9c1e-4101-8863-0bc2bca7451e",
+                    expected_type: "texture",
+                ),
+            ],
+            importable: true,
+        ),
+        (
+            guid: "648bcebf-ed24-452f-bd14-e133dfc97dfa",
+            asset_type: "material",
+            path: "materials/iron.mat",
+            digest: Some("kairos.entry-digest.v1:080c3940ae1870b0d5d9eec880f4860f59bda7433da72091079c7cbe030726f3"),
+            dependencies: [
+                (
+                    kind: "asset",
+                    guid: "6d9ff028-b76b-4721-ba5c-324fb2cdd040",
+                    expected_type: "shader",
+                ),
+            ],
+            importable: true,
+        ),
+        (
+            guid: "c865f68a-846f-49d4-861e-1755c3821247",
+            asset_type: "material",
+            path: "materials/planks.mat",
+            digest: Some("kairos.entry-digest.v1:037e9ea9ad58369ebdfce80f7bff959701890db2e4962aff835b4efdcbff6984"),
+            dependencies: [
+                (
+                    kind: "asset",
+                    guid: "6d9ff028-b76b-4721-ba5c-324fb2cdd040",
+                    expected_type: "shader",
+                ),
+                (
+                    kind: "asset",
+                    guid: "ee53d8c2-8c8c-41ad-b205-1c0e5cedb7e2",
+                    expected_type: "texture",
+                ),
+            ],
+            importable: true,
+        ),
+        (
+            guid: "610c435e-ab68-4242-a465-afbc640d7a5e",
+            asset_type: "material",
+            path: "materials/props/rope.mat",
+            digest: Some("kairos.entry-digest.v1:1d38ec42cddb170e1bdb3de3007d61dda51c0240365fcbba7ff80e0bb493548f"),
+            dependencies: [
+                (
+                    kind: "asset",
+                    guid: "6d9ff028-b76b-4721-ba5c-324fb2cdd040",
+                    expected_type: "shader",
+                ),
+                (
+                    kind: "asset",
+                    guid: "be4e7a75-2f20-438b-8ade-a05aac9011f3",
+                    expected_type: "texture",
+                ),
+            ],
+            importable: true,
+        ),
+        (
+            guid: "605878fd-689f-4cc4-9752-1bed7a762793",
+            asset_type: "mesh",
+            path: "models/crate.mesh",
+            digest: Some("kairos.entry-digest.v1:f1170ed0bcc6d5f31355633a1b02b145a18050fa2b2b35e9a74d3e51a8f7df35"),
+            source_family: Some("kairos.source-family-digest.v1:be74133e9fb1aaf46762d7763ff051089f6c14e21af0ebea094af89e20106c51"),
+            importable: true,
+        ),
+        (
+            guid: "6d9ff028-b76b-4721-ba5c-324fb2cdd040",
+            asset_type: "shader",
+            path: "shaders/brick.wgsl",
+            digest: Some("kairos.entry-digest.v1:4b0d304ee83e3a8c38f06e83fe9698935528c8e50cad98fae663127d1b7d5b3b"),
+            importable: true,
+        ),
+        (
+            guid: "8cf123bc-9c1e-4101-8863-0bc2bca7451e",
+            asset_type: "texture",
+            path: "textures/brick.png",
+            digest: Some("kairos.entry-digest.v1:e379e93d1919c91cbd88408e5442138595ceaab01879849f88dd07be412225c0"),
+            importable: true,
+        ),
+        (
+            guid: "ee53d8c2-8c8c-41ad-b205-1c0e5cedb7e2",
+            asset_type: "texture",
+            path: "textures/planks.png",
+            digest: Some("kairos.entry-digest.v1:5d353041bee5410e3aa54dca5efbf88532df8036d23208aa757280e3e0bc9fa3"),
+            importable: true,
+        ),
+        (
+            guid: "be4e7a75-2f20-438b-8ade-a05aac9011f3",
+            asset_type: "texture",
+            path: "textures/props/rope.png",
+            digest: Some("kairos.entry-digest.v1:103820680213eb1bb4841bc9f92650ec2481097000ea3f3dec97f84f8de47136"),
+            importable: true,
+        ),
+    ],
+    source_families: [
+        (
+            source: "models/crate.glb",
+            digest: "kairos.source-family-digest.v1:be74133e9fb1aaf46762d7763ff051089f6c14e21af0ebea094af89e20106c51",
+            members: [
+                "605878fd-689f-4cc4-9752-1bed7a762793",
+            ],
+        ),
+    ],
+    files: [
+        (
+            path: "audio/bell.audio",
+            digest: "5cdd1990e5f64584922ebce9ba08075e685a7eb5fb2556cc213aacb3fd208b56",
+        ),
+        (
+            path: "audio/bell.audio.meta",
+            digest: "713f52a8de7e1bd5f812b93ecf7a19362fbfbb1c49ec0362222a8e4e0787c2b3",
+        ),
+        (
+            path: "audio/bell.wav",
+            digest: "89e6465b240ba2d1eec103f122b0e40d79096d7b123f32f0eab4774408778abc",
+        ),
+        (
+            path: "audio/bell.wav.meta",
+            digest: "93112e91d95c3771fd058817fac3c653a6e61540eec897c7de38803c7c1ee9c4",
+        ),
+        (
+            path: "materials/brick.mat",
+            digest: "60aa07567b585c46462818d9f50b2dadba015dac90e345d6bbce5e7ad9140300",
+        ),
+        (
+            path: "materials/brick.mat.meta",
+            digest: "953ed1deb11ac5f879719cfa322fa2462b44cfabd81955d9541651dfa6d826dc",
+        ),
+        (
+            path: "materials/iron.mat",
+            digest: "815196cfd31964e8ac25d70d2da285adc566715de0cad1b2693ecf5afd36d682",
+        ),
+        (
+            path: "materials/iron.mat.meta",
+            digest: "838ddc1baab8bd9e100b54cbb1e0975b26099d9300743b5dc733d007c5642284",
+        ),
+        (
+            path: "materials/planks.mat",
+            digest: "4b41fea1c2603862babef454897b6b7621166d48322f2bd2451552344ce161a3",
+        ),
+        (
+            path: "materials/planks.mat.meta",
+            digest: "2dca903c240a994dc2da88ed863436f165d1a39770a89a6aacbe722f07bba6a7",
+        ),
+        (
+            path: "materials/props/rope.mat",
+            digest: "a34265d87ebf320e98a3bbb032fc13894f2ce94478defd0295091f6a02002744",
+        ),
+        (
+            path: "materials/props/rope.mat.meta",
+            digest: "ef5eb03677294c3919f598adc93ff2db07fddd5786ee3425f640a4a10c396dcc",
+        ),
+        (
+            path: "models/crate.glb",
+            digest: "c3eccc6f82b3247922ecc03a90a47a096283ee9f82b322ae37482c941afa433d",
+        ),
+        (
+            path: "models/crate.glb.meta",
+            digest: "e9d192a7dff4717c5926a71ef1f76eaa347904b2074b5100b001f8160bde98b5",
+        ),
+        (
+            path: "models/crate.mesh",
+            digest: "1814d85a7b9bdb9c7a1c2d9774ad34fe5718772302baf6eacc9a749efb56f8b6",
+        ),
+        (
+            path: "models/crate.mesh.meta",
+            digest: "853df75aa491a42e9fc5b0cce52e0e31ee357dcf5ab384f2e824fcd591ba3469",
+        ),
+        (
+            path: "shaders/brick.wgsl",
+            digest: "946d4b0a85a1c972357b4a28ea6886a6f5fd48660b8e1058532407ecad39a70b",
+        ),
+        (
+            path: "shaders/brick.wgsl.meta",
+            digest: "6928fcb0ce82bfbc5349d48c74f5ec9b7d24fbb407be711a129e17d24b026029",
+        ),
+        (
+            path: "textures/brick.png",
+            digest: "6b2c48dad4ff730b3e2fc946fe4fac1e09b3f33e31353f27181f5260ded3237f",
+        ),
+        (
+            path: "textures/brick.png.meta",
+            digest: "abadb05995cd6afca03ea54e4d49c21799486c99fb5b422afe28e305b80c3d2c",
+        ),
+        (
+            path: "textures/planks.png",
+            digest: "7da0883eb94c5f41955bbfca7d46344a6740492e87cfd3354cfea5a6b52f4a6e",
+        ),
+        (
+            path: "textures/planks.png.meta",
+            digest: "7ff52258f406ef40c3e5ec76adcc152c32f384526d1e3c3320cdacb38c52e9c7",
+        ),
+        (
+            path: "textures/props/rope.png",
+            digest: "fa1bcb997f4b690083b7e994fa57526f6d0a310d3d68d71aac24eac865e27822",
+        ),
+        (
+            path: "textures/props/rope.png.meta",
+            digest: "60c97f903d42ef1590f8861e20e52a730a2f22e91586aee25d0b993f61318771",
+        ),
+    ],
+    diagnostics: [],
+)

@@ -23,6 +23,13 @@
 > 列表和详情的图标，缺失时回退引擎图标。M2–M5 与对已有目录的
 > `Initialize as Library…` 尚未实现。
 >
+> **本地示例库**：仓库根的
+> [`asset-libraries/harbor-kit/`](../../../../asset-libraries/harbor-kit/README.md)
+> 是手动测试/调试 Asset Libraries 的小型本地库（11 条可导入条目 + 1 个
+> source family，索引 Fresh），通过项目共享绑定 `kairos.libraries.toml`
+> 的 `../asset-libraries/harbor-kit` 接入。改库内容后用它的 README 中的
+> `regenerate_example_library_index` 测试重建索引。
+>
 > **第三轮补充**：v1 仍不做代码模块 / Prefab 脚本组件，但把它们要用的依赖边、versioned
 > index、provider requirement 等扩展缝留在 §10.2；不预埋空实现。
 >

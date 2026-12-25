@@ -1157,4 +1157,138 @@ mod tests {
                 .any(|diagnostic| diagnostic.kind == DiagnosticKind::Symlink)
         );
     }
+
+    // The checked-in Harbor Kit example lives beside the Rust workspace, at
+    // the repository root: it must be outside the editor project root to be
+    // bindable at all. These tests keep the sample honest as the library
+    // format evolves.
+    fn example_library_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../asset-libraries/harbor-kit")
+    }
+
+    fn example_project_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    }
+
+    #[test]
+    fn the_checked_in_example_library_is_fresh_and_fully_importable() {
+        let snapshot = scan_local_library(
+            &example_project_root(),
+            &example_library_root(),
+            None,
+            &contracts(),
+        )
+        .expect("scan the checked-in Harbor Kit example");
+        assert_eq!(snapshot.manifest.name, "Harbor Kit");
+        assert_eq!(
+            snapshot.index_state,
+            IndexState::Fresh,
+            "{:#?}",
+            snapshot.diagnostics
+        );
+        assert!(
+            snapshot.diagnostics.is_empty(),
+            "{:#?}",
+            snapshot.diagnostics
+        );
+        assert_eq!(snapshot.entries.len(), 11);
+        assert_eq!(snapshot.importable_count(), snapshot.entries.len());
+
+        let brick = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.path.as_str() == "materials/brick.mat")
+            .expect("brick material");
+        assert_eq!(brick.asset_type.as_str(), "material");
+        assert_eq!(brick.dependencies.len(), 2, "shader + texture");
+        assert!(brick.digest.is_some());
+        let iron = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.path.as_str() == "materials/iron.mat")
+            .expect("iron material");
+        assert_eq!(iron.dependencies.len(), 1, "shader only");
+        let bell = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.path.as_str() == "audio/bell.audio")
+            .expect("bell audio");
+        assert_eq!(bell.dependencies.len(), 1, "audio_source");
+
+        assert_eq!(snapshot.source_families.len(), 1);
+        let family = &snapshot.source_families[0];
+        assert_eq!(family.source.as_str(), "models/crate.glb");
+        let mesh = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.path.as_str() == "models/crate.mesh")
+            .expect("crate mesh");
+        assert_eq!(family.members, vec![mesh.guid]);
+        assert_eq!(mesh.source_family, Some(family.digest.clone()));
+    }
+
+    #[test]
+    fn the_example_library_is_wired_through_the_shared_binding_file() {
+        use kairos_editor_asset_library::{BindingScope, LibrarySource};
+
+        let project = example_project_root();
+        let loaded = crate::asset_library::bindings::load_binding_files(&project);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let snapshot =
+            scan_local_library(&project, &example_library_root(), None, &contracts()).unwrap();
+        let (scope, binding) = loaded
+            .bindings
+            .iter()
+            .find(|(_, binding)| binding.id == snapshot.manifest.id)
+            .expect("the shared binding for Harbor Kit");
+        assert_eq!(*scope, BindingScope::Shared);
+        match &binding.source {
+            LibrarySource::Local { path } => {
+                assert!(!path.is_absolute(), "the shared binding stays portable");
+                assert_eq!(
+                    fs::canonicalize(project.join(path)).unwrap(),
+                    fs::canonicalize(example_library_root()).unwrap()
+                );
+            }
+            other => panic!("Harbor Kit should be a local binding, got {other:?}"),
+        }
+    }
+
+    /// Rebuilds Harbor Kit's checked-in index from its `.meta` files and file
+    /// bytes. Ignored by default because it writes a repository file; run it
+    /// explicitly after editing the sample:
+    ///
+    /// `cargo test -p kairos_editor_app --bins regenerate_example_library_index -- --ignored`
+    #[test]
+    #[ignore = "writes asset-libraries/harbor-kit/kairos.library.index"]
+    fn regenerate_example_library_index() {
+        let root = example_library_root();
+        let project = example_project_root();
+        let index_path = root.join(LIBRARY_INDEX_FILE);
+        // A stale index adds its own IndexStale diagnostic to the scan. Remove
+        // it before the scan so that diagnostic is not written back into the
+        // regenerated index.
+        match fs::remove_file(&index_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot remove {}: {error}", index_path.display()),
+        }
+        let snapshot =
+            scan_local_library(&project, &root, None, &contracts()).expect("scan Harbor Kit");
+        assert!(
+            snapshot.diagnostics.is_empty(),
+            "{:#?}",
+            snapshot.diagnostics
+        );
+        fs::write(&index_path, snapshot.to_index().serialize()).expect("write library index");
+        let fresh =
+            scan_local_library(&project, &root, None, &contracts()).expect("rescan Harbor Kit");
+        assert_eq!(
+            fresh.index_state,
+            IndexState::Fresh,
+            "{:#?}",
+            fresh.diagnostics
+        );
+        assert_eq!(fresh.importable_count(), fresh.entries.len());
+    }
 }

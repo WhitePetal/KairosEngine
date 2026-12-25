@@ -1,0 +1,8 @@
+shader = "6d9ff028-b76b-4721-ba5c-324fb2cdd040"
+texture = "ee53d8c2-8c8c-41ad-b205-1c0e5cedb7e2"
+
+[render_state]
+depth_test = "LessEqual"
+depth_write = true
+cull_mod = "Back"
+topology = "TriangleList"
