@@ -12,6 +12,12 @@
 //! A completion whose generation is not the current one is discarded whole, so
 //! a slow scan can never overwrite a newer snapshot. All file IO stays in
 //! `kairos_editor_app::asset_library`.
+//!
+//! Generation checks only decide which *state answer* wins; they do not make
+//! concurrent host work safe. A local library therefore has one in-flight
+//! request at a time: while its scan is running, another refresh or file
+//! operation is refused before it can spawn a second worker on the same content
+//! root and `kairos.library.index`.
 
 use std::path::PathBuf;
 
@@ -19,6 +25,7 @@ use kairos_editor_asset_library::{
     BindingScope, LibraryBinding, LibraryId, LibrarySnapshot, LibrarySource,
 };
 
+use crate::project::{CreateKind, FileName, FileTypeRegistry, RelPath};
 use crate::{EditorState, Effect};
 
 /// The Asset Libraries slice of [`EditorState`](crate::EditorState).
@@ -59,7 +66,12 @@ pub struct LibraryBindingState {
     /// updated". A manifest that now names another library drops it: an old
     /// snapshot must not stand in for a different library.
     pub snapshot: Option<LibrarySnapshot>,
-    /// A scan request is in flight.
+    /// A scan (or the follow-up scan of a file operation) is in flight.
+    ///
+    /// While this is set, refresh and edit requests for this library are
+    /// refused: the host may be reading the content root or rewriting
+    /// `kairos.library.index`, and two workers on the same root would race even
+    /// though the reducer would discard the older completion by generation.
     pub scanning: bool,
     /// The latest failure, if any. With a snapshot present this is the "not
     /// updated" reason; without one it is the scan error.
@@ -91,6 +103,25 @@ pub enum LibraryScanFailure {
     Unavailable(String),
 }
 
+/// One file operation in a local library's content root.
+///
+/// Paths are relative to `manifest.content_root`, exactly like the paths in a
+/// [`LibrarySnapshot`]. The UI hands over validated names ([`FileName`]); the
+/// reducer still refuses paths that are not in the current snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryFileOperation {
+    /// Create one entry below `parent` (the content root when empty).
+    Create {
+        parent: RelPath,
+        name: FileName,
+        kind: CreateKind,
+    },
+    /// Rename one entry in place, keeping its parent and its sidecars.
+    Rename { path: RelPath, name: FileName },
+    /// Move entries and their sidecars to the OS recycle bin.
+    Delete { paths: Vec<RelPath> },
+}
+
 /// Intents produced by the Asset Libraries manager and by its host work.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AssetLibrariesAction {
@@ -117,18 +148,52 @@ pub enum AssetLibrariesAction {
     },
     /// A host operation outside a single row failed (binding-file write, ...).
     Failed { message: String },
-    /// The user asked to rescan one library from its source.
+    /// The user asked to rescan one library from its source. Refused with a
+    /// notice while that library's previous scan/file operation is in flight.
     RefreshRequested { library: LibraryId },
+    /// The user asked to rebuild a local library's stale checked-in
+    /// `kairos.library.index` from its current `.meta` records and files.
+    /// Refused with a notice while that library has a host request in flight.
+    RepairIndexRequested { library: LibraryId },
     /// A scan answered its request.
     Scanned {
         library: LibraryId,
         generation: u64,
         result: Result<LibrarySnapshot, LibraryScanFailure>,
     },
-    /// The user asked to remove one binding.
+    /// The user asked to remove one binding. Refused with a notice while that
+    /// library is scanning, so its worker cannot outlive the binding and race
+    /// a later re-add.
     RemoveRequested { library: LibraryId },
     /// The host removed the declaration from its binding file.
     Removed { library: LibraryId },
+    /// The user asked to create an entry in the library's content root. Refused
+    /// with a notice while the library is scanning.
+    CreateEntryRequested {
+        library: LibraryId,
+        parent: RelPath,
+        name: FileName,
+        kind: CreateKind,
+    },
+    /// The user asked to rename an entry in the library's content root. Refused
+    /// with a notice while the library is scanning.
+    RenameEntryRequested {
+        library: LibraryId,
+        path: RelPath,
+        name: FileName,
+    },
+    /// The user asked to trash entries in the library's content root. Refused
+    /// with a notice while the library is scanning.
+    DeleteEntriesRequested {
+        library: LibraryId,
+        paths: Vec<RelPath>,
+    },
+    /// A file operation failed before a fresh snapshot could be installed.
+    FileOperationFailed {
+        library: LibraryId,
+        generation: u64,
+        message: String,
+    },
 }
 
 /// Host work for the Asset Libraries slice.
@@ -146,11 +211,32 @@ pub enum AssetLibrariesEffect {
         binding: LibraryBinding,
         generation: u64,
     },
+    /// Rebuild a local binding's checked-in index from its current content and
+    /// answer with a fresh scan. The caller has already marked the row as
+    /// scanning, so this effect owns the index until its completion arrives.
+    RepairIndex {
+        root: PathBuf,
+        binding: LibraryBinding,
+        generation: u64,
+    },
     /// Remove the declaration for `library` from its binding file.
     RemoveBinding {
         root: PathBuf,
         library: LibraryId,
         scope: BindingScope,
+    },
+    /// Apply one file operation under the local library's content root, then
+    /// rescan and rewrite its checked-in index. A successful completion is a
+    /// [`AssetLibrariesAction::Scanned`] with the same generation; a failure
+    /// before that is [`AssetLibrariesAction::FileOperationFailed`].
+    ApplyFileOperation {
+        root: PathBuf,
+        binding: LibraryBinding,
+        generation: u64,
+        content_root: kairos_editor_asset_library::LibraryPath,
+        operation: LibraryFileOperation,
+        /// The file-type table's sidecar extensions ("meta").
+        companions: Vec<&'static str>,
     },
 }
 
@@ -164,6 +250,10 @@ fn install_local_snapshot(
     binding: LibraryBinding,
     snapshot: LibrarySnapshot,
 ) {
+    // Installing a snapshot consumes a fresh token. After remove + re-add the
+    // same LibraryId can have another binding, and a late completion from the
+    // old one must not match the new row's generation.
+    libraries.next_generation += 1;
     let generation = libraries.next_generation;
     let row = LibraryBindingState {
         binding: binding.clone(),
@@ -188,6 +278,7 @@ fn install_local_snapshot(
 pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> Vec<Effect> {
     let mut effects = Vec::new();
     let root = state.project.root.clone();
+    let file_types = state.project.file_types;
     let libraries = &mut state.asset_libraries;
 
     match action {
@@ -275,6 +366,12 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             else {
                 return effects;
             };
+            if libraries.libraries[index].scanning {
+                libraries.notice = Some(String::from(
+                    "this Asset Library is already scanning; wait for that scan to finish",
+                ));
+                return effects;
+            }
             let binding = libraries.libraries[index].binding.clone();
             match &binding.source {
                 LibrarySource::Local { .. } => {
@@ -295,6 +392,53 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                         Some(String::from("Git library sources are not enabled yet (M5)"));
                 }
             }
+        }
+        AssetLibrariesAction::RepairIndexRequested { library } => {
+            libraries.notice = None;
+            let Some(index) = libraries
+                .libraries
+                .iter()
+                .position(|state| state.binding.id == library)
+            else {
+                return effects;
+            };
+            if libraries.libraries[index].scanning {
+                libraries.notice = Some(String::from(
+                    "this Asset Library is already scanning; wait for that scan to finish",
+                ));
+                return effects;
+            }
+            let row = &libraries.libraries[index];
+            let Some(snapshot) = row.snapshot.as_ref() else {
+                libraries.notice = Some(String::from(
+                    "this Asset Library has no snapshot to repair; refresh it first",
+                ));
+                return effects;
+            };
+            if !snapshot.is_stale() {
+                libraries.notice = Some(String::from(
+                    "this Asset Library's checked-in index is already fresh; nothing to repair",
+                ));
+                return effects;
+            }
+            let binding = row.binding.clone();
+            if !matches!(binding.source, LibrarySource::Local { .. }) {
+                libraries.notice = Some(String::from(
+                    "only local Asset Libraries can rebuild their checked-in index",
+                ));
+                return effects;
+            }
+            libraries.next_generation += 1;
+            let generation = libraries.next_generation;
+            let row = &mut libraries.libraries[index];
+            row.generation = generation;
+            row.scanning = true;
+            row.error = None;
+            effects.push(Effect::AssetLibraries(AssetLibrariesEffect::RepairIndex {
+                root,
+                binding,
+                generation,
+            }));
         }
         AssetLibrariesAction::Scanned {
             library,
@@ -337,18 +481,25 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
         }
         AssetLibrariesAction::RemoveRequested { library } => {
             libraries.notice = None;
-            let Some(row) = libraries
+            let Some(index) = libraries
                 .libraries
                 .iter()
-                .find(|state| state.binding.id == library)
+                .position(|state| state.binding.id == library)
             else {
                 return effects;
             };
+            if libraries.libraries[index].scanning {
+                libraries.notice = Some(String::from(
+                    "this Asset Library is already scanning; wait for that scan to finish",
+                ));
+                return effects;
+            }
+            let scope = libraries.libraries[index].scope;
             effects.push(Effect::AssetLibraries(
                 AssetLibrariesEffect::RemoveBinding {
                     root,
                     library,
-                    scope: row.scope,
+                    scope,
                 },
             ));
         }
@@ -357,7 +508,213 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 .libraries
                 .retain(|state| state.binding.id != library);
         }
+        AssetLibrariesAction::CreateEntryRequested {
+            library,
+            parent,
+            name,
+            kind,
+        } => {
+            return request_file_operation(
+                libraries,
+                root,
+                file_types,
+                library,
+                LibraryFileOperation::Create { parent, name, kind },
+            );
+        }
+        AssetLibrariesAction::RenameEntryRequested {
+            library,
+            path,
+            name,
+        } => {
+            return request_file_operation(
+                libraries,
+                root,
+                file_types,
+                library,
+                LibraryFileOperation::Rename { path, name },
+            );
+        }
+        AssetLibrariesAction::DeleteEntriesRequested { library, paths } => {
+            return request_file_operation(
+                libraries,
+                root,
+                file_types,
+                library,
+                LibraryFileOperation::Delete { paths },
+            );
+        }
+        AssetLibrariesAction::FileOperationFailed {
+            library,
+            generation,
+            message,
+        } => {
+            let Some(index) = libraries
+                .libraries
+                .iter()
+                .position(|state| state.binding.id == library)
+            else {
+                return effects;
+            };
+            if libraries.libraries[index].generation != generation {
+                return effects;
+            }
+            libraries.libraries[index].scanning = false;
+            libraries.notice = Some(message);
+        }
     }
+    effects
+}
+
+/// Validate one browser-originated file operation against the snapshot the UI
+/// was looking at. The UI already chose only visible rows; this is the core's
+/// own guard against stale or forged paths, not a second opinion about names
+/// (those are already [`FileName`]s).
+fn validate_file_operation(
+    snapshot: &LibrarySnapshot,
+    operation: &LibraryFileOperation,
+) -> Result<(), String> {
+    match operation {
+        LibraryFileOperation::Create { parent, name, .. } => {
+            if !parent.is_root()
+                && !snapshot
+                    .directories
+                    .iter()
+                    .any(|path| path.as_str() == parent.as_str())
+            {
+                return Err(format!(
+                    "cannot create inside \"{parent}\": that folder is not in the current library snapshot"
+                ));
+            }
+            if has_library_sister(snapshot, parent, name, None) {
+                return Err(format!("\"{name}\" already exists in this folder"));
+            }
+        }
+        LibraryFileOperation::Rename { path, name } => {
+            if !library_path_exists(snapshot, path) {
+                return Err(format!("\"{path}\" is not in the current library snapshot"));
+            }
+            let Some(parent) = path.parent() else {
+                return Err(String::from("the library content root cannot be renamed"));
+            };
+            if has_library_sister(snapshot, &parent, name, Some(path.name())) {
+                return Err(format!("\"{name}\" already exists in this folder"));
+            }
+        }
+        LibraryFileOperation::Delete { paths } => {
+            if paths.is_empty() {
+                return Err(String::from("there is nothing selected to delete"));
+            }
+            for path in paths {
+                if path.is_root() {
+                    return Err(String::from("the library content root cannot be deleted"));
+                }
+                if !library_path_exists(snapshot, path) {
+                    return Err(format!("\"{path}\" is not in the current library snapshot"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn library_path_exists(snapshot: &LibrarySnapshot, path: &RelPath) -> bool {
+    snapshot
+        .files
+        .iter()
+        .any(|file| file.path.as_str() == path.as_str())
+        || snapshot
+            .directories
+            .iter()
+            .any(|directory| directory.as_str() == path.as_str())
+}
+
+fn has_library_sister(
+    snapshot: &LibrarySnapshot,
+    parent: &RelPath,
+    name: &FileName,
+    except: Option<&str>,
+) -> bool {
+    snapshot
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .chain(snapshot.directories.iter().map(|path| path.as_str()))
+        .filter_map(|path| RelPath::parse(path).ok())
+        .filter(|path| path.parent().as_ref() == Some(parent))
+        .filter(|path| except != Some(path.name()))
+        .any(|path| name.collides_with(std::iter::once(path.name()), None))
+}
+
+/// Start one file operation against a local library and allocate the generation
+/// its completion scan answers. The host applies the operation, rescans, and
+/// rewrites the checked-in index before sending [`AssetLibrariesAction::Scanned`].
+fn request_file_operation(
+    libraries: &mut AssetLibrariesState,
+    root: PathBuf,
+    file_types: FileTypeRegistry,
+    library: LibraryId,
+    operation: LibraryFileOperation,
+) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    libraries.notice = None;
+
+    let Some(index) = libraries
+        .libraries
+        .iter()
+        .position(|state| state.binding.id == library)
+    else {
+        libraries.notice = Some(format!("Asset Library {library} is no longer bound"));
+        return effects;
+    };
+    // One local library has one in-flight request at a time. A file operation
+    // is followed by a scan that rewrites `kairos.library.index`; letting a
+    // second operation or a Refresh start while that work is in flight would
+    // put two host workers on the same content root and index. The later
+    // generation would keep the state result, but the file system and index
+    // writes would already have raced. The caller sees a normal notice and can
+    // retry once the current scan lands.
+    if libraries.libraries[index].scanning {
+        libraries.notice = Some(String::from(
+            "this Asset Library is already scanning; wait for that scan to finish",
+        ));
+        return effects;
+    }
+    let row = &libraries.libraries[index];
+    let Some(snapshot) = row.snapshot.as_ref() else {
+        libraries.notice = Some(String::from(
+            "this Asset Library has no snapshot to browse yet; refresh it first",
+        ));
+        return effects;
+    };
+    let content_root = snapshot.manifest.content_root.clone();
+    if let Err(message) = validate_file_operation(snapshot, &operation) {
+        libraries.notice = Some(format!("Asset Library file operation: {message}"));
+        return effects;
+    }
+    if !matches!(row.binding.source, LibrarySource::Local { .. }) {
+        libraries.notice = Some(String::from(
+            "only local Asset Libraries can be edited in this version",
+        ));
+        return effects;
+    }
+
+    libraries.next_generation += 1;
+    let generation = libraries.next_generation;
+    let row = &mut libraries.libraries[index];
+    row.generation = generation;
+    row.scanning = true;
+    row.error = None;
+    effects.push(Effect::AssetLibraries(
+        AssetLibrariesEffect::ApplyFileOperation {
+            root,
+            binding: row.binding.clone(),
+            generation,
+            content_root,
+            operation,
+            companions: file_types.companion_extensions().collect(),
+        },
+    ));
     effects
 }
 
@@ -365,8 +722,8 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
 mod tests {
     use super::*;
     use kairos_editor_asset_library::{
-        DiagnosticKind, IndexState, LibraryDiagnostic, LibraryManifest, LibraryPath,
-        LibraryRevision,
+        DiagnosticKind, FileDigest, IndexState, LibraryDiagnostic, LibraryFile, LibraryManifest,
+        LibraryPath, LibraryRevision,
     };
 
     fn state(root: &str) -> EditorState {
@@ -391,6 +748,7 @@ mod tests {
             entries: vec![],
             source_families: vec![],
             files: vec![],
+            directories: vec![],
             diagnostics: vec![LibraryDiagnostic::new(
                 None,
                 DiagnosticKind::IndexStale,
@@ -402,6 +760,18 @@ mod tests {
 
     fn local_binding(id: LibraryId) -> LibraryBinding {
         LibraryBinding::local(id, "/tmp/harbor-kit")
+    }
+
+    fn snapshot_with_material(id: LibraryId) -> LibrarySnapshot {
+        let mut snapshot = snapshot(id, "Harbor Kit");
+        snapshot
+            .directories
+            .push(LibraryPath::parse("materials").unwrap());
+        snapshot.files.push(LibraryFile {
+            path: LibraryPath::parse("materials/brick.mat").unwrap(),
+            digest: FileDigest::from_digest([7; 32]),
+        });
+        snapshot
     }
 
     #[test]
@@ -488,6 +858,309 @@ mod tests {
                 .error
                 .as_deref()
                 .is_some_and(|message| message.contains("mismatch"))
+        );
+    }
+
+    #[test]
+    fn a_scan_in_flight_keeps_refreshes_and_file_operations_out_of_the_host() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RefreshRequested { library: id },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::Scan { generation, .. }) = &effects[0]
+        else {
+            panic!("expected scan");
+        };
+        let generation = *generation;
+
+        // Neither a second Refresh nor an edit may start another worker: the
+        // refresh's scan is still reading the same snapshot the edit validated
+        // against, and the edit's follow-up would write the shared index.
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RefreshRequested { library: id },
+        );
+        assert!(effects.is_empty(), "the scan is already in flight");
+        assert!(
+            state
+                .asset_libraries
+                .notice
+                .as_deref()
+                .is_some_and(|message| message.contains("already scanning")),
+            "the refusal is visible: {:?}",
+            state.asset_libraries.notice
+        );
+        let before = state.asset_libraries.libraries[0].generation;
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::CreateEntryRequested {
+                library: id,
+                parent: RelPath::parse("materials").unwrap(),
+                name: FileName::parse("New Folder").unwrap(),
+                kind: CreateKind::Folder,
+            },
+        );
+        assert!(effects.is_empty(), "an edit cannot start during scanning");
+        let row = &state.asset_libraries.libraries[0];
+        assert!(row.scanning);
+        assert_eq!(row.generation, before, "the refused request takes no id");
+        assert!(row.generation == generation);
+
+        // The scan landing releases the row; the next request is accepted.
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot_with_material(id)),
+            },
+        );
+        assert!(!state.asset_libraries.libraries[0].scanning);
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::CreateEntryRequested {
+                library: id,
+                parent: RelPath::parse("materials").unwrap(),
+                name: FileName::parse("New Folder").unwrap(),
+                kind: CreateKind::Folder,
+            },
+        );
+        assert!(
+            matches!(
+                &effects[0],
+                Effect::AssetLibraries(AssetLibrariesEffect::ApplyFileOperation { .. })
+            ),
+            "the completed scan unlocks editing: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_busy_library_does_not_block_an_operation_on_another_library() {
+        let mut state = state("/project");
+        let first = LibraryId::new();
+        let second = LibraryId::new();
+        for id in [first, second] {
+            reduce(
+                &mut state,
+                AssetLibrariesAction::AddLocalCompleted {
+                    binding: local_binding(id),
+                    snapshot: snapshot_with_material(id),
+                },
+            );
+        }
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RefreshRequested { library: first },
+        );
+        assert!(matches!(
+            &effects[0],
+            Effect::AssetLibraries(AssetLibrariesEffect::Scan { .. })
+        ));
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::CreateEntryRequested {
+                library: second,
+                parent: RelPath::parse("materials").unwrap(),
+                name: FileName::parse("New Folder").unwrap(),
+                kind: CreateKind::Folder,
+            },
+        );
+        assert!(
+            matches!(
+                &effects[0],
+                Effect::AssetLibraries(AssetLibrariesEffect::ApplyFileOperation { .. })
+            ),
+            "the guard is per library, not global: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn repairing_a_stale_index_reserves_the_library_until_its_fresh_scan_lands() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot(id, "Harbor Kit"),
+            },
+        );
+        assert!(
+            state.asset_libraries.libraries[0]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .is_stale()
+        );
+        let generation_before = state.asset_libraries.libraries[0].generation;
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RepairIndexRequested { library: id },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::RepairIndex {
+            root,
+            binding,
+            generation,
+        }) = &effects[0]
+        else {
+            panic!("repairing a stale index must ask the host to rebuild it: {effects:?}");
+        };
+        assert_eq!(root, &PathBuf::from("/project"));
+        assert_eq!(binding.id, id);
+        assert!(*generation > generation_before);
+        let row = &state.asset_libraries.libraries[0];
+        assert!(
+            row.scanning,
+            "a repair owns the library's host serialization gate"
+        );
+        assert_eq!(row.generation, *generation);
+
+        // It is a host request like any other scan: nothing else may start on
+        // the same library while the replacement index is being written.
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RefreshRequested { library: id },
+        );
+        assert!(effects.is_empty());
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RepairIndexRequested { library: id },
+        );
+        assert!(effects.is_empty());
+        assert_eq!(state.asset_libraries.libraries[0].generation, *generation);
+
+        let mut fresh = snapshot(id, "Harbor Kit");
+        fresh.index_state = IndexState::Fresh;
+        fresh
+            .diagnostics
+            .retain(|diagnostic| diagnostic.kind != DiagnosticKind::IndexStale);
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation: *generation,
+                result: Ok(fresh),
+            },
+        );
+        let row = &state.asset_libraries.libraries[0];
+        assert!(!row.scanning);
+        assert!(!row.snapshot.as_ref().unwrap().is_stale());
+
+        // A fresh index has nothing to rewrite, and a refused request never
+        // consumes a generation or reaches the host.
+        let generation_before = row.generation;
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RepairIndexRequested { library: id },
+        );
+        assert!(effects.is_empty());
+        assert_eq!(
+            state.asset_libraries.libraries[0].generation,
+            generation_before
+        );
+        assert!(
+            state
+                .asset_libraries
+                .notice
+                .as_deref()
+                .is_some_and(|message| message.contains("already fresh"))
+        );
+    }
+
+    #[test]
+    fn removing_and_readding_a_library_cannot_revive_an_older_scan() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RefreshRequested { library: id },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::Scan { generation, .. }) = &effects[0]
+        else {
+            panic!("expected scan");
+        };
+        let old_generation = *generation;
+
+        // Removing is part of the same per-library serialization: dropping the
+        // row while its worker runs would let a re-add start a second worker on
+        // the same content root before the first one is gone.
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RemoveRequested { library: id },
+        );
+        assert!(effects.is_empty());
+        assert!(state.asset_libraries.libraries[0].scanning);
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation: old_generation,
+                result: Ok(snapshot_with_material(id)),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RemoveRequested { library: id },
+        );
+        assert!(matches!(
+            &effects[0],
+            Effect::AssetLibraries(AssetLibrariesEffect::RemoveBinding { .. })
+        ));
+        reduce(&mut state, AssetLibrariesAction::Removed { library: id });
+        assert!(state.asset_libraries.libraries.is_empty());
+
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+        let row = &state.asset_libraries.libraries[0];
+        assert!(!row.scanning);
+        assert!(
+            row.generation > old_generation,
+            "a new binding for the same LibraryId gets a fresh generation"
+        );
+        let fresh_generation = row.generation;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation: old_generation,
+                result: Ok(snapshot(id, "Stale answer")),
+            },
+        );
+        assert_eq!(
+            state.asset_libraries.libraries[0]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .manifest
+                .name,
+            "Harbor Kit",
+            "the old worker's completion cannot replace the new binding's snapshot"
+        );
+        assert_eq!(
+            state.asset_libraries.libraries[0].generation,
+            fresh_generation
         );
     }
 
@@ -615,6 +1288,197 @@ mod tests {
                 .error
                 .as_deref()
                 .is_some_and(|message| message.contains("M5"))
+        );
+    }
+
+    #[test]
+    fn creating_an_entry_requests_a_host_operation_in_the_library_content_root() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+
+        let name = FileName::parse("New Folder").unwrap();
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::CreateEntryRequested {
+                library: id,
+                parent: RelPath::parse("materials").unwrap(),
+                name: name.clone(),
+                kind: CreateKind::Folder,
+            },
+        );
+
+        let Effect::AssetLibraries(AssetLibrariesEffect::ApplyFileOperation {
+            root,
+            binding,
+            generation,
+            content_root,
+            operation,
+            companions,
+        }) = &effects[0]
+        else {
+            panic!("expected a file operation effect: {effects:?}");
+        };
+        assert_eq!(root, &PathBuf::from("/project"));
+        assert_eq!(binding.id, id);
+        assert_eq!(content_root.as_str(), "assets");
+        assert_eq!(
+            operation,
+            &LibraryFileOperation::Create {
+                parent: RelPath::parse("materials").unwrap(),
+                name,
+                kind: CreateKind::Folder,
+            }
+        );
+        assert!(
+            companions.contains(&"meta"),
+            "the file-type table's sidecar rule is passed to the host: {companions:?}"
+        );
+        let row = &state.asset_libraries.libraries[0];
+        assert!(row.scanning);
+        assert_eq!(row.generation, *generation);
+    }
+
+    #[test]
+    fn rename_and_delete_are_guarded_by_the_current_library_snapshot() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+        let old = RelPath::parse("materials/brick.mat").unwrap();
+        let new = FileName::parse("iron.mat").unwrap();
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RenameEntryRequested {
+                library: id,
+                path: old.clone(),
+                name: new.clone(),
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::ApplyFileOperation {
+            generation,
+            operation: LibraryFileOperation::Rename { path, name },
+            ..
+        }) = &effects[0]
+        else {
+            panic!("expected a rename effect");
+        };
+        assert_eq!(*path, old);
+        assert_eq!(*name, new);
+        // The row is busy until its operation's scan lands; the next edit is
+        // only legal once that completion is accepted.
+        let generation = *generation;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot_with_material(id)),
+            },
+        );
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::DeleteEntriesRequested {
+                library: id,
+                paths: vec![old.clone()],
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::ApplyFileOperation {
+            generation,
+            operation: LibraryFileOperation::Delete { paths },
+            ..
+        }) = &effects[0]
+        else {
+            panic!("expected a delete effect");
+        };
+        assert_eq!(paths, &vec![old.clone()]);
+        let generation = *generation;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot_with_material(id)),
+            },
+        );
+
+        // A path the snapshot does not contain never reaches the host.
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::DeleteEntriesRequested {
+                library: id,
+                paths: vec![RelPath::parse("materials/missing.mat").unwrap()],
+            },
+        );
+        assert!(effects.is_empty());
+        assert!(
+            state.asset_libraries.notice.is_some(),
+            "a refused path is visible to the manager's error alert"
+        );
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::DeleteEntriesRequested {
+                library: id,
+                paths: vec![RelPath::default()],
+            },
+        );
+        assert!(effects.is_empty(), "the content root cannot be deleted");
+    }
+
+    #[test]
+    fn a_file_operation_failure_ends_the_operation_and_is_reported() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::DeleteEntriesRequested {
+                library: id,
+                paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::ApplyFileOperation { generation, .. }) =
+            &effects[0]
+        else {
+            panic!("expected a file operation effect");
+        };
+        assert!(state.asset_libraries.libraries[0].scanning);
+
+        reduce(
+            &mut state,
+            AssetLibrariesAction::FileOperationFailed {
+                library: id,
+                generation: *generation,
+                message: "cannot move file to the recycle bin".into(),
+            },
+        );
+
+        let row = &state.asset_libraries.libraries[0];
+        assert!(!row.scanning);
+        assert!(row.snapshot.is_some(), "the old snapshot stays visible");
+        assert_eq!(
+            state.asset_libraries.notice.as_deref(),
+            Some("cannot move file to the recycle bin")
         );
     }
 }

@@ -1,0 +1,1048 @@
+//! The embedded, Project-panel-shaped browser for one local Asset Library.
+//!
+//! It browses the **content root** (the same paths the scan/index use), not
+//! the library's manifest/index/icon. The library snapshot is the data source:
+//! the tree is a pure projection of `snapshot.files` + `snapshot.directories`,
+//! and search runs through the Project panel's own query engine over that
+//! tree. File operations leave through [`UiOut`] as Asset Libraries actions;
+//! this module never touches the file system.
+//!
+//! The view state is deliberately local to the Asset Libraries panel, like the
+//! manager's selected library: closing the tab forgets it. A successful
+//! create/rename/delete is answered by a fresh `LibrarySnapshot`; the browser
+//! then replaces the synthetic tree and prunes selection/active/expanded paths
+//! that no longer exist.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use egui::{Color32, CornerRadius, Key, Pos2, Stroke, StrokeKind, Ui, UiBuilder, vec2};
+use kairos_editor_asset_library::{
+    LibraryId, LibraryPath, LibraryRevision, LibrarySnapshot, LibrarySource,
+};
+use kairos_editor_core::project::search::SearchScope;
+use kairos_editor_core::project::{
+    FileName, Node, NodeKind, ProjectState, ProjectTree, ProjectView, RelPath, ScanEntry,
+};
+use kairos_editor_core::{Action, AssetLibrariesAction, LibraryBindingState};
+use kairos_editor_widgets::color::ColorExt;
+use kairos_editor_widgets::menu::{self, MenuStyle};
+use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
+use kairos_editor_widgets::search::SearchField;
+use kairos_editor_widgets::tree::{TreeOutput, TreeView};
+
+use crate::frame::{Frame, UiOut};
+use crate::panels::project::browser_shell::{self, BrowserLayout};
+use crate::panels::project::content::{self, ContentOutput, SearchScopeTab};
+use crate::panels::project::rows::{self, Icons, ProjectRows};
+use crate::panels::project::select_all_search_text;
+use crate::panels::project::selection::{SelectGesture, active_directory, selection_targets};
+use crate::panels::project::style::ProjectStyle;
+use crate::panels::project::toolbar;
+use crate::panels::project::{
+    ContentState, DeleteDialog, Pane, PendingCreate, RenameEdit, SearchState,
+};
+
+use super::style::AssetLibrariesPanelStyle;
+
+const DELETE_BUTTONS: [ModalButton<'static>; 2] = [
+    ModalButton::new("Cancel", ModalRole::Default),
+    ModalButton::new("Delete", ModalRole::Danger),
+];
+
+const SEARCH_SCOPES: [SearchScopeTab; 2] = [
+    SearchScopeTab {
+        scope: SearchScope::All,
+        label: "Whole library",
+        tooltip: "Search every directory in this library",
+    },
+    SearchScopeTab {
+        scope: SearchScope::SelectedFolder,
+        label: "Selected folder",
+        tooltip: "Search the folder of the selected item (the active folder)",
+    },
+];
+
+struct BrowserMenu {
+    target: Option<RelPath>,
+    directory: RelPath,
+    pos: Pos2,
+    open: bool,
+}
+
+/// A renamed row to reveal once the replacement path appears in a fresh
+/// snapshot.
+///
+/// The Library Browser has no core-side path rewrite for its embedded tree, so
+/// after the host answers `AssetLibrariesAction::RenameEntryRequested` it
+/// remembers the new path and scan generation locally. The Project panel's
+/// equivalent lives in core's `ScanState::focus_after_scan`, so this type has
+/// no shared counterpart to move into.
+#[derive(Clone)]
+struct PendingReveal {
+    path: RelPath,
+    /// The generation assigned to the scan the rename asked for.
+    generation: u64,
+}
+
+enum BrowserCommand {
+    Create(toolbar::CreateChoice),
+    Delete { paths: Vec<RelPath> },
+}
+
+/// One embedded library browser, kept alive with the Asset Libraries panel.
+pub(crate) struct LibraryBrowser {
+    active: Option<LibraryId>,
+    /// A synthetic ProjectState so the Project panel's pure tree/search/row
+    /// projections can be reused without exposing any project action or tree.
+    model: ProjectState,
+    revision: Option<LibraryRevision>,
+    directories: Vec<LibraryPath>,
+    rows: ProjectRows,
+    content: ContentState,
+    search: SearchState,
+    menu: Option<BrowserMenu>,
+    rename: Option<RenameEdit>,
+    pending_create: Option<PendingCreate>,
+    pending_reveal: Option<PendingReveal>,
+    delete_confirm: Option<DeleteDialog>,
+    scroll_to: Option<RelPath>,
+    content_scroll_to: Option<RelPath>,
+    split_drag: Option<f32>,
+    status_error: Option<String>,
+}
+
+impl Default for LibraryBrowser {
+    fn default() -> Self {
+        let mut search = SearchState::default();
+        search.scope = SearchScope::All;
+        Self {
+            active: None,
+            model: ProjectState::default(),
+            revision: None,
+            directories: Vec::new(),
+            rows: ProjectRows::default(),
+            content: ContentState::default(),
+            search,
+            menu: None,
+            rename: None,
+            pending_create: None,
+            pending_reveal: None,
+            delete_confirm: None,
+            scroll_to: None,
+            content_scroll_to: None,
+            split_drag: None,
+            status_error: None,
+        }
+    }
+}
+
+impl LibraryBrowser {
+    fn reset(&mut self, library: LibraryId, snapshot: &LibrarySnapshot, root: PathBuf) {
+        let mut model = ProjectState::at(root);
+        model.name = snapshot.manifest.name.clone();
+        self.active = Some(library);
+        self.model = model;
+        self.revision = None;
+        self.directories.clear();
+        self.rows = ProjectRows::default();
+        self.content = ContentState::default();
+        self.search.clear();
+        self.search.scope = SearchScope::All;
+        self.menu = None;
+        self.rename = None;
+        self.pending_create = None;
+        self.pending_reveal = None;
+        self.delete_confirm = None;
+        self.scroll_to = None;
+        self.content_scroll_to = None;
+        self.split_drag = None;
+        self.status_error = None;
+    }
+
+    /// Make the browser's synthetic ProjectState match this library binding.
+    ///
+    /// Returns `false` when the selected binding is not a local library with a
+    /// snapshot: the caller then keeps showing the manager's own detail area.
+    fn prepare(
+        &mut self,
+        row: &LibraryBindingState,
+        file_types: kairos_editor_core::project::FileTypeRegistry,
+        project_root: &Path,
+    ) -> bool {
+        let Some(snapshot) = row.snapshot.as_ref() else {
+            return false;
+        };
+        let LibrarySource::Local { path } = &row.binding.source else {
+            return false;
+        };
+        let library_root = if path.is_absolute() {
+            path.clone()
+        } else {
+            project_root.join(path)
+        };
+        let content_root = library_root.join(snapshot.manifest.content_root.as_path());
+
+        if self.active != Some(row.binding.id) {
+            self.reset(row.binding.id, snapshot, content_root.clone());
+        } else {
+            self.model.root = content_root;
+            self.model.name.clone_from(&snapshot.manifest.name);
+        }
+        self.model.file_types = file_types;
+
+        let changed = self.revision.as_ref() != Some(&snapshot.revision)
+            || self.directories != snapshot.directories;
+        if changed {
+            let entries = snapshot_entries(snapshot);
+            // Keep the same ProjectTree object: assemble bumps its revision,
+            // which invalidates the row/content caches even when a new
+            // snapshot has the same number of nodes.
+            self.model.tree.assemble(&entries, &[], false);
+            self.prune_view();
+            self.revision = Some(snapshot.revision.clone());
+            self.directories.clone_from(&snapshot.directories);
+        }
+
+        self.advance_pending(row);
+        true
+    }
+
+    fn prune_view(&mut self) {
+        let tree = &self.model.tree;
+        let view = &mut self.model.view;
+        view.expanded
+            .retain(|path| tree.get(path).is_some_and(Node::is_folder));
+        view.selection.retain(|path| tree.get(path).is_some());
+        if view
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| !view.selection.contains(anchor))
+        {
+            view.anchor = view.selection.iter().next().cloned();
+        }
+        if let Some(mut candidate) = view.active.clone() {
+            loop {
+                if tree.get(&candidate).is_some_and(Node::is_folder) {
+                    view.active = if candidate.is_root() {
+                        None
+                    } else {
+                        Some(candidate)
+                    };
+                    break;
+                }
+                match candidate.parent() {
+                    Some(parent) => candidate = parent,
+                    None => {
+                        view.active = None;
+                        break;
+                    }
+                }
+            }
+        }
+        // A row can vanish under an inline editor (for example, an external
+        // change followed by Refresh). The widget stops drawing an editor for a
+        // path it can no longer find, so keeping this `Some` would leave the
+        // browser permanently in its modal-owner state (Ctrl+F and Escape
+        // blocked) with no editor on screen. Close the orphaned edit with the
+        // row.
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|edit| self.model.tree.find(&edit.path).is_none())
+        {
+            self.rename = None;
+        }
+    }
+
+    fn advance_pending(&mut self, row: &LibraryBindingState) {
+        if self.rename.is_none()
+            && let Some(pending) = self.pending_create.clone()
+        {
+            if let Some(node) = self.model.tree.get(&pending.path) {
+                let name = node.name().to_owned();
+                let is_folder = node.is_folder();
+                let parent = pending.path.parent().unwrap_or_default();
+                self.model.view.selection.clear();
+                self.model.view.selection.insert(pending.path.clone());
+                self.model.view.anchor = Some(pending.path.clone());
+                self.model.view.active = if parent.is_root() {
+                    None
+                } else {
+                    Some(parent.clone())
+                };
+                let mut ancestor = Some(parent);
+                while let Some(path) = ancestor {
+                    if !path.is_root() {
+                        self.model.view.expanded.insert(path.clone());
+                    }
+                    ancestor = path.parent();
+                }
+                self.rename = Some(RenameEdit {
+                    path: pending.path.clone(),
+                    buffer: rows::display_name(&name, is_folder).to_owned(),
+                    error: None,
+                    pane: Pane::Content,
+                });
+                self.scroll_to = Some(pending.path.clone());
+                self.content_scroll_to = Some(pending.path.clone());
+                self.pending_create = None;
+            } else if !row.scanning && row.generation > pending.generation {
+                self.pending_create = None;
+            }
+        }
+
+        if let Some(pending) = self.pending_reveal.clone() {
+            if self.model.tree.get(&pending.path).is_some() {
+                let parent = pending.path.parent().unwrap_or_default();
+                self.model.view.selection.clear();
+                self.model.view.selection.insert(pending.path.clone());
+                self.model.view.anchor = Some(pending.path.clone());
+                self.model.view.active = if parent.is_root() { None } else { Some(parent) };
+                let mut ancestor = Some(pending.path.parent().unwrap_or_default());
+                while let Some(path) = ancestor {
+                    if !path.is_root() {
+                        self.model.view.expanded.insert(path.clone());
+                    }
+                    ancestor = path.parent();
+                }
+                self.scroll_to = Some(pending.path.clone());
+                self.content_scroll_to = Some(pending.path.clone());
+                self.pending_reveal = None;
+            } else if !row.scanning && row.generation > pending.generation {
+                self.pending_reveal = None;
+            }
+        }
+    }
+
+    /// Draw the browser in the rectangle left over below the manager's detail
+    /// header. It consumes all remaining height: the tree and content grid
+    /// scroll themselves, so the panel-level scroll stays disabled.
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        frame: &Frame,
+        row: &LibraryBindingState,
+        style: &ProjectStyle,
+        group_style: &AssetLibrariesPanelStyle,
+        out: &mut UiOut,
+    ) {
+        let file_types = frame.state.project.file_types;
+        if !self.prepare(row, file_types, &frame.state.project.root) {
+            return;
+        }
+        let area = ui.available_rect_before_wrap();
+        if area.width() <= 0.0 || area.height() <= 0.0 {
+            return;
+        }
+        let inset = group_style.browser_group_padding.max(0.0)
+            + group_style.browser_group_border_width.max(0.0);
+        let inner = area.shrink(inset);
+        if inner.width() <= 0.0 || inner.height() <= 0.0 {
+            return;
+        }
+        let corner_radius = CornerRadius::same(group_style.browser_group_radius);
+        ui.painter().rect_filled(
+            area,
+            corner_radius,
+            group_style.browser_group_background.to_egui(),
+        );
+        if group_style.browser_group_border_width > 0.0 {
+            ui.painter().rect_stroke(
+                area,
+                corner_radius,
+                Stroke::new(
+                    group_style.browser_group_border_width,
+                    group_style.browser_group_border.to_egui(),
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+            // The group is the browser's outer boundary: a short docked panel
+            // must not let the toolbar/status chrome paint over its border or
+            // into the page below it.
+            ui.shrink_clip_rect(inner);
+            self.draw(ui, frame, row, style, out);
+        });
+        ui.advance_cursor_after_rect(area);
+    }
+
+    fn draw(
+        &mut self,
+        ui: &mut Ui,
+        frame: &Frame,
+        row: &LibraryBindingState,
+        style: &ProjectStyle,
+        out: &mut UiOut,
+    ) {
+        // The toolbar and body are measured from exact rects. egui's default
+        // vertical item spacing would leave a strip of page background between
+        // them and break the browser group into separate pieces.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let search_id = ui.make_persistent_id("asset-libraries-browser-search");
+        let modal_owner =
+            self.menu.is_some() || self.rename.is_some() || self.delete_confirm.is_some();
+        let ctrl_f = !modal_owner
+            && ui.input(|input| {
+                (input.modifiers.command || input.modifiers.ctrl) && input.key_pressed(Key::F)
+            });
+        if ctrl_f {
+            ui.memory_mut(|memory| memory.request_focus(search_id));
+        }
+
+        // Toolbar.
+        let mut command = None;
+        self.toolbar(ui, style, &mut command);
+        if let Some(command) = command {
+            self.apply_command(command, row, out);
+        }
+        self.search.sync();
+
+        if ctrl_f {
+            select_all_search_text(ui, search_id, self.search.text.chars().count());
+        }
+
+        let escape = ui.input(|input| input.key_pressed(Key::Escape));
+        if escape
+            && !modal_owner
+            && !self.search.text.trim().is_empty()
+            && !ui.memory(|memory| memory.has_focus(search_id))
+        {
+            self.search.clear();
+            self.search.sync();
+        }
+
+        let body = ui.available_rect_before_wrap();
+        let layout = BrowserLayout::new(
+            body,
+            style,
+            self.split_drag.unwrap_or(self.model.view.tree_split),
+        );
+        let status_rect = layout.status_rect;
+        let boundary = layout.boundary;
+        let tree_rect = layout.tree_rect;
+        let content_pane = layout.content_pane;
+
+        // Build the thumbnail resolver and the type icon table once per pass.
+        let root_string = self.model.root.to_string_lossy().into_owned();
+        let host = frame.host;
+        let ctx = ui.ctx().clone();
+        let thumbnails =
+            move |root: &str, relative: &str| host.project_thumbnail(&ctx, root, relative);
+        let type_icon_paths: Vec<(&'static str, String)> = self
+            .model
+            .file_types
+            .types()
+            .filter(|kind| !kind.icon.is_empty())
+            .map(|kind| (kind.id, format!("{}/{}", style.type_icon_root, kind.icon)))
+            .collect();
+        let type_icons: Vec<(&'static str, &str)> = type_icon_paths
+            .iter()
+            .map(|(id, path)| (*id, path.as_str()))
+            .collect();
+        let icons = Icons {
+            folder: &style.icons.folder,
+            folder_open: &style.icons.folder_open,
+            file: &style.icons.file,
+            types: &type_icons,
+            thumbnails: Some(&thumbnails),
+        };
+        let row_ids = self
+            .rows
+            .update(&self.model.tree, &self.model.view, &self.model.file_types);
+        let scroll_id = self
+            .scroll_to
+            .take()
+            .and_then(|path| self.model.tree.find(&path));
+        let reveal_scroll = self
+            .content_scroll_to
+            .take()
+            .and_then(|path| self.model.tree.find(&path));
+
+        let mut tree_output = TreeOutput::default();
+        ui.scope_builder(UiBuilder::new().max_rect(tree_rect), |ui| {
+            ui.shrink_clip_rect(tree_rect);
+            let mut tree_style = style.tree();
+            tree_style.bg = Color32::TRANSPARENT;
+            let mut view =
+                TreeView::new("asset-libraries-browser-tree", row_ids, &tree_style, |id| {
+                    rows::row(
+                        &self.model.tree,
+                        &self.model.view,
+                        &self.model.file_types,
+                        &root_string,
+                        icons,
+                        id,
+                    )
+                    .unwrap_or_else(rows::missing_row)
+                });
+            if let Some(id) = scroll_id {
+                view = view.scroll_to(id);
+            }
+            tree_output = view.show(ui);
+        });
+
+        // Apply tree pointer actions through the same gestures the Project
+        // panel uses: a click selects (Shift extends, Ctrl/Cmd toggles), a
+        // chevron toggles expansion, and a double-click on a folder
+        // navigates. Files have no in-editor open action in this browser yet.
+        if let Some(id) = tree_output.expander_toggled
+            && let Some(node) = self.model.tree.node(id)
+            && node.is_folder()
+        {
+            let path = node.path.clone();
+            self.model.toggle_folder(&path);
+        }
+        if let Some(id) = tree_output.double_clicked {
+            if let Some(node) = self.model.tree.node(id)
+                && node.is_folder()
+            {
+                let path = node.path.clone();
+                self.search.clear();
+                self.model.navigate(&path);
+                self.status_error = None;
+            }
+        } else if let Some(id) = tree_output.clicked
+            && let Some(node) = self.model.tree.node(id)
+        {
+            let modifiers = ui.input(|input| input.modifiers);
+            let gesture = SelectGesture::tree_click(&self.model, &node.path, modifiers);
+            gesture.apply(&mut self.model);
+            self.status_error = None;
+        }
+        if let Some(id) = tree_output.secondary_clicked
+            && let Some(node) = self.model.tree.node(id)
+        {
+            let target = node.path.clone();
+            let directory = if node.is_folder() {
+                node.path.clone()
+            } else {
+                node.path.parent().unwrap_or_default()
+            };
+            if let Some(gesture) = SelectGesture::secondary_click(&self.model, Pane::Tree, &target)
+            {
+                gesture.apply(&mut self.model);
+            }
+            self.menu = Some(BrowserMenu {
+                directory,
+                target: Some(target),
+                pos: tree_output.secondary_pos.unwrap_or(area_center(ui)),
+                open: true,
+            });
+        }
+
+        // Content pane: the shared header (breadcrumb normally, the library's
+        // two search scopes while searching), content body and grid. The
+        // content cache is rebuilt only when its ProjectPanel key changes.
+        let (content_items, reset_scroll) = self.content.update(&self.model, &self.search);
+        let content_len = content_items.len();
+        let mut content_output = ContentOutput::default();
+        ui.scope_builder(UiBuilder::new().max_rect(content_pane), |ui| {
+            content_output = content::content(
+                ui,
+                style,
+                &self.model,
+                &self.search,
+                &SEARCH_SCOPES,
+                "asset-libraries-browser-content",
+                content_items,
+                &root_string,
+                icons,
+                self.model.view.content_icon_size,
+                reveal_scroll,
+                reset_scroll,
+                &mut self.rename,
+                false,
+                None,
+                false,
+            );
+        });
+
+        // A scope tab is view state; a breadcrumb is navigation and ends the
+        // search, which leaves the next pass showing that folder's contents.
+        if let Some(scope) = content_output.scope_clicked {
+            self.search.set_scope(scope);
+        }
+        if let Some(path) = content_output.breadcrumb_clicked.clone() {
+            self.search.clear();
+            self.model.navigate(&path);
+            self.status_error = None;
+        }
+        self.search.sync();
+
+        if let Some(id) = content_output.double_clicked {
+            if let Some(node) = self.model.tree.node(id)
+                && node.is_folder()
+            {
+                let path = node.path.clone();
+                self.search.clear();
+                self.model.navigate(&path);
+                self.status_error = None;
+            }
+        } else if let Some(id) = content_output.clicked
+            && let Some(node) = self.model.tree.node(id)
+        {
+            let modifiers = ui.input(|input| input.modifiers);
+            let gesture =
+                SelectGesture::content_click(&self.model, content_items, &node.path, modifiers);
+            gesture.apply(&mut self.model);
+            self.status_error = None;
+        }
+        if content_output.background_clicked {
+            SelectGesture::clear_content().apply(&mut self.model);
+        }
+        if let Some(id) = content_output.secondary_clicked
+            && let Some(node) = self.model.tree.node(id)
+        {
+            let target = node.path.clone();
+            let directory = if node.is_folder() {
+                node.path.clone()
+            } else {
+                node.path.parent().unwrap_or_default()
+            };
+            if let Some(gesture) =
+                SelectGesture::secondary_click(&self.model, Pane::Content, &target)
+            {
+                gesture.apply(&mut self.model);
+            }
+            self.menu = Some(BrowserMenu {
+                directory,
+                target: Some(target),
+                pos: content_output.secondary_pos.unwrap_or(area_center(ui)),
+                open: true,
+            });
+        }
+        if content_output.background_secondary_clicked {
+            self.menu = Some(BrowserMenu {
+                directory: active_directory(&self.model),
+                target: None,
+                pos: content_output.secondary_pos.unwrap_or(area_center(ui)),
+                open: true,
+            });
+        }
+
+        // Inline naming after a create (also the only rename entry point in
+        // this slice): Enter/blur commits, Escape cancels.
+        if content_output.edit_cancelled {
+            self.rename = None;
+        } else if content_output.edit_committed {
+            self.commit_rename(row, out);
+        }
+
+        // Splitter and status bar: both are drawn by the Project panel's shared
+        // browser chrome, so the two Browsers use one geometry and status row.
+        let mut left_width = layout.left_width;
+        let outcome = layout.splitter(
+            ui,
+            "asset-libraries-browser-splitter",
+            style,
+            &mut left_width,
+        );
+        if layout.total > 0.0 {
+            if outcome.changed {
+                self.split_drag = Some(left_width / layout.total);
+            }
+            if outcome.double_clicked {
+                self.model.view.tree_split = ProjectView::default().tree_split;
+                self.split_drag = None;
+            } else if outcome.drag_stopped {
+                // A cramped pane can host a drag without any width to move
+                // into. Only a gesture that actually changed the boundary owns
+                // a fraction; otherwise releasing would silently turn the
+                // layout's scaled minimum into a user-chosen split.
+                if let Some(fraction) = self.split_drag.take() {
+                    self.model.view.tree_split = fraction;
+                }
+            }
+        }
+
+        browser_shell::status_chrome(ui, style, status_rect, boundary);
+        let mut left = browser_shell::count_label(self.search.is_active(), content_len);
+        if self.model.tree.truncated() {
+            left.push_str(" · truncated");
+        }
+        let error = self
+            .status_error
+            .as_deref()
+            .or_else(|| self.rename.as_ref().and_then(|edit| edit.error.as_deref()));
+        browser_shell::status_text(
+            ui,
+            style,
+            status_rect,
+            boundary,
+            &left,
+            &browser_shell::selection_label(&self.model),
+            error,
+            status_rect.right() - browser_shell::STATUS_PAD,
+        );
+
+        self.menu(ui, row, out);
+        self.delete_dialog(ui, frame, out);
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, style: &ProjectStyle, command: &mut Option<BrowserCommand>) {
+        let row = toolbar::toolbar_band(ui, style);
+        let painter = ui.painter().clone();
+        let directory = active_directory(&self.model);
+        let create_rect = toolbar::toolbar_create_rect(row, style);
+        if let Some(choice) = toolbar::create_button(
+            ui,
+            style,
+            "asset-libraries-browser-create",
+            create_rect,
+            self.model.file_types.create_entries(),
+            &directory,
+        ) {
+            *command = Some(BrowserCommand::Create(choice));
+        }
+        let _ = toolbar::toolbar_separator(
+            &painter,
+            row,
+            style,
+            create_rect.right() + toolbar::TOOLBAR_RULE_GAP,
+        );
+
+        if toolbar::hidden_files_toggle(
+            ui,
+            style,
+            row,
+            "asset-libraries-browser-hidden",
+            self.model.view.show_hidden,
+        ) {
+            self.model.view.show_hidden = !self.model.view.show_hidden;
+        }
+
+        if let Some(search_rect) = toolbar::toolbar_search_rect(row, style) {
+            let search_id = ui.make_persistent_id("asset-libraries-browser-search");
+            let _ = SearchField::new(search_id, &mut self.search.text, &style.search_field())
+                .placeholder("Search")
+                .show(ui, search_rect);
+        }
+    }
+
+    fn apply_command(
+        &mut self,
+        command: BrowserCommand,
+        row: &LibraryBindingState,
+        out: &mut UiOut,
+    ) {
+        if row.scanning {
+            self.status_error = Some(String::from("wait for the current library scan to finish"));
+            return;
+        }
+        match command {
+            BrowserCommand::Create(choice) => {
+                let toolbar::CreateChoice {
+                    parent,
+                    name: default_stem,
+                    kind,
+                } = choice;
+                let Some(snapshot) = row.snapshot.as_ref() else {
+                    return;
+                };
+                let Some(parent_node) = self.model.tree.get(&parent) else {
+                    self.status_error = Some(String::from("that folder no longer exists"));
+                    return;
+                };
+                if !parent_node.is_folder() {
+                    self.status_error = Some(String::from("that path is not a folder"));
+                    return;
+                }
+                let name = match FileName::for_create(default_stem, kind) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        self.status_error = Some(error.message());
+                        return;
+                    }
+                };
+                if has_sister(&self.model.tree, &parent, &name, None) {
+                    self.status_error = Some(format!("\"{name}\" already exists in this folder"));
+                    return;
+                }
+                let path = parent.child_name(&name);
+                self.pending_create = Some(PendingCreate {
+                    path: path.clone(),
+                    generation: row.generation,
+                    pane: Pane::Content,
+                });
+                self.search.clear();
+                self.search.scope = SearchScope::All;
+                self.model.view.active = if parent.is_root() {
+                    None
+                } else {
+                    Some(parent.clone())
+                };
+                self.model.view.selection.clear();
+                self.status_error = None;
+                out.push(Action::AssetLibraries(
+                    AssetLibrariesAction::CreateEntryRequested {
+                        library: snapshot.manifest.id,
+                        parent,
+                        name,
+                        kind,
+                    },
+                ));
+            }
+            BrowserCommand::Delete { paths } => {
+                if !paths.is_empty() {
+                    self.delete_confirm = Some(DeleteDialog {
+                        paths,
+                        offset: vec2(0.0, 0.0),
+                    });
+                }
+            }
+        }
+    }
+
+    fn commit_rename(&mut self, row: &LibraryBindingState, out: &mut UiOut) {
+        if row.scanning {
+            self.status_error = Some(String::from("wait for the current library scan to finish"));
+            return;
+        }
+        let Some(edit) = self.rename.take() else {
+            return;
+        };
+        let Some(node) = self.model.tree.get(&edit.path) else {
+            return;
+        };
+        if let Err(error) = FileName::parse(&edit.buffer) {
+            self.rename = Some(RenameEdit {
+                error: Some(error.message()),
+                ..edit
+            });
+            return;
+        }
+        let full_name = if node.is_folder() {
+            edit.buffer.clone()
+        } else if let Some(extension) = rows::suffix(node.name()) {
+            format!("{}.{extension}", edit.buffer)
+        } else {
+            edit.buffer.clone()
+        };
+        let name = match FileName::parse(&full_name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.rename = Some(RenameEdit {
+                    error: Some(error.message()),
+                    ..edit
+                });
+                return;
+            }
+        };
+        if node.name() == name.as_str() {
+            return;
+        }
+        let Some(parent) = edit.path.parent() else {
+            return;
+        };
+        if has_sister(&self.model.tree, &parent, &name, Some(node.name())) {
+            self.rename = Some(RenameEdit {
+                error: Some(format!("\"{name}\" already exists in this folder")),
+                ..edit
+            });
+            return;
+        }
+        let new_path = parent.child_name(&name);
+        self.pending_reveal = Some(PendingReveal {
+            path: new_path,
+            generation: row.generation,
+        });
+        self.status_error = None;
+        out.push(Action::AssetLibraries(
+            AssetLibrariesAction::RenameEntryRequested {
+                library: row.binding.id,
+                path: edit.path,
+                name,
+            },
+        ));
+    }
+
+    fn menu(&mut self, ui: &mut Ui, row: &LibraryBindingState, out: &mut UiOut) {
+        let Some(menu_state) = self.menu.as_mut() else {
+            return;
+        };
+        let mut command = None;
+        let mut open = menu_state.open;
+        let target = menu_state.target.clone();
+        let directory = menu_state.directory.clone();
+        let pos = menu_state.pos;
+        let delete_targets = target
+            .as_ref()
+            .map(|target| selection_targets(&self.model, target))
+            .unwrap_or_default();
+        let menu_style = MenuStyle::default();
+        let mut create_choice = None;
+        let _ = menu::context_menu(
+            ui,
+            &menu_style,
+            "asset-libraries-browser-context",
+            pos,
+            &mut open,
+            |ui| {
+                menu::submenu(ui, "Create", |ui| {
+                    toolbar::create_menu(
+                        ui,
+                        self.model.file_types.create_entries(),
+                        &[],
+                        &directory,
+                        &mut create_choice,
+                    );
+                });
+                if let Some(target) = &target
+                    && !target.is_root()
+                {
+                    menu::menu_separator(ui);
+                    if menu::menu_item(ui, "Delete").clicked() {
+                        command = Some(BrowserCommand::Delete {
+                            paths: delete_targets.clone(),
+                        });
+                    }
+                }
+            },
+        );
+        if let Some(choice) = create_choice {
+            command = Some(BrowserCommand::Create(choice));
+        }
+        menu_state.open = open && command.is_none();
+        if !menu_state.open {
+            self.menu = None;
+        }
+        if let Some(command) = command {
+            self.menu = None;
+            self.apply_command(command, row, out);
+        }
+    }
+
+    fn delete_dialog(&mut self, ui: &mut Ui, frame: &Frame, out: &mut UiOut) {
+        let Some(dialog) = self.delete_confirm.as_mut() else {
+            return;
+        };
+        let count = dialog.paths.len();
+        let title = if count == 1 {
+            "Delete Asset Library Entry"
+        } else {
+            "Delete Asset Library Entries"
+        };
+        let names = dialog
+            .paths
+            .iter()
+            .map(|path| format!("• {path}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!(
+            "Move {} to the recycle bin?\n\n{}\n\nThis edits the Asset Library source and affects every project bound to it.",
+            if count == 1 {
+                "this entry"
+            } else {
+                "these entries"
+            },
+            names
+        );
+        let choice = Modal::new("asset-libraries-browser-delete", title, &body)
+            .buttons(&DELETE_BUTTONS)
+            .show_draggable(ui, &frame.modal_style(), &mut dialog.offset);
+        match choice {
+            Some(ModalChoice::Button(1)) => {
+                let paths = dialog.paths.clone();
+                let library = self.active.expect("a browser has a library");
+                self.delete_confirm = None;
+                out.push(Action::AssetLibraries(
+                    AssetLibrariesAction::DeleteEntriesRequested { library, paths },
+                ));
+            }
+            Some(_) => self.delete_confirm = None,
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+impl LibraryBrowser {
+    pub(crate) fn test_view(&self) -> &kairos_editor_core::project::ProjectView {
+        &self.model.view
+    }
+
+    pub(crate) fn test_tree_split_fraction(&self) -> f32 {
+        self.split_drag.unwrap_or(self.model.view.tree_split)
+    }
+
+    pub(crate) fn test_set_active(&mut self, path: &str) {
+        self.model.view.active = if path.is_empty() {
+            None
+        } else {
+            Some(RelPath::parse(path).expect("test path"))
+        };
+    }
+
+    pub(crate) fn test_set_search(&mut self, text: &str) {
+        self.search.text = text.to_owned();
+        self.search.sync();
+    }
+
+    pub(crate) fn test_rename_buffer(&self) -> Option<&str> {
+        self.rename.as_ref().map(|edit| edit.buffer.as_str())
+    }
+
+    pub(crate) fn test_set_rename_buffer(&mut self, buffer: &str) {
+        if let Some(edit) = self.rename.as_mut() {
+            edit.buffer = buffer.to_owned();
+        }
+    }
+}
+
+fn area_center(ui: &Ui) -> Pos2 {
+    ui.available_rect_before_wrap().center()
+}
+
+fn has_sister(tree: &ProjectTree, parent: &RelPath, name: &FileName, except: Option<&str>) -> bool {
+    let Some(parent_id) = tree.find(parent) else {
+        return false;
+    };
+    let sisters = tree
+        .children(parent_id)
+        .iter()
+        .filter_map(|id| tree.node(*id))
+        .map(Node::name)
+        .filter(|sister| except != Some(*sister));
+    name.collides_with(sisters, None)
+}
+
+fn snapshot_entries(snapshot: &LibrarySnapshot) -> Vec<ScanEntry> {
+    let mut directories = BTreeSet::new();
+    let mut files = Vec::new();
+    for path in &snapshot.directories {
+        if let Ok(path) = RelPath::parse(path.as_str()) {
+            add_ancestors(&mut directories, &path);
+        }
+    }
+    for file in &snapshot.files {
+        if let Ok(path) = RelPath::parse(file.path.as_str()) {
+            if let Some(parent) = path.parent() {
+                add_ancestors(&mut directories, &parent);
+            }
+            files.push(ScanEntry {
+                path,
+                kind: NodeKind::File,
+            });
+        }
+    }
+    let mut entries = Vec::with_capacity(directories.len() + files.len());
+    entries.extend(directories.into_iter().map(|path| ScanEntry {
+        path,
+        kind: NodeKind::Folder,
+    }));
+    entries.extend(files);
+    entries
+}
+
+fn add_ancestors(set: &mut BTreeSet<RelPath>, path: &RelPath) {
+    let mut current = Some(path.clone());
+    while let Some(path) = current {
+        if path.is_root() {
+            break;
+        }
+        set.insert(path.clone());
+        current = path.parent();
+    }
+}

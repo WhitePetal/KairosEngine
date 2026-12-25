@@ -12,8 +12,8 @@
 //! a domain action. Components map `clicked()` to their own `Action`.
 
 use egui::{
-    Color32, CornerRadius, Id, Response, Sense, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo,
-    Role, vec2,
+    Color32, CornerRadius, Id, Response, Role, Sense, Stroke, StrokeKind, Ui, Vec2, Widget,
+    WidgetInfo, vec2,
 };
 
 use crate::text::TextStyle;
@@ -129,6 +129,10 @@ pub struct Button<'a> {
     padding: Option<Vec2>,
     align: ButtonAlign,
     icon: Option<Icon<'a>>,
+    /// Optional tint for the artwork. `None` keeps the skin artwork's
+    /// pre-coloured pixels (tinted white), as every existing icon button does.
+    /// A toggle can pass a brighter tint for its active state instead.
+    icon_tint: Option<Color32>,
     /// `true` for [`Button::icon_only`]: a label-less button sized to its icon.
     icon_only: bool,
     caret: bool,
@@ -151,6 +155,7 @@ impl<'a> Button<'a> {
             padding: None,
             align: ButtonAlign::Left,
             icon: None,
+            icon_tint: None,
             icon_only: false,
             caret: false,
             caret_inset: None,
@@ -212,6 +217,17 @@ impl<'a> Button<'a> {
     /// Paint a leading runtime image (a file under `Preferences/Textures`).
     pub fn icon(mut self, path: &'a str, size: f32) -> Self {
         self.icon = Some(Icon { path, size });
+        self
+    }
+
+    /// Override the tint applied to the icon artwork.
+    ///
+    /// The default is white, which leaves the skin artwork's pre-coloured
+    /// pixels untouched. Use a lighter tint for an active toggle whose fill
+    /// also got brighter; a disabled button still dims whatever tint it is
+    /// given.
+    pub fn icon_tint(mut self, tint: Color32) -> Self {
+        self.icon_tint = Some(tint);
         self
     }
 
@@ -336,12 +352,14 @@ impl Widget for Button<'_> {
                 egui::pos2(content_left + icon.size * 0.5, rect.center().y),
                 Vec2::splat(icon.size),
             );
-            // The artwork is pre-coloured for its skin, so only the tint can
-            // express "disabled" for an icon-only button.
+            // The artwork is pre-coloured for its skin. A caller can override
+            // the tint (a selected eye turns brighter with its fill), while a
+            // disabled icon only gets dimmer than that choice.
+            let tint = self.icon_tint.unwrap_or(Color32::WHITE);
             let tint = if enabled {
-                Color32::WHITE
+                tint
             } else {
-                Color32::WHITE.gamma_multiply(0.5)
+                tint.gamma_multiply(0.5)
             };
             crate::ui_image::paint(ui, icon_rect, icon.path, tint);
         }
@@ -370,9 +388,7 @@ impl Widget for Button<'_> {
             self.text
         };
         response.widget_info(|| match self.selected {
-            Some(selected) => {
-                WidgetInfo::selected(Role::Button, enabled, selected, label)
-            }
+            Some(selected) => WidgetInfo::selected(Role::Button, enabled, selected, label),
             None => WidgetInfo::labeled(Role::Button, enabled, label),
         });
 

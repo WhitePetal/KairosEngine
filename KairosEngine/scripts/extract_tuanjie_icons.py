@@ -215,6 +215,18 @@ def extract(editor: Path, textures: Path) -> int:
             continue
         out, skin, size = target
         image = image.convert("RGBA").resize((size, size), Image.LANCZOS)
+        if out.name == "eye_open.png":
+            # The visible-eye source is about 30% fainter than the crossed eye.
+            # The hidden-files toggle lights its segment while on, so the open
+            # eye has to stay the brighter foreground in exactly that state.
+            # Lift its alpha to the crossed eye's weight and use the skin's
+            # full-strength ink (white on dark, black on light).
+            ink = 255 if skin == "dark" else 0
+            pixels = [
+                (ink, ink, ink, min(255, round(alpha * 1.45))) if alpha else (r, g, b, alpha)
+                for r, g, b, alpha in image.getdata()
+            ]
+            image.putdata(pixels)
         out.parent.mkdir(parents=True, exist_ok=True)
         image.save(out, optimize=True)
         print(f"  {name:24s} {skin:5s} {size:2d}px -> {out.relative_to(textures.parent.parent)}")

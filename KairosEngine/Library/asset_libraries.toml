@@ -20,3 +20,10 @@ id = "6e5acdbd-dd81-4bbb-8936-b0ac30f9e224"
 [libraries.source]
 type = "local"
 path = "/Users/baiaoxiang/Downloads/TestLocalLibrary3"
+
+[[libraries]]
+id = "ffd2dea0-5003-4024-bf49-a40e1a290b56"
+
+[libraries.source]
+type = "local"
+path = "/Users/baiaoxiang/KairosEngine/asset-libraries/harbor-kit"

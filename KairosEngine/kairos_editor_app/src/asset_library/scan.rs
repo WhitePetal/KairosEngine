@@ -90,7 +90,7 @@ pub(crate) fn scan_local_library(
     }
 
     let mut diagnostics = Vec::new();
-    let files = walk_files(&canonical_content, &mut diagnostics);
+    let (files, directories) = walk_files(&canonical_content, &mut diagnostics);
     let mut entries = Vec::new();
     let mut source_records = Vec::new();
 
@@ -263,6 +263,7 @@ pub(crate) fn scan_local_library(
             .into_iter()
             .map(|(path, digest)| LibraryFile { path, digest })
             .collect(),
+        directories,
         diagnostics,
         index_state,
     })
@@ -603,22 +604,26 @@ fn canonical_dir(path: &Path, what: &str) -> Result<PathBuf, String> {
 }
 
 /// Walks the content root without following links and returns every regular
-/// file's path → exact-byte digest. Any link is refused: a symlink could name
-/// bytes outside the library content root. Directory order is sorted so the
-/// diagnostic order is deterministic.
+/// file's path → exact-byte digest plus every directory's path (the content
+/// root itself excluded, empty directories included). Any link is refused: a
+/// symlink could name bytes outside the library content root. Directory order
+/// is sorted so the diagnostic order is deterministic.
 fn walk_files(
     content_root: &Path,
     diagnostics: &mut Vec<LibraryDiagnostic>,
-) -> BTreeMap<LibraryPath, FileDigest> {
+) -> (BTreeMap<LibraryPath, FileDigest>, Vec<LibraryPath>) {
     let mut files = BTreeMap::new();
-    walk_directory(content_root, "", &mut files, diagnostics);
-    files
+    let mut directories = Vec::new();
+    walk_directory(content_root, "", &mut files, &mut directories, diagnostics);
+    directories.sort();
+    (files, directories)
 }
 
 fn walk_directory(
     directory: &Path,
     prefix: &str,
     files: &mut BTreeMap<LibraryPath, FileDigest>,
+    directories: &mut Vec<LibraryPath>,
     diagnostics: &mut Vec<LibraryDiagnostic>,
 ) {
     let read_dir = match fs::read_dir(directory) {
@@ -686,7 +691,10 @@ fn walk_directory(
             continue;
         }
         if file_type.is_dir() {
-            walk_directory(&child.path(), &relative, files, diagnostics);
+            if let Ok(path) = LibraryPath::parse(&relative) {
+                directories.push(path);
+            }
+            walk_directory(&child.path(), &relative, files, directories, diagnostics);
             continue;
         }
         if !file_type.is_file() {
@@ -885,6 +893,25 @@ mod tests {
                 .file(&LibraryPath::parse("materials/brick.mat.meta").unwrap())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn the_snapshot_lists_directories_including_empty_ones_but_not_the_content_root() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.content().join("models/empty")).unwrap();
+
+        let snapshot = fixture.scan().unwrap();
+
+        assert_eq!(
+            snapshot.directories,
+            vec![
+                LibraryPath::parse("models").unwrap(),
+                LibraryPath::parse("models/empty").unwrap(),
+            ],
+            "the browser needs empty folders too; the content root is implicit"
+        );
+        assert!(snapshot.files.is_empty());
+        assert!(snapshot.entries.is_empty());
     }
 
     #[test]

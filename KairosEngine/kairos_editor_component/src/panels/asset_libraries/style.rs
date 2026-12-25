@@ -46,6 +46,17 @@ pub struct AssetLibrariesPanelStyle {
     pub row_selected: Color,
     /// The 2 px stripe marking the selected row and the active field outline.
     pub accent: Color,
+
+    /// Fill of the rounded outer frame that groups the embedded Library
+    /// Browser's toolbar, tree, content header/grid and status bar.
+    pub browser_group_background: Color,
+    /// 1 px outline around that browser group.
+    pub browser_group_border: Color,
+    pub browser_group_border_width: f32,
+    pub browser_group_radius: u8,
+    /// Inset between the group frame and the browser chrome.
+    pub browser_group_padding: f32,
+
     /// Filled chrome button: Refresh and dialog actions. The list's add/remove
     /// pair comes from the shared List skin instead.
     pub button_fill: Color,
@@ -116,6 +127,12 @@ impl Style for AssetLibrariesPanelStyle {
             row_selected: Color::from_srgb8([0x45, 0x45, 0x45, 255]),
             accent: Color::from_srgb8([0x4A, 0x90, 0xD9, 255]),
 
+            browser_group_background: Color::from_srgb8([0x28, 0x28, 0x28, 255]),
+            browser_group_border: Color::from_srgb8([0x1E, 0x1E, 0x1E, 255]),
+            browser_group_border_width: 1.0,
+            browser_group_radius: 4,
+            browser_group_padding: 3.0,
+
             button_fill: Color::from_srgb8([0x45, 0x45, 0x45, 255]),
             button_hover: Color::from_srgb8([0x56, 0x56, 0x56, 255]),
             button_active: Color::from_srgb8([0x33, 0x33, 0x33, 255]),
@@ -162,6 +179,8 @@ impl Style for AssetLibrariesPanelStyle {
             row_selected: Color::from_srgb8([0xC8, 0xC8, 0xC8, 255]),
             accent: Color::from_srgb8([0x2C, 0x5D, 0x87, 255]),
 
+            browser_group_background: Color::from_srgb8([0xD2, 0xD2, 0xD2, 255]),
+            browser_group_border: Color::from_srgb8([0xA8, 0xA8, 0xA8, 255]),
             button_fill: Color::from_srgb8([0xF5, 0xF5, 0xF5, 255]),
             button_hover: Color::WHITE,
             button_active: Color::from_srgb8([0xDC, 0xDC, 0xDC, 255]),

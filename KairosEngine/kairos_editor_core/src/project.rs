@@ -31,6 +31,7 @@ mod move_plan;
 mod name;
 mod scan;
 pub mod search;
+mod selection;
 mod tree;
 mod view;
 

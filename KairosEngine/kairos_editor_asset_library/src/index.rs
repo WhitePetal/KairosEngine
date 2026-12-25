@@ -367,6 +367,11 @@ pub struct LibrarySnapshot {
     pub source_families: Vec<SourceFamily>,
     /// Content-root file path → exact byte digest.
     pub files: Vec<LibraryFile>,
+    /// Directories below the content root, including empty ones, sorted by
+    /// path. Directories are browse-only metadata: they are not part of the
+    /// checked-in [`LibraryIndex`] or its revision, because adding an empty
+    /// folder does not change any asset or import contract.
+    pub directories: Vec<LibraryPath>,
     /// Tolerant-scan diagnostics sorted by path/kind/message.
     pub diagnostics: Vec<LibraryDiagnostic>,
     /// Whether a checked-in index matched this scan.
@@ -543,6 +548,7 @@ content_root = "assets"
             entries: vec![entry],
             source_families: vec![],
             files: vec![],
+            directories: vec![],
             diagnostics: vec![],
             index_state: IndexState::Stale,
         };

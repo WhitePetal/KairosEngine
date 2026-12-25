@@ -1000,6 +1000,9 @@ fn describe(action: &Action) -> String {
             AssetLibrariesAction::RefreshRequested { library } => {
                 format!("asset library refresh requested: {library}")
             }
+            AssetLibrariesAction::RepairIndexRequested { library } => {
+                format!("asset library index repair requested: {library}")
+            }
             AssetLibrariesAction::Scanned { library, .. } => {
                 format!("asset library scanned: {library}")
             }
@@ -1009,6 +1012,18 @@ fn describe(action: &Action) -> String {
             AssetLibrariesAction::Removed { library } => {
                 format!("asset library removed: {library}")
             }
+            AssetLibrariesAction::CreateEntryRequested { library, .. } => {
+                format!("asset library create entry requested: {library}")
+            }
+            AssetLibrariesAction::RenameEntryRequested { library, .. } => {
+                format!("asset library rename entry requested: {library}")
+            }
+            AssetLibrariesAction::DeleteEntriesRequested { library, .. } => {
+                format!("asset library delete entries requested: {library}")
+            }
+            AssetLibrariesAction::FileOperationFailed {
+                library, message, ..
+            } => format!("asset library file operation failed: {library}: {message}"),
         },
         Action::SourceSync(action) => match action {
             SourceSyncAction::CheckRequested => "source sync check".to_owned(),

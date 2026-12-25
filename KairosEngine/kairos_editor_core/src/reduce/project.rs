@@ -33,7 +33,7 @@ use crate::external_launchers::{
 use crate::project::{
     CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, FsOp, FsOpId, FsOpKind,
     FsOutcome, MovePlan, MoveRefusal, Node, OpenIntent, ProjectError, ProjectState, ProjectTree,
-    ProjectView, RelPath, ScanReason, ScanState, SelectMode, plan_move,
+    ProjectView, RelPath, ScanReason, ScanState, plan_move,
 };
 use crate::{EditorState, Effect, ProjectAction, ProjectEffect};
 
@@ -87,45 +87,19 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             Vec::new()
         }
         ProjectAction::Select { paths, mode } => {
-            select(&mut state.project, &paths, mode);
+            state.project.select(&paths, mode);
             Vec::new()
         }
         ProjectAction::SelectContent { paths, mode } => {
-            select_content(&mut state.project, &paths, mode);
+            state.project.select_content(&paths, mode);
             Vec::new()
         }
         ProjectAction::ToggleFolder { path } => {
-            let project = &mut state.project;
-            // Only a folder has a triangle to hit; a file arriving here is stale
-            // UI input, not intent, and leaves the view untouched.
-            let is_folder = project.tree.get(&path).is_some_and(Node::is_folder);
-            if is_folder && !project.view.expanded.remove(&path) {
-                project.view.expanded.insert(path);
-            }
+            state.project.toggle_folder(&path);
             Vec::new()
         }
         ProjectAction::Navigate { path } => {
-            let project = &mut state.project;
-            if project.tree.get(&path).is_some_and(Node::is_folder) {
-                // Navigating into a folder shows its contents, so the path
-                // itself is expanded too; its ancestors are expanded so the row
-                // is actually visible. The root is the window, not a row, and
-                // never belongs in `expanded` (the same rule `settle` keeps).
-                let mut cursor = Some(path.clone());
-                while let Some(ancestor) = cursor {
-                    if ancestor.is_root() {
-                        break;
-                    }
-                    if project.tree.get(&ancestor).is_some_and(Node::is_folder) {
-                        project.view.expanded.insert(ancestor.clone());
-                    }
-                    cursor = ancestor.parent();
-                }
-                project.view.active = Some(path.clone());
-                project.view.selection.clear();
-                project.view.selection.insert(path.clone());
-                project.view.anchor = Some(path);
-            }
+            state.project.navigate(&path);
             Vec::new()
         }
         ProjectAction::OpenRequested { path } => {
@@ -429,166 +403,6 @@ fn visible_error(errors: &[String], skipped: usize) -> Option<ProjectError> {
         None
     } else {
         Some(ProjectError::from_scan(parts.join("; ")))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// selection
-// ---------------------------------------------------------------------------
-
-/// Apply one of the three desktop selection gestures from the tree.
-///
-/// Every gesture leaves [`ProjectView::anchor`] pointing at the row it was made
-/// from: a plain click re-anchors on that row, a toggle re-anchors on the row it
-/// kept, and a range keeps the anchor it was given so a second Shift+click still
-/// extends from the same row. The single-path Replace (and a Range's focus) is
-/// also what moves the content pane's active directory — see
-/// [`select_content`] for the gesture that must not.
-fn select(project: &mut ProjectState, paths: &[RelPath], mode: SelectMode) {
-    select_with(project, paths, mode, true);
-}
-
-/// Apply a selection gesture from the content pane (grid/list or search
-/// results): [`select`]'s rules with `active` left untouched.
-///
-/// The content pane's order is not the tree's row order, so a Shift range is
-/// expanded by the panel over its own visible cells and arrives as a `Replace`.
-/// A `Range` that still names the reducer is handled as a `Replace` too instead
-/// of reaching for tree rows: the caller is the one authority on what is
-/// visible where it is drawing. Either way, clicking content never navigates —
-/// the search scope `SelectedFolder` reads `active` and must not drift when the
-/// user picks a hit.
-fn select_content(project: &mut ProjectState, paths: &[RelPath], mode: SelectMode) {
-    let mode = match mode {
-        SelectMode::Range => SelectMode::Replace,
-        mode => mode,
-    };
-    select_with(project, paths, mode, false);
-}
-
-/// The shared selection rules; `move_active` is what separates a tree click
-/// (which makes the content pane follow the pick) from a content-pane click
-/// (which leaves it where it is).
-fn select_with(project: &mut ProjectState, paths: &[RelPath], mode: SelectMode, move_active: bool) {
-    match mode {
-        SelectMode::Replace => {
-            // A multi-path Replace (Ctrl+A) is a selection gesture, not a click:
-            // it keeps the anchor it already has while that row is still part of
-            // the new selection, so Shift+click still extends from where the
-            // user last clicked.
-            let previous_anchor = project.view.anchor.clone();
-            project.view.selection.clear();
-            let mut last = None;
-            for path in paths {
-                if project.tree.find(path).is_some() {
-                    project.view.selection.insert(path.clone());
-                    last = Some(path.clone());
-                }
-            }
-            let selection_len = project.view.selection.len();
-            let first_selected = project.view.selection.iter().next().cloned();
-            project.view.anchor = match (selection_len, last.clone()) {
-                (1, Some(only)) => Some(only),
-                _ => previous_anchor
-                    .filter(|anchor| project.view.selection.contains(anchor))
-                    .or(first_selected),
-            };
-            // Unity's browsing rule: the content pane follows what was picked
-            // last (a folder shows itself, a file shows its parent). A
-            // multi-path Replace (Ctrl+A) is a selection gesture, not a
-            // navigation: it leaves the content pane where it was. Content-pane
-            // gestures never navigate at all (`move_active == false`).
-            if move_active
-                && project.view.selection.len() == 1
-                && let Some(directory) = last
-                    .as_ref()
-                    .and_then(|path| project.tree.content_dir(path))
-            {
-                project.view.active = Some(directory);
-            }
-        }
-        SelectMode::Toggle => {
-            // Extending a selection must not move the content pane: the user is
-            // building a set, not navigating.
-            let mut last = None;
-            for path in paths {
-                if project.tree.find(path).is_none() {
-                    continue;
-                }
-                if !project.view.selection.remove(path) {
-                    project.view.selection.insert(path.clone());
-                }
-                last = Some(path.clone());
-            }
-            // Anchoring on a row the toggle just removed would leave the next
-            // Shift+click anchored nowhere: fall back to the surviving anchor,
-            // then to the first selected row.
-            project.view.anchor = last
-                .filter(|path| project.view.selection.contains(path))
-                .or_else(|| {
-                    project
-                        .view
-                        .anchor
-                        .clone()
-                        .filter(|path| project.view.selection.contains(path))
-                })
-                .or_else(|| project.view.selection.iter().next().cloned());
-        }
-        SelectMode::Range => {
-            // `paths` is exactly [anchor, focus]. The interval is over the rows
-            // the user can see, which is why the row order lives in core.
-            let Some(anchor) = paths.first() else {
-                return;
-            };
-            let focus = paths.get(1).unwrap_or(anchor);
-            let rows = project
-                .tree
-                .visible_rows(&project.view, &project.file_types);
-            let mut from = None;
-            let mut to = None;
-            for (index, id) in rows.iter().enumerate() {
-                let Some(node) = project.tree.node(*id) else {
-                    continue;
-                };
-                if &node.path == anchor {
-                    from = Some(index);
-                }
-                if &node.path == focus {
-                    to = Some(index);
-                }
-            }
-            // A focus that is not on screen is stale UI input (its row changed
-            // between the click and the action): leave the selection alone.
-            let Some(to) = to else {
-                return;
-            };
-            // The anchor can be hidden without being gone: the user collapsed
-            // the folder it lived in. The gesture is still a selection, so it
-            // selects the clicked row and re-anchors there instead of doing
-            // nothing at all.
-            let Some(from) = from else {
-                select_with(
-                    project,
-                    std::slice::from_ref(focus),
-                    SelectMode::Replace,
-                    move_active,
-                );
-                return;
-            };
-            let (low, high) = if from <= to { (from, to) } else { (to, from) };
-            project.view.selection.clear();
-            for id in &rows[low..=high] {
-                if let Some(node) = project.tree.node(*id) {
-                    project.view.selection.insert(node.path.clone());
-                }
-            }
-            // A range extends from its anchor and does not move it: repeated
-            // Shift+clicks keep growing from the same row.
-            project.view.anchor = Some(anchor.clone());
-            if move_active && let Some(directory) = project.tree.content_dir(focus) {
-                project.view.active = Some(directory);
-            }
-        }
     }
 }
 

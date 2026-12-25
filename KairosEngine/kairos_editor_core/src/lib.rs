@@ -51,7 +51,7 @@ pub mod style;
 pub use action::{Action, AppAction, LayoutAction, SharedStyleAction, StyleAction};
 pub use asset_libraries::{
     AssetLibrariesAction, AssetLibrariesEffect, AssetLibrariesState, LibraryBindingState,
-    LibraryScanFailure,
+    LibraryFileOperation, LibraryScanFailure,
 };
 pub use effect::{AppEffect, Effect, LayoutEffect, SharedStyleEffect, StyleEffect};
 pub use external_launchers::{

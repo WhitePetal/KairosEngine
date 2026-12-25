@@ -14,7 +14,8 @@
 //! widget and the panel use.
 
 use egui::{
-    Align, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2,
+    Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Ui, UiBuilder, pos2,
+    vec2,
 };
 use kairos_editor_core::project::search::{SearchQuery, SearchScope};
 use kairos_editor_core::project::{NodeId, ProjectState, RelPath};
@@ -27,7 +28,6 @@ use kairos_editor_widgets::text::TextStyle;
 use super::rows::{self, Icons};
 use super::style::ProjectStyle;
 use super::{Pane, RenameEdit, SearchState};
-use crate::frame::Frame;
 
 /// Inset of the first crumb / first scope tab from the header's left edge.
 const HEADER_LEFT_PAD: f32 = 6.0;
@@ -38,14 +38,39 @@ const SCOPE_LABEL_GAP: f32 = 8.0;
 /// Padding inside one scope tab.
 const SCOPE_TAB_PAD: f32 = 10.0;
 
-/// The scopes the search header offers, in Unity's order and with Unity's
-/// wording. `Selected folder` tracks `ProjectView::active` (the directory of the
-/// selected file/folder, or the project root when nothing is selected).
-pub(crate) const SCOPES: [(SearchScope, &str); 4] = [
-    (SearchScope::All, "All"),
-    (SearchScope::Assets, "In Assets"),
-    (SearchScope::Library, "In Library"),
-    (SearchScope::SelectedFolder, "Selected folder"),
+/// One option in the search header's scope row. `Selected folder` tracks
+/// `ProjectView::active` (the directory of the selected file/folder, or the
+/// project root when nothing is selected).
+#[derive(Clone, Copy)]
+pub(crate) struct SearchScopeTab {
+    pub(crate) scope: SearchScope,
+    pub(crate) label: &'static str,
+    pub(crate) tooltip: &'static str,
+}
+
+/// The scopes the Project panel's search header offers, in Unity's order and
+/// with Unity's wording.
+pub(crate) const SCOPES: [SearchScopeTab; 4] = [
+    SearchScopeTab {
+        scope: SearchScope::All,
+        label: "All",
+        tooltip: "Search every directory, including Library",
+    },
+    SearchScopeTab {
+        scope: SearchScope::Assets,
+        label: "In Assets",
+        tooltip: "Search project assets (everything outside Library)",
+    },
+    SearchScopeTab {
+        scope: SearchScope::Library,
+        label: "In Library",
+        tooltip: "Search only Library",
+    },
+    SearchScopeTab {
+        scope: SearchScope::SelectedFolder,
+        label: "Selected folder",
+        tooltip: "Search the folder of the selected item (the active folder)",
+    },
 ];
 
 /// The label that names the search scope row.
@@ -211,13 +236,17 @@ impl ContentState {
 /// `items` is the list [`ContentState::update`] produced for this pass;
 /// `scroll_to` is the node a keyboard move wants revealed; `rename` is the shared
 /// inline editor (only drawn here when it was started from the content pane).
+/// With `opaque_surfaces` false the caller's own frame is the background: the
+/// header and grid leave their `ProjectStyle` fills transparent.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn content(
     ui: &mut Ui,
-    frame: &Frame,
     style: &ProjectStyle,
-    items: &[NodeId],
+    project: &ProjectState,
     search: &SearchState,
+    scopes: &[SearchScopeTab],
+    id_salt: &str,
+    items: &[NodeId],
     root: &str,
     icons: Icons<'_>,
     icon_size: f32,
@@ -226,11 +255,19 @@ pub(crate) fn content(
     rename: &mut Option<RenameEdit>,
     drag_active: bool,
     highlight: Option<NodeId>,
+    opaque_surfaces: bool,
 ) -> ContentOutput {
     let pane = ui.max_rect();
+    // `max_rect` is a layout hint, not a clip: an embedded browser sits inside
+    // a page that can be shorter than a ScrollArea's own minimum. Clip all
+    // chrome and body paint to the pane so a short panel cannot leak rows over
+    // its status bar or out of the browser group.
+    ui.shrink_clip_rect(pane);
     let header = Rect::from_min_size(pane.min, vec2(pane.width(), style.header_height));
-    ui.painter()
-        .rect_filled(header, CornerRadius::ZERO, style.header_bg.to_egui());
+    if opaque_surfaces {
+        ui.painter()
+            .rect_filled(header, CornerRadius::ZERO, style.header_bg.to_egui());
+    }
     // Unity closes the header with a 1 px rule, the same chrome line the toolbar
     // and the status bar use, so the three bars read as one frame.
     ui.painter().rect_filled(
@@ -244,9 +281,9 @@ pub(crate) fn content(
 
     let mut output = ContentOutput::default();
     if search.is_active() {
-        output.scope_clicked = scope_tabs(ui, style, search, header);
+        output.scope_clicked = scope_tabs(ui, style, search, header, scopes, id_salt);
     } else {
-        output.breadcrumb_clicked = breadcrumb(ui, frame, style, header);
+        output.breadcrumb_clicked = breadcrumb(ui, project, style, header);
     }
 
     // The cells start a little below the header's closing rule: icons touching
@@ -260,7 +297,7 @@ pub(crate) fn content(
         pane.max,
     );
     if items.is_empty() {
-        let empty_id = ui.make_persistent_id("project-content-empty");
+        let empty_id = ui.make_persistent_id(format!("{id_salt}-empty"));
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             // An empty pane is still a content surface: clicking its blank area
             // clears the selection and focuses it, so Esc can clear the
@@ -290,15 +327,20 @@ pub(crate) fn content(
         return output;
     }
 
-    let project = &frame.state.project;
     let tree = &project.tree;
     let view = &project.view;
     let types = &project.file_types;
-    let grid_style = style.content_grid();
+    let mut grid_style = style.content_grid();
+    if !opaque_surfaces {
+        // The embedded Library Browser owns its surface through its group
+        // frame. Letting the Project panel's body background show through as a
+        // second rectangle produces visible seams around the header and grid.
+        grid_style.bg = Color32::TRANSPARENT;
+    }
 
     ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
         let mut grid = ContentGrid::new(
-            "project-content-grid",
+            format!("{id_salt}-grid"),
             items,
             icon_size,
             &grid_style,
@@ -365,9 +407,12 @@ fn crumb_style(style: &ProjectStyle) -> ButtonStyle {
 
 /// The project root followed by every segment of the active directory; each
 /// segment navigates to its own path (the root navigates to the project root).
-fn breadcrumb(ui: &mut Ui, frame: &Frame, style: &ProjectStyle, header: Rect) -> Option<RelPath> {
-    let project = &frame.state.project;
-
+fn breadcrumb(
+    ui: &mut Ui,
+    project: &ProjectState,
+    style: &ProjectStyle,
+    header: Rect,
+) -> Option<RelPath> {
     let segments = breadcrumb_segments(&project.name, project.view.active.as_ref());
 
     let bar = Rect::from_min_size(
@@ -376,7 +421,7 @@ fn breadcrumb(ui: &mut Ui, frame: &Frame, style: &ProjectStyle, header: Rect) ->
     );
     let mut clicked = None;
     ui.scope_builder(UiBuilder::new().max_rect(bar), |ui| {
-        ui.set_clip_rect(bar);
+        ui.shrink_clip_rect(bar);
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), style.header_height),
             Layout::left_to_right(Align::Center),
@@ -416,6 +461,8 @@ fn scope_tabs(
     style: &ProjectStyle,
     search: &SearchState,
     header: Rect,
+    tabs: &[SearchScopeTab],
+    id_salt: &str,
 ) -> Option<SearchScope> {
     let bar = Rect::from_min_size(
         pos2(header.left() + HEADER_LEFT_PAD, header.top()),
@@ -430,20 +477,20 @@ fn scope_tabs(
     // last scope(s) off.
     let full_width = scope_text_width(ui, style, SEARCH_LABEL)
         + SCOPE_LABEL_GAP
-        + SCOPES
+        + tabs
             .iter()
-            .map(|(_, label)| scope_text_width(ui, style, label) + 2.0 * SCOPE_TAB_PAD)
+            .map(|tab| scope_text_width(ui, style, tab.label) + 2.0 * SCOPE_TAB_PAD)
             .sum::<f32>()
-        + (SCOPES.len().saturating_sub(1)) as f32 * divider_width;
+        + (tabs.len().saturating_sub(1)) as f32 * divider_width;
     if full_width + SCOPE_ROW_RIGHT_GUARD > bar.width() {
-        return compact_scope_menu(ui, style, search, bar);
+        return compact_scope_menu(ui, style, search, bar, tabs, id_salt);
     }
 
     let button_style = scope_button_style(style);
 
     let mut clicked = None;
     ui.scope_builder(UiBuilder::new().max_rect(bar), |ui| {
-        ui.set_clip_rect(bar);
+        ui.shrink_clip_rect(bar);
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), style.header_height),
             Layout::left_to_right(Align::Center),
@@ -458,7 +505,7 @@ fn scope_tabs(
                         .color(style.hint_text.to_egui()),
                 );
                 ui.add_space(SCOPE_LABEL_GAP);
-                for (index, (scope, label)) in SCOPES.iter().enumerate() {
+                for (index, tab) in tabs.iter().enumerate() {
                     if index > 0 {
                         let (divider, _) =
                             ui.allocate_exact_size(vec2(divider_width, tab_height), Sense::hover());
@@ -468,23 +515,15 @@ fn scope_tabs(
                             style.scope_divider.to_egui(),
                         );
                     }
-                    let selected = search.scope == *scope;
-                    let tooltip = match scope {
-                        SearchScope::All => "Search every directory, including Library",
-                        SearchScope::Assets => "Search project assets (everything outside Library)",
-                        SearchScope::Library => "Search only Library",
-                        SearchScope::SelectedFolder => {
-                            "Search the folder of the selected item (the active folder)"
-                        }
-                    };
+                    let selected = search.scope == tab.scope;
                     let response = ui.add(
-                        Button::new(label, &button_style)
+                        Button::new(tab.label, &button_style)
                             .selected(selected)
-                            .id(ui.scope_id().with("project-search-scope").with(label)),
+                            .id(ui.scope_id().with(id_salt).with(tab.label)),
                     );
-                    let response = response.on_hover_text(tooltip);
+                    let response = response.on_hover_text(tab.tooltip);
                     if response.clicked() {
-                        clicked = Some(*scope);
+                        clicked = Some(tab.scope);
                     }
                 }
             },
@@ -528,34 +567,37 @@ fn scope_text_width(ui: &Ui, style: &ProjectStyle, text: &str) -> f32 {
 
 /// Narrow-pane search header: one full-width dropdown reading
 /// `Search: <current scope>` with the dropdown caret. Clicking it lists all
-/// four scopes, so every range stays reachable even at the 160 px content
-/// minimum where the segmented row would clip after `In Assets`.
+/// the scopes in `tabs`, so every range stays reachable even at the 160 px
+/// content minimum where the segmented row would clip.
 fn compact_scope_menu(
     ui: &mut Ui,
     style: &ProjectStyle,
     search: &SearchState,
     bar: Rect,
+    tabs: &[SearchScopeTab],
+    id_salt: &str,
 ) -> Option<SearchScope> {
-    let current = SCOPES
+    let current = tabs
         .iter()
-        .find(|(scope, _)| *scope == search.scope)
-        .map_or("In Assets", |(_, label)| *label);
+        .find(|tab| tab.scope == search.scope)
+        .map_or_else(|| tabs.first().map_or("", |tab| tab.label), |tab| tab.label);
     let label = format!("{SEARCH_LABEL} {current}");
     let button_style = scope_button_style(style);
     let rect = Rect::from_min_size(bar.min, vec2(bar.width(), style.header_height));
     let mut clicked = None;
+    let compact_id = format!("{id_salt}-scope-compact");
     let _ = menu::menu_button_at(
         ui,
         &MenuStyle::default(),
         Button::new(&label, &button_style)
             .caret()
             .tooltip("Search scope"),
-        "project-search-scope-compact",
+        &compact_id,
         rect,
         |ui| {
-            for (scope, label) in SCOPES {
-                if menu::menu_item(ui, label).clicked() {
-                    clicked = Some(scope);
+            for tab in tabs {
+                if menu::menu_item(ui, tab.label).clicked() {
+                    clicked = Some(tab.scope);
                 }
             }
         },
@@ -587,10 +629,7 @@ fn empty_state(ui: &mut Ui, style: &ProjectStyle, message: &str, hint: Option<&s
 /// Split a path into its breadcrumb segments, root first: `(label, path)`.
 ///
 /// Kept here (and tested) so the panel and tests agree on what a breadcrumb shows.
-pub(crate) fn breadcrumb_segments(
-    project_name: &str,
-    active: Option<&RelPath>,
-) -> Vec<(String, RelPath)> {
+fn breadcrumb_segments(project_name: &str, active: Option<&RelPath>) -> Vec<(String, RelPath)> {
     let mut segments = vec![(project_name.to_owned(), RelPath::default())];
     if let Some(active) = active {
         let mut prefix = RelPath::default();
@@ -650,12 +689,12 @@ mod tests {
     /// contract the panel tests click by text.
     #[test]
     fn the_scope_tabs_are_unitys_four_in_order() {
-        let labels: Vec<&str> = SCOPES.iter().map(|(_, label)| *label).collect();
+        let labels: Vec<&str> = SCOPES.iter().map(|tab| tab.label).collect();
         assert_eq!(
             labels,
             vec!["All", "In Assets", "In Library", "Selected folder"]
         );
-        let scopes: Vec<SearchScope> = SCOPES.iter().map(|(scope, _)| *scope).collect();
+        let scopes: Vec<SearchScope> = SCOPES.iter().map(|tab| tab.scope).collect();
         assert_eq!(
             scopes,
             vec![

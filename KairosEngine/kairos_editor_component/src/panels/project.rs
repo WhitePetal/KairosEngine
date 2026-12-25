@@ -27,56 +27,47 @@
 //! for a file). The two hit areas are separate on purpose, so clicking a row
 //! never navigates.
 
-mod content;
-mod rows;
-mod style;
+pub(crate) mod browser_shell;
+pub(crate) mod content;
+mod row_edit;
+pub(crate) mod rows;
+pub(crate) mod selection;
+pub(crate) mod style;
+pub(crate) mod toolbar;
+
+pub(crate) use self::row_edit::{DeleteDialog, Pane, PendingCreate, RenameEdit};
 
 use std::path::PathBuf;
 
-use egui::{
-    Align2, Context, CornerRadius, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, WidgetText, pos2, vec2,
-};
+use egui::{Context, CornerRadius, Key, Pos2, Rect, Sense, Ui, Vec2, WidgetText, pos2, vec2};
 use kairos_editor_core::external_launchers::ask_candidates;
 use kairos_editor_core::project::search::{SearchQuery, SearchScope};
 use kairos_editor_core::project::{
-    CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateEntry, CreateKind,
-    FileName, MovePlan, MoveRefusal, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath,
-    SelectMode, accepts_drop, plan_move,
+    CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, MovePlan,
+    MoveRefusal, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath, SelectMode,
+    accepts_drop, plan_move,
 };
 use kairos_editor_core::{
     Action, AskCandidate, DetectedAppKind, ExternalLaunchersState, ProjectAction, ResolvedTarget,
 };
-use kairos_editor_widgets::button::{Button, ButtonStyle};
 use kairos_editor_widgets::color::ColorExt;
 use kairos_editor_widgets::menu::{self, MenuStyle};
 use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
 use kairos_editor_widgets::search::SearchField;
 use kairos_editor_widgets::slider::Slider;
-use kairos_editor_widgets::splitter::Splitter;
 use kairos_editor_widgets::style::StyleFile;
-use kairos_editor_widgets::text::TextStyle;
 use kairos_editor_widgets::tree::{TreeOutput, TreeView};
 use kairos_editor_widgets::ui_image;
 use strum::IntoEnumIterator;
 
-use self::content::{ContentOutput, ContentState};
+use self::browser_shell::BrowserLayout;
+use self::content::ContentOutput;
+pub(crate) use self::content::ContentState;
 use self::rows::{Icons, ProjectRows};
+use self::selection::{SelectGesture, active_directory, range_paths, selection_targets};
 use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
 use style::ProjectStyle;
-
-/// Which of the project panel's two panes an interaction belongs to: the folder
-/// tree on the left or the content pane on the right.
-///
-/// A menu remembers the pane it was opened from so its command lands there, a
-/// rename remembers where its editor is drawn, a pending create remembers where
-/// the new row starts renaming, and a drag remembers which pane owns the
-/// highlighted drop target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pane {
-    Tree,
-    Content,
-}
 
 /// The row context menu: the row it targets, where it opened, and whether it is
 /// still up.
@@ -95,29 +86,6 @@ struct RowMenu {
     /// itself, not a visible row. Creates still land in the content view, while
     /// Rename must use that folder's tree row because no content cell shows it.
     background: bool,
-}
-
-/// The panel's half of the inline rename editor.
-///
-/// The widget owns the row geometry and the key handling (Enter or blur commit,
-/// Escape cancel); this owns the target, the buffer and the message that keeps
-/// the editor open when the name table rejects the text.
-struct RenameEdit {
-    path: RelPath,
-    buffer: String,
-    error: Option<String>,
-    /// Where the inline editor is drawn: the grid cell (content pane) or the
-    /// tree row. A rename started in one pane must not open an editor in both.
-    pane: Pane,
-}
-
-/// The delete confirmation dialog and where its title strip has been dragged.
-///
-/// The offset is the caller's (a dialog position is view state): opening the
-/// dialog again starts at the screen centre rather than at the last drag.
-struct DeleteDialog {
-    paths: Vec<RelPath>,
-    offset: Vec2,
 }
 
 /// A project drag in flight: the entries being moved, the pointer, and the
@@ -142,24 +110,6 @@ struct MoveBlockedDialog {
     path: RelPath,
     target: RelPath,
     offset: Vec2,
-}
-
-/// A create whose result should start renaming as soon as its row appears (T8).
-///
-/// The wait is bounded by the protocol, not by a clock: a create that failed
-/// (folder gone, the OS refused) never produces a row, but its completion asks
-/// for the same rescan a successful one does, so the walk that lands without the
-/// row is what ends the wait. Nothing is counted per frame, which is what keeps
-/// the gesture independent of the display's refresh rate.
-struct PendingCreate {
-    path: RelPath,
-    /// The scan request in flight when the create was asked for. Only a request
-    /// made after this one can carry the created row: a walk that was already
-    /// running may have read the directory before the entry existed.
-    generation: u64,
-    /// Which pane the create came from: the new row starts renaming in the same
-    /// pane (grid cell or tree row).
-    pane: Pane,
 }
 
 /// The panel's search state (per-frame intent, D13: not persisted).
@@ -220,7 +170,7 @@ impl SearchState {
 ///
 /// The same cursor-state edit the field editors use when a click enters them;
 /// done before the text edit is drawn so Ctrl/Cmd+F + typing replaces the query.
-fn select_all_search_text(ui: &Ui, id: egui::Id, chars: usize) {
+pub(crate) fn select_all_search_text(ui: &Ui, id: egui::Id, chars: usize) {
     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     state
         .cursor
@@ -466,11 +416,8 @@ impl Panel for ProjectPanel {
             esc_pressed && !modal_owner && (field_has_focus || search_was_active || drag_cancelled);
 
         let body = Rect::from_min_max(pos2(ui.max_rect().left(), bar.bottom()), ui.max_rect().max);
-        let status_height = style.status_height.min(body.height() * 0.5).max(0.0);
-        let content_rect =
-            Rect::from_min_max(body.min, pos2(body.max.x, body.max.y - status_height));
-        let status_rect =
-            Rect::from_min_max(pos2(body.min.x, body.max.y - status_height), body.max);
+        let layout = BrowserLayout::new(body, style, split.unwrap_or(project.view.tree_split));
+        let status_rect = layout.status_rect;
 
         let tree_style = style.tree();
         // The project root is the thumbnail key's first half; a lossy conversion
@@ -521,17 +468,11 @@ impl Panel for ProjectPanel {
         }
 
         // --- split geometry (measured before the content pane measures its grid) ---
-        let total = content_rect.width();
-        let mut left_width = split.unwrap_or(project.view.tree_split) * total;
-        left_width = left_width.clamp(0.0, total);
-        let min_tree_width = style.min_tree_width.max(0.0);
-        let min_content_width = style.min_content_width.max(0.0);
-        if total >= min_tree_width + min_content_width {
-            left_width = left_width.clamp(min_tree_width, total - min_content_width);
-        }
-        let boundary = content_rect.left() + left_width;
-        let tree_rect = Rect::from_min_max(content_rect.min, pos2(boundary, content_rect.max.y));
-        let content_pane = Rect::from_min_max(pos2(boundary, content_rect.min.y), content_rect.max);
+        let total = layout.total;
+        let mut left_width = layout.left_width;
+        let boundary = layout.boundary;
+        let tree_rect = layout.tree_rect;
+        let content_pane = layout.content_pane;
 
         // Effective zoom: the slider's local value wins while a drag is in flight
         // so the grid reflows under the pointer before the action lands.
@@ -654,6 +595,7 @@ impl Panel for ProjectPanel {
         let drag_in_flight = drag.is_some();
         let mut tree_output = TreeOutput::default();
         ui.scope_builder(egui::UiBuilder::new().max_rect(tree_rect), |ui| {
+            ui.shrink_clip_rect(tree_rect);
             let mut view = TreeView::new("project-tree", row_ids, &tree_style, |id| {
                 rows::row(
                     project_tree,
@@ -704,10 +646,12 @@ impl Panel for ProjectPanel {
         ui.scope_builder(egui::UiBuilder::new().max_rect(content_pane), |ui| {
             content_output = content::content(
                 ui,
-                frame,
                 style,
-                content_items,
+                project,
                 search,
+                &content::SCOPES,
+                "project-content",
+                content_items,
                 &root,
                 icons,
                 icon_size,
@@ -716,6 +660,7 @@ impl Panel for ProjectPanel {
                 rename,
                 content_drag_active,
                 content_highlight_id,
+                true,
             );
         });
         *content_focused = content_output.focused;
@@ -766,51 +711,29 @@ impl Panel for ProjectPanel {
 
         // The splitter overlays the boundary so it takes no room from either pane
         // and its 1 px line sits exactly where the panes were laid out.
-        let grab = style.splitter_grab.max(style.splitter_width * 0.5);
-        let strip = Rect::from_min_max(
-            pos2(boundary - grab, content_rect.top()),
-            pos2(boundary + grab, content_rect.bottom()),
-        );
         let default_split = ProjectView::default().tree_split;
-        let response = Splitter::vertical()
-            .line(style.splitter_width)
-            .grab(2.0 * grab)
-            .limits(min_tree_width, min_content_width)
-            .reset_to(default_split * total)
-            .colors(
-                style.splitter_idle.to_egui(),
-                style.splitter_hover.to_egui(),
-                style.splitter_active.to_egui(),
-            )
-            .show_in(
-                ui,
-                ui.scope_id().with("project-column-splitter"),
-                strip,
-                &mut left_width,
-                total,
-            );
+        let outcome = layout.splitter(ui, "project-column-splitter", style, &mut left_width);
         // The panes above were laid out from this pass's starting width, so a
         // drag's result is carried to the next pass here (M2 acceptance fix:
         // without this the boundary snapped back and the splitter looked
         // undraggable even though it changed the cursor). The action still leaves
         // once, on release (M2 定稿 补齐 3), so a drag is not sixty actions.
         if total > 0.0 {
-            if response.changed() {
+            if outcome.changed {
                 *split = Some(left_width / total);
             }
-            if response.double_clicked() {
+            if outcome.double_clicked {
                 // Double-click is a completed gesture like a drag release (M2
                 // known behaviour #2): one action restores the default ratio
                 // and the local override goes away again.
                 out.push(Action::Project(ProjectAction::SetTreeSplit(default_split)));
                 *split = None;
-            } else if response.drag_stopped() {
-                out.push(Action::Project(ProjectAction::SetTreeSplit(
-                    left_width / total,
-                )));
+            } else if outcome.drag_stopped {
+                if let Some(fraction) = split.take() {
+                    out.push(Action::Project(ProjectAction::SetTreeSplit(fraction)));
+                }
                 // Follow core again once the action lands; holding the local
                 // value would mask an external change to the stored split.
-                *split = None;
             }
         }
 
@@ -855,158 +778,6 @@ impl Panel for ProjectPanel {
     }
 }
 
-/// The Create trigger is Unity/Tuanjie's flat toolbar menu: a bold `+` with a
-/// small dropdown caret beside it, no box or outline. The trigger occupies the
-/// full toolbar height (so its hover/open fill matches the Profiler segments)
-/// and the glyph pair is centred inside it.
-const CREATE_BUTTON_WIDTH: f32 = 42.0;
-const CREATE_PLUS_SIZE: f32 = 18.0;
-const CREATE_PLUS_STROKE: f32 = 2.5;
-const CREATE_CARET_WIDTH: f32 = 9.0;
-const CREATE_CARET_HEIGHT: f32 = 6.0;
-/// Distance from the plus's right edge to the caret's left edge.
-const CREATE_GLYPH_GAP: f32 = 5.0;
-/// Horizontal inset of the Create control from the panel chrome.
-const TOOLBAR_EDGE_PAD: f32 = 4.0;
-/// Gap between a toolbar control and the chrome rule that closes its group.
-const TOOLBAR_RULE_GAP: f32 = 6.0;
-/// The search field starts this far to the right of the toolbar's centre and
-/// fills the rest of the band up to the chrome rule before the eye. Its
-/// magnifier and placeholder therefore sit slightly right of centre, and its
-/// right edge reaches the toolbar's right end instead of stopping mid-band.
-const SEARCH_CENTER_SHIFT: f32 = 16.0;
-/// Below this the field's fixed paddings (icon + clear strips) leave too little
-/// room for the query, so the field is hidden instead of drawn squeezed.
-const SEARCH_FIELD_MIN_WIDTH: f32 = 96.0;
-
-/// Where the Create trigger sits on a toolbar row.
-fn toolbar_create_rect(row: Rect, style: &ProjectStyle) -> Rect {
-    Rect::from_min_size(
-        pos2(row.left() + TOOLBAR_EDGE_PAD, row.top()),
-        vec2(CREATE_BUTTON_WIDTH, style.toolbar_height),
-    )
-}
-
-/// The hidden-files eye's square, flush with the toolbar's right edge.
-fn toolbar_eye_rect(row: Rect, style: &ProjectStyle) -> Rect {
-    let side = style.toolbar_height.max(style.hidden_icon_size + 2.0);
-    Rect::from_min_size(
-        pos2(row.right() - side, row.top()),
-        vec2(side, style.toolbar_height),
-    )
-}
-
-/// The search field's rect inside a toolbar row: its left edge starts just
-/// right of the row's centre and its right edge meets the chrome rule before
-/// the eye, so the field fills the right half of the band. `None` when less
-/// than [`SEARCH_FIELD_MIN_WIDTH`] is left for the query.
-fn toolbar_search_rect(row: Rect, style: &ProjectStyle) -> Option<Rect> {
-    let eye = toolbar_eye_rect(row, style);
-    // The rule at `eye.left() - TOOLBAR_RULE_GAP` closes the right-hand group;
-    // the field ends on the rule's left edge (like the Profiler's segments).
-    let right = eye.left() - TOOLBAR_RULE_GAP - style.separator_width;
-    let left = row.center().x + SEARCH_CENTER_SHIFT;
-    if right - left < SEARCH_FIELD_MIN_WIDTH {
-        return None;
-    }
-    let top = row.top() + (style.toolbar_height - style.search_height) * 0.5;
-    Some(Rect::from_min_size(
-        pos2(left, top),
-        vec2(right - left, style.search_height),
-    ))
-}
-
-/// The style of a toolbar button: transparent until hovered, exact bar height.
-fn toolbar_button_style(style: &ProjectStyle) -> ButtonStyle {
-    ButtonStyle::new(TextStyle::sized(
-        style.toolbar_text.to_egui(),
-        style.row_text_size,
-    ))
-    .fills(
-        egui::Color32::TRANSPARENT,
-        style.control_hover.to_egui(),
-        style.control_hover.to_egui(),
-    )
-    .corner_radius(CornerRadius::ZERO)
-    .height(style.toolbar_height)
-    .padding(vec2(style.button_padding.max(0.0), 0.0))
-}
-
-/// Unity/Tuanjie's Create trigger: a flat full-height menu button with a bold
-/// plus and a smaller downward caret beside it. No border or rounded box: at
-/// rest it is just the glyph pair on the toolbar band, and hover / open paint
-/// the same segment fills as the Profiler toolbar.
-fn create_trigger(
-    ui: &mut Ui,
-    style: &ProjectStyle,
-    id: egui::Id,
-    rect: Rect,
-    open: bool,
-) -> egui::Response {
-    let response = ui.interact(rect, id, Sense::click());
-    let fill = if open || response.is_pointer_button_down_on() {
-        style.selected_bg.to_egui()
-    } else if response.hovered() {
-        style.control_hover.to_egui()
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    if fill.a() > 0 {
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
-    }
-
-    let color = style.row_text.to_egui();
-    let group_width = CREATE_PLUS_SIZE + CREATE_GLYPH_GAP + CREATE_CARET_WIDTH;
-    let left = rect.center().x - group_width * 0.5;
-    let center_y = rect.center().y;
-
-    // A plus built from two square-ended bars, not a font glyph: the text `+`
-    // was thin and small next to the caret, and its optical size depended on
-    // the font. `CREATE_PLUS_SIZE` is the glyph's full ink box.
-    let plus_center = pos2(left + CREATE_PLUS_SIZE * 0.5, center_y);
-    ui.painter().rect_filled(
-        Rect::from_center_size(plus_center, vec2(CREATE_PLUS_SIZE, CREATE_PLUS_STROKE)),
-        CornerRadius::same(1),
-        color,
-    );
-    ui.painter().rect_filled(
-        Rect::from_center_size(plus_center, vec2(CREATE_PLUS_STROKE, CREATE_PLUS_SIZE)),
-        CornerRadius::same(1),
-        color,
-    );
-
-    // The caret uses its own, slightly larger box than the shared 7×4 menu
-    // caret so it stays legible beside the 18 px plus; the pair is centred as
-    // one group and shares a horizontal centre line.
-    let caret_center = pos2(
-        left + CREATE_PLUS_SIZE + CREATE_GLYPH_GAP + CREATE_CARET_WIDTH * 0.5,
-        center_y,
-    );
-    ui.painter().add(egui::Shape::convex_polygon(
-        vec![
-            pos2(
-                caret_center.x - CREATE_CARET_WIDTH * 0.5,
-                caret_center.y - CREATE_CARET_HEIGHT * 0.5,
-            ),
-            pos2(
-                caret_center.x + CREATE_CARET_WIDTH * 0.5,
-                caret_center.y - CREATE_CARET_HEIGHT * 0.5,
-            ),
-            pos2(caret_center.x, caret_center.y + CREATE_CARET_HEIGHT * 0.5),
-        ],
-        color,
-        Stroke::NONE,
-    ));
-
-    kairos_editor_widgets::paint::labelled_widget_info(
-        &response,
-        egui::Role::Button,
-        "Create",
-        Some(open),
-    );
-    response.on_hover_text("Create")
-}
-
 /// The toolbar: Create menu, search field and the hidden-files eye.
 ///
 /// Unity/Tuanjie's Project toolbar has no Collapse all / Refresh / Sync Sources /
@@ -1025,27 +796,8 @@ fn toolbar(
     command: &mut Option<MenuCommand>,
     out: &mut UiOut,
 ) -> Rect {
-    let width = ui.available_width();
-    let (row, _) = ui.allocate_exact_size(
-        vec2(width, style.toolbar_height + style.separator_width),
-        Sense::hover(),
-    );
+    let row = toolbar::toolbar_band(ui, style);
     let painter = ui.painter().clone();
-    painter.rect_filled(
-        Rect::from_min_size(row.min, vec2(width, style.toolbar_height)),
-        CornerRadius::ZERO,
-        style.toolbar_bg.to_egui(),
-    );
-    painter.rect_filled(
-        Rect::from_min_size(
-            pos2(row.left(), row.top() + style.toolbar_height),
-            vec2(width, style.separator_width),
-        ),
-        CornerRadius::ZERO,
-        style.separator.to_egui(),
-    );
-
-    let button_style = toolbar_button_style(style);
 
     // Create: Unity/Tuanjie's flat "+ ▾" toolbar menu. It targets the active
     // directory (the folder the content pane is showing), or the project root
@@ -1056,55 +808,39 @@ fn toolbar(
         .clone()
         .filter(|path| project.tree.get(path).is_some_and(Node::is_folder))
         .unwrap_or_default();
-    let create_rect = toolbar_create_rect(row, style);
-    let menu_style = MenuStyle::default();
-    let _ = menu::menu_button_at_with(
+    let create_rect = toolbar::toolbar_create_rect(row, style);
+    if let Some(choice) = toolbar::create_button(
         ui,
-        &menu_style,
+        style,
         "project-create",
         create_rect,
-        |ui, id, rect, open| create_trigger(ui, style, id, rect, open),
-        |ui| {
-            create_menu(
-                ui,
-                project.file_types.create_entries(),
-                &[],
-                &directory,
-                command,
-            );
-        },
+        project.file_types.create_entries(),
+        &directory,
+    ) {
+        *command = Some(MenuCommand::Create {
+            parent: choice.parent,
+            name: choice.name,
+            kind: choice.kind,
+        });
+    }
+    let _ = toolbar::toolbar_separator(
+        &painter,
+        row,
+        style,
+        create_rect.right() + toolbar::TOOLBAR_RULE_GAP,
     );
-    let _ = toolbar_separator(&painter, row, style, create_rect.right() + TOOLBAR_RULE_GAP);
 
     // Hidden files is Unity's eye toggle (the Project browser's own visibility
     // affordance): icon-only and square, two states. A label would read as a
     // text segment, and the open / crossed-out eye already answers the only
     // question a count could ("are hidden entries shown?").
-    let icon = if project.view.show_hidden {
-        &style.icons.eye_open
-    } else {
-        &style.icons.eye_crossed
-    };
-    // Square: the 16 px eye in a toolbar-height cell.
-    let eye_rect = toolbar_eye_rect(row, style);
-    let side = eye_rect.width();
-    // A rule leads into the right-aligned group, like the Console's counts.
-    toolbar_separator(&painter, row, style, eye_rect.left() - TOOLBAR_RULE_GAP);
-    let tooltip = if project.view.show_hidden {
-        "Hide hidden files"
-    } else {
-        "Show hidden files"
-    };
-    let response = ui.put(
-        eye_rect,
-        Button::icon_only(icon, style.hidden_icon_size, &button_style)
-            .width(side)
-            .height(style.toolbar_height)
-            .selected(project.view.show_hidden)
-            .tooltip(tooltip)
-            .id(ui.scope_id().with("project-toolbar-hidden")),
-    );
-    if response.clicked() {
+    if toolbar::hidden_files_toggle(
+        ui,
+        style,
+        row,
+        "project-toolbar-hidden",
+        project.view.show_hidden,
+    ) {
         out.push(Action::Project(ProjectAction::SetShowHidden(
             !project.view.show_hidden,
         )));
@@ -1114,7 +850,7 @@ fn toolbar(
     // rule before the eye, so the glass and placeholder sit slightly right of
     // centre and the field's right edge reaches the toolbar's right end. On a
     // narrow panel it collapses instead of overlapping the eye.
-    if let Some(search_rect) = toolbar_search_rect(row, style) {
+    if let Some(search_rect) = toolbar::toolbar_search_rect(row, style) {
         let field_style = style.search_field();
         let _ = SearchField::new(search_id, &mut search.text, &field_style)
             .placeholder("Search")
@@ -1122,20 +858,6 @@ fn toolbar(
     }
 
     row
-}
-
-/// Paint Unity's 1 px chrome separator at `x` and return where the next toolbar
-/// segment starts (the Console toolbar's rule).
-fn toolbar_separator(painter: &egui::Painter, row: Rect, style: &ProjectStyle, x: f32) -> f32 {
-    painter.rect_filled(
-        Rect::from_min_size(
-            pos2(x, row.top()),
-            vec2(style.separator_width, style.toolbar_height),
-        ),
-        CornerRadius::ZERO,
-        style.separator.to_egui(),
-    );
-    x + style.separator_width
 }
 
 /// Row interactions: the triangle toggles, a click selects, a double click opens.
@@ -1180,19 +902,8 @@ fn row_actions(
         // row the last click or keyboard move picked; it lives with the
         // selection so it survives a rescan and a closed/reopened panel), Ctrl
         // toggles one row, a plain click replaces and re-anchors.
-        let (paths, mode) = if modifiers.shift {
-            let anchor = project
-                .view
-                .anchor
-                .clone()
-                .unwrap_or_else(|| node.path.clone());
-            (vec![anchor, node.path.clone()], SelectMode::Range)
-        } else if modifiers.ctrl || modifiers.command {
-            (vec![node.path.clone()], SelectMode::Toggle)
-        } else {
-            (vec![node.path.clone()], SelectMode::Replace)
-        };
-        out.push(Action::Project(ProjectAction::Select { paths, mode }));
+        let gesture = SelectGesture::tree_click(project, &node.path, modifiers);
+        out.push(Action::Project(gesture.into_action()));
     }
 
     // Unity's rule: right-clicking a row selects it unless it is already part of
@@ -1200,11 +911,8 @@ fn row_actions(
     if let Some(id) = output.secondary_clicked
         && let Some(node) = project.tree.node(id)
     {
-        if !project.view.selection.contains(&node.path) {
-            out.push(Action::Project(ProjectAction::Select {
-                paths: vec![node.path.clone()],
-                mode: SelectMode::Replace,
-            }));
+        if let Some(gesture) = SelectGesture::secondary_click(project, Pane::Tree, &node.path) {
+            out.push(Action::Project(gesture.into_action()));
         }
         *menu = Some(RowMenu {
             path: node.path.clone(),
@@ -1352,15 +1060,23 @@ fn row_context_menu(
         if can_open {
             menu::menu_separator(ui);
         }
+        let mut create_choice = None;
         menu::submenu(ui, "Create", |ui| {
-            create_menu(
+            toolbar::create_menu(
                 ui,
                 project.file_types.create_entries(),
                 &[],
                 &directory,
-                &mut command,
+                &mut create_choice,
             );
         });
+        if let Some(choice) = create_choice {
+            command = Some(MenuCommand::Create {
+                parent: choice.parent,
+                name: choice.name,
+                kind: choice.kind,
+            });
+        }
         menu::menu_separator(ui);
         if menu::menu_item_enabled(ui, "Rename", !is_root).clicked() {
             command = Some(MenuCommand::Rename { path: path.clone() });
@@ -1374,7 +1090,7 @@ fn row_context_menu(
         menu::menu_separator(ui);
         if menu::menu_item_enabled(ui, "Delete", !is_root).clicked() {
             command = Some(MenuCommand::Delete {
-                paths: delete_targets(project, &path),
+                paths: selection_targets(project, &path),
             });
         }
     });
@@ -1399,16 +1115,6 @@ fn row_context_menu(
             delete_confirm,
             out,
         );
-    }
-}
-
-/// The paths a selection-scoped menu command targets: the whole selection when
-/// the clicked row is part of it, otherwise only the clicked row.
-fn selection_targets(project: &ProjectState, path: &RelPath) -> Vec<RelPath> {
-    if project.view.selection.contains(path) {
-        project.view.selection.iter().cloned().collect()
-    } else {
-        vec![path.clone()]
     }
 }
 
@@ -1464,46 +1170,6 @@ fn open_with_menu(
     menu::menu_separator(ui);
     if menu::menu_item(ui, "Choose program…").clicked() {
         *browse = true;
-    }
-}
-
-/// One level of the Create submenu, driven by the type table's entries (T15).
-///
-/// The table owns the labels and the tree of submenus: an entry with an empty
-/// menu path is an item of this level, an entry with a longer path is one level
-/// under its next segment. Adding a creatable type stays a data change.
-fn create_menu(
-    ui: &mut Ui,
-    entries: &'static [CreateEntry],
-    path: &[&'static str],
-    directory: &RelPath,
-    command: &mut Option<MenuCommand>,
-) {
-    for entry in entries.iter().filter(|entry| entry.menu == path) {
-        if menu::menu_item(ui, entry.label).clicked() {
-            *command = Some(MenuCommand::Create {
-                parent: directory.clone(),
-                name: entry.default_stem,
-                kind: entry.target,
-            });
-        }
-    }
-
-    let mut groups: Vec<&'static str> = Vec::new();
-    for entry in entries {
-        if entry.menu.len() <= path.len() || !entry.menu.starts_with(path) {
-            continue;
-        }
-        let label = entry.menu[path.len()];
-        if groups.contains(&label) {
-            continue;
-        }
-        groups.push(label);
-        let mut child = path.to_vec();
-        child.push(label);
-        menu::submenu(ui, label, |ui| {
-            create_menu(ui, entries, &child, directory, command);
-        });
     }
 }
 
@@ -1602,7 +1268,7 @@ fn apply_menu_command(
                     // it back so its editor actually gets drawn and focused.
                     *scroll_to = Some(path.clone());
                 }
-                *rename = Some(rename_edit(node, target_pane));
+                *rename = Some(RenameEdit::for_node(node, target_pane));
             }
         }
         // The panel does not own the OS clipboard: it asks egui to put a string
@@ -1617,16 +1283,6 @@ fn apply_menu_command(
                 offset: Vec2::ZERO,
             });
         }
-    }
-}
-
-/// The paths a delete will trash: the whole selection when the right-clicked row
-/// is part of it, otherwise just that row (Unity's rule).
-fn delete_targets(project: &ProjectState, path: &RelPath) -> Vec<RelPath> {
-    if project.view.selection.contains(path) {
-        project.view.selection.iter().cloned().collect()
-    } else {
-        vec![path.clone()]
     }
 }
 
@@ -1681,7 +1337,7 @@ fn pending_create_ready(
         return;
     }
     if let Some(node) = project.tree.get(&create.path) {
-        *rename = Some(rename_edit(node, create.pane));
+        *rename = Some(RenameEdit::for_node(node, create.pane));
         *pending = None;
         return;
     }
@@ -1690,23 +1346,6 @@ fn pending_create_ready(
     // for is in the tree — and the row is not: the create failed.
     if project.scan.generation > create.generation && !project.scan.running {
         *pending = None;
-    }
-}
-
-/// The rename editor for one node.
-///
-/// The buffer is the name the row/cell shows, not the entry's whole name: a
-/// file's extension is its type, shown in the suffix column, and must not be
-/// editable through a rename. The suffix is put back when the commit becomes
-/// an action. The tree and the content pane edit the same text now, so a file
-/// cannot be renamed one way in the grid and another way in the tree.
-fn rename_edit(node: &Node, pane: Pane) -> RenameEdit {
-    let buffer = rows::display_name(node.name(), node.is_folder()).to_owned();
-    RenameEdit {
-        path: node.path.clone(),
-        buffer,
-        error: None,
-        pane,
     }
 }
 
@@ -1884,7 +1523,7 @@ fn keyboard(
             if let Some(path) = rename_target(project, view.anchor.as_ref())
                 && let Some(node) = tree.get(&path)
             {
-                *rename = Some(rename_edit(node, Pane::Tree));
+                *rename = Some(RenameEdit::for_node(node, Pane::Tree));
             }
         } else if input.key_pressed(Key::Delete) {
             let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
@@ -2015,39 +1654,21 @@ fn content_actions(
     } else if let Some(id) = output.clicked
         && let Some(node) = project.tree.node(id)
     {
-        let path = node.path.clone();
-        let (paths, mode) = if modifiers.shift {
-            let anchor = project.view.anchor.clone().unwrap_or_else(|| path.clone());
-            (
-                range_paths(project, items, &anchor, &path),
-                SelectMode::Replace,
-            )
-        } else if modifiers.ctrl || modifiers.command {
-            (vec![path], SelectMode::Toggle)
-        } else {
-            (vec![path], SelectMode::Replace)
-        };
-        out.push(Action::Project(ProjectAction::SelectContent {
-            paths,
-            mode,
-        }));
+        let gesture = SelectGesture::content_click(project, items, &node.path, modifiers);
+        out.push(Action::Project(gesture.into_action()));
     }
 
     if output.background_clicked && !project.view.selection.is_empty() {
-        out.push(Action::Project(ProjectAction::SelectContent {
-            paths: Vec::new(),
-            mode: SelectMode::Replace,
-        }));
+        out.push(Action::Project(
+            SelectGesture::clear_content().into_action(),
+        ));
     }
 
     if let Some(id) = output.secondary_clicked
         && let Some(node) = project.tree.node(id)
     {
-        if !project.view.selection.contains(&node.path) {
-            out.push(Action::Project(ProjectAction::SelectContent {
-                paths: vec![node.path.clone()],
-                mode: SelectMode::Replace,
-            }));
+        if let Some(gesture) = SelectGesture::secondary_click(project, Pane::Content, &node.path) {
+            out.push(Action::Project(gesture.into_action()));
         }
         *menu = Some(RowMenu {
             path: node.path.clone(),
@@ -2063,57 +1684,12 @@ fn content_actions(
         && let Some(pos) = output.secondary_pos
     {
         *menu = Some(RowMenu {
-            path: content_directory(project),
+            path: active_directory(project),
             pos,
             open: true,
             pane: Pane::Content,
             background: true,
         });
-    }
-}
-
-/// The folder the content pane is currently showing: its active directory, or
-/// the project root when there is none (the same fallback the item cache uses).
-fn content_directory(project: &ProjectState) -> RelPath {
-    let directory = project
-        .view
-        .active
-        .as_ref()
-        .and_then(|path| project.tree.find(path))
-        .unwrap_or_else(|| project.tree.root());
-    project
-        .tree
-        .node(directory)
-        .map(|node| node.path.clone())
-        .unwrap_or_default()
-}
-
-/// The visible path range between `anchor` and `focus`, inclusive, in the order
-/// the content pane draws them. Falls back to just `focus` when the anchor is
-/// not on screen (the tree selected another folder's item).
-fn range_paths(
-    project: &ProjectState,
-    items: &[NodeId],
-    anchor: &RelPath,
-    focus: &RelPath,
-) -> Vec<RelPath> {
-    let position = |path: &RelPath| {
-        items.iter().position(|id| {
-            project
-                .tree
-                .node(*id)
-                .is_some_and(|node| &node.path == path)
-        })
-    };
-    match (position(anchor), position(focus)) {
-        (Some(from), Some(to)) => {
-            let (low, high) = if from <= to { (from, to) } else { (to, from) };
-            items[low..=high]
-                .iter()
-                .filter_map(|id| project.tree.node(*id).map(|node| node.path.clone()))
-                .collect()
-        }
-        _ => vec![focus.clone()],
     }
 }
 
@@ -2189,7 +1765,7 @@ fn content_keyboard(
             if let Some(path) = rename_target(project, view.anchor.as_ref())
                 && let Some(node) = tree.get(&path)
             {
-                *rename = Some(rename_edit(node, Pane::Content));
+                *rename = Some(RenameEdit::for_node(node, Pane::Content));
             }
         } else if input.key_pressed(Key::Delete) {
             let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
@@ -2635,8 +2211,6 @@ fn move_blocked_dialog(ui: &mut Ui, frame: &Frame, move_blocked: &mut Option<Mov
     }
 }
 
-/// Horizontal padding of the status bar's text from its half's edges.
-const STATUS_PAD: f32 = 6.0;
 /// Gap between the zoom slider and the status bar's right edge.
 const ZOOM_SLIDER_PAD: f32 = 6.0;
 
@@ -2677,28 +2251,6 @@ fn slider_to_icon_size(value: f32) -> f32 {
     }
 }
 
-/// The text at the left of the content status bar: the selected item's path as
-/// `Project/relative/path`, `N selected` for a multi-selection, or the active
-/// directory when nothing is selected.
-///
-/// Unity shows the selected item next to the icon-size slider (with the full
-/// path while a search is running); the project name replaces Unity's `Assets`
-/// so every path starts at the same root as the breadcrumb.
-fn selection_label(project: &ProjectState) -> String {
-    match project.view.selection.len() {
-        0 => project_path_label(project, project.view.active.as_ref()),
-        1 => project_path_label(project, project.view.selection.iter().next()),
-        count => format!("{count} selected"),
-    }
-}
-
-fn project_path_label(project: &ProjectState, path: Option<&RelPath>) -> String {
-    match path {
-        Some(path) if !path.is_root() => format!("{}/{}", project.name, path),
-        _ => project.name.clone(),
-    }
-}
-
 /// The row under the two panes, split where they meet.
 ///
 /// The left half belongs to the hierarchy: it counts the active directory's
@@ -2720,71 +2272,26 @@ fn status_bar(
     zoom: &mut Option<f32>,
     out: &mut UiOut,
 ) {
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::ZERO, style.status_bg.to_egui());
-    painter.rect_filled(
-        Rect::from_min_size(rect.min, vec2(rect.width(), style.separator_width)),
-        CornerRadius::ZERO,
-        style.separator.to_egui(),
-    );
-    // The rule under the column splitter: each half of the row belongs to the
-    // pane above it, so the boundary's own line continues through the status row.
-    // It uses the splitter's idle colour, not `separator`, because the status
-    // background already *is* `separator` in the dark skin.
-    if boundary > rect.left() && boundary < rect.right() {
-        painter.rect_filled(
-            Rect::from_min_size(
-                pos2(boundary, rect.top()),
-                vec2(style.separator_width, rect.height()),
-            ),
-            CornerRadius::ZERO,
-            style.splitter_idle.to_egui(),
-        );
-    }
+    browser_shell::status_chrome(ui, style, rect, boundary);
 
-    let text_style = TextStyle::sized(style.status_text.to_egui(), style.status_text_size);
-
-    let mut left = if search.is_active() {
-        format!("{item_count} results")
-    } else {
-        format!("{item_count} items")
-    };
+    let mut left = browser_shell::count_label(search.is_active(), item_count);
     if project.scan.truncated || project.tree.truncated() {
         left.push_str(" · truncated");
     }
-    text_style.paint(
-        ui,
-        pos2(rect.left() + STATUS_PAD, rect.center().y),
-        Align2::LEFT_CENTER,
-        left,
-    );
 
     // Content half: [selected path / error] ............ [zoom slider].
     let slider_rect = zoom_slider_rect(rect, boundary, style);
-    let text_left = boundary.max(rect.left()) + STATUS_PAD;
-    let text_rect = Rect::from_min_max(
-        pos2(text_left, rect.top()),
-        pos2((slider_rect.left() - 8.0).max(text_left), rect.bottom()),
-    );
-    let clipped = ui.painter().with_clip_rect(text_rect);
     let error = local_error.or(project.error.as_ref().map(|error| error.message.as_str()));
-    if let Some(message) = error {
-        clipped.text(
-            pos2(text_rect.right(), rect.center().y),
-            Align2::RIGHT_CENTER,
-            message,
-            text_style.font_id(ui.style()),
-            text_style.text_color(),
-        );
-    } else if text_rect.width() > 4.0 {
-        clipped.text(
-            pos2(text_rect.left(), rect.center().y),
-            Align2::LEFT_CENTER,
-            selection_label(project),
-            text_style.font_id(ui.style()),
-            text_style.text_color(),
-        );
-    }
+    browser_shell::status_text(
+        ui,
+        style,
+        rect,
+        boundary,
+        &left,
+        &browser_shell::selection_label(project),
+        error,
+        slider_rect.left() - 8.0,
+    );
 
     if slider_rect.width() >= 24.0 && slider_rect.height() > 4.0 {
         let released = ui.input(|input| input.pointer.any_released());
@@ -2835,6 +2342,11 @@ fn status_bar(
 
 #[cfg(test)]
 mod tests {
+    use super::toolbar::{
+        CREATE_CARET_HEIGHT, CREATE_CARET_WIDTH, CREATE_GLYPH_GAP, CREATE_PLUS_SIZE,
+        SEARCH_CENTER_SHIFT, SEARCH_FIELD_MIN_WIDTH, TOOLBAR_RULE_GAP, toolbar_create_rect,
+        toolbar_eye_rect, toolbar_search_rect,
+    };
     use super::*;
     use crate::frame::HostView;
     use crate::shared_style::SharedStyles;
@@ -3849,8 +3361,9 @@ mod tests {
         let header_bottom = header_top + style.header_height;
 
         let mut faces: Vec<(Rect, String)> = Vec::new();
-        for (scope, label) in content::SCOPES {
-            harness.panel.search.scope = scope;
+        for tab in content::SCOPES {
+            harness.panel.search.scope = tab.scope;
+            let label = tab.label;
             let output = harness.frame_output(Vec::new());
             let mut painted = Vec::new();
             for clipped in &output.shapes {
@@ -7311,12 +6824,12 @@ mod tests {
             .get(&rel("res/Cargo.toml"))
             .expect("Cargo.toml");
 
-        let content_edit = rename_edit(node, Pane::Content);
+        let content_edit = RenameEdit::for_node(node, Pane::Content);
         assert_eq!(
             content_edit.buffer, "Cargo",
             "the editor starts from the stem the cell showed"
         );
-        let tree_edit = rename_edit(node, Pane::Tree);
+        let tree_edit = RenameEdit::for_node(node, Pane::Tree);
         assert_eq!(
             tree_edit.buffer, "Cargo",
             "the tree and the content grid edit the same stem"
@@ -7343,7 +6856,7 @@ mod tests {
         // stem, the editor edits that stem, and the bare extension is restored.
         // (`Cargo.toml` above is a registered family; this one is not.)
         let notes = project.tree.get(&rel("res/notes.xyz")).expect("notes.xyz");
-        let notes_edit = rename_edit(notes, Pane::Content);
+        let notes_edit = RenameEdit::for_node(notes, Pane::Content);
         assert_eq!(notes_edit.buffer, "notes");
         let mut rename = Some(RenameEdit {
             buffer: String::from("notes2"),

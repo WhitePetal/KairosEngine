@@ -35,7 +35,7 @@ The background pass that looks for known IDEs on this machine (Cursor, VS Code, 
 ## Asset Libraries
 
 **Asset Library**:
-An external directory (or a Git snapshot of one) with a `kairos.library.toml` manifest. It is a read-only discovery, search and import source — not a runtime asset source and not the project's `Library/` directory. Its contents stay outside the project catalog until an explicit Import copies them in.
+An external directory (or a Git snapshot of one) with a `kairos.library.toml` manifest. It is a discovery, search and import source — not a runtime asset source and not the project's `Library/` directory. A local directory's content root can also be edited in place (create, rename-after-create, delete) by the embedded Library Browser, which rescans and rewrites the index; Git libraries remain read-only in this slice. Its contents stay outside the project catalog until an explicit Import copies them in.
 *Avoid*: library, project, asset source, the project `Library/`
 
 **LibraryBinding**:
@@ -43,7 +43,7 @@ An external directory (or a Git snapshot of one) with a `kairos.library.toml` ma
 *Avoid*: library link, mount, AssetSource
 
 **LibrarySnapshot**:
-The metadata-only view of one `LibraryRevision`: manifest, `LibraryEntry` records, `EntryDigest`s, dependency edges, optional source families, file→byte-digest table and diagnostics. Stored as `kairos.library.index` (RON v1); it holds no file bytes. Search and plans read it; content is fetched separately by path and digest.
+The metadata-only view of one `LibraryRevision`: manifest, `LibraryEntry` records, `EntryDigest`s, dependency edges, optional source families, file→byte-digest table, browse-only directory paths (including empty directories; never part of `kairos.library.index` or the revision) and diagnostics. The checked-in form is `kairos.library.index` (RON v1); it holds no file bytes. Search and plans read it; content is fetched separately by path and digest.
 *Avoid*: library catalog, mirror, clone
 
 **LibraryRevision**:

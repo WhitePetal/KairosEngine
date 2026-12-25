@@ -72,7 +72,7 @@ Status: accepted
    `not_library_safe`、contract 失败、环等都不会让整个扫描失败。硬闭包用 visited 集
    处理环，任何成员无效则所有可达条目不可导入。项目 `AssetCatalog` 仍然 fail-fast，
    两者只共享单条记录解析和身份校验。
-8. **状态机在 core，IO 在 app，界面只读。** `kairos_editor_core::asset_libraries`
+8. **状态机在 core，IO 在 app，界面不直接读写文件。** `kairos_editor_core::asset_libraries`
    持有绑定、快照、扫描 generation 与显式动作；`kairos_editor_app::asset_library`
    做文件 IO、后台扫描、原生目录选择器和加绑定事务。添加本地目录先校验并扫描成功，
    才写入本机绑定文件（失败不留半个绑定）；每次 Refresh 重读清单并校验 `LibraryId`
@@ -80,6 +80,31 @@ Status: accepted
    不一致才丢掉旧快照，避免它冒充另一个库。`.meta` 的 `ProjectRecord` 与来源账本格式
    没有修改；`kairos.library-imports.toml` 与 Import/Update/Publish 的落地位于后续
    M3/M4。
+
+## 2026-12-25 补充：本地库内嵌浏览器
+
+与用户对齐后，`Asset Libraries` 面板的 `Entries` 文本列表由内嵌的 ProjectPanel 风格
+Library Browser 取代（不是独立 Panel）：可浏览/搜索 `content_root`，可通过与
+ProjectPanel 相同的 Create 表创建（成功后行内命名）、可确认后删除到系统回收站。
+指针多选沿用 ProjectPanel 的 Ctrl/Cmd-click 与 Shift-click 规则（同一套共享选择
+手势）；任意重命名、移动、全套键盘快捷键和文件打开仍不在本轮。
+
+这有意修订「绑定只读、库写入只经 Publish」的约束：**仅本地目录库**可从浏览器直接写
+`content_root`；Git 库仍只读，M5 的分支/提交规则不变。写入仍由 core 校验并分配
+generation，app 在内容根上用 `project::fs` 的同一实现执行，随后重扫并写回
+`kairos.library.index`（成功后 Fresh）；错误经统一的可见错误路径返回。界面仍然
+不直接碰文件系统，且浏览器读的仍是 `LibrarySnapshot`，不进入 `EditorState::project`
+或资产 catalog。`LibrarySnapshot` 为此增加了只供浏览的 `directories`（含空目录）；
+它不进 `LibraryIndex`。每个库同时只允许一个 in-flight 扫描/文件操作：扫描期间的
+Refresh、编辑与 Remove 请求会被 core 拒绝，避免同库多个 host worker 并发写同一份
+index。
+细节见设计 §8.6。
+
+后续反馈修订：`IndexStale` 错误弹窗直接给 `Repair Index`，详情标题行也保留入口。
+修复走新的 `RepairIndexRequested` / `AssetLibrariesEffect::RepairIndex`，和 Refresh
+共用每库 `scanning` gate 与 generation，只写 `kairos.library.index`（从当前
+`.meta` 和文件重建，再去掉旧索引诊断重扫）而不改内容。普通 Refresh 仍只扫描并核对，
+不会擅自覆盖库中 checked-in 的索引。
 
 ## 考虑过的替代
 

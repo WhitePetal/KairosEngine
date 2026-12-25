@@ -2,6 +2,15 @@
 
 > **状态**：已拍板（2026-12-22，见 ADR 0023）；设计 v2 按第一轮反馈修订。
 >
+> **本地库浏览器（2026-12-25，已落地）**：`Asset Libraries` 面板的 `Entries` 文本列表
+> 已替换为**内嵌的 ProjectPanel 风格 Library Browser**，不新增独立 Panel。按与用户
+> 对齐的范围，本轮做浏览、查找、创建、删除：搜索沿用 ProjectPanel 的语法与控件，
+> 创建来自同一张文件类型 Create 表（含模板与创建后行内命名），删除沿用确认框、系统
+> 回收站与 `.meta` 伴生规则。仅本地目录库可写；写入 `content_root` 后重扫并重写
+> `kairos.library.index`。Git 库仍为只读；指针多选沿用 ProjectPanel 的 Ctrl/Cmd-click
+> 与 Shift-click 规则；任意重命名、移动、全套快捷键和文件打开不在本轮。细节见
+> [§8.6](#86-本地库内嵌浏览器2026-12-25-已落地)。
+>
 > **本轮修订**：① 不再要求整库镜像——索引与内容分离，远端只取元数据索引，导入时按闭包
 > 取内容；② 硬依赖闭包默认完整、一键导，只有库声明的可选内容才可裁；③ 明确 GUID
 > 碰撞不能假定「不存在」，按导入冲突处理；④ 资产库域移出 `kairos_asset`，进独立的
@@ -12,7 +21,8 @@
 > [ADR 0023](../../adr/0023-editor-only-asset-libraries.md)。已落地 **M0 契约冻结**与
 > **M1 本地库与绑定**：`kairos_editor_asset_library`（摘要/依赖契约/碰撞与更新状态机）、
 > 本地目录容错扫描 + 索引核对、共享/本机绑定文件。管理器（`Assets ▸ Asset
-> Libraries…`）是 Blender 式的单列可选列表 + 选中项详情；`+` / `−` 是贴在列表
+> Libraries…`）是 Blender 式的单列可选列表 + 选中项详情，详情底部为内嵌的
+> ProjectPanel 风格 Library Browser（2026-12-25 起，见 §8.6）；`+` / `−` 是贴在列表
 > 右下角的两个相邻格子（同共享 List 控件），
 > `+` 菜单只有 `Add Local Library…` / `Create Local Library…`，`−` 只解除选中绑定；
 > 绑定文件的读取问题、操作失败和扫描/索引错误用同一个明确的模态弹窗报告，不再在面板
@@ -49,7 +59,7 @@
 |---|---|
 | 资产库是仓库还是服务？ | **资产库是一种仓库格式**，不是一个必须启动的服务。v1 支持本地目录和 Git 仓库；以后可以有可选的远程服务，但它只是同一个索引/内容接口的另一种来源。 |
 | **必须整库镜像到本地吗？** | **不。** 绑定只取小的**元数据索引**；搜索/浏览/出计划都只看它。真正导入时才按闭包取需要的文件；取回的按摘要缓存，可淘汰，不是全量镜像。Git 用部分读取拿索引和所需文件，不要求完整 checkout。 |
-| 「绑定资产库」是什么？ | 项目里的一条声明：**只读地**把某个库作为资产发现、搜索和导入的来源。它不把库资产复制进当前项目，也不形成 runtime 依赖。它和 Blender 的 Link 无关。 |
+| 「绑定资产库」是什么？ | 项目里的一条声明：把某个库作为资产发现、搜索和导入的来源。它不把库资产复制进当前项目，也不形成 runtime 依赖。它和 Blender 的 Link 无关。2026-12-25 起，**本地目录库**的 `content_root` 可经 Asset Libraries 的内嵌浏览器直接创建/删除条目；Git 库仍是只读来源（§8.6）。 |
 | 资产怎么导入？ | 选中库条目 → 自动收集其完整硬依赖闭包 → 选项目里的目标目录 → 按库内相对路径保留结构复制进来。**GUID、类型和加载定义不变**，所以现有 `AssetRef` 直接能解析。来源记录在编辑器自己的账本里，不写运行时 `.meta`。默认是一键完整导入；可选内容才可裁。 |
 | 本地资产怎么上传？ | 发布（Publish）把所选资产的闭包复制进库、保留 GUID、写 `.meta`、重新生成库索引，并产生一个新库版本；Git 库可以提交并推送。 |
 | 库里改了，本地怎么办？ | **不自动更新**。用「基线 / 本地 / 库」三方比较：只有本地没改的才能快进；本地也改了就是冲突，必须让人选「保留本地 / 采用库 / 保留本地为新资产再采用库」。 |
@@ -101,7 +111,8 @@ project catalog 的路径无关性。
 
 **AssetLibrary（资产库）**：
 一个带 `kairos.library.toml` 清单的目录（或它的 Git 快照），里面的资产使用 Kairos 的
-`.meta` 项目记录。它是只读的发现/导入来源，不是当前项目的一部分。它还可以带一份
+`.meta` 项目记录。它是发现/导入来源，不是当前项目的一部分；本地目录库的
+`content_root` 可由内嵌浏览器直接编辑，Git 库仍是只读来源（§8.6）。它还可以带一份
 `kairos.library.index`——由发布者生成的元数据索引，供远端只取「有什么」而不取文件。
 *避免*：把项目根的 `Library/` 叫作资产库；把库叫作「项目」。
 
@@ -175,8 +186,9 @@ Project ── LibraryBinding ──> Library content（按需取回，本机缓
    删除库、断网、卸载绑定之后，已导入资产仍正常加载；`kairos_asset` 里没有资产库代码。
 5. **导入/更新/发布都是明确的整体操作。** 先出 pure plan 检查冲突；用户确认后才执行；
    冲突时不动本地文件；失败不留下半个导入。
-6. **库写入只由 Publish 发生。** 绑定默认只读。Git 库不 force-push；本地库发布也要经过
-   同样的计划与冲突检查。
+6. **库写入必须显式。** 绑定本身不自动改变库。Publish 走计划与冲突检查写回；本地目录
+   库还可以在 Asset Libraries 的内嵌浏览器里显式创建/删除 `content_root` 里的文件
+   （§8.6）。Git 库不 force-push，发布仍只走分支/提交规则。
 7. **库身份不等于资产身份。** 两个库可以有同一个 GUID 的条目。它们分别属于各自快照，
    导入时按 GUID 冲突处理（绝不当成同一个资产合并）。
 8. **索引不是第二真相。** `.meta` + 文件内容是库的权威；索引是派生，内容取回时按摘要
@@ -658,7 +670,8 @@ Library…」，或管理器里选一个可写的库。发布计划：
   | 同 GUID、不同 `AssetTypeId` | 阻塞（不能拿发布来改身份/类型） |
   | 本次闭包新增的依赖在库里已有、但摘要不同 | 该依赖作为更新项显示并需确认；不静默覆盖 |
 
-- 发布不会删除库里的条目；下架是另一个显式操作（在库仓库中删除文件，走正常 Git 审阅）。
+- 发布不会删除库里的条目。本地目录库的下架由内嵌浏览器显式删除（走系统回收站并重建
+  索引）；Git 库的下架仍是在库仓库里删除文件，走正常 Git 审阅。
 
 ### 7.3 Git 库怎么写
 
@@ -726,7 +739,7 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
 |---|---|
 | 单击 | 选中该结果（沿用 Content 的选择规则） |
 | 双击 / 右键「Import to Project…」 | 打开导入对话框，默认目标目录 = 当前 Content 的目录；不开库文件本体 |
-| 右键「Reveal in Library」 | 只在内容已取回时可用：本地目录里定位只读文件，或定位本机缓存 blob；未取回的远端内容不假装有路径 |
+| 右键「Reveal in Library」 | 只在内容已取回时可用：本地目录里定位库源文件，或定位本机缓存 blob；未取回的远端内容不假装有路径 |
 | 右键「Copy Path」 | 复制库内相对路径 + 库名（不是本机绝对路径） |
 
 不把库条目加到左树，不动项目树的选择/展开/`ProjectView`。项目里导入后的文件照常显示为
@@ -734,8 +747,8 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
 
 ### 8.4 资产库管理器
 
-从现有 `Assets` 主菜单进 **`Assets ▸ Asset Libraries…`**，一个列表式管理器（不是项目树
-根）：
+从现有 `Assets` 主菜单进 **`Assets ▸ Asset Libraries…`**。外层仍是库列表 + 选中库
+详情（不是项目树根）；详情底部自 2026-12-25 起是内嵌的 Library Browser（§8.6）：
 
 - 每个库：名字、LibraryId/来源、快照 revision、资产数、状态（可用 / 取回中 / 有错 /
   未找到）、最近一次扫描/取回时间；
@@ -743,7 +756,9 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
   Remove binding、Publish to…、Check for Updates…；
 - 添加时显示清单 ID 是否一致；现有项目没有清单时提供 Initialize as Library…；没有网络
   或 Git 失败时显示原因；
-- 可以展开浏览一个库的快照列表（无需先搜索）；导入仍走同一个计划对话框。
+- 选中库的 `content_root` 直接在详情底部的浏览器里按文件夹树 + Content 网格浏览，无需
+  先搜索；旧的逐行 `Entries (N)` 文本列表不再绘制。浏览器是那个面板的一部分，不是
+  新 Panel。导入仍走同一个计划对话框。
 
 导入对话框必须显示：所选 + 自动依赖闭包的条目列表、目标根目录、逐项路径预览、已有项
 与冲突。更新对话框必须显示三方摘要与不可自动决定的冲突选项。发布对话框要显示闭包、
@@ -763,6 +778,107 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
 5. 本地改了 brick.mat → Publish to Library：同 GUID 写成新 commit；别的项目 Refresh 后
    看到「brick.mat 有更新」，由它们自己决定是否 Update。删除库目录后，本地材质仍然加载。
 
+### 8.6 本地库内嵌浏览器（2026-12-25 已落地）
+
+**布局**：不新增独立 Panel，入口仍是 `Assets ▸ Asset Libraries…`。库列表和选中库标题
+留在上方；选中库的 `Entries (N)` 文本折叠区已删除，旧详情行收到 `Library details`
+折叠块里，剩余高度全部给内嵌的 Library Browser。浏览器复用 ProjectPanel 的
+`ProjectStyle`、`TreeView`、`ContentGrid`、搜索框和搜索语法：
+
+- 工具栏：`+ ▾` Create 菜单、Search 框、隐藏文件眼睛；
+- 左：文件夹树；右：面包屑（搜索时替换为搜索范围）与 Content 网格/列表；
+- 底：`N items` / `N results` 状态栏；两栏之间是共享的 Splitter。
+- 浏览根是 `manifest.content_root`（Harbor Kit 是 `res/`），所以
+  `kairos.library.toml` / `kairos.library.index` / 库图标等簿记文件不出现在浏览器里。
+- 浏览器只读 `LibrarySnapshot`：`files`（全部实际文件，含 `.meta`、源文件、shader 等，
+  不是只列可导入的 entries）加上了 `directories`（含空目录的目录表，只供浏览，不进
+  `LibraryIndex`）。行图标、名称/后缀、隐藏规则仍走 `FileTypeRegistry`：点和 `.meta`
+  默认隐藏，眼睛可显示。浏览器的树/视图状态是面板本地的一个合成 `ProjectState`，
+  不写 `EditorState::project`、不进项目树也不进资产 catalog。
+- 搜索使用 `SearchQuery` 的同一套语法（裸词、`-`、`t:`、`p:`）与相同的隐藏项规则；
+  默认 **Whole library**，可切到 **Selected folder**。库树没有项目的系统目录，所以不
+  画 `All / In Assets / In Library` 这些项目专属 scope。结果平铺在 Content；左树
+  仍保持完整；双击文件夹结果导航并清空搜索。
+  这是选中库内的浏览搜索，不是 §8.2 的 ProjectPanel「带库搜索」开关（M2）。
+- 单击树行选中并更新当前目录（文件 → 父目录），双击文件夹导航/清空搜索；
+  Content 中单击只改选择。Ctrl/Cmd-click 与 Shift-click 走和 ProjectPanel 相同的
+  选择手势（树行用可见行范围，Content 按自己的可见顺序）。文件双击打开、任意重命名、
+  拖拽移动与键盘导航仍不在本轮。
+
+2026-12-25 反馈修订：浏览器外面套一层 `browser_group_*` 的深色圆角 frame（1 px
+outline + 3 px inset），把 toolbar、header、两栏和 status bar 收成一个视觉 group；
+当时空的 Content body 也先铺 `ProjectStyle.background`，不再透出页面底色（这一层在
+第三轮里撤掉，改由浏览器 group 统一承托）。工具栏不再手抄
+ProjectPanel：`project::toolbar` 共用 Create 触发器的两个测量 bar 和 9×6 caret、Create
+菜单、搜索场几何、眼睛按钮与两侧 1 px 分割线。行内编辑相关且两边真的共用的 `Pane`、
+`RenameEdit`、`PendingCreate`、`DeleteDialog` 抽到 `project::row_edit`；`PendingReveal`
+仍只在嵌入浏览器里（ProjectPanel 的等价值由 core 的 `ScanState::focus_after_scan` 承担），
+没有硬搬进共用模块。
+隐藏文件眼睛的开态除了换 eye_open 图标，还会用 `toolbar_icon_active` 的专用高对比 tint
+（dark 白 / light 墨）；两张 `eye_open.png` 的 alpha 也提到叉眼同量级（提取脚本会重现
+这个对比度），让开态在更亮的激活底色上仍然比背景亮。空闲态仍用原来的白色 tint，不改
+图标平时的观感。
+
+2026-12-25 第二轮反馈修订（结构共享）：浏览器不再维护一套平行 chrome。
+`project::browser_shell` 统一两栏几何、Splitter、状态栏底/顶线与文字（`BrowserLayout`、
+`status_chrome`、`status_text`、`count_label`、`selection_label`）；`project::content`
+现在接收 `ProjectState`、搜索 scope 表与 id salt，内嵌浏览器直接调用同一套 header
+（breadcrumb / scope tabs 及其窄栏折叠）、body、empty state 与 ContentGrid；
+`project::selection` 的 `SelectGesture` 把单击、Shift/Ctrl-click、右键先选与空白清选
+统一成同一种意图，ProjectPanel 把它变成 `ProjectAction`，浏览器把它应用到自己的本地
+合成 `ProjectState`。core 的 `ProjectState::select` / `select_content` /
+`toggle_folder` / `navigate` 是这两种出口共用的语义；因此浏览器现在也有 Ctrl/Cmd 与
+Shift 多选，但不含键盘导航。右键 Delete 与 ProjectPanel 一样作用在整组已选条目上。
+
+2026-12-25 第三轮反馈修订（小尺寸、缩放与索引修复）：内嵌浏览器的树、ContentGrid 和
+content header 不再铺 `ProjectStyle.background` / `header_bg`，统一让
+`browser_group_background` 这层外表面透上来；只保留 toolbar / status 自己的 chrome
+色。browser group、树与 content 的 `Ui` clip 收紧到各自 rect，header 里原本覆盖它的
+`set_clip_rect` 也改成只收缩；短面板里 `ScrollArea` 的 64px 最小视口不会再把行名或
+面包屑画到 group / status bar 外（ProjectPanel 的树也收紧）。
+`BrowserLayout` 在宽度小于两条最小宽度之和时按比例缩放两条下限，不再在阈值处跳回
+最小树宽；`SplitterOutcome::changed` 只认 pointer drag，不把 `Response::changed()` 的
+几何 clamp 当用户手势，而且只有真的改变过边界的拖动才在 release 时提交比例：窄到
+不能移动分栏时拖它、或拖 Panel 右下角改宽，都不会把 clamp 值存成用户选择的分栏。
+
+**索引修复**：错误弹窗遇到 `IndexStale` 时提供 `Repair Index` 按钮，并说明它从当前
+`.meta` 与文件重建 `kairos.library.index`、随后重扫，且会改动所有绑定该库的项目看到的
+库源文件；弹窗关闭后详情标题行仍有同名的持久入口。新的
+`RepairIndexRequested` action / `AssetLibrariesEffect::RepairIndex` 与 Refresh 共用
+每库 `scanning` gate 和 generation：host 先按当前内容扫描，去掉旧的 `IndexStale` /
+`InvalidIndex` 诊断，写回索引再扫描，成功才返回 `Fresh` 快照。它只写索引、不改内容；
+普通 Refresh 仍只核对而不擅自覆盖库里的 checked-in 索引。
+
+**创建**：工具栏或行/空白处右键的 `Create` 来自
+`FileTypeRegistry::create_entries()`（与 ProjectPanel 同一张表、模板、默认名和
+文件名规则）；创建到当前目录（右键文件时是它所在目录，右键文件夹时是该文件夹）。
+成功扫描把新行放进树后自动进入行内命名：Enter/失焦提交，Escape 取消；提交走专用的
+`RenameEntryRequested`（只服务创建后的命名，本轮不暴露任意 Rename 菜单）。
+
+**删除**：行/Content 右键 `Delete` 先弹确认框，删除按钮是 Danger；确认后交给宿主，
+沿 `project::fs::execute` 的同一实现把主文件与 `FileTypeRegistry` 声明的伴生
+`.meta` 一起移入系统回收站（失败就报错，绝不降级成永久删除）。弹窗明确提示这会修改库
+源文件、影响所有绑定该库的项目。根不能删。
+
+**写入边界与一致性**：只有 `LibrarySource::Local` 的 `content_root` 可写；Git 库
+仍只读，等到 M5 的分支/提交规则。创建/重命名/删除都由 core 的
+`LibraryFileOperation` 校验（路径必须属于当前 snapshot，名字必须通过 `FileName`），
+分配新的 generation 并让宿主执行；宿主改完文件后**重扫并写回
+`kairos.library.index`**，再以一个新 `LibrarySnapshot` 返回。旧 `IndexStale` 诊断不
+写回新索引；成功后是 `IndexState::Fresh`。扫描失败保留旧快照并显示错误；乱序的旧
+generation 不覆盖当前结果。每个库同时只允许一个 in-flight 请求：`scanning` 时新的
+`RefreshRequested`、Create/Rename/Delete 与 `RemoveRequested` 被 core 拒绝（不分配
+generation、不产生 host effect，并留下可见 notice）；管理器的 Refresh / `−` 同时禁用，
+浏览器侧也不先改 pending/rename 状态。这样两次文件操作、「操作 + Refresh」或
+remove/re-add 不会各 spawn 一个 worker 同时改同一个内容目录与同一份
+`kairos.library.index`；当前扫描的结果落地后才接受下一个。新绑定的安装总是消耗新的
+generation，旧绑定迟到的 completion 不能命中它。host worker 若没有结果就断开，服务
+按 job 的种类回 `Scanned(Unavailable)` 或 `FileOperationFailed`，从而释放 `scanning`，
+不会让库永远锁住。其他绑定同一库的项目要 Refresh 才看到变化。
+
+这有意修订了此前「绑定只读、库写入只经 Publish」的限制：本地目录库的浏览器是另一个
+显式写入入口；Publish、Import、Update 的计划与冲突规则不变。
+
 ---
 
 ## 9. 代码落点与最小接口
@@ -775,9 +891,9 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
 | 层 | 放什么 |
 |---|---|
 | 新 crate **`kairos_editor_asset_library`**（纯 domain，无 IO、无 egui） | `LibraryId`、`LibraryManifest`、`LibraryRevision`、`LibraryEntry`、`LibrarySnapshot`、`EntryDigest`、`LibraryOrigin`、索引/依赖/计划类型；`plan_import / plan_update / plan_publish` 与 Re-import 模式；依赖声明契约。只依赖 `kairos_asset` 的公开只读类型。 |
-| `kairos_editor_app::asset_library` | 两个 `LibrarySource` 适配器（local folder / git）、只取索引/按需取内容的 provider、内容摘要缓存、容错扫描的 IO 壳、watcher、绑定文件与 `kairos.library-imports.toml` 读写、执行 Import/Update/Publish 的 host job。 |
+| `kairos_editor_app::asset_library` | 两个 `LibrarySource` 适配器（local folder / git）、只取索引/按需取内容的 provider、内容摘要缓存、容错扫描的 IO 壳、watcher、绑定文件与 `kairos.library-imports.toml` 读写、执行 Import/Update/Publish 的 host job；以及本地库 `content_root` 的创建/重命名/删除、重扫和索引写回。 |
 | `kairos_editor_core::project` | 搜索候选字段的抽象和库结果类型；`include_libraries` 会话态。不依赖 provider/网络/IO。 |
-| `kairos_editor_component` | 管理器、搜索开关、库结果 badge、导入/更新/发布对话框。 |
+| `kairos_editor_component` | 管理器、内嵌 Library Browser、搜索开关、库结果 badge、导入/更新/发布对话框。 |
 | `kairos_asset` / 运行时 | **零修改**。没有 library 类型、没有库字段、也没有「导入」的概念。 |
 
 三个纯计划是这一层最重要的界面（deep module 的三个入口）：

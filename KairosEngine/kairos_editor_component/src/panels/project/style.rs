@@ -83,6 +83,10 @@ pub struct ProjectStyle {
     pub toolbar_height: f32,
     /// Size of the toolbar's hidden-files eye (Unity's toolbar icons are 16 px).
     pub hidden_icon_size: f32,
+    /// Tint of the hidden-files eye while its toggle is on: the skin's
+    /// full-strength ink (white on dark, dark ink on light). It keeps the eye
+    /// the foreground even against the brighter active segment fill.
+    pub toolbar_icon_active: Color,
     /// Hover/active fill of a toolbar button and of a hovered breadcrumb.
     pub control_hover: Color,
 
@@ -372,6 +376,7 @@ impl Style for ProjectStyle {
             toolbar_text: Color::from_srgb8([0xB1, 0xB1, 0xB1, 255]),
             toolbar_height: 28.0,
             hidden_icon_size: 16.0,
+            toolbar_icon_active: Color::from_srgb8([0xFF, 0xFF, 0xFF, 255]),
             control_hover: Color::from_srgb8([0x46, 0x46, 0x46, 255]),
 
             // The browser search bar is a recessed well in the toolbar: darker
@@ -445,6 +450,7 @@ impl Style for ProjectStyle {
             drop_stroke: Color::from_srgb8([0x2C, 0x5D, 0x87, 255]),
             toolbar_bg: Color::from_srgb8([0xC8, 0xC8, 0xC8, 255]),
             toolbar_text: Color::from_srgb8([0x20, 0x20, 0x20, 255]),
+            toolbar_icon_active: Color::from_srgb8([0x20, 0x20, 0x20, 255]),
             control_hover: Color::from_srgb8([0xB4, 0xB4, 0xB4, 255]),
             search_bg: Color::from_srgb8([0xE2, 0xE2, 0xE2, 255]),
             search_bg_focused: Color::from_srgb8([0xF2, 0xF2, 0xF2, 255]),

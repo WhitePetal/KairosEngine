@@ -142,6 +142,10 @@
     ],
     files: [
         (
+            path: "audio/.DS_Store",
+            digest: "c0adaf6364e115ed0e1c82cb3c1c155dccdd1007ab03e835b84b718fabc24d54",
+        ),
+        (
             path: "audio/bell.audio",
             digest: "5cdd1990e5f64584922ebce9ba08075e685a7eb5fb2556cc213aacb3fd208b56",
         ),

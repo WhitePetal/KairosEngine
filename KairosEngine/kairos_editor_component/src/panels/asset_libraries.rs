@@ -1,14 +1,19 @@
 //! Asset Libraries manager: one selectable list of the libraries bound to this
-//! project and the detail pane of the selected library.
+//! project, the detail of the selected library, and (for a local snapshot) its
+//! embedded ProjectPanel-shaped content browser.
 //!
 //! The panel is a view over `EditorState::asset_libraries`; it never touches a
 //! library file. The list is one column on purpose (like Blender's Asset
 //! Libraries preferences): every bound library is a row, the `+` and `−` cells
 //! are the connected pair hanging under the list's right edge (the shared List
 //! widget's footer), and the area under the list always describes the selected
-//! library. Binding an existing local folder or creating a new local library
-//! both go through the host. Refresh asks the host for a rescan, and Remove
-//! deletes the binding declaration — never a library file or an imported asset.
+//! library. The browser (see `browser.rs`) replaces the former read-only Entries
+//! text list: it browses `content_root` and requests local create/delete
+//! operations; the panel itself still never touches the file system. Binding an
+//! existing local folder or creating a new local library both go through the
+//! host. Refresh asks the host for a rescan, Remove deletes only the binding
+//! declaration — never library content — and the browser's own create/delete
+//! actions go through separate Asset Libraries effects.
 //!
 //! A row only labels its source (`Local` / `Git`); the detail pane's Binding
 //! row names the scope: `This machine` (`Library/asset_libraries.toml`) or
@@ -33,6 +38,7 @@
 //! detail frame (`style.rs`). The hand-painted list row is private because no
 //! other manager uses this exact row yet.
 
+mod browser;
 mod style;
 
 use std::collections::HashSet;
@@ -56,7 +62,9 @@ use kairos_editor_widgets::ui_image;
 
 use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
+use crate::panels::project::style::ProjectStyle;
 
+use self::browser::LibraryBrowser;
 use self::style::AssetLibrariesPanelStyle;
 
 /// Stable id of the − cell in the list header.
@@ -74,6 +82,11 @@ fn refresh_button_id(library: LibraryId) -> Id {
     Id::unique(("kairos.asset-libraries.refresh", library))
 }
 
+/// Stable id of one library's index-repair button.
+fn repair_index_button_id(library: LibraryId) -> Id {
+    Id::unique(("kairos.asset-libraries.repair-index", library))
+}
+
 /// Stable id of the name field in the Create Local Library dialog.
 fn create_name_id() -> Id {
     Id::unique("kairos.asset-libraries.create.name")
@@ -88,6 +101,13 @@ const CREATE_LOCAL_BUTTONS: [ModalButton<'static>; 2] = [
 /// The single acknowledgement button of the Asset Libraries error alert.
 const ERROR_BUTTONS: [ModalButton<'static>; 1] = [ModalButton::new("OK", ModalRole::Default)];
 
+/// A stale checked-in index gets the repair action first: Enter performs the
+/// repair, while the ordinary acknowledgement remains available to its right.
+const REPAIR_INDEX_BUTTONS: [ModalButton<'static>; 2] = [
+    ModalButton::new("Repair Index", ModalRole::Default),
+    ModalButton::new("OK", ModalRole::Default),
+];
+
 /// One error currently present in the Asset Libraries slice, normalized for
 /// the modal alert. `key` identifies the issue while it remains active: it is
 /// what lets a dismissed dialog stay dismissed until the error goes away and
@@ -95,6 +115,9 @@ const ERROR_BUTTONS: [ModalButton<'static>; 1] = [ModalButton::new("OK", ModalRo
 struct AssetLibraryError {
     key: String,
     message: String,
+    /// The local library whose checked-in index this error is about, when the
+    /// alert can offer a one-click repair.
+    repair_index: Option<LibraryId>,
 }
 
 /// Everything the panel's read-only draw pass asks the app to do afterwards.
@@ -108,6 +131,7 @@ struct Commands {
     add_local: bool,
     create_local: bool,
     refresh: Option<LibraryId>,
+    repair_index: Option<LibraryId>,
     remove: Option<LibraryId>,
 }
 
@@ -125,6 +149,11 @@ struct CreateLocalDialog {
 /// The manager panel.
 pub struct AssetLibrariesPanel {
     style: AssetLibrariesPanelStyle,
+    /// The embedded ProjectPanel-shaped browser for the selected library.
+    browser: LibraryBrowser,
+    /// The same skin files as the Project panel, reused for the embedded
+    /// browser so both trees/grids really look and measure the same.
+    project_style: ProjectStyle,
     /// The selected library, kept by identity so a rescan cannot lose it.
     selected: Option<LibraryId>,
     /// Where the selected row sat, so a removal can pick its neighbour.
@@ -145,6 +174,8 @@ impl Default for AssetLibrariesPanel {
     fn default() -> Self {
         Self {
             style: AssetLibrariesPanelStyle::default(),
+            browser: LibraryBrowser::default(),
+            project_style: ProjectStyle::default(),
             selected: None,
             selected_index: 0,
             known: Vec::new(),
@@ -171,6 +202,20 @@ impl Panel for AssetLibrariesPanel {
             }
             Err(error) => {
                 kairos_log::warn!(target: "kairos_editor", "asset libraries style: {error}");
+            }
+        }
+        // The embedded browser draws with the Project panel's own skin: one
+        // source for row metrics, icons, search field and content grid.
+        match StyleFile::<ProjectStyle>::load_or_default() {
+            Ok(file) => {
+                self.project_style = if ctx.theme() == egui::Theme::Light {
+                    file.light
+                } else {
+                    file.dark
+                };
+            }
+            Err(error) => {
+                kairos_log::warn!(target: "kairos_editor", "project style: {error}");
             }
         }
     }
@@ -217,7 +262,16 @@ impl Panel for AssetLibrariesPanel {
                             .color(style.divider.to_egui()),
                     );
                     ui.add_space(style.section_gap);
-                    detail_section(ui, &style, row, &frame.state.project.root, &mut commands);
+                    detail_section(
+                        ui,
+                        &style,
+                        &self.project_style,
+                        frame,
+                        row,
+                        &mut self.browser,
+                        &mut commands,
+                        out,
+                    );
                 }
             });
 
@@ -230,7 +284,7 @@ impl Panel for AssetLibrariesPanel {
         // Draw last so the alert sits above the panel and the Create dialog:
         // an operation failure ends the form, and an older unacknowledged
         // error must not leave the rest of the manager clickable behind it.
-        self.error_dialog(ui, frame);
+        self.error_dialog(ui, frame, out);
     }
 
     /// The list and the detail pane scroll inside the panel: the list is the
@@ -309,6 +363,11 @@ impl AssetLibrariesPanel {
                 AssetLibrariesAction::RefreshRequested { library },
             ));
         }
+        if let Some(library) = commands.repair_index {
+            out.push(Action::AssetLibraries(
+                AssetLibrariesAction::RepairIndexRequested { library },
+            ));
+        }
         if let Some(library) = commands.remove {
             out.push(Action::AssetLibraries(
                 AssetLibrariesAction::RemoveRequested { library },
@@ -323,7 +382,7 @@ impl AssetLibrariesPanel {
     /// issue clears (a successful retry, a rescan, a repaired binding file),
     /// its acknowledgement is forgotten so the same failure announces itself
     /// again if it comes back.
-    fn error_dialog(&mut self, ui: &mut Ui, frame: &Frame) {
+    fn error_dialog(&mut self, ui: &mut Ui, frame: &Frame, out: &mut UiOut) {
         let notices = asset_library_errors(&frame.state.asset_libraries);
         let active = notices
             .iter()
@@ -345,7 +404,7 @@ impl AssetLibrariesPanel {
         } else {
             "Asset Libraries Errors"
         };
-        let body = if pending.len() == 1 {
+        let mut body = if pending.len() == 1 {
             pending[0].message.clone()
         } else {
             pending
@@ -354,11 +413,34 @@ impl AssetLibrariesPanel {
                 .collect::<Vec<_>>()
                 .join("\n\n")
         };
+        let repair_libraries = pending
+            .iter()
+            .filter_map(|notice| notice.repair_index)
+            .collect::<Vec<_>>();
+        if !repair_libraries.is_empty() {
+            body.push_str(
+                "\n\nRepair Index rebuilds kairos.library.index from the current .meta records \
+                 and files, then rescans the library. It changes the library source for every \
+                 project bound to it.",
+            );
+        }
         let modal_style = frame.modal_style();
+        let buttons: &[ModalButton<'static>] = if repair_libraries.is_empty() {
+            &ERROR_BUTTONS
+        } else {
+            &REPAIR_INDEX_BUTTONS
+        };
         let choice = Modal::new("asset-libraries-error", title, &body)
-            .buttons(&ERROR_BUTTONS)
+            .buttons(buttons)
             .show(ui, &modal_style);
-        if choice.is_some() {
+        if let Some(choice) = choice {
+            if !repair_libraries.is_empty() && choice == ModalChoice::Button(0) {
+                for library in repair_libraries {
+                    out.push(Action::AssetLibraries(
+                        AssetLibrariesAction::RepairIndexRequested { library },
+                    ));
+                }
+            }
             self.acknowledged_errors
                 .extend(pending.into_iter().map(|notice| notice.key.clone()));
         }
@@ -471,12 +553,14 @@ fn asset_library_errors(state: &AssetLibrariesState) -> Vec<AssetLibraryError> {
         errors.push(AssetLibraryError {
             key: format!("binding:{problem}"),
             message: problem.clone(),
+            repair_index: None,
         });
     }
     if let Some(notice) = &state.notice {
         errors.push(AssetLibraryError {
             key: format!("notice:{notice}"),
             message: notice.clone(),
+            repair_index: None,
         });
     }
     for row in &state.libraries {
@@ -490,6 +574,7 @@ fn asset_library_errors(state: &AssetLibrariesState) -> Vec<AssetLibraryError> {
             errors.push(AssetLibraryError {
                 key: format!("scan:{}:{}:{message}", row.binding.id, row.generation),
                 message: format!("{name}: {prefix}: {message}"),
+                repair_index: None,
             });
         }
         if let Some(snapshot) = &row.snapshot
@@ -500,6 +585,7 @@ fn asset_library_errors(state: &AssetLibrariesState) -> Vec<AssetLibraryError> {
                 message: format!(
                     "{name}: The checked-in index is stale; importability is disabled."
                 ),
+                repair_index: Some(row.binding.id),
             });
         }
     }
@@ -545,6 +631,11 @@ fn list_section(
     let menu_style = field_style.menu.clone();
     let chrome = frame.list_style().tokens(&field_style);
     let project_root = &frame.state.project.root;
+    let remove_enabled = selected.is_some_and(|id| {
+        libraries
+            .iter()
+            .any(|row| row.binding.id == id && !row.scanning)
+    });
 
     ui.scope(|ui| {
         // The add/remove cells hang directly under the list's bottom edge:
@@ -594,7 +685,15 @@ fn list_section(
                 });
             },
         );
-        list_controls(ui, &chrome, &menu_style, list_width, selected, commands);
+        list_controls(
+            ui,
+            &chrome,
+            &menu_style,
+            list_width,
+            selected,
+            remove_enabled,
+            commands,
+        );
     });
 }
 
@@ -608,6 +707,7 @@ fn list_controls(
     menu_style: &menu::MenuStyle,
     list_width: f32,
     selected: Option<LibraryId>,
+    remove_enabled: bool,
     commands: &mut Commands,
 ) {
     let (row, _) =
@@ -655,22 +755,22 @@ fn list_controls(
 
     let remove = ui
         .scope(|ui| {
-            if selected.is_none() {
+            if !remove_enabled {
                 ui.disable();
             }
             let response = ui.interact(remove_rect, remove_button_id(), Sense::click());
-            let fill = if selected.is_some() && response.hovered() {
+            let fill = if remove_enabled && response.hovered() {
                 chrome.button_hover
             } else {
                 chrome.button_fill
             };
             ui.painter()
                 .rect_filled(remove_rect, CornerRadius::ZERO, fill);
-            paint_list_control_glyph(ui, remove_rect, chrome, "−", selected.is_some());
+            paint_list_control_glyph(ui, remove_rect, chrome, "−", remove_enabled);
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::Role::Button,
-                    selected.is_some(),
+                    remove_enabled,
                     "Remove selected Asset Library",
                 )
             });
@@ -865,149 +965,178 @@ fn row_meta(row: &LibraryBindingState) -> (String, bool) {
 }
 
 /// The detail pane for the selected library.
+#[allow(clippy::too_many_arguments)]
 fn detail_section(
     ui: &mut Ui,
     style: &AssetLibrariesPanelStyle,
+    project_style: &ProjectStyle,
+    frame: &Frame,
     row: &LibraryBindingState,
-    project_root: &Path,
+    browser: &mut LibraryBrowser,
     commands: &mut Commands,
+    out: &mut UiOut,
 ) {
-    egui::ScrollArea::vertical()
-        .id_salt(("kairos.asset-libraries.details", row.binding.id))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = style.icon_gap;
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(vec2(style.icon_size, style.icon_size), Sense::hover());
-                paint_library_icon(ui, icon_rect, style, row, project_root);
-                ui.label(style.title().strong().rich(row.display_name()));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let refresh = ui.add(
-                        Button::new("Refresh", &style.button_style())
-                            .id(refresh_button_id(row.binding.id))
-                            .height(style.button_height)
-                            .align(ButtonAlign::Center),
-                    );
-                    if refresh.clicked() {
-                        commands.refresh = Some(row.binding.id);
-                    }
-                });
-            });
-            ui.add_space(style.section_gap);
-
-            if let Some(description) = row
+    let project_root = frame.state.project.root.as_path();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = style.icon_gap;
+        let (icon_rect, _) =
+            ui.allocate_exact_size(vec2(style.icon_size, style.icon_size), Sense::hover());
+        paint_library_icon(ui, icon_rect, style, row, project_root);
+        ui.label(style.title().strong().rich(row.display_name()));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let refresh = ui.add(
+                Button::new("Refresh", &style.button_style())
+                    .id(refresh_button_id(row.binding.id))
+                    .enabled(!row.scanning)
+                    .height(style.button_height)
+                    .align(ButtonAlign::Center),
+            );
+            if refresh.clicked() {
+                commands.refresh = Some(row.binding.id);
+            }
+            if row
                 .snapshot
                 .as_ref()
-                .and_then(|snapshot| snapshot.manifest.description.as_deref())
+                .is_some_and(|snapshot| snapshot.is_stale())
             {
-                detail_row(ui, style, "Description", description);
-            }
-            match &row.binding.source {
-                LibrarySource::Local { path } => {
-                    detail_row(ui, style, "Source", path.display().to_string());
-                }
-                LibrarySource::Git { url, reference } => {
-                    let reference = reference
-                        .as_deref()
-                        .map(|reference| format!(" @ {reference}"))
-                        .unwrap_or_default();
-                    detail_row(ui, style, "Source", format!("{url}{reference}"));
-                }
-            }
-            detail_row(ui, style, "Library ID", row.binding.id.to_string());
-            detail_row(
-                ui,
-                style,
-                "Binding",
-                format!("{} · {}", scope_label(row.scope), row.scope.file()),
-            );
-            if let Some(snapshot) = &row.snapshot {
-                detail_row(ui, style, "Revision", snapshot.revision.short().to_string());
-                let entries = snapshot.entries.len();
-                let diagnostics = snapshot.diagnostics.len();
-                detail_row(
-                    ui,
-                    style,
-                    "Snapshot",
-                    format!(
-                        "{entries} {} · {} importable · {diagnostics} {}",
-                        if entries == 1 { "entry" } else { "entries" },
-                        snapshot.importable_count(),
-                        if diagnostics == 1 {
-                            "diagnostic"
-                        } else {
-                            "diagnostics"
-                        }
-                    ),
+                let repair = ui.add(
+                    Button::new("Repair Index", &style.button_style())
+                        .id(repair_index_button_id(row.binding.id))
+                        .enabled(!row.scanning)
+                        .height(style.button_height)
+                        .align(ButtonAlign::Center),
                 );
-            }
-
-            ui.add_space(style.detail_row_gap);
-            if row.scanning {
-                let message = if row.snapshot.is_some() {
-                    "Refreshing the library metadata… (showing the last successful snapshot)"
-                } else {
-                    "Scanning the library metadata…"
-                };
-                ui.add(egui::Label::new(style.secondary().rich(message)).wrap());
-            }
-            if row.snapshot.is_none() && !row.scanning && row.error.is_none() {
-                ui.add(
-                    egui::Label::new(style.secondary().rich("No snapshot has been read yet."))
-                        .wrap(),
-                );
-            }
-            if let Some(snapshot) = &row.snapshot {
-                ui.add_space(style.detail_row_gap);
-                if !snapshot.diagnostics.is_empty() {
-                    egui::CollapsingHeader::new(
-                        style
-                            .body()
-                            .strong()
-                            .rich(format!("Diagnostics ({})", snapshot.diagnostics.len())),
-                    )
-                    .id_salt(("kairos.asset-libraries.diagnostics", row.binding.id))
-                    .show(ui, |ui| {
-                        for diagnostic in &snapshot.diagnostics {
-                            ui.add(
-                                egui::Label::new(style.secondary().rich(format!(
-                                    "[{}] {}",
-                                    diagnostic.kind.as_str(),
-                                    diagnostic.message
-                                )))
-                                .wrap(),
-                            );
-                        }
-                    });
-                }
-                if !snapshot.entries.is_empty() {
-                    egui::CollapsingHeader::new(
-                        style
-                            .body()
-                            .strong()
-                            .rich(format!("Entries ({})", snapshot.entries.len())),
-                    )
-                    .id_salt(("kairos.asset-libraries.entries", row.binding.id))
-                    .show(ui, |ui| {
-                        for entry in &snapshot.entries {
-                            let mark = if snapshot.entry_is_importable(entry) {
-                                "✓"
-                            } else {
-                                "⚠"
-                            };
-                            ui.add(
-                                egui::Label::new(style.secondary().rich(format!(
-                                    "{mark} {} · {} · {}",
-                                    entry.path, entry.asset_type, entry.guid
-                                )))
-                                .wrap(),
-                            );
-                        }
-                    });
+                if repair.clicked() {
+                    commands.repair_index = Some(row.binding.id);
                 }
             }
         });
+    });
+    ui.add_space(style.section_gap);
+
+    if let Some(snapshot) = &row.snapshot {
+        let entries = snapshot.entries.len();
+        let diagnostics = snapshot.diagnostics.len();
+        ui.add(
+            egui::Label::new(style.secondary().rich(format!(
+                "{} · {entries} {} · {} importable · {diagnostics} {}",
+                source_label(&row.binding.source),
+                if entries == 1 { "entry" } else { "entries" },
+                snapshot.importable_count(),
+                if diagnostics == 1 {
+                    "diagnostic"
+                } else {
+                    "diagnostics"
+                }
+            )))
+            .wrap(),
+        );
+        ui.add_space(style.detail_row_gap);
+        egui::CollapsingHeader::new(style.body().strong().rich("Library details"))
+            .id_salt(("kairos.asset-libraries.details", row.binding.id))
+            .show(ui, |ui| {
+                // Details are optional; keep a very large diagnostic list from
+                // pushing the browser (and its own scroll areas) out entirely.
+                egui::ScrollArea::vertical()
+                    .id_salt(("kairos.asset-libraries.details.body", row.binding.id))
+                    .max_height(180.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| detail_fields(ui, style, row));
+            });
+    } else {
+        detail_fields(ui, style, row);
+    }
+
+    ui.add_space(style.detail_row_gap);
+    if row.scanning {
+        let message = if row.snapshot.is_some() {
+            "Refreshing the library metadata… (showing the last successful snapshot)"
+        } else {
+            "Scanning the library metadata…"
+        };
+        ui.add(egui::Label::new(style.secondary().rich(message)).wrap());
+    }
+    if row.snapshot.is_none() && !row.scanning && row.error.is_none() {
+        ui.add(egui::Label::new(style.secondary().rich("No snapshot has been read yet.")).wrap());
+    }
+
+    if row.snapshot.is_some() && matches!(row.binding.source, LibrarySource::Local { .. }) {
+        ui.add_space(style.section_gap);
+        browser.show(ui, frame, row, project_style, style, out);
+    }
+}
+
+/// The metadata the manager showed before the embedded browser took the
+/// remaining height: description, identity/source records, revision, and the
+/// snapshot's diagnostics (but no longer the per-entry text list).
+fn detail_fields(ui: &mut Ui, style: &AssetLibrariesPanelStyle, row: &LibraryBindingState) {
+    if let Some(description) = row
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.manifest.description.as_deref())
+    {
+        detail_row(ui, style, "Description", description);
+    }
+    match &row.binding.source {
+        LibrarySource::Local { path } => {
+            detail_row(ui, style, "Source", path.display().to_string());
+        }
+        LibrarySource::Git { url, reference } => {
+            let reference = reference
+                .as_deref()
+                .map(|reference| format!(" @ {reference}"))
+                .unwrap_or_default();
+            detail_row(ui, style, "Source", format!("{url}{reference}"));
+        }
+    }
+    detail_row(ui, style, "Library ID", row.binding.id.to_string());
+    detail_row(
+        ui,
+        style,
+        "Binding",
+        format!("{} · {}", scope_label(row.scope), row.scope.file()),
+    );
+    if let Some(snapshot) = &row.snapshot {
+        detail_row(ui, style, "Revision", snapshot.revision.short().to_string());
+        let entries = snapshot.entries.len();
+        let diagnostics = snapshot.diagnostics.len();
+        detail_row(
+            ui,
+            style,
+            "Snapshot",
+            format!(
+                "{entries} {} · {} importable · {diagnostics} {}",
+                if entries == 1 { "entry" } else { "entries" },
+                snapshot.importable_count(),
+                if diagnostics == 1 {
+                    "diagnostic"
+                } else {
+                    "diagnostics"
+                }
+            ),
+        );
+        if !snapshot.diagnostics.is_empty() {
+            egui::CollapsingHeader::new(
+                style
+                    .body()
+                    .strong()
+                    .rich(format!("Diagnostics ({})", snapshot.diagnostics.len())),
+            )
+            .id_salt(("kairos.asset-libraries.diagnostics", row.binding.id))
+            .show(ui, |ui| {
+                for diagnostic in &snapshot.diagnostics {
+                    ui.add(
+                        egui::Label::new(style.secondary().rich(format!(
+                            "[{}] {}",
+                            diagnostic.kind.as_str(),
+                            diagnostic.message
+                        )))
+                        .wrap(),
+                    );
+                }
+            });
+        }
+    }
 }
 
 /// One key/value line in the detail pane: a fixed-width label column and a
@@ -1053,13 +1182,17 @@ fn scope_label(scope: BindingScope) -> &'static str {
 mod tests {
     use super::*;
     use crate::frame::HostView;
+    use crate::panels::project::toolbar;
     use crate::shared_style::SharedStyles;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, vec2};
     use kairos_editor_asset_library::{
-        BindingScope, DiagnosticKind, IndexState, LibraryBinding, LibraryDiagnostic, LibraryId,
-        LibraryManifest, LibraryPath, LibraryRevision, LibrarySnapshot, LibrarySource,
+        BindingScope, DiagnosticKind, FileDigest, IndexState, LibraryBinding, LibraryDiagnostic,
+        LibraryFile, LibraryId, LibraryManifest, LibraryPath, LibraryRevision, LibrarySnapshot,
+        LibrarySource,
     };
-    use kairos_editor_core::{EditorState, LibraryBindingState};
+    use kairos_editor_core::project::{CreateKind, FileName, RelPath};
+    use kairos_editor_core::{EditorState, LibraryBindingState, reduce};
+    use kairos_editor_widgets::style::Style;
 
     struct NoHost;
     impl HostView for NoHost {}
@@ -1080,6 +1213,7 @@ mod tests {
             entries: vec![],
             source_families: vec![],
             files: vec![],
+            directories: vec![],
             diagnostics: vec![],
             index_state: IndexState::Fresh,
         }
@@ -1115,6 +1249,39 @@ mod tests {
         (state, first, second)
     }
 
+    fn library_file(path: &str, byte: u8) -> LibraryFile {
+        LibraryFile {
+            path: LibraryPath::parse(path).unwrap(),
+            digest: FileDigest::from_digest([byte; 32]),
+        }
+    }
+
+    /// A tiny snapshot with real rows in two folders, including hidden `.meta`
+    /// companions, so the embedded browser is exercised rather than an empty
+    /// tree.
+    fn snapshot_with_browser_files(id: LibraryId) -> LibrarySnapshot {
+        let mut snapshot = snapshot(id, "Harbor Kit");
+        snapshot.revision = LibraryRevision::new("fedcba9876543210");
+        snapshot.directories = vec![
+            LibraryPath::parse("materials").unwrap(),
+            LibraryPath::parse("shaders").unwrap(),
+        ];
+        snapshot.files = vec![
+            library_file("materials/brick.mat", 1),
+            library_file("materials/brick.mat.meta", 2),
+            library_file("materials/iron.mat", 3),
+            library_file("shaders/brick.wgsl", 4),
+            library_file("shaders/brick.wgsl.meta", 5),
+        ];
+        snapshot
+    }
+
+    fn state_with_browser_library() -> (EditorState, LibraryId) {
+        let (mut state, id) = state_with_library();
+        state.asset_libraries.libraries[0].snapshot = Some(snapshot_with_browser_files(id));
+        (state, id)
+    }
+
     fn text_rects(output: &egui::FullOutput) -> Vec<(String, Rect)> {
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
             match shape {
@@ -1133,6 +1300,73 @@ mod tests {
         out
     }
 
+    /// Every painted text run, its layout rectangle and the clip rectangle
+    /// that decides its actually-visible part.
+    fn visible_text_rects(output: &egui::FullOutput) -> Vec<(String, Rect, Rect)> {
+        fn walk(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    Rect::from_min_size(text.pos, text.galley.size()),
+                    clip,
+                )),
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| walk(shape, clip, out));
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, clipped.clip_rect, &mut out);
+        }
+        out
+    }
+
+    /// One filled/stroked rect a frame painted, for chrome geometry assertions.
+    #[derive(Clone, Copy, Debug)]
+    struct PaintedRect {
+        rect: Rect,
+        fill: egui::Color32,
+        stroke: egui::Stroke,
+    }
+
+    fn painted_rects(output: &egui::FullOutput) -> Vec<PaintedRect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<PaintedRect>) {
+            match shape {
+                egui::Shape::Rect(shape) => out.push(PaintedRect {
+                    rect: shape.rect,
+                    fill: shape.fill,
+                    stroke: shape.stroke,
+                }),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn painted_polygons(output: &egui::FullOutput) -> Vec<(Rect, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Path(path) if path.points.len() >= 3 => {
+                    out.push((Rect::from_points(&path.points), path.fill));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
     struct Harness {
         ctx: Context,
         state: EditorState,
@@ -1140,6 +1374,7 @@ mod tests {
         shared: SharedStyles,
         out: UiOut,
         time: f64,
+        screen: egui::Vec2,
     }
 
     impl Harness {
@@ -1151,6 +1386,7 @@ mod tests {
                 shared: SharedStyles::default(),
                 out: UiOut::new(),
                 time: 0.0,
+                screen: vec2(980.0, 720.0),
             };
             let _ = harness.frame(Vec::new());
             harness
@@ -1159,7 +1395,7 @@ mod tests {
         fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.time += 0.016;
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980.0, 720.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
                 time: Some(self.time),
                 events,
                 ..Default::default()
@@ -1174,6 +1410,10 @@ mod tests {
             } = self;
             let frame = Frame::new(state, &NoHost, shared);
             kairos_editor_widgets::test_util::run_ui(ctx, input, |ui| panel.ui(ui, &frame, out))
+        }
+
+        fn resize(&mut self, width: f32, height: f32) {
+            self.screen = vec2(width, height);
         }
 
         fn texts(&mut self) -> Vec<String> {
@@ -1215,6 +1455,54 @@ mod tests {
             self.out.take()
         }
 
+        fn drag_pointer(&mut self, from: Pos2, to: Pos2) -> Vec<Action> {
+            self.frame(vec![Event::PointerMoved(from)]);
+            self.frame(vec![Event::PointerButton {
+                pos: from,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            self.frame(vec![Event::PointerMoved(to)]);
+            self.frame(vec![Event::PointerButton {
+                pos: to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            self.out.take()
+        }
+
+        fn click_with(&mut self, center: Pos2, modifiers: Modifiers) -> Vec<Action> {
+            self.frame(vec![
+                Event::ModifiersChanged(modifiers),
+                Event::PointerMoved(center),
+            ]);
+            self.frame(vec![
+                Event::ModifiersChanged(modifiers),
+                Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                },
+            ]);
+            self.frame(vec![
+                Event::ModifiersChanged(modifiers),
+                Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                },
+            ]);
+            let actions = self.out.take();
+            // egui keeps the event-stream modifier state between frames: put
+            // it back so the next ordinary click is not still a Ctrl-click.
+            let _ = self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+            actions
+        }
+
         fn click_id(&mut self, id: Id) -> Vec<Action> {
             let center = self.rect_of(id).center();
             self.click_at(center)
@@ -1229,6 +1517,57 @@ mod tests {
                 .1
                 .center();
             self.click_at(center)
+        }
+
+        fn secondary_click_at(&mut self, center: Pos2) -> Vec<Action> {
+            self.frame(vec![Event::PointerMoved(center)]);
+            self.frame(vec![Event::PointerButton {
+                pos: center,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            self.frame(vec![Event::PointerButton {
+                pos: center,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            self.out.take()
+        }
+
+        fn secondary_click_text(&mut self, label: &str) -> Vec<Action> {
+            let output = self.frame(Vec::new());
+            let center = text_rects(&output)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("no painted text {label:?}"))
+                .1
+                .center();
+            self.secondary_click_at(center)
+        }
+
+        /// The browser group's painted outer rectangle.
+        fn browser_group_rect(&mut self) -> Rect {
+            let fill = self.panel.style.browser_group_background.to_egui();
+            painted_rects(&self.frame(Vec::new()))
+                .into_iter()
+                .find(|painted| painted.fill == fill)
+                .expect("the browser paints its group background")
+                .rect
+        }
+
+        /// The Create trigger's rect, derived from the same shared geometry
+        /// and the browser's painted group origin.
+        fn browser_create_rect(&mut self) -> Rect {
+            let group = self.browser_group_rect();
+            let style = &self.panel.style;
+            let inner =
+                group.shrink(style.browser_group_padding + style.browser_group_border_width);
+            let project_style = ProjectStyle::dark();
+            let row =
+                Rect::from_min_size(inner.min, vec2(inner.width(), project_style.toolbar_height));
+            toolbar::toolbar_create_rect(row, &project_style)
         }
 
         fn open_add_menu(&mut self) {
@@ -1273,6 +1612,7 @@ mod tests {
         );
         let _ = harness.frame(Vec::new());
         assert_eq!(harness.panel.selected, Some(second));
+        let _ = harness.click_text("Library details");
         let texts = harness.texts();
         assert!(
             texts.iter().any(|text| text == "/tmp/environment"),
@@ -1346,6 +1686,7 @@ mod tests {
             "a completed Add selects the new library so its detail is visible"
         );
         assert_eq!(harness.panel.selected_index, 1);
+        let _ = harness.click_text("Library details");
         let texts = harness.texts();
         assert!(
             texts.iter().any(|text| text == "/tmp/field-notes"),
@@ -1415,6 +1756,14 @@ mod tests {
             vec![Action::AssetLibraries(
                 AssetLibrariesAction::RefreshRequested { library: id }
             )]
+        );
+
+        harness.state.asset_libraries.libraries[0].scanning = true;
+        let _ = harness.frame(Vec::new());
+        let actions = harness.click_id(refresh_button_id(id));
+        assert!(
+            actions.is_empty(),
+            "Refresh is disabled while the library's scan is in flight: {actions:?}"
         );
     }
 
@@ -1705,6 +2054,13 @@ mod tests {
         }
 
         let _ = harness.click_text("OK");
+        let _ = harness.click_text("Library details");
+        // The collapsing header animates to its full height; pump a few frames
+        // so the bottom of the opened detail body (snapshot/diagnostics) is
+        // actually laid out.
+        for _ in 0..12 {
+            let _ = harness.frame(Vec::new());
+        }
         let texts = harness.texts();
         assert!(
             !texts.iter().any(|text| text == "Asset Libraries Errors"),
@@ -1719,6 +2075,644 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "Diagnostics (1)"),
             "the structured diagnostics inspector stays in the detail pane: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_stale_index_alert_offers_a_one_click_repair() {
+        let (mut state, id) = state_with_browser_library();
+        let snapshot = state.asset_libraries.libraries[0]
+            .snapshot
+            .as_mut()
+            .unwrap();
+        snapshot.index_state = IndexState::Stale;
+        snapshot.diagnostics.push(LibraryDiagnostic::new(
+            None,
+            DiagnosticKind::IndexStale,
+            "index is stale",
+        ));
+
+        let mut harness = Harness::new(state);
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Asset Libraries Error"),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Repair Index rebuilds kairos.library.index")),
+            "the alert explains what repair does: {texts:?}"
+        );
+        let output = harness.frame(Vec::new());
+        let repair = text_rects(&output)
+            .into_iter()
+            .filter(|(text, _)| text == "Repair Index")
+            .last()
+            .expect("the modal offers Repair Index above the detail header's copy")
+            .1
+            .center();
+        let actions = harness.click_at(repair);
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::RepairIndexRequested { library: id }
+            )],
+            "the alert's button asks the reducer to rebuild the selected library's index"
+        );
+        assert!(
+            !harness
+                .texts()
+                .iter()
+                .any(|text| text == "Asset Libraries Error"),
+            "the acknowledged alert closes while the repair runs"
+        );
+    }
+
+    #[test]
+    fn the_detail_header_keeps_index_repair_available_after_the_alert_is_dismissed() {
+        let (mut state, id) = state_with_browser_library();
+        state.asset_libraries.libraries[0]
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .index_state = IndexState::Stale;
+        let mut harness = Harness::new(state);
+        let _ = harness.click_text("OK");
+        let _ = harness.frame(Vec::new());
+        let actions = harness.click_id(repair_index_button_id(id));
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::RepairIndexRequested { library: id }
+            )],
+            "the detail header remains a discoverable repair entry point after dismissal"
+        );
+    }
+
+    #[test]
+    fn the_embedded_browser_browses_the_snapshot_instead_of_the_entries_list() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "materials"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "shaders"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "2 items"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text == "+ ▾"),
+            "the Create trigger is the shared painted glyph pair, not text: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.starts_with("Entries (")),
+            "the old per-entry text list is gone: {texts:?}"
+        );
+
+        harness.panel.browser.test_set_active("materials");
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "brick"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "iron"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text == "meta"),
+            "dot/companion entries are hidden by default: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "2 items"), "{texts:?}");
+
+        let _ = harness.click_text("brick");
+        assert!(
+            harness
+                .panel
+                .browser
+                .test_view()
+                .selection
+                .contains(&RelPath::parse("materials/brick.mat").unwrap()),
+            "a content cell click selects the library-relative path"
+        );
+    }
+
+    #[test]
+    fn the_browser_uses_the_project_selection_gestures_and_status_label() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let brick = harness.text_rect("brick").center();
+        let _ = harness.click_at(brick);
+        let iron = harness.text_rect("iron").center();
+        let _ = harness.click_with(iron, Modifiers::CTRL);
+        let view = harness.panel.browser.test_view();
+        assert!(
+            view.selection
+                .contains(&RelPath::parse("materials/brick.mat").unwrap())
+                && view
+                    .selection
+                    .contains(&RelPath::parse("materials/iron.mat").unwrap()),
+            "Ctrl-click toggles the second content item into the selection: {:?}",
+            view.selection
+        );
+        assert!(
+            harness.texts().iter().any(|text| text == "2 selected"),
+            "the library status row uses the Project panel's multi-selection wording"
+        );
+
+        let _ = harness.click_at(brick);
+        let iron = harness.text_rect("iron").center();
+        let _ = harness.click_with(iron, Modifiers::SHIFT);
+        let view = harness.panel.browser.test_view();
+        assert_eq!(
+            view.selection.len(),
+            2,
+            "Shift-click extends over the library's own visible content order: {:?}",
+            view.selection
+        );
+        assert!(
+            view.selection
+                .contains(&RelPath::parse("materials/brick.mat").unwrap())
+        );
+        assert!(
+            view.selection
+                .contains(&RelPath::parse("materials/iron.mat").unwrap())
+        );
+    }
+
+    #[test]
+    fn the_browser_does_not_arm_an_edit_while_the_library_is_scanning() {
+        let (mut state, _) = state_with_browser_library();
+        state.asset_libraries.libraries[0].scanning = true;
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let actions = harness.click_id(remove_button_id());
+        assert!(
+            actions.is_empty(),
+            "the − control cannot remove the binding while its scan is in flight: {actions:?}"
+        );
+
+        let create = harness.browser_create_rect();
+        let _ = harness.click_at(create.center());
+        let _ = harness.frame(Vec::new());
+        let actions = harness.click_text("Folder");
+        assert!(
+            actions.is_empty(),
+            "a Create command cannot reach the reducer while the scan is in flight: {actions:?}"
+        );
+        assert!(
+            harness
+                .texts()
+                .iter()
+                .any(|text| text.contains("wait for the current library scan")),
+            "the blocked command is explained instead of silently arming a pending edit"
+        );
+    }
+
+    /// The embedded browser is not its own visual dialect: the Project panel's
+    /// toolbar geometry and vector Create trigger are reused, the two chrome
+    /// rules close those segments, and all of it sits inside one dark group
+    /// frame instead of floating directly on the Asset Libraries page.
+    #[test]
+    fn the_browser_reuses_the_project_chrome_inside_one_group_frame() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        let style = harness.panel.style.clone();
+        let project_style = ProjectStyle::dark();
+        let group = harness.browser_group_rect();
+        let inset = style.browser_group_padding + style.browser_group_border_width;
+        let inner = group.shrink(inset);
+        let row = Rect::from_min_size(inner.min, vec2(inner.width(), project_style.toolbar_height));
+        let create = toolbar::toolbar_create_rect(row, &project_style);
+        let output = harness.frame(Vec::new());
+        let painted = painted_rects(&output);
+
+        let frame = painted
+            .iter()
+            .find(|painted| painted.fill == style.browser_group_background.to_egui())
+            .expect("the browser paints its group background");
+        assert_eq!(frame.rect, group);
+        assert!(
+            painted.iter().any(|painted| {
+                painted.rect == group
+                    && painted.stroke.width == style.browser_group_border_width
+                    && painted.stroke.color == style.browser_group_border.to_egui()
+            }),
+            "the group frame paints its shared outline: {painted:?}"
+        );
+        assert!(
+            group.height() > row.height() + project_style.header_height,
+            "the group surrounds the chrome, not just the toolbar: {group:?}"
+        );
+        let header_rule = painted
+            .iter()
+            .find(|painted| {
+                painted.fill == project_style.separator.to_egui()
+                    && painted.rect.left() >= inner.left()
+                    && painted.rect.width() > row.width() * 0.5
+                    && painted.rect.top() >= row.bottom() - 1.0
+            })
+            .expect("the content header rule paints inside the group");
+        assert!(
+            header_rule.rect.top() >= row.bottom() - 0.6
+                && header_rule.rect.top() <= row.bottom() + 1.0,
+            "the toolbar rule sits directly on the body with no page-background gap: \
+             rule {header_rule:?}, toolbar {row:?}"
+        );
+
+        // The plus is the shared pair of bars, not the old small text glyph.
+        let plus_bars: Vec<Rect> = painted
+            .iter()
+            .filter(|painted| {
+                painted.fill == project_style.row_text.to_egui()
+                    && create.contains(painted.rect.center())
+                    && (painted.rect.width() >= toolbar::CREATE_PLUS_SIZE - 0.6
+                        || painted.rect.height() >= toolbar::CREATE_PLUS_SIZE - 0.6)
+            })
+            .map(|painted| painted.rect)
+            .collect();
+        assert_eq!(
+            plus_bars.len(),
+            2,
+            "the same bold two-bar plus is painted: {plus_bars:?}"
+        );
+        let plus = Rect::from_points(
+            &plus_bars
+                .iter()
+                .flat_map(|rect| [rect.min, rect.max])
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            (plus.width() - toolbar::CREATE_PLUS_SIZE).abs() < 0.6
+                && (plus.height() - toolbar::CREATE_PLUS_SIZE).abs() < 0.6,
+            "the plus is the Project panel's 18 px glyph box: {plus:?}"
+        );
+        let caret = painted_polygons(&output)
+            .into_iter()
+            .find(|(rect, fill)| {
+                *fill == project_style.row_text.to_egui()
+                    && create.contains(rect.min)
+                    && create.contains(rect.max)
+                    && rect.width() >= 7.0
+            })
+            .expect("the Create trigger paints the shared dropdown caret");
+        assert!(
+            caret.0.width() < plus.width() * 0.6 && caret.0.height() < plus.height() * 0.5,
+            "the plus stays dominant and the caret legible: plus {plus:?}, caret {:?}",
+            caret.0
+        );
+
+        // Both toolbar groups end in Project-style 1 px rules: after Create
+        // and immediately before the hidden-files eye (the separator that was
+        // missing beside the search field).
+        let eye = toolbar::toolbar_eye_rect(row, &project_style);
+        for x in [
+            create.right() + toolbar::TOOLBAR_RULE_GAP,
+            eye.left() - toolbar::TOOLBAR_RULE_GAP,
+        ] {
+            assert!(
+                painted.iter().any(|painted| {
+                    painted.fill == project_style.separator.to_egui()
+                        && painted.rect.width() <= project_style.separator_width + 0.5
+                        && (painted.rect.center().x - x).abs() < 0.6
+                        && (painted.rect.top() - row.top()).abs() < 0.6
+                        && painted.rect.bottom() <= row.bottom() + 0.5
+                }),
+                "the shared toolbar rule is painted at x={x}: {painted:?}"
+            );
+        }
+        assert!(
+            text_rects(&output).iter().all(|(text, _)| text != "+ ▾"),
+            "the trigger must not fall back to a text glyph"
+        );
+    }
+
+    #[test]
+    fn the_browser_content_lets_the_group_background_show_through() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        let output = harness.frame(Vec::new());
+        let group = painted_rects(&output)
+            .into_iter()
+            .find(|painted| painted.fill == harness.panel.style.browser_group_background.to_egui())
+            .expect("the browser paints its group background")
+            .rect;
+        let project_style = ProjectStyle::dark();
+        for (surface, color) in [
+            ("body background", project_style.background),
+            ("content header background", project_style.header_bg),
+        ] {
+            let leaked_plane = painted_rects(&output)
+                .into_iter()
+                .find(|painted| painted.fill == color.to_egui() && painted.rect.intersects(group));
+            assert!(
+                leaked_plane.is_none(),
+                "the embedded browser should use its group surface, not lay a ProjectStyle \
+                 {surface} inside it: {leaked_plane:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_browser_clips_its_panes_to_the_group() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        for height in [480.0, 450.0, 430.0, 410.0, 390.0, 370.0, 350.0] {
+            harness.resize(663.0, height);
+            let output = harness.frame(Vec::new());
+            let Some(group) = painted_rects(&output)
+                .into_iter()
+                .find(|painted| {
+                    painted.fill == harness.panel.style.browser_group_background.to_egui()
+                })
+                .map(|painted| painted.rect)
+            else {
+                continue;
+            };
+
+            let leaks = visible_text_rects(&output)
+                .into_iter()
+                .filter_map(|(text, rect, clip)| {
+                    let visible = rect.intersect(clip);
+                    if visible.width() <= 0.0
+                        || visible.height() <= 0.0
+                        || visible.center().x < group.left()
+                        || visible.center().x > group.right()
+                        || visible.top() < group.top()
+                    {
+                        return None;
+                    }
+                    (visible.bottom() > group.bottom() + 0.5).then_some((
+                        text,
+                        visible,
+                        group.bottom(),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                leaks.is_empty(),
+                "pane text must stay clipped to the browser group at height {height}: {leaks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resizing_the_panel_does_not_ratchet_the_tree_column_wider() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        let before = harness.panel.browser.test_tree_split_fraction();
+
+        // This crosses the width where the two pane minimums no longer fit.
+        // Merely clamping geometry is not a splitter drag: it must not rewrite
+        // the stored split fraction.
+        for width in [
+            900.0, 700.0, 500.0, 400.0, 320.0, 300.0, 280.0, 260.0, 250.0,
+        ] {
+            harness.resize(width, 720.0);
+            let _ = harness.frame(Vec::new());
+        }
+        for width in [260.0, 300.0, 400.0, 600.0, 800.0, 980.0] {
+            harness.resize(width, 720.0);
+            let _ = harness.frame(Vec::new());
+        }
+        let _ = harness.frame(Vec::new());
+        let after = harness.panel.browser.test_tree_split_fraction();
+        assert!(
+            (after - before).abs() < 0.001,
+            "restoring the width restores the original split fraction, not a ratcheted one: \
+             before {before}, after {after}"
+        );
+    }
+
+    #[test]
+    fn dragging_a_cramped_splitter_does_not_commit_its_scaled_minimum_ratio() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        let before = harness.panel.browser.test_tree_split_fraction();
+        harness.resize(300.0, 720.0);
+        let output = harness.frame(Vec::new());
+        let style = ProjectStyle::dark();
+        let splitter = painted_rects(&output)
+            .into_iter()
+            .find(|painted| {
+                painted.fill == style.splitter_idle.to_egui()
+                    && painted.rect.width() <= style.splitter_width + 0.5
+                    && painted.rect.height() > style.header_height
+            })
+            .expect("the cramped splitter still paints its vertical rule")
+            .rect;
+        let center = splitter.center();
+        let _ = harness.drag_pointer(center, center + vec2(16.0, 0.0));
+        assert!(
+            (harness.panel.browser.test_tree_split_fraction() - before).abs() < 0.001,
+            "a drag that cannot move the splitter must not commit its geometric minimum as a \
+             user-chosen fraction"
+        );
+
+        harness.resize(980.0, 720.0);
+        let _ = harness.frame(Vec::new());
+        assert!(
+            (harness.panel.browser.test_tree_split_fraction() - before).abs() < 0.001,
+            "widening the panel again must not inherit a fraction nobody chose"
+        );
+    }
+
+    #[test]
+    fn browser_search_uses_the_project_query_syntax_and_offers_library_scopes() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_search("brick");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Whole library"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Selected folder"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "2 results"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "This folder is empty"));
+
+        harness.panel.browser.test_set_search("t:material");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "2 results"),
+            "the Project panel's t: family filter works over the library tree: {texts:?}"
+        );
+
+        harness
+            .panel
+            .browser
+            .test_set_search("definitely-no-such-file");
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "No results"), "{texts:?}");
+    }
+
+    #[test]
+    fn creating_from_the_browser_menu_enters_inline_naming_after_the_rescan() {
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let create = harness.browser_create_rect();
+        let _ = harness.click_at(create.center());
+        let _ = harness.frame(Vec::new());
+        assert!(
+            harness.texts().iter().any(|text| text == "Folder"),
+            "the Create menu is the Project panel's file-type table: {:?}",
+            harness.texts()
+        );
+        let actions = harness.click_text("Folder");
+        let expected = Action::AssetLibraries(AssetLibrariesAction::CreateEntryRequested {
+            library: id,
+            parent: RelPath::parse("materials").unwrap(),
+            name: FileName::parse("New Folder").unwrap(),
+            kind: CreateKind::Folder,
+        });
+        assert_eq!(actions, vec![expected]);
+
+        let _ = reduce(&mut harness.state, actions.into_iter().next().unwrap());
+        let generation = harness.state.asset_libraries.libraries[0].generation;
+        let mut snapshot = harness.state.asset_libraries.libraries[0]
+            .snapshot
+            .clone()
+            .unwrap();
+        snapshot
+            .directories
+            .push(LibraryPath::parse("materials/New Folder").unwrap());
+        let _ = harness.frame(Vec::new());
+        let _ = reduce(
+            &mut harness.state,
+            Action::AssetLibraries(AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot),
+            }),
+        );
+        let _ = harness.frame(Vec::new());
+        assert_eq!(
+            harness.panel.browser.test_rename_buffer(),
+            Some("New Folder"),
+            "the created row starts in inline naming"
+        );
+
+        harness.panel.browser.test_set_rename_buffer("Props");
+        let _ = harness.frame(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        let actions = harness.out.take();
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::RenameEntryRequested {
+                    library: id,
+                    path: RelPath::parse("materials/New Folder").unwrap(),
+                    name: FileName::parse("Props").unwrap(),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_rescan_that_drops_the_renamed_row_closes_the_orphaned_editor() {
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let create = harness.browser_create_rect();
+        let _ = harness.click_at(create.center());
+        let _ = harness.frame(Vec::new());
+        let actions = harness.click_text("Folder");
+        let _ = reduce(&mut harness.state, actions.into_iter().next().unwrap());
+
+        // Land the rescan the create asked for, then make the new row vanish
+        // under the editor: the next snapshot has the same generation but no
+        // `New Folder` entry.
+        let generation = harness.state.asset_libraries.libraries[0].generation;
+        let mut snapshot = harness.state.asset_libraries.libraries[0]
+            .snapshot
+            .clone()
+            .unwrap();
+        snapshot
+            .directories
+            .push(LibraryPath::parse("materials/New Folder").unwrap());
+        let _ = reduce(
+            &mut harness.state,
+            Action::AssetLibraries(AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot),
+            }),
+        );
+        let _ = harness.frame(Vec::new());
+        assert_eq!(
+            harness.panel.browser.test_rename_buffer(),
+            Some("New Folder")
+        );
+
+        let mut gone = harness.state.asset_libraries.libraries[0]
+            .snapshot
+            .clone()
+            .unwrap();
+        gone.directories
+            .retain(|path| path.as_str() != "materials/New Folder");
+        let _ = reduce(
+            &mut harness.state,
+            Action::AssetLibraries(AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(gone),
+            }),
+        );
+        let _ = harness.frame(Vec::new());
+        assert!(
+            harness.panel.browser.test_rename_buffer().is_none(),
+            "a rename whose row left the snapshot must not keep modal ownership forever"
+        );
+    }
+
+    #[test]
+    fn deleting_from_the_browser_asks_once_and_names_the_shared_source_effect() {
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let actions = harness.secondary_click_text("brick");
+        assert!(
+            actions.is_empty(),
+            "opening a menu emits no action: {actions:?}"
+        );
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "Delete"), "{texts:?}");
+        let _ = harness.click_text("Delete");
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Delete Asset Library Entry"),
+            "the menu opens the shared confirmation, not a direct delete: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("affects every project bound to it")),
+            "the dialog explains that this edits shared library source: {texts:?}"
+        );
+
+        let actions = harness.click_text("Delete");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::DeleteEntriesRequested {
+                    library: id,
+                    paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
+                }
+            )]
         );
     }
 }

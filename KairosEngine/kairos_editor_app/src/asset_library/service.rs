@@ -13,10 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use kairos_editor_asset_library::{
-    AssetTypeRegistry, LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE, LibraryBinding, LibraryManifest,
-    LibraryPath, LibrarySnapshot, LibrarySource,
+    AssetTypeRegistry, DiagnosticKind, IndexState, LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE,
+    LibraryBinding, LibraryId, LibraryManifest, LibraryPath, LibrarySnapshot, LibrarySource,
 };
-use kairos_editor_core::{Action, AssetLibrariesAction, AssetLibrariesEffect, LibraryScanFailure};
+use kairos_editor_core::project::FsOpKind;
+use kairos_editor_core::{
+    Action, AssetLibrariesAction, AssetLibrariesEffect, LibraryFileOperation, LibraryScanFailure,
+};
 
 use super::bindings;
 use super::contracts::builtin_contracts;
@@ -46,6 +49,55 @@ struct Job {
     // Workers never send the whole editor `Action`: its skin variants are not
     // `Send`. They send this slice's action and the main thread wraps it.
     result: Receiver<AssetLibrariesAction>,
+    // What the worker was doing, so a dropped channel can become the right
+    // completion. A bare `Failed` would leave the reducer's `scanning` flag
+    // set forever and the now-guarded library could never be refreshed.
+    kind: JobKind,
+}
+
+#[derive(Clone, Copy)]
+enum JobKind {
+    AddLocal,
+    CreateLocal,
+    Scan { library: LibraryId, generation: u64 },
+    FileOperation { library: LibraryId, generation: u64 },
+}
+
+impl JobKind {
+    fn disconnected_action(&self) -> AssetLibrariesAction {
+        match self {
+            Self::AddLocal => AssetLibrariesAction::Failed {
+                message: String::from(
+                    "an Asset Library add worker stopped without a result; try again",
+                ),
+            },
+            Self::CreateLocal => AssetLibrariesAction::Failed {
+                message: String::from(
+                    "an Asset Library create worker stopped without a result; try again",
+                ),
+            },
+            Self::Scan {
+                library,
+                generation,
+            } => AssetLibrariesAction::Scanned {
+                library: *library,
+                generation: *generation,
+                result: Err(LibraryScanFailure::Unavailable(String::from(
+                    "the Asset Library scan worker stopped without a result; refresh to retry",
+                ))),
+            },
+            Self::FileOperation {
+                library,
+                generation,
+            } => AssetLibrariesAction::FileOperationFailed {
+                library: *library,
+                generation: *generation,
+                message: String::from(
+                    "Asset Library file operation: the worker stopped without a result; refresh to retry",
+                ),
+            },
+        }
+    }
 }
 
 impl AssetLibrariesService {
@@ -76,11 +128,7 @@ impl AssetLibrariesService {
                 Ok(action) => actions.push(Action::AssetLibraries(action)),
                 Err(TryRecvError::Empty) => still_running.push(job),
                 Err(TryRecvError::Disconnected) => {
-                    actions.push(Action::AssetLibraries(AssetLibrariesAction::Failed {
-                        message: String::from(
-                            "an Asset Library worker stopped without a result; refresh to retry",
-                        ),
-                    }))
+                    actions.push(Action::AssetLibraries(job.kind.disconnected_action()))
                 }
             }
         }
@@ -111,6 +159,14 @@ impl AssetLibrariesService {
                 self.spawn_scan(root, binding, generation);
                 Vec::new()
             }
+            AssetLibrariesEffect::RepairIndex {
+                root,
+                binding,
+                generation,
+            } => {
+                self.spawn_repair_index(root, binding, generation);
+                Vec::new()
+            }
             AssetLibrariesEffect::RemoveBinding {
                 root,
                 library,
@@ -123,6 +179,24 @@ impl AssetLibrariesService {
                     },
                 };
                 vec![Action::AssetLibraries(action)]
+            }
+            AssetLibrariesEffect::ApplyFileOperation {
+                root,
+                binding,
+                generation,
+                content_root,
+                operation,
+                companions,
+            } => {
+                self.spawn_file_operation(
+                    root,
+                    binding,
+                    generation,
+                    content_root,
+                    operation,
+                    companions,
+                );
+                Vec::new()
             }
         }
     }
@@ -142,7 +216,13 @@ impl AssetLibrariesService {
                 });
             });
         match spawned {
-            Ok(_) => self.jobs.push(Job { result: receiver }),
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::Scan {
+                    library,
+                    generation,
+                },
+            }),
             Err(error) => {
                 // No sender exists: put the failure directly in the inbox via
                 // the next poll slot. Store a disconnect-free channel result.
@@ -154,7 +234,55 @@ impl AssetLibrariesService {
                         "cannot start the Asset Library scan thread: {error}"
                     ))),
                 });
-                self.jobs.push(Job { result: receiver });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::Scan {
+                        library,
+                        generation,
+                    },
+                });
+            }
+        }
+    }
+
+    fn spawn_repair_index(&mut self, root: PathBuf, binding: LibraryBinding, generation: u64) {
+        let contracts = self.contracts.clone();
+        let library = binding.id;
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-index-repair"))
+            .spawn(move || {
+                let result = repair_library_index(&root, &binding, &contracts);
+                let _ = sender.send(AssetLibrariesAction::Scanned {
+                    library,
+                    generation,
+                    result,
+                });
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::Scan {
+                    library,
+                    generation,
+                },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::Scanned {
+                    library,
+                    generation,
+                    result: Err(LibraryScanFailure::Unavailable(format!(
+                        "cannot start the Asset Library index-repair thread: {error}"
+                    ))),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::Scan {
+                        library,
+                        generation,
+                    },
+                });
             }
         }
     }
@@ -169,13 +297,19 @@ impl AssetLibrariesService {
                 let _ = sender.send(action);
             });
         match spawned {
-            Ok(_) => self.jobs.push(Job { result: receiver }),
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::AddLocal,
+            }),
             Err(error) => {
                 let (sender, receiver) = mpsc::channel();
                 let _ = sender.send(AssetLibrariesAction::Failed {
                     message: format!("cannot start the Asset Library add worker: {error}"),
                 });
-                self.jobs.push(Job { result: receiver });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::AddLocal,
+                });
             }
         }
     }
@@ -190,13 +324,73 @@ impl AssetLibrariesService {
                 let _ = sender.send(action);
             });
         match spawned {
-            Ok(_) => self.jobs.push(Job { result: receiver }),
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::CreateLocal,
+            }),
             Err(error) => {
                 let (sender, receiver) = mpsc::channel();
                 let _ = sender.send(AssetLibrariesAction::Failed {
                     message: format!("cannot start the Asset Library create worker: {error}"),
                 });
-                self.jobs.push(Job { result: receiver });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::CreateLocal,
+                });
+            }
+        }
+    }
+
+    fn spawn_file_operation(
+        &mut self,
+        root: PathBuf,
+        binding: LibraryBinding,
+        generation: u64,
+        content_root: LibraryPath,
+        operation: LibraryFileOperation,
+        companions: Vec<&'static str>,
+    ) {
+        let contracts = self.contracts.clone();
+        let library = binding.id;
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-edit"))
+            .spawn(move || {
+                let action = file_operation_action(
+                    &root,
+                    &binding,
+                    generation,
+                    &content_root,
+                    &operation,
+                    &companions,
+                    &contracts,
+                );
+                let _ = sender.send(action);
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::FileOperation {
+                    library,
+                    generation,
+                },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::FileOperationFailed {
+                    library,
+                    generation,
+                    message: format!(
+                        "Asset Library file operation: cannot start the worker: {error}"
+                    ),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::FileOperation {
+                        library,
+                        generation,
+                    },
+                });
             }
         }
     }
@@ -263,6 +457,180 @@ fn scan_binding(
             "Git library sources are not enabled yet (M5)",
         ))),
     }
+}
+
+/// Rebuild the checked-in index from the content actually on disk, then scan
+/// once more so the answered snapshot proves the new index is `Fresh`.
+///
+/// The stale/invalid index diagnostics describe the *old* index. They are not
+/// content and must not be written into its replacement; every other diagnostic
+/// is part of the snapshot and travels into the new index unchanged.
+fn repair_library_index(
+    root: &Path,
+    binding: &LibraryBinding,
+    contracts: &AssetTypeRegistry,
+) -> Result<LibrarySnapshot, LibraryScanFailure> {
+    let snapshot = scan_binding(root, binding, contracts)?;
+    if !snapshot.is_stale() {
+        return Ok(snapshot);
+    }
+    let LibrarySource::Local { path } = &binding.source else {
+        return Err(LibraryScanFailure::Unavailable(String::from(
+            "only local Asset Libraries can rebuild their checked-in index",
+        )));
+    };
+    let library_root = if path.is_absolute() {
+        path.clone()
+    } else {
+        root.join(path)
+    };
+    let canonical_library = fs::canonicalize(&library_root).map_err(|error| {
+        LibraryScanFailure::Unavailable(format!(
+            "cannot resolve the Asset Library root {}: {error}",
+            library_root.display()
+        ))
+    })?;
+    let mut replacement = snapshot;
+    replacement.diagnostics.retain(|diagnostic| {
+        !matches!(
+            diagnostic.kind,
+            DiagnosticKind::IndexStale | DiagnosticKind::InvalidIndex
+        )
+    });
+    replacement.index_state = IndexState::Fresh;
+    let index_path = canonical_library.join(LIBRARY_INDEX_FILE);
+    fs::write(&index_path, replacement.to_index().serialize()).map_err(|error| {
+        LibraryScanFailure::Unavailable(format!("cannot write {}: {error}", index_path.display()))
+    })?;
+    scan_binding(root, binding, contracts)
+}
+
+/// Apply one browser-originated file operation, then rebuild and persist the
+/// library index before answering with a fresh snapshot.
+///
+/// The operation is the same code the Project panel uses, with the library's
+/// content root as its root: `.meta` companions travel with a rename/delete,
+/// and a delete can only go to the OS recycle bin. A successful operation MUST
+/// leave `kairos.library.index` matching the changed content; otherwise the
+/// next scan would immediately mark the library stale and disable imports.
+fn file_operation_action(
+    root: &Path,
+    binding: &LibraryBinding,
+    generation: u64,
+    content_root: &LibraryPath,
+    operation: &LibraryFileOperation,
+    companions: &[&str],
+    contracts: &AssetTypeRegistry,
+) -> AssetLibrariesAction {
+    let library = binding.id;
+    match try_file_operation(
+        root,
+        binding,
+        content_root,
+        operation,
+        companions,
+        contracts,
+    ) {
+        Ok(snapshot) => AssetLibrariesAction::Scanned {
+            library,
+            generation,
+            result: Ok(snapshot),
+        },
+        Err(message) => AssetLibrariesAction::FileOperationFailed {
+            library,
+            generation,
+            message: format!("Asset Library file operation: {message}"),
+        },
+    }
+}
+
+fn try_file_operation(
+    root: &Path,
+    binding: &LibraryBinding,
+    content_root: &LibraryPath,
+    operation: &LibraryFileOperation,
+    companions: &[&str],
+    contracts: &AssetTypeRegistry,
+) -> Result<LibrarySnapshot, String> {
+    let LibrarySource::Local { path } = &binding.source else {
+        return Err(String::from("only local libraries can be edited"));
+    };
+    let library_root = if path.is_absolute() {
+        path.clone()
+    } else {
+        root.join(path)
+    };
+    let manifest = scan::read_manifest(&library_root)?;
+    if manifest.id != binding.id {
+        return Err(format!(
+            "library id mismatch: the binding expects {}, but the manifest names {}",
+            binding.id, manifest.id
+        ));
+    }
+    if manifest.content_root != *content_root {
+        return Err(String::from(
+            "the manifest's content_root changed; refresh the library before editing",
+        ));
+    }
+    scan::validate_library_directory(root, &library_root)?;
+    let canonical_library = fs::canonicalize(&library_root)
+        .map_err(|error| format!("cannot resolve {}: {error}", library_root.display()))?;
+    let content = canonical_library.join(manifest.content_root.as_path());
+    let canonical_content = fs::canonicalize(&content).map_err(|error| {
+        format!(
+            "cannot resolve the content root {}: {error}",
+            content.display()
+        )
+    })?;
+    if !canonical_content.starts_with(&canonical_library) {
+        return Err(format!(
+            "content_root {} resolves outside the library root {}",
+            manifest.content_root,
+            canonical_library.display()
+        ));
+    }
+
+    let kind = match operation {
+        LibraryFileOperation::Create { parent, name, kind } => FsOpKind::Create {
+            parent: parent.clone(),
+            name: name.clone(),
+            kind: *kind,
+        },
+        LibraryFileOperation::Rename { path, name } => FsOpKind::Rename {
+            from: path.clone(),
+            name: name.clone(),
+        },
+        LibraryFileOperation::Delete { paths } => FsOpKind::Trash {
+            paths: paths.clone(),
+        },
+    };
+    crate::project::fs::execute(&canonical_content, companions, &kind)?;
+    scan_after_edit(root, &canonical_library, binding.id, contracts)
+}
+
+/// Rebuild the checked-in index after an edit, then scan again so the returned
+/// snapshot's `IndexState` is `Fresh` and any stale-index diagnostic is gone.
+fn scan_after_edit(
+    root: &Path,
+    library_root: &Path,
+    library: kairos_editor_asset_library::LibraryId,
+    contracts: &AssetTypeRegistry,
+) -> Result<LibrarySnapshot, String> {
+    let mut snapshot = scan::scan_local_library(root, library_root, Some(library), contracts)?;
+    // A stale/invalid index adds a diagnostic about the OLD index. That
+    // diagnostic is not content: writing it into the replacement index would
+    // make the very next scan stale again.
+    snapshot.diagnostics.retain(|diagnostic| {
+        !matches!(
+            diagnostic.kind,
+            DiagnosticKind::IndexStale | DiagnosticKind::InvalidIndex
+        )
+    });
+    snapshot.index_state = IndexState::Fresh;
+    let index_path = library_root.join(LIBRARY_INDEX_FILE);
+    fs::write(&index_path, snapshot.to_index().serialize())
+        .map_err(|error| format!("cannot write {}: {error}", index_path.display()))?;
+    scan::scan_local_library(root, library_root, Some(library), contracts)
 }
 
 /// The whole Add Local Folder transaction, off the UI thread: validate the
@@ -421,7 +789,62 @@ fn try_create_local_library(
 pub(crate) mod tests {
     use super::*;
     use kairos_editor_asset_library::LibraryId;
+    use kairos_editor_core::project::{CreateKind, FileName, RelPath};
     use kairos_engine::asset::import::AssetGuid;
+
+    #[test]
+    fn a_dropped_worker_is_answered_as_its_own_scan_or_edit_completion() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut service, _) = AssetLibrariesService::boot(project.path().to_path_buf());
+        let id = LibraryId::new();
+
+        let (sender, result) = mpsc::channel::<AssetLibrariesAction>();
+        drop(sender);
+        service.jobs.push(Job {
+            result,
+            kind: JobKind::Scan {
+                library: id,
+                generation: 7,
+            },
+        });
+        let actions = service.poll();
+        let Action::AssetLibraries(AssetLibrariesAction::Scanned {
+            library,
+            generation,
+            result: Err(LibraryScanFailure::Unavailable(message)),
+        }) = &actions[0]
+        else {
+            panic!("a dropped scan must fail that scan: {actions:?}");
+        };
+        assert_eq!(*library, id);
+        assert_eq!(*generation, 7);
+        assert!(message.contains("worker stopped"), "{message}");
+
+        // A disconnected edit must release the same `scanning` flag through
+        // FileOperationFailed; a generic Failed leaves it set forever now that
+        // the core refuses refresh/edit while scanning.
+        let (sender, result) = mpsc::channel::<AssetLibrariesAction>();
+        drop(sender);
+        service.jobs.push(Job {
+            result,
+            kind: JobKind::FileOperation {
+                library: id,
+                generation: 9,
+            },
+        });
+        let actions = service.poll();
+        let Action::AssetLibraries(AssetLibrariesAction::FileOperationFailed {
+            library,
+            generation,
+            message,
+        }) = &actions[0]
+        else {
+            panic!("a dropped edit must fail that edit: {actions:?}");
+        };
+        assert_eq!(*library, id);
+        assert_eq!(*generation, 9);
+        assert!(message.contains("worker stopped"), "{message}");
+    }
 
     /// A small complete local library: one material with a shader dependency,
     /// plus a manifest. Returns the library root.
@@ -639,5 +1062,260 @@ pub(crate) mod tests {
         );
         assert!(fs::read_dir(parent.path()).unwrap().next().is_none());
         assert!(!project.path().join("Library/asset_libraries.toml").exists());
+    }
+
+    #[test]
+    fn a_library_create_rescans_and_keeps_the_checked_in_index_fresh() {
+        let project = tempfile::tempdir().unwrap();
+        let library_dir = tempfile::tempdir().unwrap();
+        let id = write_mini_library(library_dir.path());
+        let binding = LibraryBinding::local(id, library_dir.path());
+
+        let action = file_operation_action(
+            project.path(),
+            &binding,
+            42,
+            &LibraryPath::parse("assets").unwrap(),
+            &LibraryFileOperation::Create {
+                parent: RelPath::parse("materials").unwrap(),
+                name: FileName::parse("concepts").unwrap(),
+                kind: CreateKind::Folder,
+            },
+            &["meta"],
+            &builtin_contracts(),
+        );
+
+        let AssetLibrariesAction::Scanned {
+            library,
+            generation,
+            result,
+        } = action
+        else {
+            panic!("create should finish with a scan: {action:?}");
+        };
+        assert_eq!(library, id);
+        assert_eq!(generation, 42);
+        let snapshot = result.expect("the create should succeed");
+        assert_eq!(snapshot.index_state, IndexState::Fresh);
+        assert!(
+            snapshot.diagnostics.is_empty(),
+            "{:?}",
+            snapshot.diagnostics
+        );
+        assert!(
+            snapshot
+                .directories
+                .contains(&LibraryPath::parse("materials/concepts").unwrap())
+        );
+        assert!(
+            library_dir
+                .path()
+                .join("assets/materials/concepts")
+                .is_dir()
+        );
+        let indexed = scan::scan_local_library(
+            project.path(),
+            library_dir.path(),
+            Some(id),
+            &builtin_contracts(),
+        )
+        .unwrap();
+        assert_eq!(indexed.index_state, IndexState::Fresh);
+        assert!(indexed.diagnostics.is_empty(), "{:?}", indexed.diagnostics);
+    }
+
+    #[test]
+    fn a_repair_rebuilds_a_stale_or_invalid_index_without_touching_the_content() {
+        let project = tempfile::tempdir().unwrap();
+        let library_dir = tempfile::tempdir().unwrap();
+        let id = write_mini_library(library_dir.path());
+        let binding = LibraryBinding::local(id, library_dir.path());
+        let contracts = builtin_contracts();
+        let index_path = library_dir.path().join(LIBRARY_INDEX_FILE);
+        let baseline =
+            scan::scan_local_library(project.path(), library_dir.path(), Some(id), &contracts)
+                .unwrap();
+        fs::write(&index_path, baseline.to_index().serialize()).unwrap();
+
+        let shader = library_dir.path().join("assets/shaders/light.wgsl");
+        let edited = b"// edited outside the editor";
+        fs::write(&shader, edited).unwrap();
+        let stale =
+            scan::scan_local_library(project.path(), library_dir.path(), Some(id), &contracts)
+                .unwrap();
+        assert_eq!(stale.index_state, IndexState::Stale);
+        let old_index = fs::read(&index_path).unwrap();
+
+        let repaired = repair_library_index(project.path(), &binding, &contracts).unwrap();
+        assert_eq!(repaired.index_state, IndexState::Fresh);
+        assert!(
+            repaired.diagnostics.iter().all(|diagnostic| !matches!(
+                diagnostic.kind,
+                DiagnosticKind::IndexStale | DiagnosticKind::InvalidIndex
+            )),
+            "the old index's diagnosis is not content: {:?}",
+            repaired.diagnostics
+        );
+        assert_ne!(fs::read(&index_path).unwrap(), old_index);
+        assert_eq!(
+            fs::read(&shader).unwrap(),
+            edited,
+            "repair only writes the checked-in index, never the content"
+        );
+        assert_eq!(
+            scan::scan_local_library(project.path(), library_dir.path(), Some(id), &contracts)
+                .unwrap()
+                .index_state,
+            IndexState::Fresh,
+            "a normal scan accepts the repaired index"
+        );
+
+        // An unreadable index is stale too: repair replaces it as well.
+        fs::write(&index_path, b"not an index").unwrap();
+        let repaired = repair_library_index(project.path(), &binding, &contracts).unwrap();
+        assert_eq!(repaired.index_state, IndexState::Fresh);
+        assert!(
+            repaired
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.kind != DiagnosticKind::InvalidIndex),
+            "{:?}",
+            repaired.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_library_rename_carries_the_meta_file_and_clears_an_old_stale_diagnostic() {
+        let project = tempfile::tempdir().unwrap();
+        let library_dir = tempfile::tempdir().unwrap();
+        let id = write_mini_library(library_dir.path());
+        let binding = LibraryBinding::local(id, library_dir.path());
+        // Make the checked-in index stale before the edit: the replacement
+        // index must not preserve the old IndexStale diagnostic.
+        let before = scan::scan_local_library(
+            project.path(),
+            library_dir.path(),
+            Some(id),
+            &builtin_contracts(),
+        )
+        .unwrap();
+        fs::write(
+            library_dir.path().join(LIBRARY_INDEX_FILE),
+            before.to_index().serialize(),
+        )
+        .unwrap();
+        let shader = library_dir.path().join("assets/shaders/light.wgsl");
+        fs::write(&shader, "// edited outside the editor").unwrap();
+        assert_eq!(
+            scan::scan_local_library(
+                project.path(),
+                library_dir.path(),
+                Some(id),
+                &builtin_contracts(),
+            )
+            .unwrap()
+            .index_state,
+            IndexState::Stale
+        );
+
+        let action = file_operation_action(
+            project.path(),
+            &binding,
+            43,
+            &LibraryPath::parse("assets").unwrap(),
+            &LibraryFileOperation::Rename {
+                path: RelPath::parse("materials/brick.mat").unwrap(),
+                name: FileName::parse("brick-renamed.mat").unwrap(),
+            },
+            &["meta"],
+            &builtin_contracts(),
+        );
+        let AssetLibrariesAction::Scanned {
+            result: Ok(snapshot),
+            ..
+        } = action
+        else {
+            panic!("rename should succeed: {action:?}");
+        };
+        assert_eq!(snapshot.index_state, IndexState::Fresh);
+        assert!(
+            snapshot.diagnostics.is_empty(),
+            "the old index diagnostic must not be written back: {:?}",
+            snapshot.diagnostics
+        );
+        assert!(
+            snapshot
+                .files
+                .iter()
+                .any(|file| file.path.as_str() == "materials/brick-renamed.mat.meta")
+        );
+        assert!(
+            !library_dir
+                .path()
+                .join("assets/materials/brick.mat.meta")
+                .exists(),
+            "the sidecar travels with the file"
+        );
+    }
+
+    #[test]
+    fn a_library_delete_goes_through_trash_and_still_returns_a_fresh_snapshot_when_supported() {
+        let project = tempfile::tempdir().unwrap();
+        let library_dir = tempfile::tempdir().unwrap();
+        let id = write_mini_library(library_dir.path());
+        let binding = LibraryBinding::local(id, library_dir.path());
+        let path = RelPath::parse("materials/brick.mat").unwrap();
+
+        let action = file_operation_action(
+            project.path(),
+            &binding,
+            44,
+            &LibraryPath::parse("assets").unwrap(),
+            &LibraryFileOperation::Delete {
+                paths: vec![path.clone()],
+            },
+            &["meta"],
+            &builtin_contracts(),
+        );
+        match action {
+            AssetLibrariesAction::Scanned {
+                result: Ok(snapshot),
+                ..
+            } => {
+                assert_eq!(snapshot.index_state, IndexState::Fresh);
+                assert!(
+                    snapshot.diagnostics.is_empty(),
+                    "{:?}",
+                    snapshot.diagnostics
+                );
+                assert!(
+                    !library_dir
+                        .path()
+                        .join("assets")
+                        .join(path.as_str())
+                        .exists()
+                );
+                assert!(
+                    !library_dir
+                        .path()
+                        .join(format!("assets/{}.meta", path.as_str()))
+                        .exists(),
+                    "the sidecar travelled to the trash"
+                );
+            }
+            AssetLibrariesAction::FileOperationFailed { message, .. } => {
+                // A headless container may have no working recycle bin. D5
+                // forbids a permanent-delete fallback, so the files stay.
+                assert!(message.contains("recycle bin"), "{message}");
+                assert!(
+                    library_dir
+                        .path()
+                        .join("assets")
+                        .join(path.as_str())
+                        .is_file()
+                );
+            }
+            other => panic!("unexpected delete result: {other:?}"),
+        }
     }
 }

@@ -77,8 +77,10 @@ current project's `res/` assets.
 ## Rebuilding `kairos.library.index`
 
 `kairos.library.index` is generated from the `.meta` records and file bytes.
-Do **not** hand-edit it. After editing or adding content, run from the Rust
-workspace root (`KairosEngine/`):
+Do **not** hand-edit it. Creating or deleting entries from the editor's
+embedded library browser rescans this library and rewrites the index
+automatically. For edits made outside the editor, run from the Rust workspace
+root (`KairosEngine/`):
 
 ```sh
 cargo test -p kairos_editor_app --bins regenerate_example_library_index -- --ignored

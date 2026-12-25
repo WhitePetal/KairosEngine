@@ -11,6 +11,11 @@ Project 面板（`kairos_editor_component/src/panels/project`）左树的行图�
 | `eye_crossed.png` | 工具栏「隐藏文件」关：dot 文件/`.meta` 被过滤 | `d_scenevis_hidden@2x`（dark skin） |
 | `light/*.png` | 上面五张的 light skin 版 | `Folder Icon` / `FolderOpened Icon` / `DefaultAsset Icon` / `scenevis_visible@2x` / `scenevis_hidden@2x` |
 
+眼睛开态的编辑器原图比叉眼淡约三成，而「隐藏文件」开着时按钮段会点亮相隔的激活底色：原图在
+这个状态下会退到背景后面。因此两张 `eye_open.png` 的 alpha 统一乘 1.45，RGB 统一成该皮肤的
+满强度墨色（dark 白、light 黑）。上面的提取脚本已包含这一步，重跑仍得到同一份对比度；
+`eye_crossed.png` 保持原图不动。
+
 展开/收起三角不在这里：它由 `kairos_editor_widgets::tree` 按 `TreeStyle` 直接绘制（矢量、跟 DPI 走），
 不占纹理。
 
