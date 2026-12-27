@@ -224,6 +224,16 @@ pub struct InstallableApp {
     pub kind: DetectedAppKind,
     /// File name of the macOS application bundle inside the downloaded image.
     pub bundle_name: &'static str,
+    /// Folder the Windows installer creates inside the chosen install location
+    /// (by default `%LOCALAPPDATA%\Programs` for per-user apps or
+    /// `%ProgramFiles%` for machine-wide ones) and targets as its
+    /// `INSTALL_ROOT`.
+    pub windows_install_dir: &'static str,
+    /// Executable inside [`Self::windows_install_dir`], relative to it.
+    pub windows_exe: &'static str,
+    /// Whether the Windows installer is per-user (no elevation) rather than
+    /// machine-wide (needs the UAC elevation prompt).
+    pub windows_per_user: bool,
     /// The official site shown as the release source in the setup dialog.
     pub source_name: &'static str,
     pub license: &'static str,
@@ -243,6 +253,9 @@ pub const INSTALLABLE_APPS: [InstallableApp; 4] = [
         label: "Zed",
         kind: DetectedAppKind::ScriptEditor,
         bundle_name: "Zed.app",
+        windows_install_dir: "Zed",
+        windows_exe: "Zed.exe",
+        windows_per_user: true,
         source_name: "zed.dev",
         license: "GPL-3.0",
         license_url: "https://zed.dev/software-overview",
@@ -252,6 +265,9 @@ pub const INSTALLABLE_APPS: [InstallableApp; 4] = [
         label: "Blender",
         kind: DetectedAppKind::ArtEditor,
         bundle_name: "Blender.app",
+        windows_install_dir: r"Blender Foundation\Blender",
+        windows_exe: "blender.exe",
+        windows_per_user: false,
         source_name: "blender.org",
         license: "GPL-3.0-or-later",
         license_url: "https://www.blender.org/about/license/",
@@ -261,6 +277,9 @@ pub const INSTALLABLE_APPS: [InstallableApp; 4] = [
         label: "Krita",
         kind: DetectedAppKind::ImageEditor,
         bundle_name: "krita.app",
+        windows_install_dir: "Krita (x64)",
+        windows_exe: r"bin\krita.exe",
+        windows_per_user: false,
         source_name: "krita.org",
         license: "GPL-3.0",
         license_url: "https://krita.org/en/about/license/",
@@ -270,6 +289,9 @@ pub const INSTALLABLE_APPS: [InstallableApp; 4] = [
         label: "Audacity",
         kind: DetectedAppKind::AudioEditor,
         bundle_name: "Audacity 4.app",
+        windows_install_dir: "Audacity 4",
+        windows_exe: r"bin\Audacity4.exe",
+        windows_per_user: false,
         source_name: "audacityteam.org",
         license: "GPL-2.0",
         license_url: "https://manual.audacityteam.org/man/license.html",
@@ -286,29 +308,83 @@ pub fn installable_app(id: &str) -> Option<&'static InstallableApp> {
     INSTALLABLE_APPS.iter().find(|app| app.id == id)
 }
 
-/// Whether this host can install a catalog app in the current milestone.
-///
-/// The release resolvers and installer are macOS-only for now; the model and
-/// the disabled behavior on other hosts are shared.
+/// Whether this host has a real release resolver and installer for the
+/// catalog: macOS (`.dmg`/`.app`) and Windows (MSI/Inno/NSIS installers).
+/// Linux keeps the shared model and catalog UI only.
 pub fn install_supported() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
-/// The directory whose child is the installed application bundle.
-pub fn default_install_directory() -> PathBuf {
+/// The default folder that contains the application's own install folder.
+///
+/// macOS puts every bundle directly into `/Applications`. Windows uses each
+/// vendor's base: per-user applications below `%LOCALAPPDATA%\Programs`,
+/// machine-wide ones below `%ProgramFiles%`. The application's own folder
+/// (see [`installable_root`]) is created inside this directory, whether it is
+/// the default or one the user picked.
+pub fn default_install_directory(app: &InstallableApp) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
+        let _ = app;
         PathBuf::from("/Applications")
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
+        if app.windows_per_user {
+            let local = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .map(PathBuf::from)
+                        .map(|home| home.join("AppData").join("Local"))
+                });
+            local.map_or_else(
+                || PathBuf::from(r"C:\Program Files"),
+                |local| local.join("Programs"),
+            )
+        } else {
+            std::env::var_os("ProgramW6432")
+                .or_else(|| std::env::var_os("ProgramFiles"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = app;
         PathBuf::new()
     }
 }
 
-/// The final `.app` path for `app` installed below `directory`.
+/// The directory the installer creates below the chosen location `directory`:
+/// the `.app` bundle on macOS, the vendor's install folder on Windows (for
+/// example `Audacity 4`, or `Blender Foundation\Blender`). On Windows this is
+/// the directory handed to the installer as its `INSTALL_ROOT` / `/DIR=` /
+/// `/D=`; on macOS the bundle is the install result itself.
+pub fn installable_root(app: &InstallableApp, directory: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        directory.join(app.windows_install_dir)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        directory.join(app.bundle_name)
+    }
+}
+
+/// The installed application path below the chosen location `directory`: the
+/// `.app` bundle on macOS, the executable inside the application's own folder
+/// on Windows. This is what gets recorded in `installed_apps` and shown in the
+/// setup/completed dialogs.
 pub fn installable_path(app: &InstallableApp, directory: &Path) -> PathBuf {
-    directory.join(app.bundle_name)
+    #[cfg(target_os = "windows")]
+    {
+        installable_root(app, directory).join(app.windows_exe)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        installable_root(app, directory)
+    }
 }
 
 /// The release metadata the host resolved for one install.
@@ -344,6 +420,9 @@ impl InstallPhase {
 pub struct InstallPreparation {
     pub generation: u64,
     pub app_id: &'static str,
+    /// The folder that will contain the application's own install folder
+    /// (see [`installable_root`]): the default base or the folder the user
+    /// picked with `Choose…`.
     pub destination_dir: PathBuf,
     /// `None` while the host is still querying the vendor's official source.
     pub release: Option<InstallRelease>,
@@ -356,6 +435,8 @@ pub struct InstallPreparation {
 pub struct InstallTask {
     pub generation: u64,
     pub app_id: &'static str,
+    /// The folder that contains the application's own install folder; see
+    /// [`InstallPreparation::destination_dir`].
     pub destination_dir: PathBuf,
     pub release: InstallRelease,
     pub phase: InstallPhase,
@@ -380,7 +461,8 @@ pub enum InstallState {
         generation: u64,
         app_id: &'static str,
         version: String,
-        /// The final `.app` path the application was copied to.
+        /// The final installed application path: the `.app` bundle on macOS,
+        /// the executable file on Windows.
         destination: PathBuf,
     },
 }
@@ -1326,6 +1408,128 @@ mod tests {
         );
         assert!(installable_app("zed").is_some());
         assert!(installable_app("not-installed-and-not-in-catalog").is_none());
+    }
+
+    #[test]
+    fn windows_install_layouts_name_each_executable_and_scope() {
+        let layouts: Vec<(&str, &str, &str, bool)> = installable_apps()
+            .iter()
+            .map(|app| {
+                (
+                    app.id,
+                    app.windows_install_dir,
+                    app.windows_exe,
+                    app.windows_per_user,
+                )
+            })
+            .collect();
+        assert_eq!(
+            layouts,
+            [
+                ("zed", "Zed", "Zed.exe", true),
+                (
+                    "blender",
+                    r"Blender Foundation\Blender",
+                    "blender.exe",
+                    false
+                ),
+                ("krita", "Krita (x64)", r"bin\krita.exe", false),
+                ("audacity", "Audacity 4", r"bin\Audacity4.exe", false),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_default_locations_are_the_base_for_each_apps_own_folder() {
+        let zed = installable_app("zed").expect("zed");
+        let blender = installable_app("blender").expect("blender");
+        let krita = installable_app("krita").expect("krita");
+        let audacity = installable_app("audacity").expect("audacity");
+
+        let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA");
+        let zed_base = PathBuf::from(local).join("Programs");
+        assert_eq!(default_install_directory(zed), zed_base);
+        assert_eq!(installable_root(zed, &zed_base), zed_base.join("Zed"));
+        assert_eq!(
+            installable_path(zed, &zed_base),
+            zed_base.join("Zed").join("Zed.exe")
+        );
+
+        let program_files = std::env::var_os("ProgramW6432")
+            .or_else(|| std::env::var_os("ProgramFiles"))
+            .map(PathBuf::from)
+            .expect("Program Files");
+        for app in [blender, krita, audacity] {
+            assert_eq!(default_install_directory(app), program_files, "{}", app.id);
+        }
+        assert_eq!(
+            installable_root(blender, &program_files),
+            program_files.join("Blender Foundation").join("Blender")
+        );
+        assert_eq!(
+            installable_path(blender, &program_files),
+            program_files
+                .join("Blender Foundation")
+                .join("Blender")
+                .join("blender.exe")
+        );
+        assert_eq!(
+            installable_root(krita, &program_files),
+            program_files.join("Krita (x64)")
+        );
+        assert_eq!(
+            installable_path(krita, &program_files),
+            program_files.join("Krita (x64)").join(r"bin\krita.exe")
+        );
+        assert_eq!(
+            installable_root(audacity, &program_files),
+            program_files.join("Audacity 4")
+        );
+        assert_eq!(
+            installable_path(audacity, &program_files),
+            program_files.join("Audacity 4").join(r"bin\Audacity4.exe")
+        );
+    }
+
+    /// A folder picked with Choose… is the place where the app's own folder is
+    /// created, not the install root itself.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_chosen_locations_create_each_apps_own_folder_inside() {
+        let chosen = Path::new(r"D:\Apps");
+        let audacity = installable_app("audacity").expect("audacity");
+        assert_eq!(
+            installable_root(audacity, chosen),
+            chosen.join("Audacity 4")
+        );
+        assert_eq!(
+            installable_path(audacity, chosen),
+            chosen.join("Audacity 4").join(r"bin\Audacity4.exe")
+        );
+
+        let zed = installable_app("zed").expect("zed");
+        assert_eq!(installable_root(zed, chosen), chosen.join("Zed"));
+        assert_eq!(
+            installable_path(zed, chosen),
+            chosen.join("Zed").join("Zed.exe")
+        );
+
+        let blender = installable_app("blender").expect("blender");
+        let blender_root = chosen.join("Blender Foundation").join("Blender");
+        assert_eq!(installable_root(blender, chosen), blender_root);
+        assert_eq!(
+            installable_path(blender, chosen),
+            blender_root.join("blender.exe")
+        );
+
+        let krita = installable_app("krita").expect("krita");
+        let krita_root = chosen.join("Krita (x64)");
+        assert_eq!(installable_root(krita, chosen), krita_root);
+        assert_eq!(
+            installable_path(krita, chosen),
+            krita_root.join(r"bin\krita.exe")
+        );
     }
 
     #[test]

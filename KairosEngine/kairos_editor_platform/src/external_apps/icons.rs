@@ -35,6 +35,15 @@ pub fn icon_bytes(path: &Path) -> Option<Vec<u8>> {
 // Windows: the shell's large icon for the executable.
 // ---------------------------------------------------------------------------
 
+/// Serializes shell icon extraction across the editor's icon worker threads.
+///
+/// Fresh threads calling `SHGetFileInfoW` at the same moment race while the
+/// shell warms up: some calls return no icon even for valid executables. The
+/// editor spawns one worker per detected application, so without this lock
+/// several icons of the first detection pass fail together and stay missing.
+#[cfg(target_os = "windows")]
+static ICON_EXTRACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(target_os = "windows")]
 pub fn icon_bytes(path: &Path) -> Option<Vec<u8>> {
     use std::ffi::c_void;
@@ -47,6 +56,17 @@ pub fn icon_bytes(path: &Path) -> Option<Vec<u8>> {
     };
     use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+    // `SHGetFileInfoW` needs a COM apartment. The editor extracts each icon on
+    // its own worker thread, so enter one here and leave it on every return
+    // path; otherwise parallel extractions fail intermittently and the
+    // editor remembers the application as having no icon.
+    let _com = super::com::ComApartment::enter();
+    // Serialize the shell call itself: the extraction already runs off the UI
+    // thread, so queueing behind another icon costs nothing visible.
+    let _serial = ICON_EXTRACTION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
 
     let wide: Vec<u16> = path
         .as_os_str()
@@ -202,4 +222,46 @@ pub fn icon_bytes(path: &Path) -> Option<Vec<u8>> {
 #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
 pub fn icon_bytes(_path: &Path) -> Option<Vec<u8>> {
     None
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+
+    /// The editor extracts one icon per worker thread. Parallel shell calls on
+    /// fresh threads used to fail while the shell warmed up, leaving some
+    /// detected applications with the placeholder for the whole session.
+    #[test]
+    fn concurrent_shell_icon_extractions_all_return_an_icon() {
+        let system_root = std::env::var_os("SystemRoot").expect("Windows defines SystemRoot");
+        let executable = Path::new(&system_root).join("System32").join("cmd.exe");
+        assert!(
+            executable.exists(),
+            "the system shell exists at {}",
+            executable.display()
+        );
+        let executable = Arc::new(executable);
+        for round in 0..8 {
+            let barrier = Arc::new(Barrier::new(4));
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let executable = executable.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        icon_bytes(&executable)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let bytes = handle
+                    .join()
+                    .expect("the extraction thread did not panic")
+                    .unwrap_or_else(|| panic!("round {round}: the shell returned no icon"));
+                assert!(!bytes.is_empty());
+            }
+        }
+    }
 }

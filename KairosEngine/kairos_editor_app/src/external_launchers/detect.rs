@@ -11,8 +11,10 @@
 //! install folder survives a restart.
 //! Wherever a program may be, the fixed locations come first: macOS application
 //! bundles and the known Homebrew/local bin directories before `PATH`; Windows
-//! `%LOCALAPPDATA%`/`%ProgramFiles%` locations before `PATH`+`PATHEXT`; Linux
-//! the freedesktop install directories before `PATH`.
+//! `%LOCALAPPDATA%`/`%ProgramFiles%` locations, then the Uninstall registry's
+//! `InstallLocation` (so installers that let the user pick another drive are
+//! still found), before `PATH`+`PATHEXT`; Linux the freedesktop install
+//! directories before `PATH`.
 //!
 //! Sniffing does **not** run `--version` or any other child process: it only
 //! checks that a path exists and is executable (or is a macOS `.app` bundle).
@@ -35,6 +37,8 @@ use kairos_editor_core::{
     MissingPrograms,
 };
 
+#[cfg(target_os = "windows")]
+use kairos_editor_platform::external_apps::RegisteredApp;
 #[cfg(target_os = "macos")]
 use kairos_editor_platform::external_apps::is_app_bundle;
 pub(crate) use kairos_editor_platform::external_apps::{SearchPaths, is_program_path};
@@ -445,30 +449,46 @@ fn media_candidates(bundle_roots: &[PathBuf], bin_dirs: &[PathBuf]) -> Vec<Candi
 // --- Windows -------------------------------------------------------------
 
 /// Windows fixed install locations first (Toolbox scripts are under
-/// `%LOCALAPPDATA%`), then `PATH` with `PATHEXT` through [`SearchPaths`].
-/// No `%USERNAME%`-templated strings: the environment variables are the inputs.
+/// `%LOCALAPPDATA%`), then the install locations recorded by the Uninstall
+/// registry entries (programs installed on another drive or a custom folder),
+/// then `PATH` with `PATHEXT` through [`SearchPaths`]. No `%USERNAME%`-templated
+/// strings: the environment variables are the inputs.
 #[cfg(target_os = "windows")]
 fn platform_candidates() -> Vec<Candidate> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let registered = kairos_editor_platform::external_apps::registered_apps();
+    platform_candidates_with(local.as_deref(), program_files.as_deref(), &registered)
+}
+
+/// Build the Windows table from explicit environment roots and registered
+/// install locations, so tests can supply a fixture instead of reading this
+/// machine's registry.
+#[cfg(target_os = "windows")]
+fn platform_candidates_with(
+    local: Option<&Path>,
+    program_files: Option<&Path>,
+    registered: &[RegisteredApp],
+) -> Vec<Candidate> {
     let mut candidates: Vec<Candidate> = APPS
         .iter()
         .map(|app| {
             let mut probes = Vec::new();
-            if let Some(base) = &local {
+            if let Some(base) = local {
                 probes.extend(
                     app.windows_local
                         .iter()
                         .map(|rel| Probe::Path(base.join(rel))),
                 );
             }
-            if let Some(base) = &program_files {
+            if let Some(base) = program_files {
                 probes.extend(
                     app.windows_program_files
                         .iter()
                         .map(|rel| Probe::Path(base.join(rel))),
                 );
             }
+            probes.extend(registry_probes(app.id, registered));
             probes.push(Probe::Command(app.cli));
             Candidate {
                 id: app.id,
@@ -478,17 +498,22 @@ fn platform_candidates() -> Vec<Candidate> {
             }
         })
         .collect();
-    candidates.extend(art_candidates(local.as_deref(), program_files.as_deref()));
-    candidates.extend(media_candidates(local.as_deref(), program_files.as_deref()));
+    candidates.extend(art_candidates(local, program_files, registered));
+    candidates.extend(media_candidates(local, program_files, registered));
     candidates
 }
 
 /// Windows 3D editors install below `%ProgramFiles%` in versioned folders:
 /// `Blender Foundation\Blender <version>\blender.exe`,
 /// `Autodesk\3ds Max <year>\3dsmax.exe` and
-/// `Autodesk\Maya<year>\bin\maya.exe`.
+/// `Autodesk\Maya<year>\bin\maya.exe`. A vendor installer that went elsewhere
+/// (another drive, a custom folder) is recognised by its Uninstall entry.
 #[cfg(target_os = "windows")]
-fn art_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<Candidate> {
+fn art_candidates(
+    local: Option<&Path>,
+    program_files: Option<&Path>,
+    registered: &[RegisteredApp],
+) -> Vec<Candidate> {
     let _ = local;
     let program_files = program_files.unwrap_or_else(|| Path::new(""));
     ART_APPS
@@ -502,6 +527,15 @@ fn art_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<Can
                     {
                         probes.push(Probe::Path(install.join("blender.exe")));
                     }
+                    // Kairos' own Windows installer uses this version-neutral
+                    // folder as its default INSTALL_ROOT.
+                    probes.push(Probe::Path(
+                        program_files
+                            .join("Blender Foundation")
+                            .join("Blender")
+                            .join("blender.exe"),
+                    ));
+                    probes.extend(registry_probes(app.id, registered));
                     probes.push(Probe::Command("blender"));
                 }
                 "3dsmax" => {
@@ -509,6 +543,7 @@ fn art_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<Can
                     {
                         probes.push(Probe::Path(install.join("3dsmax.exe")));
                     }
+                    probes.extend(registry_probes(app.id, registered));
                     probes.push(Probe::Command("3dsmax"));
                 }
                 "maya" => {
@@ -516,6 +551,7 @@ fn art_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<Can
                         probes.push(Probe::Path(install.join("bin").join("maya.exe")));
                         probes.push(Probe::Path(install.join("bin").join("maya.bat")));
                     }
+                    probes.extend(registry_probes(app.id, registered));
                     probes.push(Probe::Command("maya"));
                 }
                 _ => {}
@@ -530,9 +566,14 @@ fn art_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<Can
         .collect()
 }
 
-/// Windows image and audio editors: fixed install folders first, then PATH.
+/// Windows image and audio editors: fixed install folders first, then the
+/// Uninstall registry entries, then PATH.
 #[cfg(target_os = "windows")]
-fn media_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<Candidate> {
+fn media_candidates(
+    local: Option<&Path>,
+    program_files: Option<&Path>,
+    registered: &[RegisteredApp],
+) -> Vec<Candidate> {
     fn join(base: Option<&Path>, relative: &str) -> Option<Probe> {
         base.map(|base| Probe::Path(base.join(relative)))
     }
@@ -547,11 +588,14 @@ fn media_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<C
     ] {
         krita.extend(join(local, relative));
     }
+    krita.extend(registry_probes("krita", registered));
     krita.push(Probe::Command("krita"));
 
     let mut audacity: Vec<Probe> = Vec::new();
     audacity.extend(join(program_files, r"Audacity\Audacity.exe"));
+    audacity.extend(join(program_files, r"Audacity 4\bin\Audacity4.exe"));
     audacity.extend(join(local, r"Programs\Audacity\Audacity.exe"));
+    audacity.extend(registry_probes("audacity", registered));
     audacity.push(Probe::Command("audacity"));
 
     vec![
@@ -568,6 +612,107 @@ fn media_candidates(local: Option<&Path>, program_files: Option<&Path>) -> Vec<C
             probes: audacity,
         },
     ]
+}
+
+/// Probes for the install folders recorded by Windows' Uninstall registry
+/// entries. `id` selects the executable names relative to `InstallLocation`.
+/// Standalone installs rank before Steam-managed copies, and the newest
+/// `DisplayVersion` first, so a machine with several Blender releases hands
+/// files to the standalone/latest one rather than whichever key Windows
+/// enumerates first.
+#[cfg(target_os = "windows")]
+fn registry_probes(id: &str, registered: &[RegisteredApp]) -> Vec<Probe> {
+    let executables: &[&str] = match id {
+        "cursor" => &[r"Cursor.exe"],
+        "code" => &[r"Code.exe"],
+        "code-insiders" => &[r"Code - Insiders.exe"],
+        "zed" => &[r"Zed.exe"],
+        "windsurf" => &[r"Windsurf.exe"],
+        "intellij-idea" => &[r"bin\idea64.exe"],
+        "fleet" => &[r"bin\fleet64.exe"],
+        "rustrover" => &[r"bin\rustrover64.exe"],
+        "blender" => &[r"blender.exe"],
+        "3dsmax" => &[r"3dsmax.exe"],
+        "maya" => &[r"bin\maya.exe"],
+        "krita" => &[r"bin\krita.exe", r"krita.exe"],
+        "audacity" => &[r"bin\Audacity4.exe", r"Audacity.exe", r"bin\Audacity.exe"],
+        _ => return Vec::new(),
+    };
+    let mut matches: Vec<&RegisteredApp> = registered
+        .iter()
+        .filter(|app| registry_name_matches(id, &app.display_name))
+        .collect();
+    matches.sort_by(|left, right| {
+        is_steam_managed(left)
+            .cmp(&is_steam_managed(right))
+            .then_with(|| registry_version(right).cmp(&registry_version(left)))
+    });
+
+    let mut probes = Vec::new();
+    let mut seen: Vec<&Path> = Vec::new();
+    for app in matches {
+        let location = app.install_location.as_path();
+        if seen.contains(&location) {
+            continue;
+        }
+        seen.push(location);
+        for executable in executables {
+            probes.push(Probe::Path(location.join(executable)));
+        }
+    }
+    probes
+}
+
+/// Whether a `DisplayName` in Apps & features belongs to candidate `id`.
+/// Brand names are not localized by Windows; the suffix (version, edition,
+/// "(User)") is what varies between installers.
+#[cfg(target_os = "windows")]
+fn registry_name_matches(id: &str, display_name: &str) -> bool {
+    let name = display_name.trim().to_ascii_lowercase();
+    match id {
+        "cursor" => name == "cursor" || name.starts_with("cursor "),
+        "code" => name.contains("visual studio code") && !name.contains("insiders"),
+        "code-insiders" => name.contains("visual studio code") && name.contains("insiders"),
+        "zed" => name == "zed" || name.starts_with("zed "),
+        "windsurf" => name == "windsurf" || name.starts_with("windsurf "),
+        "intellij-idea" => name.starts_with("intellij idea"),
+        "fleet" => name == "fleet" || name.starts_with("fleet "),
+        "rustrover" => name == "rustrover" || name.starts_with("rustrover "),
+        "blender" => name == "blender" || name.starts_with("blender "),
+        "3dsmax" => name.starts_with("3ds max") || name.starts_with("autodesk 3ds max"),
+        "maya" => name.starts_with("autodesk maya") || name.starts_with("maya "),
+        "krita" => name == "krita" || name.starts_with("krita "),
+        "audacity" => name == "audacity" || name.starts_with("audacity "),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn registry_version(app: &RegisteredApp) -> Vec<u32> {
+    app.display_version
+        .as_deref()
+        .map(version_numbers)
+        .unwrap_or_default()
+}
+
+/// Steam registers the games it manages under the same Uninstall key as the
+/// vendor installer (`UninstallString` points at `steam.exe`, the install
+/// folder lives under `steamapps`). Those copies are a fallback, not the
+/// preferred Blender.
+#[cfg(target_os = "windows")]
+fn is_steam_managed(app: &RegisteredApp) -> bool {
+    let uninstall = app
+        .uninstall_string
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    uninstall.contains("steam.exe")
+        || app.install_location.components().any(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("steamapps")
+        })
 }
 
 // --- Linux ---------------------------------------------------------------
@@ -947,5 +1092,151 @@ mod tests {
         let detected = detect(&candidates, &SearchPaths::from_dirs(Vec::new()));
         let ids: Vec<&str> = detected.iter().map(|app| app.id).collect();
         assert_eq!(ids, vec!["second", "first"]);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn registered(
+        display_name: &str,
+        display_version: Option<&str>,
+        install_location: &str,
+        uninstall_string: Option<&str>,
+    ) -> RegisteredApp {
+        RegisteredApp {
+            display_name: display_name.to_owned(),
+            display_version: display_version.map(str::to_owned),
+            install_location: PathBuf::from(install_location),
+            uninstall_string: uninstall_string.map(str::to_owned),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn path_probes(candidate: &Candidate) -> Vec<&PathBuf> {
+        candidate
+            .probes
+            .iter()
+            .filter_map(|probe| match probe {
+                Probe::Path(path) => Some(path),
+                Probe::Command(_) => None,
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn registry_install_locations_cover_non_default_drives() {
+        let registered_apps = vec![
+            registered(
+                "Krita (x64) 5.3.4.1 (git bd6e8d0)",
+                Some("5.3.4.1"),
+                r"D:\Krita (x64)",
+                Some(r#""D:\Krita (x64)\uninstall.exe""#),
+            ),
+            registered(
+                "Blender",
+                None,
+                r"D:\steam\steamapps\common\Blender",
+                Some(r#""D:\steam\steam.exe" steam://uninstall/365670"#),
+            ),
+            registered(
+                "Blender",
+                Some("5.2.2"),
+                r"D:\Blender\\",
+                Some("MsiExec.exe /X{4B0BC91B-29A6-4B8C-A60B-6154FD3AE3AD}"),
+            ),
+        ];
+        let candidates = platform_candidates_with(None, None, &registered_apps);
+
+        let blender = candidates
+            .iter()
+            .find(|candidate| candidate.id == "blender")
+            .expect("Blender is a candidate");
+        let blender_probes = path_probes(blender);
+        let standalone = PathBuf::from(r"D:\Blender\blender.exe");
+        let steam = PathBuf::from(r"D:\steam\steamapps\common\Blender\blender.exe");
+        let standalone_at = blender_probes
+            .iter()
+            .position(|path| **path == standalone)
+            .unwrap_or_else(|| panic!("the standalone install is probed: {blender_probes:?}"));
+        let steam_at = blender_probes
+            .iter()
+            .position(|path| **path == steam)
+            .unwrap_or_else(|| panic!("the Steam copy stays as a fallback: {blender_probes:?}"));
+        assert!(
+            standalone_at < steam_at,
+            "the standalone install ranks before the Steam-managed copy: {blender_probes:?}"
+        );
+
+        let krita = candidates
+            .iter()
+            .find(|candidate| candidate.id == "krita")
+            .expect("Krita is a candidate");
+        let krita_probes = path_probes(krita);
+        assert_eq!(
+            krita_probes.first().copied(),
+            Some(&PathBuf::from(r"D:\Krita (x64)\bin\krita.exe")),
+            "{krita_probes:?}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn registry_versions_order_newest_first() {
+        let registered_apps = vec![
+            registered("Blender", Some("5.2.2 LTS"), r"D:\Blender 5.2", None),
+            registered("Blender", Some("5.10.0"), r"D:\Blender 5.10", None),
+        ];
+        let probes = registry_probes("blender", &registered_apps);
+        assert_eq!(
+            probes.first().map(|probe| match probe {
+                Probe::Path(path) => path.clone(),
+                Probe::Command(name) => PathBuf::from(name),
+            }),
+            Some(PathBuf::from(r"D:\Blender 5.10\blender.exe"))
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn registry_display_names_keep_stable_and_insiders_apart() {
+        assert!(registry_name_matches(
+            "code",
+            "Microsoft Visual Studio Code (User)"
+        ));
+        assert!(!registry_name_matches(
+            "code",
+            "Microsoft Visual Studio Code Insiders"
+        ));
+        assert!(registry_name_matches(
+            "code-insiders",
+            "Microsoft Visual Studio Code Insiders"
+        ));
+        assert!(registry_name_matches(
+            "krita",
+            "Krita (x64) 5.3.4.1 (git bd6e8d0)"
+        ));
+        assert!(registry_name_matches("blender", "Blender"));
+        assert!(!registry_name_matches("blender", "Audacity"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_program_registered_outside_the_default_folders_is_detected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let install = dir.path().join("Krita (x64)");
+        std::fs::create_dir_all(install.join("bin")).expect("install dir");
+        std::fs::write(install.join("bin").join("krita.exe"), b"").expect("fixture exe");
+        let registered_apps = vec![registered(
+            "Krita (x64) 5.3.4.1 (git bd6e8d0)",
+            Some("5.3.4.1"),
+            install.to_str().expect("utf-8 temp path"),
+            None,
+        )];
+        let candidates = platform_candidates_with(None, None, &registered_apps);
+        let detected = detect(&candidates, &SearchPaths::from_dirs(Vec::new()));
+        let krita = detected
+            .iter()
+            .find(|app| app.id == "krita")
+            .expect("Krita is detected from its registry install location");
+        assert_eq!(krita.program.path, install.join("bin").join("krita.exe"));
     }
 }

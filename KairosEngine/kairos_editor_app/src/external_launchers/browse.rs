@@ -35,9 +35,11 @@ pub(crate) fn choose_program() -> Result<Option<LauncherProgram>, String> {
     program_from_path(path).map(Some)
 }
 
-/// Ask for the folder that will contain the installed `.app` bundle. The
-/// folder picker only returns existing directories; the install worker still
-/// checks writability and that the final bundle does not already exist.
+/// Ask for the folder that will contain the installed application: the macOS
+/// `.app` bundle is created directly inside it, while on Windows the app's own
+/// folder (`Zed`, `Audacity 4`, …) is created inside it. The folder picker
+/// only returns existing directories; the install worker still checks
+/// writability and that the final application does not already exist.
 pub(crate) fn choose_install_folder(start_directory: &Path) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Choose install location")

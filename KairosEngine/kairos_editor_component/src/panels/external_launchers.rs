@@ -76,6 +76,7 @@ pub mod style;
 
 use std::path::Path;
 
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, Id, Key, Layout, Margin, Modifiers, Pos2, Rect,
     Response, Sense, Ui, Vec2, WidgetText, pos2, vec2,
@@ -90,12 +91,12 @@ use kairos_editor_core::{
     Action, DetectedApp, DetectedAppKind, DetectionState, ExternalLaunchersAction,
     ExternalLaunchersState, LauncherKey, LauncherTarget, ResolvedTarget,
 };
-use kairos_editor_widgets::button::{Button, ButtonStyle};
+use kairos_editor_widgets::button::{Button, ButtonAlign, ButtonStyle};
 use kairos_editor_widgets::color::ColorExt;
 use kairos_editor_widgets::divider::Divider;
 use kairos_editor_widgets::field::FieldStyle;
 use kairos_editor_widgets::menu::{self, MenuStyle};
-use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
+use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole, ModalStyle};
 use kairos_editor_widgets::progress::ProgressBar;
 use kairos_editor_widgets::style::StyleFile;
 use kairos_editor_widgets::text::TextStyle;
@@ -931,19 +932,18 @@ fn install_setup_dialog(
                 ui.hyperlink_to(format!("License: {}", app.license), app.license_url);
                 ui.add_space(4.0);
                 TextStyle::sized(modal_style.text, modal_style.text_size).label(ui, "Install to");
-                TextStyle::sized(modal_style.text, modal_style.text_size).label(
-                    ui,
-                    installable_path(app, &preparation.destination_dir)
-                        .display()
-                        .to_string(),
-                );
-                let choose = ui.add(
-                    Button::new("Choose…", &modal_style.button_style(ModalRole::Default))
-                        .id(install_choose_button_id())
-                        .height(modal_style.button.y),
-                );
-                if choose.clicked() {
+                let destination = installable_path(app, &preparation.destination_dir)
+                    .display()
+                    .to_string();
+                if install_path_bar(ui, &modal_style, &destination) {
                     choose_clicked = true;
+                }
+                #[cfg(target_os = "windows")]
+                if !app.windows_per_user {
+                    TextStyle::sized(modal_style.text, modal_style.text_size).label(
+                        ui,
+                        "Windows will ask for administrator permission (UAC) before installing.",
+                    );
                 }
             } else if let Some(error) = &preparation.error {
                 TextStyle::sized(style.error.to_egui(), modal_style.text_size).label(
@@ -1031,6 +1031,106 @@ fn install_setup_dialog(
             },
         ));
     }
+}
+
+/// Height of the install destination bar.
+const INSTALL_PATH_BAR_HEIGHT: f32 = 28.0;
+
+/// The installer's path bar: the destination and its `Choose…` control share
+/// one dark recessed strip. The button sits inside the bar's right end, flush
+/// with the edge, so the pair reads as a single control group. A destination
+/// longer than the strip is elided with an ellipsis; hovering shows it in full.
+///
+/// Returns whether `Choose…` was clicked this pass.
+fn install_path_bar(ui: &mut Ui, modal_style: &ModalStyle, path: &str) -> bool {
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, INSTALL_PATH_BAR_HEIGHT), Sense::hover());
+    let bar_radius = CornerRadius::same(modal_style.button_radius);
+    // A darker opaque shade of the dialog body: gamma_multiply also dims the
+    // alpha, which would let the body show through the bar.
+    let shaded = modal_style.fill.gamma_multiply(0.72);
+    let bar_fill = Color32::from_rgb(shaded.r(), shaded.g(), shaded.b());
+    ui.painter().rect_filled(rect, bar_radius, bar_fill);
+    ui.painter().rect_stroke(
+        rect,
+        bar_radius,
+        modal_style.stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    // The embedded button is inset by the bar's 1 px border so its hover fill
+    // never paints over the outline; its right corners follow the bar's.
+    let choose_label = "Choose…";
+    let label_layout = TextStyle::sized(modal_style.button_text, modal_style.button_text_size);
+    let choose_width = (label_layout.layout(ui, choose_label).size().x + 24.0).max(68.0);
+    let inner_radius = modal_style.button_radius.saturating_sub(1);
+    let choose_style = ButtonStyle::new(label_layout)
+        .fills(
+            Color32::TRANSPARENT,
+            modal_style.button_fill,
+            modal_style.button_fill,
+        )
+        .corner_radius(CornerRadius {
+            nw: 0,
+            ne: inner_radius,
+            sw: 0,
+            se: inner_radius,
+        })
+        .padding(vec2(12.0, 0.0))
+        .height(INSTALL_PATH_BAR_HEIGHT - 2.0);
+    let button_rect = Rect::from_min_max(
+        pos2(rect.right() - 1.0 - choose_width, rect.top() + 1.0),
+        pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+    );
+
+    // The path is one line, elided before the button; the tooltip carries the
+    // full destination for a truncated path.
+    let path_rect = Rect::from_min_max(
+        pos2(rect.left() + 10.0, rect.top() + 1.0),
+        pos2(button_rect.left() - 8.0, rect.bottom() - 1.0),
+    );
+    let path_style = TextStyle::sized(modal_style.button_text, modal_style.text_size);
+    let mut job = LayoutJob::simple(
+        path.to_owned(),
+        path_style.font_id(ui.style()),
+        modal_style.button_text,
+        path_rect.width(),
+    );
+    job.wrap = TextWrapping {
+        max_width: path_rect.width(),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        pos2(path_rect.left(), rect.center().y - galley.size().y * 0.5),
+        galley,
+        modal_style.button_text,
+    );
+
+    // A hairline separates the path from the embedded control's hover fill.
+    ui.painter().line_segment(
+        [
+            pos2(button_rect.left(), rect.top() + 6.0),
+            pos2(button_rect.left(), rect.bottom() - 6.0),
+        ],
+        egui::Stroke::new(1.0, modal_style.stroke.color),
+    );
+
+    let choose = ui.put(
+        button_rect,
+        Button::new(choose_label, &choose_style)
+            .id(install_choose_button_id())
+            .width(choose_width)
+            .height(button_rect.height())
+            .align(ButtonAlign::Center),
+    );
+    if !choose.hovered() {
+        let _ = response.on_hover_text(path);
+    }
+    choose.clicked()
 }
 
 /// The post-install confirmation. The task is already done here; dismissing
@@ -2036,6 +2136,24 @@ mod tests {
             walk(&clipped.shape, &mut out);
         }
         out
+    }
+
+    /// Whether the painted run whose source text starts with `prefix` was
+    /// elided to fit its wrap width.
+    fn text_is_elided(output: &FullOutput, prefix: &str) -> bool {
+        fn walk(shape: &egui::Shape, prefix: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => {
+                    text.galley.text().starts_with(prefix) && text.galley.elided
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| walk(shape, prefix)),
+                _ => false,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .any(|clipped| walk(&clipped.shape, prefix))
     }
 
     fn press(pos: Pos2) -> Vec<Event> {
@@ -3134,12 +3252,16 @@ mod tests {
         });
         let mut harness = Harness::new(state);
         let texts = harness.painted_text(Vec::new());
+        let zed = installable_app("zed").expect("zed");
+        let destination = installable_path(zed, std::path::Path::new("/Applications"))
+            .display()
+            .to_string();
         for expected in [
             "Install Zed",
             "Latest stable version: 1.33.0",
             "Download size: 50.0 MB",
             "License: GPL-3.0",
-            "/Applications/Zed.app",
+            destination.as_str(),
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -3155,6 +3277,118 @@ mod tests {
                     generation: 7,
                 }
             )]
+        );
+    }
+
+    /// The install destination is a dark strip with the Choose control merged
+    /// into its right end, not a bare path line beside a separate button.
+    #[test]
+    fn the_setup_dialog_shows_the_destination_as_a_dark_bar_with_choose_inside() {
+        let mut state = EditorState::new();
+        state.external_launchers.install = InstallState::Preparing(InstallPreparation {
+            generation: 7,
+            app_id: "zed",
+            destination_dir: std::path::PathBuf::from("/Applications"),
+            release: Some(sample_release()),
+            error: None,
+        });
+        let mut harness = Harness::new(state);
+        // Past the modal's fade-in so the painted fills are the settled
+        // colours (the menu tests jump the clock for the same reason).
+        harness.time += 2.0;
+        let output = harness.frame_output(Vec::new());
+        let modal_style = ModalStyle::dark();
+        let shaded = modal_style.fill.gamma_multiply(0.72);
+        let bar_fill = Color32::from_rgb(shaded.r(), shaded.g(), shaded.b());
+        let painted = {
+            let mut painted = Vec::new();
+            for clipped in &output.shapes {
+                flatten(&clipped.shape, &mut painted);
+            }
+            painted
+        };
+        let bar = *painted
+            .iter()
+            .find(|painted| painted.fill == bar_fill)
+            .expect("the destination bar is painted as a dark strip");
+        assert!(
+            bar.fill.r() < modal_style.fill.r(),
+            "the path bar must read darker than the dialog body"
+        );
+
+        let texts = text_rects(&output);
+        let zed = installable_app("zed").expect("zed");
+        let destination = installable_path(zed, std::path::Path::new("/Applications"))
+            .display()
+            .to_string();
+        let (_, path_rect) = texts
+            .iter()
+            .find(|(text, _)| text == &destination)
+            .cloned()
+            .expect("the destination is painted");
+        let (_, choose_rect) = texts
+            .iter()
+            .find(|(text, _)| text == "Choose…")
+            .cloned()
+            .expect("the choose label is painted");
+        assert!(
+            bar.rect.contains_rect(path_rect) && bar.rect.contains_rect(choose_rect),
+            "both the path and the button belong to the bar: {bar:?}, {path_rect:?}, {choose_rect:?}"
+        );
+        assert!(
+            path_rect.right() <= choose_rect.left(),
+            "the path stops before the embedded button: {path_rect:?}, {choose_rect:?}"
+        );
+        assert!(
+            (choose_rect.center().y - bar.rect.center().y).abs() < 1.0,
+            "the button label is vertically centred in the bar"
+        );
+        let choose = harness
+            .ctx
+            .read_response(install_choose_button_id())
+            .expect("the choose button is laid out");
+        assert!(
+            bar.rect.contains_rect(choose.rect),
+            "the clickable button sits inside the bar: {bar:?}, {:?}",
+            choose.rect
+        );
+    }
+
+    /// A destination longer than the strip is elided with an ellipsis so it
+    /// never runs under the Choose button.
+    #[test]
+    fn a_long_destination_is_elided_before_the_choose_button() {
+        let long_destination = std::path::PathBuf::from(
+            "/Users/someone/Projects/a-really-long-install-directory-name/Applications",
+        );
+        let mut state = EditorState::new();
+        state.external_launchers.install = InstallState::Preparing(InstallPreparation {
+            generation: 7,
+            app_id: "zed",
+            destination_dir: long_destination,
+            release: Some(sample_release()),
+            error: None,
+        });
+        let mut harness = Harness::new(state);
+        let output = harness.frame_output(Vec::new());
+        let texts = text_rects(&output);
+        let (_, path_rect) = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("/Users/someone/Projects"))
+            .cloned()
+            .expect("the long destination is painted");
+        let (_, choose_rect) = texts
+            .iter()
+            .find(|(text, _)| text == "Choose…")
+            .cloned()
+            .expect("the choose label is painted");
+        assert!(
+            text_is_elided(&output, "/Users/someone/Projects"),
+            "a destination wider than the bar is elided with an ellipsis"
+        );
+        assert!(
+            path_rect.right() <= choose_rect.left(),
+            "the elided path stays clear of the button: {path_rect:?}, {choose_rect:?}"
         );
     }
 

@@ -60,7 +60,7 @@ pub use external_launchers::{
     InstallPhase, InstallPreparation, InstallRelease, InstallState, InstallTask, InstallableApp,
     LauncherKey, LauncherProgram, LauncherSettings, LauncherSource, LauncherTarget,
     MissingPrograms, PendingAsk, ResolvedTarget, default_install_directory, install_supported,
-    installable_app, installable_apps, installable_path, sniffed_editor,
+    installable_app, installable_apps, installable_path, installable_root, sniffed_editor,
 };
 pub use game::{GameAction, GameState, PlayMode};
 pub use panel::{PanelId, PanelInstanceId};

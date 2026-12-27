@@ -28,6 +28,24 @@
 > **2026-12-24 二轮追补（已落地）**：`NSWorkspace` 启动回调里补一次显式
 > `yieldActivation` → `activate`；家族显示名按 `_` 分词；同 id 的 `project_asset`
 > 可省略 `asset_type`。详见 §17.1、§17.3。
+>
+> **2026-12-27 Windows 自定义安装位置（已落地）**：检测器在默认目录与 `PATH` 之间读取 Windows Uninstall 注册表项的
+> `InstallLocation`，安装到其他盘符/自定义目录的 Blender、Krita、Zed 等也能被嗅探；独立安装优先于 Steam 托管副本，
+> 同类的多个版本取最新。详见 §18。
+>
+> **2026-12-27 Windows 图标（已落地）**：修复并发提取时 shell 图标调用失败、导致检测到的应用一直显示占位字母的问题；
+> 同时清掉非 macOS 构建里 `install.rs` 的 dead-code 警告。详见 §19。
+>
+> **2026-12-27 Windows 一键下载安装（已落地）**：Zed / Blender / Krita / Audacity 的 `Install…` 在 Windows 上可用：
+> 现查各家官方 Windows 产物与官方 SHA-256、静默安装（Inno / WiX MSI / NSIS）、按应用提权（UAC）、按厂商布局记录安装后的
+> 可执行文件并自动重新 Detect。详见 §20。
+>
+> **2026-12-27 安装路径栏（已落地）**：安装设置弹窗的 `Install to` 改为一条深色内凹路径栏，`Choose…` 内嵌在栏的右端；
+> 长路径单行省略号截断、悬停显示完整路径。详见 §15.3、§20.1。
+>
+> **2026-12-27 自定义安装目录语义（已落地）**：`Choose…` 选择的是存放应用自身文件夹的目录；Windows 在所选目录下创建
+> 厂商安装文件夹（Zed → `Zed`、Blender → `Blender Foundation\Blender`、Krita → `Krita (x64)`、Audacity → `Audacity 4`），
+> 安装器的根目录（`INSTALL_ROOT` / `/DIR=` / `/D=`）指向该子文件夹。详见 §20.1。
 
 ## 1. 需求与已拍板项
 
@@ -255,7 +273,7 @@ pub enum ExternalLaunchersEffect {
 - 候选表是数据，顺序即优先级：Cursor / VS Code / VS Code Insiders / Zed / Windsurf / IntelliJ IDEA / Fleet / RustRover。
 - 候选按平台给一组 `CandidateTarget`：`AppBundle(path)` / `Path(path)` / `Cli(name)`；按顺序检查，取第一个命中。
 - macOS 先用 `/Applications`、`~/Applications` 的 bundle；再查 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.cargo/bin` 和 `PATH`。**不假设 GUI 进程有 shell PATH**。
-- Windows 先查 `%LOCALAPPDATA%`、`%ProgramFiles%` 等固定路径，再查 `PATH` + `PATHEXT`；**不依赖 `%USERNAME%` 字符串模板**。
+- Windows 先查 `%LOCALAPPDATA%`、`%ProgramFiles%` 等固定路径，再查 Uninstall 注册表项的 `InstallLocation`（覆盖装在其他盘符/自定义目录的应用，见 §18），最后查 `PATH` + `PATHEXT`；**不依赖 `%USERNAME%` 字符串模板**。
 - Linux 先查固定路径（`/usr/bin`、`/usr/local/bin`、`/snap/bin`、`/opt/...`），再查 `PATH`。
 - 只做文件存在性/可执行性检查，**不再跑 `--version`**（慢、Windows 闪窗、GUI app 可能无 CLI 输出）；工作线程 `external-launchers-detect`。
 - 结果只在内存；不落盘。
@@ -447,8 +465,11 @@ impl Asset for Texture {}
   检测正在跑时显示 `Checking…`（避免把正在检测的已装应用误显示成可安装），手动 Detect 期间也不可点 Install。
 - 点 `Install…` → `InstallRequested` → core 进入 `InstallState::Preparing`，弹窗前先向该软件官方源查最新稳定版
   （`ResolveInstall` effect、`external-launchers-install-release` 工作线程）。
-- 设置弹窗显示软件/组/官方来源、最新稳定版、下载大小、许可、最终 `.app` 路径；默认位置 `/Applications`，
-  `Choose…` 用 `rfd` 选目录。底部 `Cancel` / `Download and Install`；元数据失败显示原因、`Retry`、`Cancel`。
+- 设置弹窗显示软件/组/官方来源、最新稳定版、下载大小、许可；最终路径显示在 `Install to` 下的深色路径栏里，
+  `Choose…` 内嵌在栏的右端（过长路径单行省略号截断，悬停显示完整路径），点 `Choose…` 用 `rfd` 选目录。
+  所选目录是存放应用自身文件夹的上级目录：macOS 直接把 `.app` 放进该目录，Windows 在该目录内创建应用自己的文件夹
+  （`Zed`、`Blender Foundation\Blender`、`Krita (x64)`、`Audacity 4`），路径栏始终显示最终 `.app` / exe 路径。
+  底部 `Cancel` / `Download and Install`；元数据失败显示原因、`Retry`、`Cancel`。
 - 点 `Download and Install` 后弹窗立即关闭，core 进入 `InstallState::Active`，效果 `Install` 启动
   `external-launchers-install` 工作线程。对应行改为下载进度条（已下载/总大小/百分比）、`Verifying…`、`Installing…`，
   始终可 `Cancel`。一次只能有一个 Preparing/Active；其他 `Install…` 按钮禁用。
@@ -459,7 +480,7 @@ impl Asset for Texture {}
   取消会设置取消信号并丢弃任务，旧 generation 的进度/完成 action 被忽略。
 - 任务状态在 `EditorState::external_launchers.install`，不在面板实例里：关闭 External Launchers 面板、切 tab、做别的事
   都不影响下载；重新打开面板看到同一状态。退出编辑器会取消任务；v1 不跨重启续传，也不自动更新/卸载。
-- 平台范围：目录应用只在 `install_supported()`（当前 macOS）可安装；其他平台仍显示未安装条目但没有安装按钮。
+- 平台范围：目录应用只在 `install_supported()` 为真的平台可安装（本段交付时为 macOS；2026-12-27 起 Windows 也可安装，见 §20）；其他平台仍显示未安装条目但没有安装按钮。
   Windows/Linux 的官方安装器/包格式未在本次交付中承诺。
 
 ### 15.4 版本信息、官方源与校验
@@ -606,3 +627,125 @@ app 后回来），也触发一次。连续可见的帧不轮询，用户之前�
 External Launchers 的家族显示名不再只把首字母大写：`family_label` 按 `_` 分词后逐词首字母大写，
 所以 `audio_source` 显示为 **Audio Source**，`mesh_asset` 显示为 **Mesh Asset**。id 保持稳定的
 snake_case 词汇，不增加第二份显示名表。
+
+## 18. 追补：Windows 自定义安装位置的嗅探（2026-12-27）
+
+**现象**：Windows 机器上 Blender 5.2.2 装在 `D:\Blender\`、Krita 5.3.4.1 装在 `D:\Krita (x64)\`（Zed 在 `D:\Zed\`），
+External Launchers 没有检测到 Blender / Krita，只显示可安装目录里的 `Not installed`。
+
+**原因**：Windows 候选表只探测 `%ProgramFiles%` / `%LOCALAPPDATA%` 下的默认目录和 `PATH`；这两个程序都不在默认目录，
+安装器也没有把 `blender.exe` / `krita.exe` 加进 `PATH`，用户级 `external_launchers.toml` 又不存在，固定路径全部落空。
+安装器把真实位置写在 Windows 的 Uninstall 注册表项里（`DisplayName`、`DisplayVersion`、`InstallLocation`、`UninstallString`），
+检测器之前没有读它。
+
+**修复**：
+- `kairos_editor_platform::external_apps::registered_apps()`（`external_apps/registry.rs`，`Win32_System_Registry`）读取
+  `HKLM` / `HKCU` 的 `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` 的 64/32 位视图，返回带 `InstallLocation` 的条目；
+  缺键、坏值、非绝对路径都跳过，不影响检测。
+- `detect.rs` 的 Windows 候选表在固定默认目录之后、`PATH` 之前，按 `DisplayName` 匹配候选（VS Code 与 Insiders 分开），
+  用 `InstallLocation` + 每个应用的相对可执行文件名生成探测路径（Blender `blender.exe`；Krita `bin\krita.exe` / `krita.exe`；
+  Audacity `Audacity.exe` / `bin\Audacity.exe`；Zed `Zed.exe`；IDE 同理）。
+- 同一应用有多条注册表记录时：独立安装排在 Steam 托管副本之前（`UninstallString` 指向 `steam.exe` 或路径含 `steamapps`），
+  同类按 `DisplayVersion` 数字从新到旧；本机同时有 Steam Blender 5.3.1 与独立 Blender 5.2.2 时选择后者。
+- 仍然只检查文件存在性，不启动子进程；工作线程不变。`Choose program…` / 用户覆盖路径保持原样。
+
+**本机验证（2026-12-27）**：检测结果 `Zed -> D:\Zed\Zed.exe`、`Blender -> D:\Blender\blender.exe`、
+`Krita -> D:\Krita (x64)\bin\krita.exe`。新增 Windows 单测覆盖：注册表安装位置映射与独立版优先、版本排序、显示名匹配、
+临时目录中仅靠注册表位置被检测到。
+
+## 19. 追补：Windows 检测到的应用没有图标与编译警告（2026-12-27）
+
+**现象**：Windows 上检测到 Blender / Krita 后，External Launchers 的检测行只有首字母占位块，没有真实图标
+（Zed 有时正常）。
+
+**原因**：`AppIcons` 为每个检测到的应用各起一个 `external-launcher-icon` 工作线程并发调用 `SHGetFileInfoW`。
+多个新线程同时首次调用这个 shell API 时并不可靠，部分调用会直接失败（本机复现：3 个并发线程中 2 个返回 `None`）；
+`AppIcons` 又把提取失败记为 `Failed` 永久缓存，于是整个会话都显示占位字母。单独或串行调用时全部成功。
+
+**修复**（`kairos_editor_platform/src/external_apps/icons.rs`，Windows 分支）：
+- 提取入口用 `CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)` 进入 COM 单线程套间，
+  成功时在 `Drop` 里配对 `CoUninitialize`；
+- 进程级互斥锁串行化 `icon_bytes` 的 shell 调用（仍在后台工作线程执行，不阻塞 UI）；
+- 新增并发回归测试：8 轮 × 4 个线程同时提取系统 `cmd.exe` 的图标，全部必须返回非空图标数据。
+
+**本机验证（2026-12-27）**：Blender 图标解出 48×48、可见像素 1412；Krita 1318；Zed 2243。连续 10 轮 × 3 线程并发提取全部成功。
+
+**编译警告**：`kairos_editor_app/src/external_launchers/install.rs` 的 `MAX_RESPONSE_BYTES` 与 `valid_version`
+只被发布源解析使用，非 macOS 目标曾报 `dead_code`；当时按 `target_os = "macos"` 条件编译。
+Windows 安装支持落地后改为 `any(target_os = "macos", target_os = "windows")`
+（`version_after` 同时被跨平台单测使用，按 `any(target_os = "macos", target_os = "windows", test)` 编译，见 §20）。
+`cargo check --workspace --all-targets` 零警告。
+
+## 20. 追补：Windows 一键下载安装（2026-12-27）
+
+**范围**：四个目录应用（Zed / Blender / Krita / Audacity）在 Windows 上也有完整的
+`Install… → 解析官方发布 → Download and Install → 校验 → 静默安装 → 写入 installed_apps → 重新 Detect` 链路。
+Linux 仍只保留共享模型与目录行；`install_supported()` 现在是 `cfg!(any(target_os = "macos", target_os = "windows"))`。
+
+### 20.1 官方来源、校验、静默参数与落点
+
+| 应用 | Windows 官方资产 | 校验锚点 | 安装引擎与静默参数 | 默认目录 → 记录的可执行文件 |
+|---|---|---|---|---|
+| Zed | `cloud.zed.dev/releases/stable/latest/asset?asset=zed&os=windows&arch=<x86_64\|aarch64>` → GitHub `zed-industries/zed` 的 `Zed-<arch>.exe` | GitHub Release 资产页的 SHA-256 | Inno Setup：`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="<dir>"`；按用户安装，不提权（若 Windows 要求提权则回退 `runas`） | `%LOCALAPPDATA%\Programs\Zed\Zed.exe` |
+| Blender | `builder.blender.org/download/daily/?format=json&v=2` 中 `platform=windows`、`file_extension=msi`、`release_cycle=stable`、`risk_id=stable`；x64 优先 `-windows.x64` 资产（架构别名 `amd64`/`x64` 取官方 x64 命名），arm64 取 `-windows.arm64` | API 的 `checksum`（SHA-256）与 `file_size` | WiX MSI：`msiexec.exe /i <msi> /qn /norestart /L*v <log> INSTALL_ROOT="<dir>"`；`runas` 提权 | `%ProgramFiles%\Blender Foundation\Blender\blender.exe` |
+| Krita | `krita.org/en/download/` 的推荐稳定版 `Download Krita <version>` → `https://download.kde.org/stable/krita/<v>/krita-x64-<v>-setup.exe`（仅 x86_64） | 同 URL `.sha256` | NSIS：`/S /D=<dir>`（`/D=` 必须是最后一个参数且不加引号，路径含空格也如此）；`runas` 提权 | `%ProgramFiles%\Krita (x64)\bin\krita.exe` |
+| Audacity | `audacityteam.org/download/` 的 `Current version:` → GitHub `audacity/audacity` 的 `audacity-win-<v>-<x86_64\|arm64>.msi` | Release `CHECKSUMS.txt` 的 SHA-256 与长度 | WiX MSI：同 Blender（`INSTALL_ROOT="<dir>"`）；`runas` 提权 | `%ProgramFiles%\Audacity 4\bin\Audacity4.exe` |
+
+- **不硬编码版本、URL 或哈希**：每次安装现查厂商元数据（`resolve_release` 在 Windows 与 macOS 共用解析器，
+  按平台选择资产名/后缀/架构拼写）。
+- **先校验后执行**：下载到 `kairos-install-*` 临时目录 → SHA-256 与官方值比较（以及可选的字节数比较）→ 通过后才调用安装器。
+  安装器文件名从官方 URL 末段取得并拒绝路径穿越/查询串。
+- **提权与等待**（`kairos_editor_platform::external_apps::installer::run_installer`）：
+  `ShellExecuteExW` 以 `open`（Zed，按用户）或 `runas`（MSI、Krita；UAC 提示一次）启动，`SEE_MASK_NOCLOSEPROCESS`
+  等安装器退出并读取退出码；MSI 退出码 `0` / `3010` / `1641` 视为成功（`3010`/`1641` 表示需要重启但应用文件已就位）。
+  UAC 被取消（`ERROR_CANCELLED`）给出明确的可见错误；`ERROR_ELEVATION_REQUIRED` 会自动改用 `runas` 重试一次。
+- **安装成功的判据**：`installable_path(app, destination_dir)` 指向的可执行文件真实存在；否则报
+  “installer finished but … was not created”。成功后沿用既有 `InstallSucceeded`：把该 exe 路径写入
+  `settings.installed_apps`，发 `Detect`；检测器 `with_installed_paths` 把它放在候选探测首位，
+  Uninstall 注册表和固定目录探测也能独立找到（`detect.rs` 补了 Audacity 4 的 `bin\Audacity4.exe` 与
+  Blender 无版本目录 `Blender Foundation\Blender\blender.exe`）。
+- **默认目录与最终路径**：`INSTALLABLE_APPS` 的 `windows_install_dir` / `windows_exe` / `windows_per_user`
+  定义 Windows 厂商布局。`default_install_directory(app)` 返回存放应用自身文件夹的默认上级目录：Windows 为
+  `%LOCALAPPDATA%\Programs`（Zed）或 `%ProgramFiles%`（其余三个），macOS 为 `/Applications`。
+  `installable_root(app, dir)` 返回该目录下应用自己的安装文件夹：Windows 为 `dir/windows_install_dir`
+  （`D:\Apps\Zed`、`D:\Apps\Blender Foundation\Blender`、`D:\Apps\Krita (x64)`、`D:\Apps\Audacity 4`），
+  macOS 为 `dir/<bundle_name>.app`；`installable_path(app, dir)` 返回其下的最终可执行文件（macOS 即该 `.app`）。
+  安装 worker 把 `installable_root` 传给 `INSTALL_ROOT` / `/DIR=` / `/D=`，所以选择 `D:\Apps` 时 Audacity 落在
+  `D:\Apps\Audacity 4\bin\Audacity4.exe`，不会把 `bin/` 等文件直接摊在 `D:\Apps`。设置弹窗的 “Install to” 和完成弹窗
+  显示最终 exe 路径；`Choose…` 选择的是上级目录。
+- **安装路径栏（2026-12-27 追补）**：设置弹窗的 `Install to` 下不再是裸文本 + 独立按钮，而是一条深色内凹路径栏
+  （由共享 `ModalStyle.fill` 派生的不透明深色 + 1 px 描边，深浅色模式自动适配，不新增皮肤 token）；`Choose…`
+  内嵌在栏右端，与路径之间以 1 px 竖线分隔，悬停/按下有填充反馈；过长路径单行省略号截断，悬停显示完整路径。
+  `install_path_bar` 的回归测试断言：路径栏比弹窗底色暗、路径与按钮文字都在栏内、按钮可点击区域包在栏内、
+  长路径确实被 elide 且不超过按钮左缘。
+- **安装过程的取消**：下载/校验阶段仍可在工作线程分块边界立即取消；一旦进入提权安装阶段，取消会等待安装器进程退出，
+  不强行终止 Windows Installer/安装器（UI 仍保持响应）。
+- **提示文案**：Windows 上对需要提权的应用，设置弹窗显示
+  “Windows will ask for administrator permission (UAC) before installing.”。
+
+### 20.2 同时修复
+
+- Windows HTTPS 请求此前用 ureq 的 `native-tls`（SChannel）但根证书仍是默认 webpki 集合，实际请求会失败：
+  `native-tls: unable to find any user-specified roots in the final cert chain`。`tls_config()` 现在显式
+  `RootCerts::PlatformVerifier`，由 Windows 证书store 校验。
+- COM 单线程套间抽到 `kairos_editor_platform/src/external_apps/com.rs`，图标提取与安装 worker 共用同一 RAII 守卫。
+
+### 20.3 验证（2026-12-27）
+
+- **实网元数据**：`resolve_each_official_release`（`--ignored`）在本机解析出
+  Zed 1.33.0（`Zed-x86_64.exe`，71,222,488 字节）、
+  Blender 5.3.1（`blender-5.3.1-…-windows.x64-release.msi`，383,524,864 字节）、
+  Krita 5.3.5（`krita-x64-5.3.5-setup.exe`，165,679,320 字节）、
+  Audacity 4.0.2（`audacity-win-4.0.2-x86_64.msi`，49,823,744 字节）；哈希与厂商页面/winget 清单一致。
+- **MSI 结构核对**：用 WindowsInstaller COM 读取 Blender 5.3.1 与 Audacity 4.0.2 的 MSI：
+  两者都以 `INSTALL_ROOT` 为安装目录属性；Blender 的 `blender.exe` 在 `INSTALL_ROOT` 根，
+  Audacity 的 `Audacity4.exe` 在 `INSTALL_ROOT\bin`。对 Audacity MSI 实际执行
+  `msiexec /a … TARGETDIR=<temp>` 管理解包，产物确为 `Audacity 4\bin\Audacity4.exe`。
+- **自动测试**：app 的 `external_launchers::install` 14 项（新增 Windows 静默参数/引号规则/文件名约束/
+  Blender 资产选择/Windows 资产命名/自定义目录下三种安装器均指向应用子文件夹）；core 新增 Windows 默认上级目录、
+  自定义目录创建应用子文件夹测试；
+  platform 新增 `run_installer` 对隐藏 `cmd.exe` 的真实 `ShellExecuteExW` 启动-等待-退出码测试；
+  component 外部启动器 55 项通过（含 setup 弹窗与安装路径栏）。`cargo check --workspace --all-targets` 零警告。
+- **未执行的真实安装**：本机已有用户的 Zed / Blender / Krita，且提权安装需要 UAC 交互并会改动系统，
+  未在本机实际跑四款应用的提权端到端安装；`KAIROS_LIVE_INSTALL_APP=audacity cargo test -p kairos_editor_app --bin kairos_editor_app live_install_smoke -- --ignored`
+  可在允许 UAC 的测试环境跑真实下载-校验-安装（安装到临时目录下的应用文件夹）。

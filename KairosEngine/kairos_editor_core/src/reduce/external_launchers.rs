@@ -74,7 +74,7 @@ pub(super) fn reduce(state: &mut EditorState, action: ExternalLaunchersAction) -
             slice.install = InstallState::Preparing(InstallPreparation {
                 generation,
                 app_id: app.id,
-                destination_dir: default_install_directory(),
+                destination_dir: default_install_directory(app),
                 release: None,
                 error: None,
             });
@@ -797,7 +797,10 @@ mod tests {
             panic!("an install request opens the setup state");
         };
         assert_eq!(preparation.app_id, "zed");
-        assert_eq!(preparation.destination_dir, default_install_directory());
+        assert_eq!(
+            preparation.destination_dir,
+            default_install_directory(installable_app("zed").expect("zed"))
+        );
         assert!(preparation.release.is_none());
         assert!(preparation.error.is_none());
         assert_eq!(state.external_launchers.next_install_generation, 1);
@@ -954,7 +957,8 @@ mod tests {
                 generation,
             },
         );
-        let destination = default_install_directory().join("Zed.app");
+        let zed = installable_app("zed").expect("zed");
+        let destination = installable_path(zed, &default_install_directory(zed));
         assert!(matches!(
             state.external_launchers.install,
             InstallState::Completed { generation: completed, .. } if completed == generation
