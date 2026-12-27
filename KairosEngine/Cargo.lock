@@ -3121,6 +3121,7 @@ version = "0.2.0"
 dependencies = [
  "egui",
  "inventory",
+ "kairos_asset",
  "kairos_color",
  "kairos_editor_asset_library",
  "kairos_editor_component_macros",
@@ -3147,6 +3148,7 @@ dependencies = [
 name = "kairos_editor_core"
 version = "0.2.0"
 dependencies = [
+ "kairos_asset",
  "kairos_color",
  "kairos_editor_asset_library",
  "kairos_editor_paths",

@@ -81,6 +81,13 @@ pub struct ProjectView {
     /// Draw dot files and companion sidecars (`.meta`). They are in the tree;
     /// this only decides whether they are drawn (M2/M5).
     pub show_hidden: bool,
+    /// Whether the Project panel's search also includes matching entries from
+    /// the bound Asset Libraries (on by default). Runtime-only view intent like
+    /// [`Self::show_hidden`]: the toolbar button keeps its state when the
+    /// search is cleared and when the panel is closed and reopened, while the
+    /// value itself is not written to disk (D13). It only affects results while
+    /// the search has an effective term.
+    pub include_libraries: bool,
     /// Left column's fraction of the panel's width (D1: the splitter exists
     /// from the first day because the right pane is part of the layout). The
     /// splitter clamps it to `0.15..=0.6`; the default matches the design.
@@ -107,6 +114,7 @@ impl Default for ProjectView {
             anchor: None,
             sort: SortKey::Name,
             show_hidden: false,
+            include_libraries: true,
             tree_split: 0.28,
             content_icon_size: CONTENT_ICON_DEFAULT,
         }

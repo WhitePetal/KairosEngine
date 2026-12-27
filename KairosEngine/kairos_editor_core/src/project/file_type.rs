@@ -56,6 +56,11 @@ pub struct FileType {
     /// "the generic file icon": a family whose artwork has not been committed
     /// yet still draws.
     pub icon: &'static str,
+    /// The durable project-asset type this family carries, when it is a
+    /// `project_asset` family. Search uses it together with the family id,
+    /// extensions and aliases so `t:` asks the same question on project files
+    /// and on Asset Library entries.
+    pub asset_type: Option<&'static str>,
     /// A sidecar of another file (`.meta`): kept out of the tree unless hidden
     /// files are shown, and moved/renamed/deleted with its owner.
     pub companion: bool,
@@ -237,6 +242,7 @@ fn file_type_from(def: &FileFamilyDef) -> FileType {
         extensions: def.extensions,
         search_aliases: def.search_aliases,
         icon: def.icon,
+        asset_type: def.asset_type,
         companion: def.role == FileFamilyRole::Companion,
         thumbnail: def.thumbnail,
         delete_confirm: def.delete_confirm,
@@ -430,6 +436,7 @@ mod tests {
                 extensions: &["gz"],
                 search_aliases: &[],
                 icon: "",
+                asset_type: None,
                 companion: false,
                 thumbnail: false,
                 delete_confirm: true,
@@ -441,6 +448,7 @@ mod tests {
                 extensions: &["tar.gz"],
                 search_aliases: &[],
                 icon: "",
+                asset_type: None,
                 companion: false,
                 thumbnail: false,
                 delete_confirm: true,
@@ -569,6 +577,7 @@ mod tests {
             extensions: &["foo"],
             search_aliases: &[],
             icon: "",
+            asset_type: None,
             companion: false,
             thumbnail: false,
             delete_confirm: false,
@@ -617,6 +626,7 @@ mod tests {
             assert_eq!(row.id, def.id);
             assert_eq!(row.extensions, def.extensions);
             assert_eq!(row.search_aliases, def.search_aliases);
+            assert_eq!(row.asset_type, def.asset_type);
             assert_eq!(row.icon, def.icon);
             assert_eq!(row.companion, def.role == FileFamilyRole::Companion);
             assert_eq!(row.thumbnail, def.thumbnail);

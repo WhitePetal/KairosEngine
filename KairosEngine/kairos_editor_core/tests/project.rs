@@ -1162,6 +1162,23 @@ fn set_show_hidden_writes_the_view() {
     assert!(!state.project.view.show_hidden);
 }
 
+#[test]
+fn set_include_libraries_writes_the_project_view() {
+    let mut state = scanned_state();
+    assert!(
+        state.project.view.include_libraries,
+        "Asset Libraries search inclusion is on by default"
+    );
+
+    let effects = view_action(&mut state, ProjectAction::SetIncludeLibraries(false));
+    assert!(effects.is_empty());
+    assert!(!state.project.view.include_libraries);
+
+    let effects = view_action(&mut state, ProjectAction::SetIncludeLibraries(true));
+    assert!(effects.is_empty());
+    assert!(state.project.view.include_libraries);
+}
+
 /// The toolbar collapses rows, not the user's place: active and selection stay.
 #[test]
 fn collapse_all_keeps_active_and_selection() {

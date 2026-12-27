@@ -9,7 +9,9 @@ Project 面板（`kairos_editor_component/src/panels/project`）左树的行图�
 | `file.png` | 文件（未注册类型的回退图标；按类型图标见下节） | `d_DefaultAsset Icon`（dark skin） |
 | `eye_open.png` | 工具栏「隐藏文件」开：隐藏项显示 | `d_scenevis_visible@2x`（dark skin） |
 | `eye_crossed.png` | 工具栏「隐藏文件」关：dot 文件/`.meta` 被过滤 | `d_scenevis_hidden@2x`（dark skin） |
-| `light/*.png` | 上面五张的 light skin 版 | `Folder Icon` / `FolderOpened Icon` / `DefaultAsset Icon` / `scenevis_visible@2x` / `scenevis_hidden@2x` |
+| `asset_libraries_on.png` | 工具栏「Asset Libraries」搜索开关开：三本书+书架 | 项目原创，`scripts/generate_project_toolbar_icons.py` 绘制 |
+| `asset_libraries_off.png` | 工具栏「Asset Libraries」搜索开关关：书架加斜杠（与 `eye_crossed.png` 同款斜杠） | 项目原创，`scripts/generate_project_toolbar_icons.py` 绘制 |
+| `light/*.png` | 上面六张的 light skin 版（`asset_libraries` 为项目原创） | `Folder Icon` / `FolderOpened Icon` / `DefaultAsset Icon` / `scenevis_visible@2x` / `scenevis_hidden@2x` |
 
 眼睛开态的编辑器原图比叉眼淡约三成，而「隐藏文件」开着时按钮段会点亮相隔的激活底色：原图在
 这个状态下会退到背景后面。因此两张 `eye_open.png` 的 alpha 统一乘 1.45，RGB 统一成该皮肤的
@@ -18,6 +20,16 @@ Project 面板（`kairos_editor_component/src/panels/project`）左树的行图�
 
 展开/收起三角不在这里：它由 `kairos_editor_widgets::tree` 按 `TreeStyle` 直接绘制（矢量、跟 DPI 走），
 不占纹理。
+
+`asset_libraries_on.png` / `asset_libraries_off.png` 及 `light/` 版是项目原创的 32×32 RGBA
+工具栏图标：三本书（两本竖放、一本向右斜靠）立在书架上；off 版按 `eye_crossed.png` 的
+方式加一条带留白的斜杠。dark 版 on/off 白墨峰值 alpha 130/115、light 版黑墨峰值 alpha
+107/99，与 hidden eye 的 on/off（129/115、107/99）对齐，16 px 显示时是同一个视觉重量。
+修改 `scripts/generate_project_toolbar_icons.py` 的几何后从仓库根重新生成：
+
+```sh
+python scripts/generate_project_toolbar_icons.py
+```
 
 ## 按类型的行图标（M3 / T16）
 

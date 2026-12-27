@@ -154,6 +154,10 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             state.project.view.show_hidden = show_hidden;
             Vec::new()
         }
+        ProjectAction::SetIncludeLibraries(include_libraries) => {
+            state.project.view.include_libraries = include_libraries;
+            Vec::new()
+        }
         ProjectAction::TagFilesChanged { files } => {
             state.project.tags.pending.extend(files);
             drive_tag_load(&mut state.project)

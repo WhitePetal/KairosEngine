@@ -94,15 +94,45 @@ pub(crate) fn toolbar_eye_rect(row: Rect, style: &ProjectStyle) -> Rect {
     )
 }
 
+/// Where the permanent Asset Libraries toggle sits: an icon-only square
+/// immediately left of the hidden-files eye, with its own rule closing the
+/// search field before it. Like the eye, it is drawn at every panel width.
+pub(crate) fn toolbar_libraries_rect(row: Rect, style: &ProjectStyle) -> Rect {
+    let eye = toolbar_eye_rect(row, style);
+    let side = eye.width();
+    // Buttons sit directly against their 1 px rules (no floating gap): the
+    // shared eye rule closes the toggle's right edge, and the toggle's leading
+    // rule closes its left edge.
+    let right = eye.left() - style.separator_width;
+    Rect::from_min_size(
+        pos2(right - side, row.top()),
+        vec2(side, style.toolbar_height),
+    )
+}
+
 /// The search field's rect inside a toolbar row: its left edge starts just
 /// right of the row's centre and its right edge meets the chrome rule before
-/// the eye, so the field fills the right half of the band. `None` when less
-/// than [`SEARCH_FIELD_MIN_WIDTH`] is left for the query.
+/// the Asset Libraries toggle, so the field fills the right half of the band up
+/// to the toggle group. `None` when less than [`SEARCH_FIELD_MIN_WIDTH`] is
+/// left for the query.
 pub(crate) fn toolbar_search_rect(row: Rect, style: &ProjectStyle) -> Option<Rect> {
+    let libraries = toolbar_libraries_rect(row, style);
+    let right = libraries.left() - style.separator_width;
+    toolbar_search_rect_ending_at(row, style, right)
+}
+
+/// The embedded Library Browser's search field: that toolbar has the hidden
+/// eye but no Asset Libraries toggle, so the field runs to the eye's rule.
+pub(crate) fn toolbar_search_rect_without_libraries(
+    row: Rect,
+    style: &ProjectStyle,
+) -> Option<Rect> {
     let eye = toolbar_eye_rect(row, style);
-    // The rule at `eye.left() - TOOLBAR_RULE_GAP` closes the right-hand group;
-    // the field ends on the rule's left edge (like the Profiler's segments).
-    let right = eye.left() - TOOLBAR_RULE_GAP - style.separator_width;
+    let right = eye.left() - style.separator_width;
+    toolbar_search_rect_ending_at(row, style, right)
+}
+
+fn toolbar_search_rect_ending_at(row: Rect, style: &ProjectStyle, right: f32) -> Option<Rect> {
     let left = row.center().x + SEARCH_CENTER_SHIFT;
     if right - left < SEARCH_FIELD_MIN_WIDTH {
         return None;
@@ -297,7 +327,12 @@ pub(crate) fn hidden_files_toggle(
     show_hidden: bool,
 ) -> bool {
     let eye_rect = toolbar_eye_rect(row, style);
-    toolbar_separator(ui.painter(), row, style, eye_rect.left() - TOOLBAR_RULE_GAP);
+    toolbar_separator(
+        ui.painter(),
+        row,
+        style,
+        eye_rect.left() - style.separator_width,
+    );
     let icon = if show_hidden {
         &style.icons.eye_open
     } else {
@@ -321,6 +356,56 @@ pub(crate) fn hidden_files_toggle(
             .height(style.toolbar_height)
             .icon_tint(tint)
             .selected(show_hidden)
+            .tooltip(tooltip)
+            .id(ui.scope_id().with(id_salt)),
+    )
+    .clicked()
+}
+
+/// The permanent Asset Libraries toggle: an icon-only, full-height toolbar
+/// button matching the hidden-files eye, with its own leading chrome rule.
+///
+/// It is drawn whether or not a search is running; the caller owns the state
+/// (`ProjectView::include_libraries`) and emits its own action. The hidden eye
+/// still draws the rule between this toggle and itself. Returns `true` when
+/// clicked.
+pub(crate) fn libraries_toggle(
+    ui: &mut Ui,
+    style: &ProjectStyle,
+    row: Rect,
+    id_salt: &str,
+    include_libraries: bool,
+) -> bool {
+    let rect = toolbar_libraries_rect(row, style);
+    toolbar_separator(
+        ui.painter(),
+        row,
+        style,
+        rect.left() - style.separator_width,
+    );
+    let icon = if include_libraries {
+        &style.icons.asset_libraries_on
+    } else {
+        &style.icons.asset_libraries_off
+    };
+    let tint = if include_libraries {
+        style.toolbar_icon_active.to_egui()
+    } else {
+        Color32::WHITE
+    };
+    let tooltip = if include_libraries {
+        "Search project assets only"
+    } else {
+        "Include Asset Libraries in search results"
+    };
+    let button_style = toolbar_button_style(style);
+    ui.put(
+        rect,
+        Button::icon_only(icon, style.hidden_icon_size, &button_style)
+            .width(rect.width())
+            .height(style.toolbar_height)
+            .icon_tint(tint)
+            .selected(include_libraries)
             .tooltip(tooltip)
             .id(ui.scope_id().with(id_salt)),
     )

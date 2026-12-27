@@ -189,6 +189,9 @@ pub struct ProjectStyle {
 /// `folder` / `folder_open` / `file` are the tree's row icons; `eye_open` /
 /// `eye_crossed` are the toolbar's hidden-files toggle, Unity's scene-visibility
 /// eye (open = dot files and `.meta` sidecars are shown, crossed = filtered).
+/// `asset_libraries_on` / `asset_libraries_off` are the toolbar's project-original
+/// Asset Libraries toggle: three books on a shelf, and the same icon with a
+/// diagonal slash when Library search inclusion is off.
 ///
 /// The artwork is extracted from the local Unity/Tuanjie editor resources by
 /// `scripts/extract_tuanjie_icons.py` (row icons 64x64, toolbar eye 32x32); the
@@ -202,6 +205,8 @@ pub struct ProjectIcons {
     pub file: String,
     pub eye_open: String,
     pub eye_crossed: String,
+    pub asset_libraries_on: String,
+    pub asset_libraries_off: String,
 }
 
 impl ProjectIcons {
@@ -212,6 +217,10 @@ impl ProjectIcons {
             file: String::from("Preferences/Textures/project/file.png"),
             eye_open: String::from("Preferences/Textures/project/eye_open.png"),
             eye_crossed: String::from("Preferences/Textures/project/eye_crossed.png"),
+            asset_libraries_on: String::from("Preferences/Textures/project/asset_libraries_on.png"),
+            asset_libraries_off: String::from(
+                "Preferences/Textures/project/asset_libraries_off.png",
+            ),
         }
     }
 
@@ -222,17 +231,25 @@ impl ProjectIcons {
             file: String::from("Preferences/Textures/project/light/file.png"),
             eye_open: String::from("Preferences/Textures/project/light/eye_open.png"),
             eye_crossed: String::from("Preferences/Textures/project/light/eye_crossed.png"),
+            asset_libraries_on: String::from(
+                "Preferences/Textures/project/light/asset_libraries_on.png",
+            ),
+            asset_libraries_off: String::from(
+                "Preferences/Textures/project/light/asset_libraries_off.png",
+            ),
         }
     }
 
     /// Every path, in deterministic order, for preloading in `Panel::init`.
-    pub fn all(&self) -> [&str; 5] {
+    pub fn all(&self) -> [&str; 7] {
         [
             &self.folder,
             &self.folder_open,
             &self.file,
             &self.eye_open,
             &self.eye_crossed,
+            &self.asset_libraries_on,
+            &self.asset_libraries_off,
         ]
     }
 }

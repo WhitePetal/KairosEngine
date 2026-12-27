@@ -106,6 +106,20 @@ index。
 `.meta` 和文件重建，再去掉旧索引诊断重扫）而不改内容。普通 Refresh 仍只扫描并核对，
 不会擅自覆盖库中 checked-in 的索引。
 
+## 2026-12-27 补充：ProjectPanel 跨库搜索（M2）
+
+ProjectPanel 的工具栏新增常驻的 `Asset Libraries` 单图标切换按钮（位于搜索栏与 hidden
+eye 之间，两侧有紧贴按钮背景的工具栏分割线，和 hidden-files eye 同一类方形 on/off
+双图标 toggle：开=书架、关=斜杠书架；默认开，状态存在 `ProjectView::include_libraries`，
+清空搜索或重开面板不重置，与 `show_hidden` 一样是运行时 view intent、不落盘）：打开且查询有有效词时，
+项目结果照旧，随后按绑定顺序追加所有已绑定库快照里的匹配 entry。项目与库共用
+`SearchCandidate` 与同一套查询语法；`t:` 同时接受 FileType 家族和稳定 `AssetTypeId`，
+`tag:` 与裸词直接读快照里的 Tag。库搜索只读内存快照，不读盘/联网；`ContentState` 的缓存
+键包含各绑定的 generation + snapshot revision 签名与开关，刷新后旧命中立即失效。未取到
+快照或仍在扫描的库在结果区有状态行，无绑定时有明确提示，不假装成“没有命中”。状态栏写法
+为 `N results · M in libraries`。当前 M2 只做到结果展示与单击选中；导入对话框与
+Import/Reveal/Copy Path 等库结果动作仍留在 M3。
+
 ## 考虑过的替代
 
 - **把库挂成 named `AssetSource` 并直接引用**：运行时、导出、cook 都会依赖库路径，
@@ -134,8 +148,9 @@ index。
   可选），缺失时回退引擎图标。绑定文件问题、操作失败和扫描/索引错误都通过模态错误弹窗
   报告，确认后在错误仍存在期间不再重复弹出。绑定与扫描在 boot 进入 inbox；扫描完成按
   generation 合并。
-- 目前只有 M0 契约与 M1 本地库/绑定，以及 Create Local Library；搜索（M2）、Import（M3）、
-  Update/Publish 本地库（M4）、Git 来源（M5）仍未实现。对已有目录的
-  `Initialize as Library…` 仍留到后续；本阶段能读、能核对索引，测试构造索引验证 stale。
+- M0 契约、M1 本地库/绑定、本地库内嵌浏览器、文件 Tag 与 M2 ProjectPanel 跨库搜索
+  已落地；Import（M3）、Update/Publish 本地库（M4）、Git 来源（M5）仍未实现。对已有
+  目录的 `Initialize as Library…` 仍留到后续；当前能读、能核对索引，测试构造索引验证
+  stale。
 - ADR 0021/0022 的资产身份、`AssetRef` 与单一 `.meta` 模型保持有效；本决定只加
   编辑器侧的发现/导入来源，不改变运行时资产模型。

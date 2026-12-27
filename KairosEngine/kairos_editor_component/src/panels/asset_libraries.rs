@@ -2509,7 +2509,7 @@ mod tests {
         let eye = toolbar::toolbar_eye_rect(row, &project_style);
         for x in [
             create.right() + toolbar::TOOLBAR_RULE_GAP,
-            eye.left() - toolbar::TOOLBAR_RULE_GAP,
+            eye.left() - project_style.separator_width,
         ] {
             assert!(
                 painted.iter().any(|painted| {

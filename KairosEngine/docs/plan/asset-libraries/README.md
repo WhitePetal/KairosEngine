@@ -2,6 +2,22 @@
 
 > **状态**：已拍板（2026-12-22，见 ADR 0023）；设计 v2 按第一轮反馈修订。
 >
+> **跨库搜索（M2，2026-12-27 已落地）**：ProjectPanel 的工具栏新增常驻的
+> **`Asset Libraries`** 单图标切换按钮（位于搜索栏与 hidden eye 之间，两侧有紧贴按钮
+> 背景的工具栏分割线，和 hidden-files eye 同款方形 on/off 双图标 toggle：开=书架、
+> 关=斜杠书架；默认开，状态存在
+> `ProjectView::include_libraries`，随面板关闭/重开保留，运行时态不落盘，只在有有效
+> 搜索词且有已绑定库时生效）。打开后
+> 项目命中仍在先，随后按绑定顺序追加所有已绑定库快照中匹配的 **entry**，每条带库名
+> badge 与文件类型图标；项目四个 SearchScope 仍只筛项目结果。项目与库共用同一套
+> `SearchCandidate` 和查询语法（裸词、`/` 相对路径、`-`、`t:`、`p:`、`tag:`，裸词也
+> 匹配 Tag），`t:` 同时接受 FileType 家族与稳定 `AssetTypeId`。库搜索只读内存快照，
+> 不读盘/联网；缓存键包含已绑定库的 generation/revision 签名与开关，刷新快照后旧命中
+> 立即重建。没有快照/正在扫描的库在结果区显示明确状态行并说明原因，不伪装成“无结果”；
+> 无绑定时提示未绑定。状态栏写 `N results · M in libraries`（N 为总数）。当前库结果
+> 支持单击选中并高亮（不进入项目树/项目选择）；双击 Import、右键 Import/Reveal/Copy
+> Path 等动作留给 M3 Import 一起接。落点见 §8.1–§8.3、§9 与 §11 的 M2。
+>
 > **本地库浏览器（2026-12-25，已落地）**：`Asset Libraries` 面板的 `Entries` 文本列表
 > 已替换为**内嵌的 ProjectPanel 风格 Library Browser**，不新增独立 Panel。按与用户
 > 对齐的范围，本轮做浏览、查找、创建、删除：搜索沿用 ProjectPanel 的语法与控件，
@@ -15,7 +31,7 @@
 > 合并当前项目与已绑定库的 Tag 列表，Library Browser 只读当前库的快照 Tag。
 > Tag 索引是派生的内存数据，Tag 编辑不改变 `EntryDigest`。设计和落点见
 > [docs/plan/file-tags/README.md](../file-tags/README.md)。ProjectPanel 的跨库搜索
-> 尚未实现；接入时库结果沿用 `tag:` 与裸词的 Tag 匹配。
+> 已接入，库结果沿用 `tag:` 与裸词的 Tag 匹配。
 >
 > **本轮修订**：① 不再要求整库镜像——索引与内容分离，远端只取元数据索引，导入时按闭包
 > 取内容；② 硬依赖闭包默认完整、一键导，只有库声明的可选内容才可裁；③ 明确 GUID
@@ -36,7 +52,7 @@
 > Refresh 在详情里。`Create Local Library…` 输入名称后选一个父目录，自动建
 > `<父目录>/<名称>/`（manifest、空索引、`res` 内容根、`scripts/`、默认的引擎图标
 > `icon.png`）并建立本机绑定；不复制引擎工程。库的 `icon` 可选字段（相对库根）用于
-> 列表和详情的图标，缺失时回退引擎图标。M2–M5 与对已有目录的
+> 列表和详情的图标，缺失时回退引擎图标。M3–M5 与对已有目录的
 > `Initialize as Library…` 尚未实现。
 >
 > **本地示例库**：仓库根的
@@ -714,11 +730,17 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
 
 - 搜索框仍是原入口，原四个项目 **SearchScope 完全不变**：`All / In Assets / In Library /
   Selected folder` 只筛项目内结果。
-- 在 Content header（搜索激活时显示 scope 的那一条）加一个独立开关：
-  **`Asset Libraries`**。默认关。开 = 在当前搜索词的项目结果之外，**追加所有已绑定库的
-  匹配条目**，不改变四个 scope 对项目的含义。范围窄到放不下时和没有范围折叠一起进入
-  同一个下拉。
-- 开关与 scope 一样属于面板会话态，不写项目配置、不落盘。它只在**有搜索词**时生效：
+- 在 ProjectPanel 工具栏加一个常驻的 **`Asset Libraries`** 单图标切换按钮（与
+  hidden-files eye 同一类方形工具栏 toggle，位于搜索栏与 hidden eye 之间，搜索栏/按钮
+  与按钮/hidden 之间各有一条紧贴按钮背景的 1 px 工具栏分割线），不随搜索激活/结束显示
+  或隐藏，也不进入 scope 分段。按钮有开/关两枚图标（三本书+书架 / 同图标加斜杠，对齐
+  hidden eye 的 on/off 画法）。默认**开**。开 = 在当前搜索词的项目结果之外，**追加所有已绑定库的
+  匹配条目**，不改变四个 scope 对项目的含义。没有绑定库时不进入跨库模式、不改变普通
+  搜索的计数和状态提示；之后绑定库即可生效。范围窄到放不下时 toolbar 只收起搜索框，
+  该按钮与 hidden eye 仍常驻。
+- 开关状态与 `ProjectView::show_hidden` 同一归属：存在
+  `ProjectView::include_libraries`（运行时 view intent），清空搜索、关闭再打开面板都
+  不重置；和 hidden 一样不写项目配置、不落盘（D13）。它只在**有搜索词**时影响结果：
   空搜索不把库的几千个条目倒进 Content。
 - 库条目是资产，不是目录，所以库搜索不返回「库内文件夹命中」；`t:folder` 只命中项目
   文件夹。v1 不加 `lib:` 语法；将来要按库筛选再加。
@@ -747,6 +769,9 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
 | 双击 / 右键「Import to Project…」 | 打开导入对话框，默认目标目录 = 当前 Content 的目录；不开库文件本体 |
 | 右键「Reveal in Library」 | 只在内容已取回时可用：本地目录里定位库源文件，或定位本机缓存 blob；未取回的远端内容不假装有路径 |
 | 右键「Copy Path」 | 复制库内相对路径 + 库名（不是本机绝对路径） |
+
+2026-12-27：M2 先落地搜索展示与单击选中；双击 Import 对话框、右键 Import / Reveal /
+Copy Path 等动作随 M3 Import 一起接入。
 
 不把库条目加到左树，不动项目树的选择/展开/`ProjectView`。项目里导入后的文件照常显示为
 普通项目资产（也有项目搜索结果）；来源只在库条目与 Inspector 里标。
@@ -805,7 +830,8 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
   默认 **Whole library**，可切到 **Selected folder**。库树没有项目的系统目录，所以不
   画 `All / In Assets / In Library` 这些项目专属 scope。结果平铺在 Content；左树
   仍保持完整；双击文件夹结果导航并清空搜索。
-  这是选中库内的浏览搜索，不是 §8.2 的 ProjectPanel「带库搜索」开关（M2）。
+  这是选中库内的浏览搜索，不是 §8.2 的 ProjectPanel「带库搜索」开关（M2 已于
+  2026-12-27 落地）。
 - 单击树行选中并更新当前目录（文件 → 父目录），双击文件夹导航/清空搜索；
   Content 中单击只改选择。Ctrl/Cmd-click 与 Shift-click 走和 ProjectPanel 相同的
   选择手势（树行用可见行范围，Content 按自己的可见顺序）。文件双击打开、任意重命名、
@@ -945,7 +971,7 @@ generation，旧绑定迟到的 completion 不能命中它。host worker 若没�
 |---|---|
 | 新 crate **`kairos_editor_asset_library`**（纯 domain，无 IO、无 egui） | `LibraryId`、`LibraryManifest`、`LibraryRevision`、`LibraryEntry`、`LibrarySnapshot`、`EntryDigest`、`LibraryOrigin`、索引/依赖/计划类型；`plan_import / plan_update / plan_publish` 与 Re-import 模式；依赖声明契约。只依赖 `kairos_asset` 的公开只读类型。 |
 | `kairos_editor_app::asset_library` | 两个 `LibrarySource` 适配器（local folder / git）、只取索引/按需取内容的 provider、内容摘要缓存、容错扫描的 IO 壳、watcher、绑定文件与 `kairos.library-imports.toml` 读写、执行 Import/Update/Publish 的 host job；以及本地库 `content_root` 的创建/重命名/删除、重扫和索引写回。 |
-| `kairos_editor_core::project` | 搜索候选字段的抽象和库结果类型；`include_libraries` 会话态。不依赖 provider/网络/IO。 |
+| `kairos_editor_core::project` | 搜索候选字段的抽象和库结果类型；`include_libraries` 存在 `ProjectView`（和 `show_hidden` 一样的运行时 view intent，不落盘）。不依赖 provider/网络/IO。 |
 | `kairos_editor_component` | 管理器、内嵌 Library Browser、搜索开关、库结果 badge、导入/更新/发布对话框。 |
 | `kairos_asset` / 运行时 | **零修改**。没有 library 类型、没有库字段、也没有「导入」的概念。 |
 
@@ -1121,7 +1147,7 @@ hard edge），但必须先有 Code/Module 资产类型与运行时。另：Pref
 |---|---|---|
 | **M0 契约冻结** | 冻结 EntryDigest v1 的输入/版本规则/golden fixture；`AssetTypeDependencies` 的 `DependencySpec`（带 kind）+ 未知 kind fail-closed 测试位；requirement/副本分开；碰撞矩阵与 update 状态机；容错扫描诊断形状 | 这些是快照与 Plan 的输入；没定就不进入 M1，避免实现各自发明。未来的 provider/script 边不重做数据形状（§10.2）。 |
 | **M1 库格式与本地绑定** | manifest、LibraryId、索引/内容分层（snapshot 无字节）、条目摘要/诊断；本地目录 source；共享/本机绑定文件；管理器的最小列表与 Add/Refresh/Remove | 给现有项目加清单后可绑定；绑定不下载全库/不把资产复制进 catalog；移除绑定不影响项目；坏 `.meta` 有条目级诊断；内容在确认后被改会被摘要校验拦住。 |
-| **M2 库搜索** | 候选字段抽象、库结果类型、`Asset Libraries` 开关、badge/排序/计数、缓存失效 | 开关关时与今天搜索完全一致；开时库命中追加；搜索中不读盘/不联网；刷新快照后不会用旧命中。 |
+| **M2 库搜索（2026-12-27 已落地）** | 候选字段抽象、库结果类型、`Asset Libraries` 开关、badge/排序/计数、缓存失效 | 开关关时与今天搜索完全一致；开时库命中追加；搜索中不读盘/不联网；刷新快照后不会用旧命中。 |
 | **M3 Import** | 依赖声明图、硬闭包 + 可选 source family、按需取内容并校验摘要、路径映射、碰撞计划、staging 执行、来源账本写入、导入预览对话框 | 默认一键导入材质带 shader/texture；带 source 时整组带；导入后删掉库目录仍能加载；移动/改名后仍按同 GUID 加载；同 GUID 碰撞或同 GUID 无来源时文件一个字节不改。 |
 | **M4 Update / Publish（本地库）** | 三方摘要矩阵、冲突三选（另存副本不改引用）、结构变化转 re-import、批处理；发布计划/提交、发布后 base 推进 | 本地没改可快进；本地也改必须选；选 Keep Local 后不重复弹同版；新增依赖/换 loader 不被原地 update 猜路径；发布新资产在另一个项目 Refresh 后可见；同 GUID 发布更新而不是新增。 |
 | **M5 Git 来源** | 部分取回索引（不 clone 全库）、按需取 blob、commit revision、显式 Refresh；index 写回；branch 才可写、发布 commit/fetch/push 与保护分支/非快进失败的状态；离线 | 两个项目共享一个 Git 库；索引里能看到全部条目但不下载内容；导入只取闭包；发布后另一端能更新；push 被拒时不 force、不进快照、重试重算；搜索不访问网络。 |

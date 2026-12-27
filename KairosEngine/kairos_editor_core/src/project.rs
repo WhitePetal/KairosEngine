@@ -45,7 +45,10 @@ pub use kairos_file_family::{
 pub use move_plan::{Move, MovePlan, MoveRefusal, accepts_drop, plan_move};
 pub use name::{FileName, MAX_NAME_BYTES, NameError};
 pub use scan::{ScanEntry, ScanPolicy, ScanReason, ScanState};
-pub use search::{SearchQuery, SearchScope, search, search_with_tags};
+pub use search::{
+    LibraryHit, LibrarySearchIndex, LibrarySearchIssue, SearchCandidate, SearchQuery,
+    SearchResults, SearchScope, search, search_with_libraries, search_with_tags,
+};
 pub use tag::{FileTags, TagIndex, TagPath, TagPathError, TagState};
 pub use tree::{AssembleReport, Node, NodeId, NodeKind, ProjectTree, RelPath, RelPathError};
 pub use view::{
@@ -296,6 +299,10 @@ pub enum ProjectAction {
     /// Show or hide dot files and `.meta` companions. They are in the tree
     /// either way; this only decides whether the panel draws them.
     SetShowHidden(bool),
+    /// Whether the Project panel's search also includes matching entries from
+    /// the bound Asset Libraries. Stored on [`ProjectView::include_libraries`]
+    /// (the same lifetime as [`Self::SetShowHidden`]).
+    SetIncludeLibraries(bool),
     /// Tag metadata that the project watcher saw change. Paths are files (not
     /// their `.meta` companions) whose tags must be read again.
     TagFilesChanged { files: Vec<RelPath> },

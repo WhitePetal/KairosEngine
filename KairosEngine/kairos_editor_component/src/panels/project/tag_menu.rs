@@ -83,7 +83,17 @@ pub(crate) fn merge_tags<'a>(tags: impl IntoIterator<Item = &'a TagPath>) -> Vec
 pub(crate) fn tooltip_detail(index: &TagIndex, path: &RelPath) -> Option<String> {
     let tags = index
         .tags_for(path)
-        .map(|tag| tag.segments().collect::<Vec<_>>().join(" / "))
+        .map(|tag| tag.as_str().to_owned())
+        .collect::<Vec<_>>();
+    tooltip_detail_from_tags(&tags)
+}
+
+/// The same `Tags` tooltip section for a Library hit, whose Tag paths come
+/// straight from the snapshot instead of the project's `TagIndex`.
+pub(crate) fn tooltip_detail_from_tags(tags: &[String]) -> Option<String> {
+    let tags = tags
+        .iter()
+        .map(|tag| tag.split('/').collect::<Vec<_>>().join(" / "))
         .collect::<Vec<_>>();
     if tags.is_empty() {
         return None;

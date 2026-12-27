@@ -177,6 +177,14 @@ pub struct ContentGridStyle {
     pub grid_label_pad: f32,
     /// Vertical gap below a grid row, i.e. the bottom padding of each cell.
     pub row_gap: f32,
+    /// Extra height a grid cell reserves below its label for an optional
+    /// [`ContentGridItem::badge`] pill. Zero (the default) keeps the original
+    /// cell geometry; the Project panel raises it only while cross-library
+    /// search results show Library-name badges.
+    pub badge_height: f32,
+    /// Fill and text of that badge pill.
+    pub badge_bg: Color32,
+    pub badge_text: Color32,
 
     // --- list geometry ---
     /// Height of one list row (the row pitch).
@@ -236,6 +244,9 @@ impl ContentGridStyle {
             grid_label_height: 16.0,
             grid_label_pad: 4.0,
             row_gap: 8.0,
+            badge_height: 0.0,
+            badge_bg: Color32::from_rgb(0x3C, 0x4B, 0x64),
+            badge_text: Color32::from_rgb(0xF0, 0xF0, 0xF0),
             list_row_height: 20.0,
             list_icon: 18.0,
             list_pad: 4.0,
@@ -260,6 +271,8 @@ impl ContentGridStyle {
             text: Color32::from_rgb(0x1E, 0x1E, 0x1E),
             suffix: Color32::from_rgb(0x6B, 0x6B, 0x6B),
             selected_bg: Color32::from_rgb(0x3B, 0x6E, 0xA5),
+            badge_bg: Color32::from_rgb(0x3B, 0x6E, 0xA5),
+            badge_text: Color32::WHITE,
             hover_bg: Color32::from_rgb(0xE4, 0xE4, 0xE4),
             drop_fill: Color32::from_rgba_unmultiplied(0x2C, 0x5D, 0x87, 0x59),
             drop_stroke: Stroke::new(1.0, Color32::from_rgb(0x2C, 0x5D, 0x87)),
@@ -297,8 +310,12 @@ impl ContentGridStyle {
         } else {
             1
         };
-        let cell_height =
-            (icon_size + self.icon_label_gap + self.grid_label_height + self.row_gap).max(0.0);
+        let cell_height = (icon_size
+            + self.icon_label_gap
+            + self.grid_label_height
+            + self.badge_height.max(0.0)
+            + self.row_gap)
+            .max(0.0);
         ContentGridMetrics {
             list: false,
             columns,
@@ -356,6 +373,11 @@ pub struct ContentGridItem<'a> {
     pub thumbnail: Option<TextureId>,
     /// Selected item: gets the rounded `ContentGridStyle::selected_bg` fill.
     pub selected: bool,
+    /// Optional short trailing badge, e.g. the Asset Library a search result
+    /// came from. Grid cells paint it below the label in the reserved
+    /// `badge_height`; list rows paint it before the suffix. `None` draws
+    /// nothing.
+    pub badge: Option<&'a str>,
 }
 
 /// What the pointer and keyboard focus did during one [`ContentGrid::show`].
@@ -1136,6 +1158,7 @@ fn paint_cell_text(
     layout: &CellLayout,
 ) {
     let mut label_width = layout.label.width();
+    let mut trailing_right = layout.suffix_right;
     if layout.list
         && let Some(suffix) = data.suffix
     {
@@ -1150,11 +1173,50 @@ fn paint_cell_text(
                 cell.center().y - galley.size().y * 0.5,
             );
             ui.painter().galley(pos, galley, style.suffix);
-            label_width = (pos.x - style.list_gap - layout.label.left()).max(0.0);
+            trailing_right = pos.x - style.list_gap;
+            label_width = (trailing_right - layout.label.left()).max(0.0);
+        }
+    }
+    if layout.list
+        && let Some(badge) = data.badge
+    {
+        let max_badge_width = (label_width * 0.55).min(110.0).max(0.0);
+        if max_badge_width >= 12.0 {
+            let badge_size = (style.suffix_size - 1.0).max(8.0);
+            let galley = truncated_galley(
+                ui,
+                badge,
+                badge_size,
+                style.badge_text,
+                max_badge_width - 8.0,
+            );
+            let badge_width = (galley.size().x + 8.0).min(max_badge_width);
+            let badge_height = (style.suffix_size + 5.0).min(layout.label.height().max(12.0));
+            let badge_rect = Rect::from_min_size(
+                pos2(
+                    trailing_right - badge_width,
+                    cell.center().y - badge_height * 0.5,
+                ),
+                vec2(badge_width, badge_height),
+            );
+            ui.painter()
+                .rect_filled(badge_rect, CornerRadius::same(3), style.badge_bg);
+            ui.painter().galley(
+                pos2(
+                    badge_rect.center().x - galley.size().x * 0.5,
+                    badge_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                style.badge_text,
+            );
+            label_width = (badge_rect.left() - style.list_gap - layout.label.left()).max(0.0);
         }
     }
 
     if data.label.is_empty() || label_width <= 0.0 {
+        if !layout.list {
+            paint_grid_badge(ui, cell, style, data, layout);
+        }
         return;
     }
     let galley = truncated_galley(ui, data.label, style.text_size, style.text, label_width);
@@ -1170,6 +1232,57 @@ fn paint_cell_text(
         )
     };
     ui.painter().galley(pos, galley, style.text);
+    if !layout.list {
+        paint_grid_badge(ui, cell, style, data, layout);
+    }
+}
+
+/// Paint the optional library-name badge below a grid cell's label.
+fn paint_grid_badge(
+    ui: &Ui,
+    cell: Rect,
+    style: &ContentGridStyle,
+    data: &ContentGridItem<'_>,
+    layout: &CellLayout,
+) {
+    let Some(badge) = data.badge else {
+        return;
+    };
+    let height = style.badge_height.max(0.0);
+    if height <= 0.0 {
+        return;
+    }
+    let area = Rect::from_min_max(
+        pos2(layout.label.left(), layout.label.bottom() + 1.0),
+        pos2(
+            layout.label.right(),
+            (layout.label.bottom() + height).min(cell.bottom()),
+        ),
+    );
+    if area.width() < 12.0 || area.height() < 6.0 {
+        return;
+    }
+    let badge_size = (style.suffix_size - 1.0).max(8.0);
+    let galley = truncated_galley(
+        ui,
+        badge,
+        badge_size,
+        style.badge_text,
+        (area.width() - 8.0).max(0.0),
+    );
+    let badge_width = (galley.size().x + 8.0).min(area.width());
+    let badge_height = (galley.size().y + 3.0).min(area.height()).max(0.0);
+    let badge_rect = Rect::from_center_size(area.center(), vec2(badge_width, badge_height));
+    ui.painter()
+        .rect_filled(badge_rect, CornerRadius::same(3), style.badge_bg);
+    ui.painter().galley(
+        pos2(
+            badge_rect.center().x - galley.size().x * 0.5,
+            badge_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        style.badge_text,
+    );
 }
 
 /// Lay out a single line of text, truncating with `…` at `max_width`.
@@ -1544,6 +1657,7 @@ mod tests {
                     icon: spec.icon,
                     thumbnail: spec.thumbnail,
                     selected: spec.selected,
+                    badge: None,
                 }
             });
             if let Some(id) = scroll_to {

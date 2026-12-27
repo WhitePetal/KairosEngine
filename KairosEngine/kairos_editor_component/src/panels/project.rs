@@ -56,9 +56,10 @@ use self::selection::{SelectGesture, active_directory};
 use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
 use egui::{Context, CornerRadius, Key, Pos2, Rect, Ui, Vec2, WidgetText, pos2};
+use kairos_editor_asset_library::LibraryId;
 use kairos_editor_core::project::search::SearchScope;
 use kairos_editor_core::project::{
-    FileName, Node, NodeId, ProjectState, ProjectView, RelPath, TagPath,
+    FileName, Node, NodeId, ProjectState, ProjectView, RelPath, SelectMode, TagPath,
 };
 use kairos_editor_core::{Action, ExternalLaunchersState, ProjectAction};
 use kairos_editor_widgets::color::ColorExt;
@@ -155,6 +156,11 @@ pub(crate) struct ProjectPanel {
     move_blocked: Option<MoveBlockedDialog>,
     /// Search text, parsed query and scope tab (view state, not persisted).
     search: SearchSession,
+    /// Currently highlighted cross-library search result. It lives in the
+    /// panel (not the project selection) because a Library entry is not in the
+    /// project tree; cleared when the snapshot/query removes it or a project
+    /// result becomes selected.
+    selected_library_hit: Option<(LibraryId, String)>,
     /// Transient state of the open Tag submenu (filter, expanded groups and
     /// the inline Create Tag form). It resets with the context menu.
     tag_menu: tag_menu::TagMenuState,
@@ -183,6 +189,7 @@ impl Default for ProjectPanel {
             drag: None,
             move_blocked: None,
             search: SearchSession::default(),
+            selected_library_hit: None,
             tag_menu: tag_menu::TagMenuState::default(),
             content: ContentState::new(),
             content_focused: false,
@@ -250,6 +257,7 @@ impl Panel for ProjectPanel {
             drag,
             move_blocked,
             search,
+            selected_library_hit,
             tag_menu,
             content: content_cache,
             content_focused,
@@ -394,9 +402,39 @@ impl Panel for ProjectPanel {
         // so the grid reflows under the pointer before the action lands.
         let icon_size = zoom.preview_icon_size(project.view.content_icon_size);
 
-        // The content list this pass: the active folder's children, or the flat
-        // search hits. Rebuilt only when its key changes.
-        let (content_items, reset_scroll) = content_cache.update(project, search);
+        // The content lists this pass: the active folder's children (or project
+        // search hits), plus the matching Asset Library entries when the
+        // cross-library toggle is on. Rebuilt only when the key changes.
+        let content_update =
+            content_cache.update_project(project, search, &frame.state.asset_libraries);
+        let content_items = content_update.items;
+        let library_hits = content_update.library_hits;
+        let library_issues = content_update.library_issues;
+        let library_mode = content_update.library_mode;
+        let bound_libraries = content_update.bound_libraries;
+        let reset_scroll = content_update.reset_scroll;
+
+        // A Library hit is not a project selection: selecting a project result
+        // (or the selection moving via the tree/keyboard) supersedes it, and a
+        // refreshed snapshot that no longer contains it drops the highlight.
+        if selected_library_hit.is_some() && !project.view.selection.is_empty() {
+            *selected_library_hit = None;
+        }
+        if selected_library_hit
+            .as_ref()
+            .is_some_and(|(library, path)| {
+                !library_hits
+                    .iter()
+                    .any(|hit| hit.library == *library && hit.entry.path.as_str() == path)
+            })
+        {
+            *selected_library_hit = None;
+        }
+        let selected_library_index = selected_library_hit.as_ref().and_then(|(library, path)| {
+            library_hits
+                .iter()
+                .position(|hit| hit.library == *library && hit.entry.path.as_str() == path)
+        });
         let columns = (*content_columns).max(1);
 
         // A pending create asks its row to start renaming in the pane it came
@@ -528,12 +566,20 @@ impl Panel for ProjectPanel {
 
         // --- right pane ---
         let mut content_output = ContentOutput::default();
+        let content_libraries = content::ContentLibraries {
+            hits: library_hits,
+            issues: library_issues,
+            bound: bound_libraries,
+            active: library_mode,
+            selected: selected_library_index,
+        };
         ui.scope_builder(egui::UiBuilder::new().max_rect(content_pane), |ui| {
             content_output = content::content(
                 ui,
                 style,
                 project,
                 search,
+                content_libraries,
                 &content::SCOPES,
                 "project-content",
                 content_items,
@@ -557,6 +603,23 @@ impl Panel for ProjectPanel {
         // search: the user asked to look at that folder, not at the old hits).
         if let Some(scope) = content_output.scope_clicked {
             search.set_scope(scope);
+        }
+        if let Some(index) = content_output.library_clicked {
+            if let Some(hit) = library_hits.get(index) {
+                *selected_library_hit = Some((hit.library, hit.entry.path.as_str().to_owned()));
+                if !project.view.selection.is_empty() {
+                    out.push(Action::Project(ProjectAction::SelectContent {
+                        paths: Vec::new(),
+                        mode: SelectMode::Replace,
+                    }));
+                }
+            }
+        }
+        if content_output.clicked.is_some()
+            || content_output.double_clicked.is_some()
+            || content_output.background_clicked
+        {
+            *selected_library_hit = None;
         }
         if let Some(path) = content_output.breadcrumb_clicked.clone() {
             search.close_for_navigation();
@@ -645,12 +708,24 @@ impl Panel for ProjectPanel {
         }
 
         let item_count = content_items.len();
+        let library_count = if library_mode { library_hits.len() } else { 0 };
+        let selected_library_label = selected_library_index.map(|index| {
+            format!(
+                "{} / {}",
+                library_hits[index].library_name, library_hits[index].entry.path
+            )
+        });
+        let selection_detail =
+            selected_library_label.unwrap_or_else(|| browser_shell::selection_label(project));
         status_bar(
             ui,
             style,
             project,
             search,
             item_count,
+            library_count,
+            library_mode,
+            &selection_detail,
             status_rect,
             boundary,
             rename.as_ref().and_then(|edit| edit.error.as_deref()),
@@ -737,6 +812,22 @@ fn toolbar(
         style,
         create_rect.right() + toolbar::TOOLBAR_RULE_GAP,
     );
+
+    // Asset Libraries is a permanent toolbar toggle like the hidden-files eye,
+    // not a search-scope segment: it stays visible with or without a search,
+    // and its state lives in ProjectView so clearing the search or reopening
+    // the panel does not reset it.
+    if toolbar::libraries_toggle(
+        ui,
+        style,
+        row,
+        "project-toolbar-asset-libraries",
+        project.view.include_libraries,
+    ) {
+        out.push(Action::Project(ProjectAction::SetIncludeLibraries(
+            !project.view.include_libraries,
+        )));
+    }
 
     // Hidden files is Unity's eye toggle (the Project browser's own visibility
     // affordance): icon-only and square, two states. A label would read as a
@@ -1396,6 +1487,9 @@ fn status_bar(
     project: &ProjectState,
     search: &SearchSession,
     item_count: usize,
+    library_count: usize,
+    library_mode: bool,
+    selection_detail: &str,
     rect: Rect,
     boundary: f32,
     local_error: Option<&str>,
@@ -1404,7 +1498,12 @@ fn status_bar(
 ) {
     browser_shell::status_chrome(ui, style, rect, boundary);
 
-    let mut left = browser_shell::count_label(search.is_active(), item_count);
+    let mut left = if search.is_active() && library_mode {
+        let total = item_count + library_count;
+        format!("{total} results · {library_count} in libraries")
+    } else {
+        browser_shell::count_label(search.is_active(), item_count)
+    };
     if search.is_active() && project.tags.loading {
         left.push_str(" · tags loading…");
     }
@@ -1421,7 +1520,7 @@ fn status_bar(
         rect,
         boundary,
         &left,
-        &browser_shell::selection_label(project),
+        selection_detail,
         error,
         slider_rect.left() - 8.0,
     );
@@ -1434,8 +1533,8 @@ fn status_bar(
 mod tests {
     use super::toolbar::{
         CREATE_CARET_HEIGHT, CREATE_CARET_WIDTH, CREATE_GLYPH_GAP, CREATE_PLUS_SIZE,
-        SEARCH_CENTER_SHIFT, SEARCH_FIELD_MIN_WIDTH, TOOLBAR_RULE_GAP, toolbar_create_rect,
-        toolbar_eye_rect, toolbar_search_rect,
+        SEARCH_CENTER_SHIFT, SEARCH_FIELD_MIN_WIDTH, toolbar_create_rect, toolbar_eye_rect,
+        toolbar_libraries_rect, toolbar_search_rect,
     };
     use super::*;
     use crate::frame::HostView;
@@ -1465,6 +1564,84 @@ mod tests {
         });
         harness.state.project.tags.index = TagIndex::from_records(records, 1);
         harness.state.project.tags.ready = true;
+    }
+
+    /// Build a minimal local-Library snapshot with real entries for the
+    /// cross-library search tests. Each tuple is `(path, asset_type, tags)`.
+    fn library_snapshot(
+        id: kairos_editor_asset_library::LibraryId,
+        name: &str,
+        entries: &[(&str, &str, &[&str])],
+    ) -> kairos_editor_asset_library::LibrarySnapshot {
+        use kairos_editor_asset_library::{
+            FileDigest, IndexState, LibraryEntry, LibraryFile, LibraryManifest, LibraryPath,
+            LibraryRevision, LibrarySnapshot,
+        };
+        let rows = entries;
+        let entries = rows
+            .iter()
+            .map(|(path, asset_type, _)| LibraryEntry {
+                guid: kairos_asset::import::AssetGuid::new(),
+                asset_type: kairos_asset::project::AssetTypeId::new(*asset_type),
+                path: LibraryPath::parse(path).unwrap(),
+                digest: None,
+                dependencies: Vec::new(),
+                source_family: None,
+                importable: true,
+            })
+            .collect::<Vec<_>>();
+        let files = rows
+            .iter()
+            .zip(&entries)
+            .map(|((_, _, tags), entry)| LibraryFile {
+                path: entry.path.clone(),
+                digest: FileDigest::from_digest([1; 32]),
+                tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            })
+            .collect::<Vec<_>>();
+        LibrarySnapshot {
+            manifest: LibraryManifest {
+                format_version: 1,
+                id,
+                name: name.to_owned(),
+                icon: None,
+                description: None,
+                content_root: LibraryPath::parse("res").unwrap(),
+                authors: Vec::new(),
+                license: None,
+            },
+            revision: LibraryRevision::new(format!("rev-{name}")),
+            entries,
+            source_families: Vec::new(),
+            files,
+            directories: Vec::new(),
+            diagnostics: Vec::new(),
+            index_state: IndexState::NotPresent,
+        }
+    }
+
+    fn install_library(
+        harness: &mut ProjectHarness,
+        name: &str,
+        entries: &[(&str, &str, &[&str])],
+    ) -> kairos_editor_asset_library::LibraryId {
+        use kairos_editor_asset_library::{BindingScope, LibraryBinding, LibraryId};
+        use kairos_editor_core::asset_libraries::LibraryBindingState;
+        let id = LibraryId::new();
+        let snapshot = library_snapshot(id, name, entries);
+        harness
+            .state
+            .asset_libraries
+            .libraries
+            .push(LibraryBindingState {
+                binding: LibraryBinding::local(id, "D:/libraries/test"),
+                scope: BindingScope::Local,
+                snapshot: Some(snapshot),
+                scanning: false,
+                error: None,
+                generation: 1,
+            });
+        id
     }
 
     /// The panel never reads the host in M2; an empty host keeps the harness
@@ -1906,6 +2083,14 @@ mod tests {
         )
     }
 
+    /// The centre of the Asset Libraries icon toggle on the 800 px harness
+    /// canvas, derived from the toolbar geometry.
+    fn toolbar_libraries_center() -> Pos2 {
+        let style = ProjectStyle::dark();
+        let row = Rect::from_min_size(Pos2::ZERO, vec2(CANVAS.x, style.toolbar_height));
+        toolbar_libraries_rect(row, &style).center()
+    }
+
     /// The chevron hit box of the first row: left pad 4 plus the 13 px box.
     fn chevron(index: usize) -> Pos2 {
         pos2(10.0, row_center(index).y)
@@ -2026,11 +2211,95 @@ mod tests {
         assert!(has(&actions, &ProjectAction::SetShowHidden(false)));
     }
 
-    /// Unity/Tuanjie's Project toolbar has Create + Search + the visibility eye;
+    /// The Asset Libraries switch is a permanent icon-only toolbar toggle like
+    /// the hidden eye: no text, default on, active fill, with a rule before it
+    /// and the hidden eye's rule between them. Its state lives in ProjectView.
+    #[test]
+    fn the_asset_libraries_toggle_is_a_permanent_icon_and_defaults_on() {
+        let style = ProjectStyle::dark();
+        let mut harness = ProjectHarness::content_fixture();
+        let texts = harness.texts();
+        assert!(
+            !texts.iter().any(|text| text == "Asset Libraries"),
+            "the toolbar toggle is icon-only, not a text segment: {texts:?}"
+        );
+        assert!(
+            harness.state.project.view.include_libraries,
+            "Asset Libraries search inclusion defaults to on"
+        );
+
+        let row = Rect::from_min_size(Pos2::ZERO, vec2(CANVAS.x, style.toolbar_height));
+        let libraries = toolbar_libraries_rect(row, &style);
+        let eye = toolbar_eye_rect(row, &style);
+        let search = toolbar_search_rect(row, &style).expect("the 800 px bar has a search field");
+        assert_eq!(libraries.width(), eye.width(), "same square as the eye");
+        assert!(
+            search.right() <= libraries.left() && libraries.right() < eye.left(),
+            "order is search | Asset Libraries icon | hidden eye: {search:?} {libraries:?} {eye:?}"
+        );
+
+        let painted = harness.painted(Vec::new());
+        assert!(
+            painted
+                .iter()
+                .any(|painted| painted.fill == style.control_hover.to_egui()
+                    && (painted.rect.center() - libraries.center()).length() < 1.0
+                    && (painted.rect.width() - libraries.width()).abs() < 1.0),
+            "the default on state paints the toggle's active fill: {painted:?}"
+        );
+        let output = harness.frame_output(Vec::new());
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            flatten(&clipped.shape, &mut rects);
+        }
+        for x in [
+            libraries.left() - style.separator_width,
+            eye.left() - style.separator_width,
+        ] {
+            assert!(
+                rects
+                    .iter()
+                    .any(|painted| painted.fill == style.separator.to_egui()
+                        && painted.rect.width() <= style.separator_width + 0.5
+                        && (painted.rect.center().x - x).abs() < 0.6
+                        && (painted.rect.top() - row.top()).abs() < 0.6),
+                "a toolbar rule separates the groups at x={x}: {rects:?}"
+            );
+        }
+        assert!(
+            (libraries.right() - (eye.left() - style.separator_width)).abs() < 0.01
+                && (search.right() - (libraries.left() - style.separator_width)).abs() < 0.01,
+            "the active toggle background sits flush between its two rules: {search:?} {libraries:?} {eye:?}"
+        );
+
+        let _ = harness.type_search("Suzanne");
+        let _ = harness.key_with(egui::Key::Escape, Modifiers::NONE);
+        assert!(
+            harness.state.project.view.include_libraries,
+            "clearing the search must not reset the toggle"
+        );
+
+        harness.panel = ProjectPanel::default();
+        let _ = harness.frame_output(Vec::new());
+        assert!(harness.state.project.view.include_libraries);
+        let actions = harness.click(toolbar_libraries_center());
+        assert!(has(&actions, &ProjectAction::SetIncludeLibraries(false)));
+        harness.apply(&actions);
+        assert!(
+            !harness.state.project.view.include_libraries,
+            "a reopened panel drives the persistent view state, not a private copy"
+        );
+        let actions = harness.click(toolbar_libraries_center());
+        assert!(has(&actions, &ProjectAction::SetIncludeLibraries(true)));
+        harness.apply(&actions);
+        assert!(harness.state.project.view.include_libraries);
+    }
+
+    /// Unity/Tuanjie's Project toolbar has Create + Search + the two toggles;
     /// Collapse all / Refresh / Sync Sources / Export Changes belong to the main
     /// `Assets` menu now, not this bar.
     #[test]
-    fn the_project_toolbar_is_unitys_create_search_and_eye_only() {
+    fn the_project_toolbar_keeps_create_search_and_the_toggles_only() {
         let mut harness = ProjectHarness::new(&[]);
         let texts = harness.painted_text(Vec::new());
         for gone in ["Collapse all", "Refresh", "Sync Sources", "Export Changes"] {
@@ -2046,6 +2315,10 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "Search"),
             "the search placeholder is painted: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "Asset Libraries"),
+            "the Asset Libraries toggle is icon-only toolbar chrome: {texts:?}"
         );
     }
 
@@ -2386,7 +2659,8 @@ mod tests {
             .expect("the toolbar paints the search field's fill");
         let row = Rect::from_min_size(Pos2::ZERO, vec2(CANVAS.x, style.toolbar_height));
         let eye = toolbar_eye_rect(row, &style);
-        let right_edge = eye.left() - TOOLBAR_RULE_GAP - style.separator_width;
+        let libraries = toolbar_libraries_rect(row, &style);
+        let right_edge = libraries.left() - style.separator_width;
         assert!(
             (field.rect.left() - (CANVAS.x * 0.5 + SEARCH_CENTER_SHIFT)).abs() < 0.6,
             "the field's left edge begins {SEARCH_CENTER_SHIFT} px right of centre: {:?}",
@@ -2398,13 +2672,13 @@ mod tests {
             field.rect
         );
         assert!(
-            (field.rect.right() - right_edge).abs() < 0.6 && field.rect.right() > CANVAS.x - 40.0,
-            "the field's right edge reaches the rule at the toolbar's right end: {:?}",
+            (field.rect.right() - right_edge).abs() < 0.6,
+            "the field's right edge reaches the rule before the Asset Libraries toggle: {:?}",
             field.rect
         );
         assert!(
-            field.rect.right() <= eye.left(),
-            "the field stops before the eye segment: {:?} vs {eye:?}",
+            field.rect.right() <= libraries.left() && libraries.right() < eye.left(),
+            "the field stops before the Asset Libraries toggle, which sits left of the eye: {:?} vs {libraries:?} vs {eye:?}",
             field.rect
         );
         assert!(
@@ -2428,16 +2702,13 @@ mod tests {
         );
 
         // No fixed 380 px cap any more: the field grows with the row, always
-        // keeping the same left inset and ending on the eye's rule.
+        // keeping the same left inset and ending on the toggle group's rule.
         for width in [1000.0, 1600.0] {
             let row = Rect::from_min_size(Pos2::ZERO, vec2(width, style.toolbar_height));
             let field = toolbar_search_rect(row, &style).expect("a wide row has room");
-            let eye = toolbar_eye_rect(row, &style);
+            let libraries = toolbar_libraries_rect(row, &style);
             assert!((field.left() - (width * 0.5 + SEARCH_CENTER_SHIFT)).abs() < 0.6);
-            assert!(
-                (field.right() - (eye.left() - TOOLBAR_RULE_GAP - style.separator_width)).abs()
-                    < 0.6
-            );
+            assert!((field.right() - (libraries.left() - style.separator_width)).abs() < 0.6);
             assert!(field.width() > 400.0, "width {width}: {:?}", field);
         }
 
@@ -2447,17 +2718,35 @@ mod tests {
         let field = toolbar_search_rect(narrow, &style).expect("400 px still has room");
         let create = toolbar_create_rect(narrow, &style);
         let eye = toolbar_eye_rect(narrow, &style);
+        let libraries = toolbar_libraries_rect(narrow, &style);
         assert!(field.left() >= create.right());
-        assert!(field.right() <= eye.left());
+        assert!(field.right() <= libraries.left());
+        assert!(
+            libraries.right() < eye.left(),
+            "the permanent Asset Libraries button sits between the field and the eye: {libraries:?} vs {eye:?}"
+        );
         assert!(field.width() >= 100.0);
         assert!(
-            field.left() > 200.0 && field.right() > 350.0,
+            field.left() > 200.0 && field.right() > 300.0,
             "the narrow field still starts right of centre and runs to the right: {field:?}"
         );
-        let compact = Rect::from_min_size(Pos2::ZERO, vec2(300.0, style.toolbar_height));
-        let field = toolbar_search_rect(compact, &style).expect("300 px fits a 99 px field");
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(380.0, style.toolbar_height));
+        let field = toolbar_search_rect(compact, &style).expect("380 px fits a 99 px field");
         assert!(field.width() >= SEARCH_FIELD_MIN_WIDTH - 0.1);
-        for width in [280.0, 200.0, 120.0] {
+        assert!(
+            field.right() < toolbar_libraries_rect(compact, &style).left(),
+            "the toggle must not overlap the search field at 380 px"
+        );
+        for width in [280.0, 200.0] {
+            let tight = Rect::from_min_size(Pos2::ZERO, vec2(width, style.toolbar_height));
+            let libraries = toolbar_libraries_rect(tight, &style);
+            let eye = toolbar_eye_rect(tight, &style);
+            assert!(
+                libraries.right() <= eye.left(),
+                "width {width}: the toggle stays clear of the eye"
+            );
+        }
+        for width in [300.0, 280.0, 200.0, 120.0] {
             let tight = Rect::from_min_size(Pos2::ZERO, vec2(width, style.toolbar_height));
             assert!(
                 toolbar_search_rect(tight, &style).is_none(),
@@ -5410,6 +5699,179 @@ mod tests {
             texts.iter().any(|text| text == "res"),
             "the tree is not filtered by a search: {texts:?}"
         );
+    }
+
+    #[test]
+    fn asset_libraries_toggle_appends_library_hits_badges_and_counts() {
+        let mut harness = ProjectHarness::content_fixture();
+        install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[
+                ("materials/brick.mat", "material", &["CombatSystem/Buffer"]),
+                ("textures/brick.png", "texture", &[]),
+                ("models/lantern.mesh", "mesh", &[]),
+            ],
+        );
+        let _ = harness.type_search("brick");
+        let texts = harness.texts();
+        assert!(
+            harness.state.project.view.include_libraries,
+            "Asset Libraries search inclusion starts on"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Harbor Kit"),
+            "the default-on search appends Library hits with their badge: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "brick"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "2 results · 2 in libraries"),
+            "the status bar splits the total and Library count: {texts:?}"
+        );
+
+        let _ = harness.click_text("Selected folder");
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "2 results · 2 in libraries"),
+            "project scopes do not filter the Library results: {texts:?}"
+        );
+
+        let actions = harness.click(toolbar_libraries_center());
+        assert!(has(&actions, &ProjectAction::SetIncludeLibraries(false)));
+        harness.apply(&actions);
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "No results"),
+            "turning the toggle off restores the project-only result: {texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text == "Harbor Kit"));
+
+        let actions = harness.click(toolbar_libraries_center());
+        assert!(has(&actions, &ProjectAction::SetIncludeLibraries(true)));
+        harness.apply(&actions);
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Harbor Kit"),
+            "turning it back on restores the Library hits: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn cross_library_search_keeps_project_results_and_counts_both_sections() {
+        let mut harness = ProjectHarness::content_fixture();
+        install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[("textures/blue_extra.png", "texture", &[])],
+        );
+        let _ = harness.type_search("blue");
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "3 results · 1 in libraries"),
+            "2 project hits plus 1 Library hit: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "blue_extra")
+                && texts.iter().any(|text| text == "Harbor Kit"),
+            "both sections paint their hits: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn refreshing_a_library_snapshot_invalidates_cross_library_hits_immediately() {
+        let mut harness = ProjectHarness::content_fixture();
+        let id = install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[
+                ("materials/brick.mat", "material", &[]),
+                ("textures/brick.png", "texture", &[]),
+            ],
+        );
+        let _ = harness.type_search("brick");
+        assert!(
+            harness
+                .texts()
+                .iter()
+                .any(|text| text == "2 results · 2 in libraries")
+        );
+
+        let row = &mut harness.state.asset_libraries.libraries[0];
+        row.snapshot = Some(library_snapshot(
+            id,
+            "Harbor Kit",
+            &[("materials/brick.mat", "material", &[])],
+        ));
+        row.generation += 1;
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "1 results · 1 in libraries"),
+            "a new snapshot generation replaces the cached hits at once: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "2 results · 2 in libraries")
+        );
+    }
+
+    #[test]
+    fn cross_library_search_shows_unavailable_libraries_instead_of_no_hits() {
+        let mut harness = ProjectHarness::content_fixture();
+        install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[("materials/brick.mat", "material", &[])],
+        );
+        let row = &mut harness.state.asset_libraries.libraries[0];
+        row.snapshot = None;
+        row.scanning = true;
+        row.generation += 1;
+        let _ = harness.type_search("brick");
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Asset Libraries unavailable"),
+            "an unfinished scan is visible, not an empty result: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("scanning")),
+            "the status line names the unavailable Library: {texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text == "No results"));
+    }
+
+    #[test]
+    fn clicking_a_library_hit_selects_it_without_touching_the_project_tree() {
+        let mut harness = ProjectHarness::content_fixture();
+        let id = install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[("textures/brick_tile.png", "texture", &[])],
+        );
+        let _ = harness.type_search("brick_tile");
+        let rect = harness
+            .content_text_rect("brick_tile")
+            .expect("the Library hit is painted in the content grid");
+        let actions = harness.click(rect.center());
+        assert!(
+            actions.is_empty(),
+            "a Library result is not a project action: {actions:?}"
+        );
+        assert_eq!(
+            harness.panel.selected_library_hit,
+            Some((id, String::from("textures/brick_tile.png")))
+        );
+        assert!(harness.state.project.view.selection.is_empty());
     }
 
     #[test]

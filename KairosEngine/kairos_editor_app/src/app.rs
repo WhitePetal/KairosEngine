@@ -806,6 +806,9 @@ fn describe(action: &Action) -> String {
             ProjectAction::SetShowHidden(show_hidden) => {
                 format!("project show hidden: {show_hidden}")
             }
+            ProjectAction::SetIncludeLibraries(include_libraries) => {
+                format!("project include asset libraries: {include_libraries}")
+            }
             ProjectAction::TagFilesChanged { files } => {
                 format!("project tag metadata changed: {} files", files.len())
             }

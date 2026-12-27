@@ -24,3 +24,5 @@ strum = { version = "0.28.0", features = ["derive"] }
 # The builtin file-type view is collected from the crates that declare the
 # families. The real editor links them; core tests link the same owners here.
 kairos_engine = { path = "../kairos_engine" }
+# Tests construct Library snapshot entries with real durable identities.
+kairos_asset = { path = "../kairos_asset" }

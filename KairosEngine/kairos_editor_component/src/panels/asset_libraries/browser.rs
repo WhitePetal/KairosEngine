@@ -764,6 +764,7 @@ impl LibraryBrowser {
                 style,
                 &self.model,
                 &self.search,
+                content::ContentLibraries::default(),
                 &SEARCH_SCOPES,
                 "asset-libraries-browser-content",
                 content_items,
@@ -1021,7 +1022,7 @@ impl LibraryBrowser {
             self.model.view.show_hidden = !self.model.view.show_hidden;
         }
 
-        if let Some(search_rect) = toolbar::toolbar_search_rect(row, style) {
+        if let Some(search_rect) = toolbar::toolbar_search_rect_without_libraries(row, style) {
             let search_id = ui.make_persistent_id("asset-libraries-browser-search");
             self.search
                 .show_field(ui, search_id, &style.search_field(), search_rect);

@@ -21,7 +21,7 @@
 use std::collections::BTreeSet;
 
 use kairos_editor_core::project::{
-    FileTypeRegistry, NodeId, ProjectTree, ProjectView, RelPath, TagIndex,
+    FileTypeRegistry, LibraryHit, NodeId, ProjectTree, ProjectView, RelPath, TagIndex,
 };
 use kairos_editor_widgets::content_grid::ContentGridItem;
 use kairos_editor_widgets::tree::{Expander, TreeRow};
@@ -50,7 +50,7 @@ impl<'a> Icons<'a> {
     /// The returned path borrows the skin, not the temporary copy of `self`: the
     /// row tuple stores the resolved `&'a str`, so the lifetime has to come from
     /// the slice element rather than from the borrow of this struct.
-    fn type_icon(&self, id: &str) -> Option<&'a str> {
+    pub(crate) fn type_icon(&self, id: &str) -> Option<&'a str> {
         self.types
             .iter()
             .find(|(key, _)| *key == id)
@@ -212,7 +212,38 @@ pub(crate) fn content_item_with_tags<'a>(
         icon,
         thumbnail,
         selected: view.selection.contains(path),
+        badge: None,
     })
+}
+
+/// Widget props for one cross-library search hit in the Project panel's
+/// content grid/list.
+///
+/// The path is relative to the Library's content root, the icon follows the
+/// same file-family table as a project row, and the Library's display name is
+/// the badge so results from different Libraries stay distinguishable.
+pub(crate) fn library_content_item<'a>(
+    hit: &'a LibraryHit,
+    types: &FileTypeRegistry,
+    icons: Icons<'a>,
+    selected: bool,
+) -> ContentGridItem<'a> {
+    let path = hit.entry.path.as_str();
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let icon = types
+        .lookup(name)
+        .and_then(|kind| icons.type_icon(kind.id))
+        .unwrap_or(icons.file);
+    ContentGridItem {
+        label: display_name(name, false),
+        tooltip: Some(path),
+        detail: crate::panels::project::tag_menu::tooltip_detail_from_tags(&hit.tags),
+        suffix: suffix(name),
+        icon: Some(icon),
+        thumbnail: None,
+        selected,
+        badge: Some(hit.library_name.as_str()),
+    }
 }
 
 /// The icon one node draws: a folder's chosen glyph, a registered file family's

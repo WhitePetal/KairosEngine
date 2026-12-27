@@ -77,8 +77,8 @@ ProjectPanel 和 Library Browser 共用一个 `Tag` 子菜单：
 - Library 的编辑与其它浏览器文件操作共用每库 scanning gate；只有本地库
   可写（Git 库仍只读）。写 `.meta` 后重扫、重写 `kairos.library.index`，
   其他绑定项目 Refresh 后看到新快照。Library 搜索只读当前选中库。
-- ProjectPanel 的跨 Library 搜索（`Asset Libraries` 开关，M2）尚未接入；
-  接入时 `tag:` 与裸词的 Tag 匹配同时作用于项目和库结果，沿用同一套语法。
+- ProjectPanel 的跨 Library 搜索（`Asset Libraries` 开关，M2）已于 2026-12-27 接入；
+  `tag:` 与裸词的 Tag 匹配同时作用于项目和库结果，沿用同一套语法。
 
 ## 4. 搜索
 
@@ -133,7 +133,7 @@ CombatSystem / Cooldown
 ## 7. 本期不做
 
 不设独立 Tag 定义表/管理器，不做 Tag 的全局重命名、合并、删除、颜色、
-图标、排序或文件夹 Tag；不做 ProjectPanel 的库搜索本身（只把 Tag 语法
-准备为可使用同一索引的形态）。导入/更新/发布接入时再决定 Tag 在
-Project 与 Library 之间的所有权（本期 `.meta` 随文件保存，Update 不覆盖
-本地 Tag）。
+图标、排序或文件夹 Tag；ProjectPanel 的跨库搜索已随 M2 接入，库结果直接
+读取各库快照的 `LibraryFile::tags`，沿用同一套 `tag:`/裸词语法。导入/更新/
+发布接入时再决定 Tag 在 Project 与 Library 之间的所有权（本期 `.meta`
+随文件保存，Update 不覆盖本地 Tag）。

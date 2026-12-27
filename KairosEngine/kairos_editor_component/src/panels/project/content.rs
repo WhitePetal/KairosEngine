@@ -17,7 +17,11 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Ui, UiBuilder, pos2,
     vec2,
 };
-use kairos_editor_core::project::search::{SearchQuery, SearchScope};
+use kairos_editor_asset_library::{LibraryId, LibraryRevision};
+use kairos_editor_core::asset_libraries::AssetLibrariesState;
+use kairos_editor_core::project::search::{
+    LibraryHit, LibrarySearchIndex, LibrarySearchIssue, SearchQuery, SearchScope,
+};
 use kairos_editor_core::project::{NodeId, ProjectState, RelPath};
 use kairos_editor_widgets::button::{Button, ButtonStyle};
 use kairos_editor_widgets::color::ColorExt;
@@ -100,6 +104,9 @@ pub(crate) struct ContentOutput {
     /// A scope tab was clicked: the panel writes the new scope into its search
     /// state (search scope is view state, not core state).
     pub scope_clicked: Option<SearchScope>,
+    /// A Library result cell was clicked; the index is into the pass's
+    /// `ContentLibraries::hits`.
+    pub library_clicked: Option<usize>,
     /// A breadcrumb segment was clicked: the panel navigates there (and clears a
     /// running search).
     pub breadcrumb_clicked: Option<RelPath>,
@@ -116,6 +123,26 @@ pub(crate) struct ContentOutput {
     pub drag_stopped: bool,
 }
 
+/// Library-search data the Project panel hands the content pane for one pass.
+///
+/// The embedded Library Browser passes [`Default`]: it searches its own single
+/// projected model and never shows cross-library results or the toggle.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ContentLibraries<'a> {
+    pub(crate) hits: &'a [LibraryHit],
+    pub(crate) issues: &'a [LibrarySearchIssue],
+    pub(crate) bound: usize,
+    pub(crate) active: bool,
+    pub(crate) selected: Option<usize>,
+}
+
+/// One entry in the combined Project + Library content grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ContentEntry {
+    Project(NodeId),
+    Library(usize),
+}
+
 /// The panel's content-item cache.
 ///
 /// The direct children of a folder and the flat search result list share one
@@ -127,10 +154,30 @@ pub(crate) struct ContentOutput {
 #[derive(Default)]
 pub(crate) struct ContentState {
     items: Vec<NodeId>,
+    library_hits: Vec<LibraryHit>,
+    library_issues: Vec<LibrarySearchIssue>,
+    library_index: LibrarySearchIndex,
+    library_signature: Vec<LibrarySignature>,
+    library_mode: bool,
+    bound_libraries: usize,
     key: Option<ContentKey>,
     /// Set when the key changed: the grid should start at the top rather than
     /// keep the previous directory's scroll offset.
     reset_scroll: bool,
+}
+
+type LibrarySignature = (LibraryId, u64, Option<LibraryRevision>);
+
+/// What the project panel's content cache produced for this pass.
+pub(crate) struct ContentUpdate<'a> {
+    pub(crate) items: &'a [NodeId],
+    pub(crate) library_hits: &'a [LibraryHit],
+    pub(crate) library_issues: &'a [LibrarySearchIssue],
+    /// Whether cross-library results are actually active for this pass
+    /// (`include_libraries`, a non-empty parsed query and a project panel).
+    pub(crate) library_mode: bool,
+    pub(crate) bound_libraries: usize,
+    pub(crate) reset_scroll: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -153,6 +200,9 @@ enum ContentKey {
         /// Only `SelectedFolder` resolves against the active directory; the
         /// other scopes ignore it, so their cache survives tree clicks.
         active: Option<RelPath>,
+        /// Snapshot generation/revision signature when cross-library search is
+        /// active; `None` keeps the pre-M2 project-only cache key.
+        libraries: Option<Vec<LibrarySignature>>,
     },
 }
 
@@ -170,6 +220,35 @@ impl ContentState {
         project: &ProjectState,
         search: &SearchSession,
     ) -> (&[NodeId], bool) {
+        self.rebuild(project, search, None);
+        (&self.items, self.reset_scroll)
+    }
+
+    /// Rebuild for the Project panel, including the cross-library half when
+    /// its session toggle is on and the query has an effective term.
+    pub(crate) fn update_project<'a>(
+        &'a mut self,
+        project: &ProjectState,
+        search: &SearchSession,
+        libraries: &AssetLibrariesState,
+    ) -> ContentUpdate<'a> {
+        self.rebuild(project, search, Some(libraries));
+        ContentUpdate {
+            items: &self.items,
+            library_hits: &self.library_hits,
+            library_issues: &self.library_issues,
+            library_mode: self.library_mode,
+            bound_libraries: self.bound_libraries,
+            reset_scroll: self.reset_scroll,
+        }
+    }
+
+    fn rebuild(
+        &mut self,
+        project: &ProjectState,
+        search: &SearchSession,
+        libraries: Option<&AssetLibrariesState>,
+    ) {
         let revision = project.tree.revision();
         let nodes = project.tree.len();
         let show_hidden = project.view.show_hidden;
@@ -177,6 +256,33 @@ impl ContentState {
             let active = (search.scope() == SearchScope::SelectedFolder)
                 .then(|| project.view.active.clone())
                 .flatten();
+            // With no libraries bound, "on" must not turn every ordinary project
+            // search into a cross-library mode (status line and count would
+            // otherwise claim `0 in libraries` for a project-only search). The
+            // toggle stays visually active so binding a library later works
+            // immediately.
+            let library_mode = libraries.is_some_and(|state| !state.libraries.is_empty())
+                && project.view.include_libraries
+                && !search.query().is_empty();
+            let signature = if library_mode {
+                libraries.map(|state| {
+                    state
+                        .libraries
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.binding.id,
+                                row.generation,
+                                row.snapshot
+                                    .as_ref()
+                                    .map(|snapshot| snapshot.revision.clone()),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
             let key = ContentKey::Search {
                 revision,
                 nodes,
@@ -185,16 +291,31 @@ impl ContentState {
                 scope: search.scope(),
                 tags: project.tags.index.revision(),
                 active,
+                libraries: signature.clone(),
             };
             if self.key.as_ref() != Some(&key) {
-                self.items = kairos_editor_core::project::search::search_with_tags(
+                if let (Some(state), Some(signature)) = (libraries, signature) {
+                    if self.library_signature != signature {
+                        self.library_index = LibrarySearchIndex::from_state(state);
+                        self.library_signature = signature;
+                    }
+                    self.library_issues = self.library_index.issues().to_vec();
+                    self.bound_libraries = self.library_index.bound_libraries();
+                    self.library_mode = true;
+                } else {
+                    self.clear_library_results();
+                }
+                let results = kairos_editor_core::project::search::search_with_libraries(
                     &project.tree,
                     &project.view,
                     &project.file_types,
                     search.query(),
                     search.scope(),
                     &project.tags.index,
+                    self.library_mode.then_some(&self.library_index),
                 );
+                self.items = results.project;
+                self.library_hits = results.libraries;
                 self.key = Some(key);
                 true
             } else {
@@ -225,6 +346,7 @@ impl ContentState {
                         })
                     })
                     .collect();
+                self.clear_library_results();
                 self.key = Some(key);
                 true
             } else {
@@ -232,7 +354,13 @@ impl ContentState {
             }
         };
         self.reset_scroll = changed;
-        (&self.items, self.reset_scroll)
+    }
+
+    fn clear_library_results(&mut self) {
+        self.library_hits.clear();
+        self.library_issues.clear();
+        self.library_mode = false;
+        self.bound_libraries = 0;
     }
 }
 
@@ -249,6 +377,7 @@ pub(crate) fn content(
     style: &ProjectStyle,
     project: &ProjectState,
     search: &SearchSession,
+    libraries: ContentLibraries<'_>,
     scopes: &[SearchScopeTab],
     id_salt: &str,
     items: &[NodeId],
@@ -294,14 +423,60 @@ pub(crate) fn content(
     // The cells start a little below the header's closing rule: icons touching
     // the chrome read as part of the header rather than as content. The gap is
     // outside the scroll area, so it stays put while the list scrolls.
-    let body = Rect::from_min_max(
-        pos2(
-            header.left(),
-            (header.bottom() + style.separator_width + style.content_grid_top_pad).min(pane.max.y),
-        ),
-        pane.max,
-    );
-    if items.is_empty() {
+    let mut body_top =
+        (header.bottom() + style.separator_width + style.content_grid_top_pad).min(pane.max.y);
+    let library_hits: &[LibraryHit] = if libraries.active {
+        libraries.hits
+    } else {
+        &[]
+    };
+    let library_status = if libraries.active {
+        if libraries.bound == 0 {
+            Some(String::from("No Asset Libraries bound."))
+        } else if !libraries.issues.is_empty() {
+            Some(
+                libraries
+                    .issues
+                    .iter()
+                    .map(|issue| issue.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(status) = library_status.as_deref() {
+        let line = Rect::from_min_size(
+            pos2(header.left() + HEADER_LEFT_PAD, body_top),
+            vec2(
+                (header.width() - HEADER_LEFT_PAD).max(0.0),
+                style.row_height,
+            ),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(line), |ui| {
+            ui.shrink_clip_rect(line);
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), style.row_height),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(status)
+                                .size((style.row_text_size - 1.0).max(9.0))
+                                .color(style.hint_text.to_egui()),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+        });
+        body_top = (line.bottom() + 2.0).min(pane.max.y);
+    }
+    let body = Rect::from_min_max(pos2(header.left(), body_top), pane.max);
+    if items.is_empty() && library_hits.is_empty() {
         let empty_id = ui.make_persistent_id(format!("{id_salt}-empty"));
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             // An empty pane is still a content surface: clicking its blank area
@@ -319,12 +494,30 @@ pub(crate) fn content(
             }
             output.focused = ui.memory(|memory| memory.has_focus(empty_id));
             if search.is_active() {
-                empty_state(
-                    ui,
-                    style,
-                    "No results",
-                    Some("Try a different search, or widen the scope."),
-                );
+                if libraries.active && libraries.bound == 0 {
+                    empty_state(
+                        ui,
+                        style,
+                        "No results",
+                        Some("No Asset Libraries are bound to this project."),
+                    );
+                } else if libraries.active && !libraries.issues.is_empty() {
+                    empty_state(
+                        ui,
+                        style,
+                        "Asset Libraries unavailable",
+                        Some(
+                            "Wait for them to finish loading, or fix the error in Asset Libraries.",
+                        ),
+                    );
+                } else {
+                    empty_state(
+                        ui,
+                        style,
+                        "No results",
+                        Some("Try a different search, or widen the scope."),
+                    );
+                }
             } else {
                 empty_state(ui, style, "This folder is empty", None);
             }
@@ -335,6 +528,9 @@ pub(crate) fn content(
     let tree = &project.tree;
     let view = &project.view;
     let types = &project.file_types;
+    let mut entries = Vec::with_capacity(items.len() + library_hits.len());
+    entries.extend(items.iter().copied().map(ContentEntry::Project));
+    entries.extend((0..library_hits.len()).map(ContentEntry::Library));
     let mut grid_style = style.content_grid();
     if !opaque_surfaces {
         // The embedded Library Browser owns its surface through its group
@@ -342,15 +538,18 @@ pub(crate) fn content(
         // second rectangle produces visible seams around the header and grid.
         grid_style.bg = Color32::TRANSPARENT;
     }
+    if !library_hits.is_empty() {
+        grid_style.badge_height = 15.0;
+    }
 
     ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
         let mut grid = ContentGrid::new(
             format!("{id_salt}-grid"),
-            items,
+            &entries,
             icon_size,
             &grid_style,
-            |id| {
-                rows::content_item_with_tags(
+            |entry| match entry {
+                ContentEntry::Project(id) => rows::content_item_with_tags(
                     tree,
                     view,
                     types,
@@ -367,11 +566,18 @@ pub(crate) fn content(
                     icon: None,
                     thumbnail: None,
                     selected: false,
-                })
+                    badge: None,
+                }),
+                ContentEntry::Library(index) => rows::library_content_item(
+                    &library_hits[index],
+                    types,
+                    icons,
+                    libraries.selected == Some(index),
+                ),
             },
         );
         if let Some(id) = scroll_to {
-            grid = grid.scroll_to(id);
+            grid = grid.scroll_to(ContentEntry::Project(id));
         }
         if reset_scroll {
             grid = grid.reset_scroll();
@@ -379,16 +585,29 @@ pub(crate) fn content(
         if let Some(edit) = rename.as_mut().filter(|edit| edit.pane == Pane::Content)
             && let Some(id) = tree.find(&edit.path)
         {
-            grid = grid.editing(id, &mut edit.buffer);
+            grid = grid.editing(ContentEntry::Project(id), &mut edit.buffer);
         }
         if let Some(id) = highlight {
-            grid = grid.highlight(id);
+            grid = grid.highlight(ContentEntry::Project(id));
         }
         grid = grid.drag_active(drag_active);
-        let grid: ContentGridOutput<NodeId> = grid.show(ui);
-        output.clicked = grid.clicked;
-        output.double_clicked = grid.double_clicked;
-        output.secondary_clicked = grid.secondary_clicked;
+        let grid: ContentGridOutput<ContentEntry> = grid.show(ui);
+        output.clicked = match grid.clicked {
+            Some(ContentEntry::Project(id)) => Some(id),
+            _ => None,
+        };
+        output.library_clicked = match grid.clicked {
+            Some(ContentEntry::Library(index)) => Some(index),
+            _ => None,
+        };
+        output.double_clicked = match grid.double_clicked {
+            Some(ContentEntry::Project(id)) => Some(id),
+            _ => None,
+        };
+        output.secondary_clicked = match grid.secondary_clicked {
+            Some(ContentEntry::Project(id)) => Some(id),
+            _ => None,
+        };
         output.secondary_pos = grid.secondary_pos;
         output.background_clicked = grid.background_clicked;
         output.background_secondary_clicked = grid.background_secondary_clicked;
@@ -396,9 +615,15 @@ pub(crate) fn content(
         output.edit_cancelled = grid.edit_cancelled;
         output.focused = grid.focused;
         output.columns = grid.columns;
-        output.drag_started = grid.drag_started;
-        output.dragging = grid.dragging;
-        output.drop_target = grid.drop_target;
+        output.drag_started = match grid.drag_started {
+            Some(ContentEntry::Project(id)) => Some(id),
+            _ => None,
+        };
+        output.dragging = grid.dragging && output.drag_started.is_some();
+        output.drop_target = match grid.drop_target {
+            Some(ContentEntry::Project(id)) => Some(id),
+            _ => None,
+        };
         output.drag_stopped = grid.drag_stopped;
     });
     output
