@@ -10,7 +10,7 @@
     tags: [
         "building/wall",
     ],
-    asset:          Load(
+    asset:            Load(
         loader: "kairos_graphics::texture::TextureAssetLoader",
         settings: (
             width: 128,

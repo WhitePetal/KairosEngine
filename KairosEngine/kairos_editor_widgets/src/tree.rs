@@ -53,12 +53,12 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, EventFilter, FontId, Key, Layout, Margin, Painter,
-    PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit,
-    TextureId, Ui, UiBuilder, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, EventFilter, FontId, Key, Layout, Margin, PointerButton,
+    Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureId, Ui,
+    UiBuilder, pos2, vec2,
 };
 
-use crate::ui_image;
+use crate::{paint, ui_image};
 
 /// Left inset of a row's content, before the indent and the chevron column.
 const ROW_LEFT_PAD: f32 = 4.0;
@@ -66,8 +66,6 @@ const ROW_LEFT_PAD: f32 = 4.0;
 const CONTENT_GAP: f32 = 4.0;
 /// Right inset of the right-aligned suffix.
 const ROW_RIGHT_PAD: f32 = 6.0;
-/// Size of the chevron glyph drawn inside its [`TreeStyle::expander`] hit box.
-const CHEVRON_GLYPH: f32 = 8.0;
 /// Memory key (salted with the tree id) for the row whose inline editor ran
 /// last frame; see [`TreeView::show`].
 const EDITING_ROW_MEMORY: &str = "editing-row";
@@ -984,10 +982,10 @@ fn paint_row(
     }
 
     if let Some(expander) = data.expander {
-        paint_expander(
+        paint::chevron(
             ui.painter(),
             layout.expander.center(),
-            expander,
+            expander.is_expanded(),
             style.expander_color,
         );
     }
@@ -1140,24 +1138,6 @@ fn select_all(ctx: &egui::Context, editor_id: egui::Id, chars: usize) {
     state.store(ctx, editor_id);
 }
 
-/// Draw the 8 x 8 chevron centred in the given point.
-fn paint_expander(painter: &Painter, center: Pos2, expander: Expander, color: Color32) {
-    let half = CHEVRON_GLYPH * 0.5;
-    let points = match expander {
-        Expander::Collapsed => vec![
-            pos2(center.x - half * 0.5, center.y - half),
-            pos2(center.x + half * 0.5, center.y),
-            pos2(center.x - half * 0.5, center.y + half),
-        ],
-        Expander::Expanded => vec![
-            pos2(center.x - half, center.y - half * 0.5),
-            pos2(center.x + half, center.y - half * 0.5),
-            pos2(center.x, center.y + half * 0.5),
-        ],
-    };
-    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
-}
-
 /// Fold the caller's salt into a root id usable across frames.
 ///
 /// TreeView::new runs before there is a [`Ui`] to salt against, so the salt is
@@ -1181,7 +1161,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput};
+    use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Shape};
 
     /// The test viewport: 320 x 200 points, exactly ten 20 pt rows.
     const VIEW: egui::Vec2 = egui::Vec2::new(320.0, 200.0);

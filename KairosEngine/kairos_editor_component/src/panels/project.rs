@@ -4902,6 +4902,43 @@ mod tests {
                 "the Tag submenu should show {label:?}: {texts:?}"
             );
         }
+        let output = harness.frame_output(Vec::new());
+        let painted = text_rects(&output);
+        assert!(
+            !painted
+                .iter()
+                .any(|(text, _)| text == "1 file" || text == "1 files" || text.ends_with(" files")),
+            "the Tag submenu no longer shows a file-count line: {:?}",
+            painted.iter().map(|(text, _)| text).collect::<Vec<_>>()
+        );
+        let create_top = painted
+            .iter()
+            .find(|(text, _)| text == "Create Tag…")
+            .map(|(_, rect)| rect.top())
+            .expect("Create Tag… is painted");
+        let filter_top = painted
+            .iter()
+            .find(|(text, _)| text == "Filter tags…")
+            .map(|(_, rect)| rect.top())
+            .expect("Filter tags… is painted");
+        assert!(
+            create_top < filter_top,
+            "Create Tag… sits above Filter tags…: create {create_top}, filter {filter_top}"
+        );
+        assert!(
+            !painted.iter().any(|(text, _)| text == "▾" || text == "▸"),
+            "the disclosure arrows must not come from font glyphs"
+        );
+        let arrows: Vec<_> = painted_polygons(&output)
+            .into_iter()
+            .filter(|(rect, _)| {
+                (rect.width() - 8.0).abs() < 0.5 && (rect.height() - 4.0).abs() < 0.5
+            })
+            .collect();
+        assert!(
+            !arrows.is_empty(),
+            "the expanded CombatSystem group paints the shared 8×4 vector chevron"
+        );
 
         let actions = harness.click_text("Cooldown");
         assert!(
@@ -4919,6 +4956,80 @@ mod tests {
         assert!(
             harness.panel.menu.is_some(),
             "a Tag toggle leaves the picker open for a second tag"
+        );
+    }
+
+    #[test]
+    fn the_tag_group_vector_chevron_collapses_and_expands_its_children() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        install_tags(
+            &mut harness,
+            &[(
+                "res/readme.md",
+                &["CombatSystem/Buffer", "CombatSystem/Cooldown"],
+            )],
+        );
+        let readme = harness
+            .content_text_rect("readme")
+            .expect("the readme cell is painted");
+        let actions = harness.right_click(readme.center());
+        harness.apply(&actions);
+        harness.time += 2.0;
+        let _ = harness.click_text("Tag");
+        harness.time += 2.0;
+
+        let output = harness.frame_output(Vec::new());
+        let group = text_rects(&output)
+            .into_iter()
+            .find(|(text, _)| text == "CombatSystem")
+            .map(|(_, rect)| rect)
+            .expect("the group row is painted");
+        let expanded = painted_polygons(&output)
+            .into_iter()
+            .map(|(rect, _)| rect)
+            .find(|rect| {
+                (rect.center().y - group.center().y).abs() < 6.0
+                    && rect.right() <= group.left()
+                    && (rect.width() - 8.0).abs() < 0.5
+                    && (rect.height() - 4.0).abs() < 0.5
+            })
+            .expect("the expanded group paints a downward vector chevron");
+        let _ = harness.click(expanded.center());
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "CombatSystem"),
+            "the group row stays visible: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Buffer" || text == "Cooldown"),
+            "clicking the vector chevron collapses the group: {texts:?}"
+        );
+
+        let output = harness.frame_output(Vec::new());
+        let group = text_rects(&output)
+            .into_iter()
+            .find(|(text, _)| text == "CombatSystem")
+            .map(|(_, rect)| rect)
+            .expect("the group row stays painted");
+        let collapsed = painted_polygons(&output)
+            .into_iter()
+            .map(|(rect, _)| rect)
+            .find(|rect| {
+                (rect.center().y - group.center().y).abs() < 6.0
+                    && rect.right() <= group.left()
+                    && (rect.width() - 4.0).abs() < 0.5
+                    && (rect.height() - 8.0).abs() < 0.5
+            })
+            .expect("the collapsed group paints a rightward vector chevron");
+        let _ = harness.click(collapsed.center());
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Buffer")
+                && texts.iter().any(|text| text == "Cooldown"),
+            "clicking the vector chevron again expands the group: {texts:?}"
         );
     }
 

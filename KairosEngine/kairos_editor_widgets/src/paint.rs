@@ -6,9 +6,7 @@
 //! instead of being copied into every panel. Components keep owning the layout
 //! and the *values* (colours, sizes); this module only knows how to paint.
 
-use egui::{
-    Color32, Painter, Pos2, Response, Shape, Stroke, WidgetInfo, Role, pos2, vec2,
-};
+use egui::{Color32, Painter, Pos2, Response, Role, Shape, Stroke, WidgetInfo, pos2, vec2};
 
 /// A downward-pointing caret, used by split buttons and dropdown triggers.
 ///
@@ -30,6 +28,30 @@ pub fn magnifier(painter: &Painter, center: Pos2, color: Color32) {
         [center + vec2(1.8, 1.8), center + vec2(4.2, 4.2)],
         Stroke::new(1.2, color),
     );
+}
+
+/// A disclosure chevron: 8 × 8 points, pointing right when collapsed and down
+/// when expanded, centred on `center`.
+///
+/// This is the tree view's folder arrow, shared with any other hierarchy that
+/// needs the same glyph, so panels never fall back to font glyphs (`▸`/`▾`) that
+/// the shipped UI fonts may not contain.
+pub fn chevron(painter: &Painter, center: Pos2, expanded: bool, color: Color32) {
+    let half = 4.0;
+    let points = if expanded {
+        vec![
+            pos2(center.x - half, center.y - half * 0.5),
+            pos2(center.x + half, center.y - half * 0.5),
+            pos2(center.x, center.y + half * 0.5),
+        ]
+    } else {
+        vec![
+            pos2(center.x - half * 0.5, center.y - half),
+            pos2(center.x + half * 0.5, center.y),
+            pos2(center.x - half * 0.5, center.y + half),
+        ]
+    };
+    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 /// Register a hand-painted control with egui's accessibility tree.

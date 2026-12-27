@@ -7,7 +7,7 @@
             asset_type: "shader",
         )),
     )),
-    asset: Load(
+    asset:   Load(
         loader: "kairos_graphics::shader::ShaderLoader",
         settings: (),
     ),

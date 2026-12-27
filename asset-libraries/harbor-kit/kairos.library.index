@@ -211,7 +211,7 @@
         ),
         (
             path: "shaders/brick.wgsl.meta",
-            digest: "6928fcb0ce82bfbc5349d48c74f5ec9b7d24fbb407be711a129e17d24b026029",
+            digest: "69ed187775313c4238cb1e094e99d8e6f389472cda9a7794126d14bd27c190b4",
         ),
         (
             path: "textures/brick.png",
@@ -222,19 +222,20 @@
         ),
         (
             path: "textures/brick.png.meta",
-            digest: "d9178c685729e92f44335bc9eee07f5ef2e5e243f0a25b9cb6f9e963d9cbc2c3",
+            digest: "070ab871ac3006994b535e2014a88aa265972813909d45a1ae06e03b30bfdf99",
         ),
         (
             path: "textures/planks.png",
             digest: "7da0883eb94c5f41955bbfca7d46344a6740492e87cfd3354cfea5a6b52f4a6e",
             tags: [
+                "building/plane",
                 "building/wall",
                 "test/plane",
             ],
         ),
         (
             path: "textures/planks.png.meta",
-            digest: "0ad78a29c4999ea37979e04ec1ba77af094f3b8d23ce1eec45b6deb807652ba3",
+            digest: "3b4a04663150e29cf1e52aa7d56fbfc1516813a65adc3361ab17d50e0d26d292",
         ),
         (
             path: "textures/props/rope.png",

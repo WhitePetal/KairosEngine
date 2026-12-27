@@ -8,10 +8,11 @@
         )),
     )),
     tags: [
+        "building/plane",
         "building/wall",
         "test/plane",
     ],
-    asset:         Load(
+    asset:          Load(
         loader: "kairos_graphics::texture::TextureAssetLoader",
         settings: (
             width: 128,
