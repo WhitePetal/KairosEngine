@@ -980,8 +980,9 @@ fn describe(action: &Action) -> String {
                     program.path.display()
                 )
             }
-            ExternalLaunchersAction::OpenWithBrowseCompleted { path, program } => format!(
-                "project open with picker: {path} -> {}",
+            ExternalLaunchersAction::OpenWithBrowseCompleted { file, program } => format!(
+                "open with picker: {} -> {}",
+                file.path(),
                 program.path.display()
             ),
             ExternalLaunchersAction::AskCancelled => {
@@ -1059,6 +1060,32 @@ fn describe(action: &Action) -> String {
             } => format!(
                 "asset library tag {} `{tag}` requested: {library}",
                 if *attach { "attach" } else { "detach" }
+            ),
+            AssetLibrariesAction::OpenRequested { library, path } => {
+                format!("asset library open requested: {library}: {path}")
+            }
+            AssetLibrariesAction::OpenWithRequested {
+                library,
+                path,
+                target,
+            } => format!("asset library open with {target:?}: {library}: {path}"),
+            AssetLibrariesAction::OpenWithBrowseRequested { library, path } => {
+                format!("asset library open with picker: {library}: {path}")
+            }
+            AssetLibrariesAction::RevealRequested { library, path } => {
+                format!("asset library reveal requested: {library}: {path}")
+            }
+            AssetLibrariesAction::MoveEntriesRequested {
+                library,
+                paths,
+                target,
+            } => format!(
+                "asset library move requested: {} entries -> {library}: {target}",
+                paths.len()
+            ),
+            AssetLibrariesAction::DragOutRequested { library, paths, .. } => format!(
+                "asset library drag out: {} entries from {library}",
+                paths.len()
             ),
             AssetLibrariesAction::FileOperationFailed {
                 library, message, ..

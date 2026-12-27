@@ -105,6 +105,25 @@ impl ProjectState {
         }
     }
 
+    /// The entry a "locate selection" gesture should frame: the anchor while it
+    /// is still selected and present in the tree, else the first surviving
+    /// selected path. Used by search dismissal and Frame Selected so both
+    /// surfaces pick the same target.
+    pub fn locate_target(&self) -> Option<RelPath> {
+        self.view
+            .anchor
+            .as_ref()
+            .filter(|path| self.view.selection.contains(*path) && self.tree.find(path).is_some())
+            .cloned()
+            .or_else(|| {
+                self.view
+                    .selection
+                    .iter()
+                    .find(|path| self.tree.find(path).is_some())
+                    .cloned()
+            })
+    }
+
     /// The shared selection rules; `move_active` is what separates a tree
     /// click (which makes the content pane follow the pick) from a content-pane
     /// click (which leaves it where it is).
@@ -227,5 +246,56 @@ impl ProjectState {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{NodeKind, ScanEntry};
+
+    fn rel(path: &str) -> RelPath {
+        RelPath::parse(path).unwrap()
+    }
+
+    fn project() -> ProjectState {
+        let mut project = ProjectState::at("D:/project");
+        project.tree.assemble(
+            &[
+                ScanEntry {
+                    path: rel("res"),
+                    kind: NodeKind::Folder,
+                },
+                ScanEntry {
+                    path: rel("res/a.png"),
+                    kind: NodeKind::File,
+                },
+                ScanEntry {
+                    path: rel("res/b.png"),
+                    kind: NodeKind::File,
+                },
+            ],
+            &[],
+            false,
+        );
+        project
+    }
+
+    #[test]
+    fn locate_target_prefers_the_live_anchor_then_the_first_surviving_selection() {
+        let mut project = project();
+        let a = rel("res/a.png");
+        let b = rel("res/b.png");
+        project.view.selection.insert(a.clone());
+        project.view.selection.insert(b.clone());
+        project.view.anchor = Some(a.clone());
+        assert_eq!(project.locate_target(), Some(a.clone()));
+
+        project.view.selection.remove(&a);
+        assert_eq!(project.locate_target(), Some(b));
+
+        project.view.selection.clear();
+        project.view.anchor = Some(rel("res/gone.png"));
+        assert_eq!(project.locate_target(), None);
     }
 }

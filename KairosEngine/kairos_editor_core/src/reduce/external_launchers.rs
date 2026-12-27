@@ -11,10 +11,9 @@ use crate::external_launchers::{
     InstallPreparation, InstallState, InstallTask, LauncherTarget, MissingPrograms, PendingAsk,
     ResolvedTarget, default_install_directory, installable_app, installable_path,
 };
-use crate::project::ProjectError;
 use crate::{EditorState, Effect};
 
-use super::project::open_effect;
+use super::project::{open_file_request, open_ref_resolved};
 
 pub(super) fn reduce(state: &mut EditorState, action: ExternalLaunchersAction) -> Vec<Effect> {
     match action {
@@ -396,19 +395,10 @@ pub(super) fn reduce(state: &mut EditorState, action: ExternalLaunchersAction) -
         ExternalLaunchersAction::AskBrowseCompleted { program } => {
             open_pending(state, ResolvedTarget::Program(program))
         }
-        ExternalLaunchersAction::OpenWithBrowseCompleted { path, program } => {
+        ExternalLaunchersAction::OpenWithBrowseCompleted { file, program } => {
             // The picker only completes while the file still exists: the
             // one-time Program target then opens exactly that file once.
-            if state
-                .project
-                .tree
-                .get(&path)
-                .is_some_and(|node| !node.is_folder())
-            {
-                vec![open_effect(state, path, ResolvedTarget::Program(program))]
-            } else {
-                Vec::new()
-            }
+            open_file_request(state, file, Some(ResolvedTarget::Program(program)))
         }
         ExternalLaunchersAction::AskCancelled => {
             state.external_launchers.pending_ask = None;
@@ -455,20 +445,13 @@ fn open_pending(state: &mut EditorState, target: ResolvedTarget) -> Vec<Effect> 
     let Some(pending) = state.external_launchers.pending_ask.take() else {
         return Vec::new();
     };
-    let effects = match target {
-        // Asking again would reopen the chooser forever; a chooser entry never
-        // resolves to Ask, but stale UI input must not loop.
-        ResolvedTarget::Ask => {
-            state.external_launchers.pending_ask = Some(pending);
-            return Vec::new();
-        }
-        ResolvedTarget::Internal(_) => {
-            state.project.error =
-                Some(ProjectError::new("this file type has no internal view yet"));
-            Vec::new()
-        }
-        target => vec![open_effect(state, pending.path, target)],
-    };
+    // Asking again would reopen the chooser forever; a chooser entry never
+    // resolves to Ask, but stale UI input must not loop.
+    if matches!(target, ResolvedTarget::Ask) {
+        state.external_launchers.pending_ask = Some(pending);
+        return Vec::new();
+    }
+    let effects = open_ref_resolved(state, pending.file, target);
     promote_pending_ask(state);
     effects
 }
@@ -491,6 +474,7 @@ mod tests {
     };
     use std::path::PathBuf;
 
+    use crate::external_launchers::OpenFileRef;
     use crate::project::{OpenIntent, RelPath};
     use crate::{Action, EditorState, ProjectEffect};
 
@@ -684,7 +668,9 @@ mod tests {
         state.project.root = std::path::PathBuf::from("/tmp/project");
         state.external_launchers.pending_ask = Some(PendingAsk {
             key: LauncherKey::Unknown,
-            path: rel("notes.xyz"),
+            file: OpenFileRef::Project {
+                path: rel("notes.xyz"),
+            },
         });
         let effects = apply(
             &mut state,
@@ -719,7 +705,9 @@ mod tests {
         let mut state = EditorState::new();
         state.external_launchers.pending_ask = Some(PendingAsk {
             key: LauncherKey::Unknown,
-            path: rel("notes.xyz"),
+            file: OpenFileRef::Project {
+                path: rel("notes.xyz"),
+            },
         });
         let effects = apply(&mut state, ExternalLaunchersAction::AskCancelled);
         assert!(effects.is_empty());

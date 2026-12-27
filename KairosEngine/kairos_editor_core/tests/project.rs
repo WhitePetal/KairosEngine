@@ -23,7 +23,8 @@ use kairos_editor_core::project::{
 use kairos_editor_core::{
     Action, BrowseTarget, DetectedApp, DetectedAppKind, EditorState, Effect,
     ExternalLaunchersAction, ExternalLaunchersEffect, LauncherKey, LauncherProgram, LauncherTarget,
-    MissingPrograms, ProjectAction, ProjectEffect, ProjectState, ResolvedTarget, reduce,
+    MissingPrograms, OpenFileRef, ProjectAction, ProjectEffect, ProjectState, ResolvedTarget,
+    reduce,
 };
 
 /// A canonical test path; `parse` is the only public constructor.
@@ -791,7 +792,7 @@ fn a_missing_user_program_falls_back_and_warns_on_the_status_bar() {
             .external_launchers
             .pending_ask
             .as_ref()
-            .is_some_and(|pending| pending.path == rel("res/a.rs")),
+            .is_some_and(|pending| pending.file.path() == &rel("res/a.rs")),
         "no sniffed app: the script family's fallback is the chooser"
     );
     assert!(
@@ -965,7 +966,9 @@ fn open_with_browse_requests_the_one_time_picker_for_a_file_only() {
     assert_eq!(
         effects,
         vec![Effect::ExternalLaunchers(ExternalLaunchersEffect::Browse {
-            target: BrowseTarget::OpenWith(rel("res/a.png")),
+            target: BrowseTarget::OpenWith(OpenFileRef::Project {
+                path: rel("res/a.png"),
+            }),
         })]
     );
 
@@ -984,7 +987,9 @@ fn a_one_time_picker_result_opens_the_file_and_keeps_the_defaults() {
     let effects = reduce(
         &mut state,
         Action::ExternalLaunchers(ExternalLaunchersAction::OpenWithBrowseCompleted {
-            path: rel("res/a.png"),
+            file: OpenFileRef::Project {
+                path: rel("res/a.png"),
+            },
             program: LauncherProgram::new("My Editor", "/opt/my-editor"),
         }),
     );
@@ -1028,7 +1033,7 @@ fn open_requests_queue_each_ask_and_promote_it_after_the_previous_answer() {
             .external_launchers
             .pending_ask
             .as_ref()
-            .map(|pending| pending.path.clone()),
+            .map(|pending| pending.file.path().clone()),
         Some(rel("res/a.rs"))
     );
 
@@ -1046,7 +1051,7 @@ fn open_requests_queue_each_ask_and_promote_it_after_the_previous_answer() {
             .external_launchers
             .pending_ask
             .as_ref()
-            .map(|pending| pending.path.clone()),
+            .map(|pending| pending.file.path().clone()),
         Some(rel("res/a.rs")),
         "the second Ask stays queued behind the question already on screen"
     );
@@ -1055,7 +1060,7 @@ fn open_requests_queue_each_ask_and_promote_it_after_the_previous_answer() {
             .external_launchers
             .pending_ask_queue
             .iter()
-            .map(|pending| pending.path.clone())
+            .map(|pending| pending.file.path().clone())
             .collect::<Vec<_>>(),
         vec![rel("res/b.rs")]
     );
@@ -1080,7 +1085,7 @@ fn open_requests_queue_each_ask_and_promote_it_after_the_previous_answer() {
             .external_launchers
             .pending_ask
             .as_ref()
-            .map(|pending| pending.path.clone()),
+            .map(|pending| pending.file.path().clone()),
         Some(rel("res/b.rs")),
         "the queued Ask is the next question"
     );
@@ -1138,7 +1143,7 @@ fn cancelling_one_queued_ask_moves_on_to_the_next_file() {
             .external_launchers
             .pending_ask
             .as_ref()
-            .map(|pending| pending.path.clone()),
+            .map(|pending| pending.file.path().clone()),
         Some(rel("res/b.rs")),
         "only the current question is cancelled; the queued file still asks"
     );

@@ -24,6 +24,12 @@ pub(crate) struct SelectGesture {
 }
 
 impl SelectGesture {
+    /// Wrap an already resolved selection (e.g. a keyboard move) for the same
+    /// action/local-apply adapters pointer gestures use.
+    pub(crate) fn from_paths(pane: Pane, paths: Vec<RelPath>, mode: SelectMode) -> Self {
+        Self { pane, paths, mode }
+    }
+
     /// The gesture for a click on a tree row.
     pub(crate) fn tree_click(project: &ProjectState, path: &RelPath, modifiers: Modifiers) -> Self {
         let (paths, mode) = if modifiers.shift {

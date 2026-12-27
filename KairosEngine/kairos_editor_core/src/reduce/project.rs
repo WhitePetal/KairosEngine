@@ -26,16 +26,17 @@
 
 use std::collections::BTreeSet;
 
+use crate::asset_libraries::{local_content_root, snapshot_has_file};
 use crate::external_launchers::{
-    BrowseTarget, ExternalLaunchersEffect, PendingAsk, ResolvedTarget, effective_launcher,
-    key_for_path,
+    BrowseTarget, ExternalLaunchersEffect, OpenFileRef, PendingAsk, ResolvedTarget,
+    effective_launcher, key_for_path,
 };
 use crate::project::{
     CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, FileTags, FsOp, FsOpId,
     FsOpKind, FsOutcome, MovePlan, MoveRefusal, Node, OpenIntent, ProjectError, ProjectState,
     ProjectTree, ProjectView, RelPath, ScanReason, ScanState, TagIndex, TagPath, plan_move,
 };
-use crate::{EditorState, Effect, ProjectAction, ProjectEffect};
+use crate::{AssetLibrariesEffect, EditorState, Effect, ProjectAction, ProjectEffect};
 
 use super::external_launchers::enqueue_pending_ask;
 
@@ -127,34 +128,14 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             // longer has is dropped. The program comes from the external-
             // launchers slice, which is why the reducer (not the host) resolves
             // it: the same table drives the panel and the double-click.
-            if state.project.tree.find(&path).is_none() {
-                return Vec::new();
-            }
-            let key = key_for_path(&state.project.file_types, &path);
-            let effective =
-                effective_launcher(&state.external_launchers, &state.project.file_types, key);
-            // A missing user program falls back to sniffing, but the fallback
-            // is never silent: the Project status bar (the panel that was
-            // double-clicked) carries the same warning the launcher row shows.
-            if let Some(warning) = &effective.warning {
-                state.project.error = Some(ProjectError::new(warning.clone()));
-            }
-            open_resolved(state, path, effective.target)
+            open_file_request(state, OpenFileRef::Project { path }, None)
         }
         ProjectAction::OpenWithRequested { path, target } => {
             // Open With is a file-row command. The panel only shows it for a
             // single file; the check here also rejects a stale folder/path.
-            if !state
-                .project
-                .tree
-                .get(&path)
-                .is_some_and(|node| !node.is_folder())
-            {
-                return Vec::new();
-            }
             // Use the explicit one-time target as-is: no settings lookup, no
             // override, no fallback. This is what makes it "this time only".
-            open_resolved(state, path, target)
+            open_file_request(state, OpenFileRef::Project { path }, Some(target))
         }
         ProjectAction::OpenWithBrowseRequested { path } => {
             if !state
@@ -166,7 +147,7 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 return Vec::new();
             }
             vec![Effect::ExternalLaunchers(ExternalLaunchersEffect::Browse {
-                target: BrowseTarget::OpenWith(path),
+                target: BrowseTarget::OpenWith(OpenFileRef::Project { path }),
             })]
         }
         ProjectAction::SetShowHidden(show_hidden) => {
@@ -272,24 +253,109 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
     }
 }
 
-/// Carry out an already-decided open target, without resolving settings.
+/// Open one project or Asset Library file through the shared launcher policy.
 ///
-/// Both the normal Open path (after [`effective_launcher`]) and Open With
-/// (after the user picked one candidate) end here. Callers have checked that
-/// `path` is in the tree. Ask joins the chooser queue; Internal has no view yet.
-fn open_resolved(state: &mut EditorState, path: RelPath, target: ResolvedTarget) -> Vec<Effect> {
+/// `explicit` is the user's one-time target (Open With / picker completion);
+/// `None` resolves the effective launcher for the file's family. A missing
+/// path is dropped, a resolved `Ask` enters the chooser queue, and a chosen
+/// host target becomes one effect. This is the single place both slices use,
+/// so a library file and a project file cannot drift on launcher policy.
+pub(crate) fn open_file_request(
+    state: &mut EditorState,
+    file: OpenFileRef,
+    explicit: Option<ResolvedTarget>,
+) -> Vec<Effect> {
+    if !open_file_exists(state, &file) {
+        return Vec::new();
+    }
+    let target = match explicit {
+        Some(target) => target,
+        None => {
+            let key = key_for_path(&state.project.file_types, file.path());
+            let effective =
+                effective_launcher(&state.external_launchers, &state.project.file_types, key);
+            // A missing user program falls back to sniffing, but the fallback
+            // is never silent: the owning panel's status/notice carries the
+            // same warning the launcher row shows.
+            if let Some(warning) = &effective.warning {
+                set_open_notice(state, &file, warning.clone());
+            }
+            effective.target
+        }
+    };
+    open_ref_resolved(state, file, target)
+}
+
+/// Carry out an already-decided target for one file.
+pub(crate) fn open_ref_resolved(
+    state: &mut EditorState,
+    file: OpenFileRef,
+    target: ResolvedTarget,
+) -> Vec<Effect> {
     match target {
         ResolvedTarget::Ask => {
-            let key = key_for_path(&state.project.file_types, &path);
-            enqueue_pending_ask(state, PendingAsk { key, path });
+            let key = key_for_path(&state.project.file_types, file.path());
+            enqueue_pending_ask(state, PendingAsk { key, file });
             Vec::new()
         }
         ResolvedTarget::Internal(_) => {
-            state.project.error =
-                Some(ProjectError::new("this file type has no internal view yet"));
+            set_open_notice(
+                state,
+                &file,
+                String::from("this file type has no internal view yet"),
+            );
             Vec::new()
         }
-        target => vec![open_effect(state, path, target)],
+        target => open_ref_effect(state, &file, target).into_iter().collect(),
+    }
+}
+
+fn open_file_exists(state: &EditorState, file: &OpenFileRef) -> bool {
+    match file {
+        OpenFileRef::Project { path } => state
+            .project
+            .tree
+            .get(path)
+            .is_some_and(|node| !node.is_folder()),
+        OpenFileRef::Library { library, path } => snapshot_has_file(state, *library, path),
+    }
+}
+
+fn open_ref_effect(
+    state: &EditorState,
+    file: &OpenFileRef,
+    target: ResolvedTarget,
+) -> Option<Effect> {
+    match file {
+        OpenFileRef::Project { path } => Some(open_effect(state, path.clone(), target)),
+        OpenFileRef::Library { library, path } => {
+            if !snapshot_has_file(state, *library, path) {
+                return None;
+            }
+            let content_root = local_content_root(state, *library)?;
+            let intent = state
+                .project
+                .file_types
+                .lookup(path.name())
+                .map_or(OpenIntent::Open, |family| family.open_intent);
+            Some(Effect::AssetLibraries(AssetLibrariesEffect::Open {
+                content_root,
+                path: path.clone(),
+                target,
+                intent,
+            }))
+        }
+    }
+}
+
+fn set_open_notice(state: &mut EditorState, file: &OpenFileRef, message: String) {
+    match file {
+        OpenFileRef::Project { .. } => {
+            state.project.error = Some(ProjectError::new(message));
+        }
+        OpenFileRef::Library { .. } => {
+            state.asset_libraries.notice = Some(message);
+        }
     }
 }
 

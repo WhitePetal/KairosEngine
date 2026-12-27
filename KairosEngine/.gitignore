@@ -11,3 +11,7 @@
 # delete (the editor falls back to the default layout). Not project data.
 /Library/editor_layout.toml*
 /Library/.editor_layout.toml.tmp-*
+# Machine-local Asset Library bindings contain absolute paths and are not
+# project data. Shared libraries belong in kairos.libraries.toml instead.
+/Library/asset_libraries.toml
+/Library/.asset_libraries.toml.tmp

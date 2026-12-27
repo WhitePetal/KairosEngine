@@ -27,7 +27,7 @@ use kairos_editor_widgets::text::TextStyle;
 
 use super::rows::{self, Icons};
 use super::style::ProjectStyle;
-use super::{Pane, RenameEdit, SearchState};
+use super::{Pane, RenameEdit, SearchSession};
 
 /// Inset of the first crumb / first scope tab from the header's left edge.
 const HEADER_LEFT_PAD: f32 = 6.0;
@@ -168,21 +168,21 @@ impl ContentState {
     pub(crate) fn update(
         &mut self,
         project: &ProjectState,
-        search: &SearchState,
+        search: &SearchSession,
     ) -> (&[NodeId], bool) {
         let revision = project.tree.revision();
         let nodes = project.tree.len();
         let show_hidden = project.view.show_hidden;
         let changed = if search.is_active() {
-            let active = (search.scope == SearchScope::SelectedFolder)
+            let active = (search.scope() == SearchScope::SelectedFolder)
                 .then(|| project.view.active.clone())
                 .flatten();
             let key = ContentKey::Search {
                 revision,
                 nodes,
                 show_hidden,
-                query: search.query.clone(),
-                scope: search.scope,
+                query: search.query().clone(),
+                scope: search.scope(),
                 tags: project.tags.index.revision(),
                 active,
             };
@@ -191,8 +191,8 @@ impl ContentState {
                     &project.tree,
                     &project.view,
                     &project.file_types,
-                    &search.query,
-                    search.scope,
+                    search.query(),
+                    search.scope(),
                     &project.tags.index,
                 );
                 self.key = Some(key);
@@ -248,7 +248,7 @@ pub(crate) fn content(
     ui: &mut Ui,
     style: &ProjectStyle,
     project: &ProjectState,
-    search: &SearchState,
+    search: &SearchSession,
     scopes: &[SearchScopeTab],
     id_salt: &str,
     items: &[NodeId],
@@ -474,7 +474,7 @@ fn breadcrumb(
 fn scope_tabs(
     ui: &mut Ui,
     style: &ProjectStyle,
-    search: &SearchState,
+    search: &SearchSession,
     header: Rect,
     tabs: &[SearchScopeTab],
     id_salt: &str,
@@ -530,7 +530,7 @@ fn scope_tabs(
                             style.scope_divider.to_egui(),
                         );
                     }
-                    let selected = search.scope == tab.scope;
+                    let selected = search.scope() == tab.scope;
                     let response = ui.add(
                         Button::new(tab.label, &button_style)
                             .selected(selected)
@@ -587,14 +587,14 @@ fn scope_text_width(ui: &Ui, style: &ProjectStyle, text: &str) -> f32 {
 fn compact_scope_menu(
     ui: &mut Ui,
     style: &ProjectStyle,
-    search: &SearchState,
+    search: &SearchSession,
     bar: Rect,
     tabs: &[SearchScopeTab],
     id_salt: &str,
 ) -> Option<SearchScope> {
     let current = tabs
         .iter()
-        .find(|tab| tab.scope == search.scope)
+        .find(|tab| tab.scope == search.scope())
         .map_or_else(|| tabs.first().map_or("", |tab| tab.label), |tab| tab.label);
     let label = format!("{SEARCH_LABEL} {current}");
     let button_style = scope_button_style(style);
@@ -661,7 +661,7 @@ fn breadcrumb_segments(project_name: &str, active: Option<&RelPath>) -> Vec<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panels::project::SearchState;
+    use crate::panels::project::SearchSession;
     use kairos_editor_core::project::{NodeKind, ScanEntry};
 
     fn rel(path: &str) -> RelPath {
@@ -743,7 +743,7 @@ mod tests {
     #[test]
     fn the_content_cache_invalidates_and_reports_the_scroll_reset() {
         let mut project = project();
-        let mut search = SearchState::default();
+        let mut search = SearchSession::default();
         let mut content = ContentState::new();
 
         let (items, reset) = content.update(&project, &search);
@@ -769,14 +769,12 @@ mod tests {
             vec!["res/models", "res/.hidden.png", "res/b.md"]
         );
 
-        search.text = String::from("hidden");
-        search.sync();
+        search.set_text("hidden");
         let (items, reset) = content.update(&project, &search);
         assert!(reset, "a query change switches to the search list");
         assert_eq!(names(&project, items), vec!["res/.hidden.png"]);
 
-        search.text = String::from("logs");
-        search.sync();
+        search.set_text("logs");
         let (items, reset) = content.update(&project, &search);
         assert!(reset);
         assert!(

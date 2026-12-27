@@ -26,6 +26,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use kairos_editor_asset_library::LibraryId;
+
 use crate::project::{FileTypeRegistry, InternalOpen, OpenDefault, OpenFallback, RelPath};
 
 pub use kairos_file_family::DetectedAppKind;
@@ -429,7 +431,28 @@ pub enum DetectionState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAsk {
     pub key: LauncherKey,
-    pub path: RelPath,
+    pub file: OpenFileRef,
+}
+
+/// A file an open, chooser question or `Open With` picker refers to.
+///
+/// Project files are named relative to the project root. Asset Library files
+/// are named relative to the library's content root and carry the binding that
+/// owns them, so the same relative path in two libraries is two different
+/// files and an open can never silently fall back to the project tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenFileRef {
+    Project { path: RelPath },
+    Library { library: LibraryId, path: RelPath },
+}
+
+impl OpenFileRef {
+    /// The path used for display, file-family lookup and `Copy Path`.
+    pub fn path(&self) -> &RelPath {
+        match self {
+            Self::Project { path } | Self::Library { path, .. } => path,
+        }
+    }
 }
 
 /// The slice's whole state.
@@ -808,7 +831,7 @@ pub enum ExternalLaunchersAction {
     /// returned a program. This is a one-time open: nothing is persisted and no
     /// external-launcher override is written.
     OpenWithBrowseCompleted {
-        path: RelPath,
+        file: OpenFileRef,
         program: LauncherProgram,
     },
     AskCancelled,
@@ -851,7 +874,7 @@ pub enum BrowseTarget {
     Ask,
     /// The Project menu's Open With -> Choose program…: a one-time picker for
     /// this file, with no pending ask and no saved override.
-    OpenWith(RelPath),
+    OpenWith(OpenFileRef),
     /// The setup dialog's destination-folder picker.
     InstallLocation {
         app_id: &'static str,

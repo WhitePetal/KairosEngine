@@ -19,6 +19,7 @@ use kairos_editor_asset_library::{
 use kairos_editor_core::project::FsOpKind;
 use kairos_editor_core::{
     Action, AssetLibrariesAction, AssetLibrariesEffect, LibraryFileOperation, LibraryScanFailure,
+    ProjectAction,
 };
 
 use super::bindings;
@@ -197,6 +198,37 @@ impl AssetLibrariesService {
                     companions,
                 );
                 Vec::new()
+            }
+            AssetLibrariesEffect::Open {
+                content_root,
+                path,
+                target,
+                intent,
+            } => {
+                let absolute = content_root.join(path.as_str());
+                crate::external_launchers::launch::open(&absolute, &target, intent)
+                    .into_iter()
+                    .map(|action| match action {
+                        Action::Project(ProjectAction::Failed { message }) => {
+                            Action::AssetLibraries(AssetLibrariesAction::Failed { message })
+                        }
+                        other => other,
+                    })
+                    .collect()
+            }
+            AssetLibrariesEffect::Reveal { content_root, path } => {
+                let absolute = content_root.join(path.as_str());
+                match kairos_editor_platform::shell::reveal_in_file_manager(&absolute) {
+                    Ok(()) => Vec::new(),
+                    Err(error) => vec![Action::AssetLibraries(AssetLibrariesAction::Failed {
+                        message: format!("cannot reveal {}: {error}", absolute.display()),
+                    })],
+                }
+            }
+            // The app's EffectExecutor owns the window handle and intercepts
+            // drag-out before it reaches the service.
+            AssetLibrariesEffect::DragOut { .. } => {
+                unreachable!("drag-out is executed by the app executor")
             }
         }
     }
@@ -612,6 +644,7 @@ fn try_file_operation(
         LibraryFileOperation::Delete { paths } => FsOpKind::Trash {
             paths: paths.clone(),
         },
+        LibraryFileOperation::Move(plan) => FsOpKind::Move(plan.clone()),
         LibraryFileOperation::SetTag { .. } => unreachable!("handled above"),
     };
     crate::project::fs::execute(&canonical_content, companions, &kind)?;
@@ -799,7 +832,11 @@ fn try_create_local_library(
 pub(crate) mod tests {
     use super::*;
     use kairos_editor_asset_library::LibraryId;
-    use kairos_editor_core::project::{CreateKind, FileName, RelPath, TagPath};
+    use kairos_editor_core::project::{
+        CreateKind, FileName, MovePlan, NodeKind, OpenIntent, ProjectTree, RelPath, ScanEntry,
+        TagPath, plan_move,
+    };
+    use kairos_editor_core::{ExternalLaunchersAction, ResolvedTarget};
     use kairos_engine::asset::import::AssetGuid;
 
     #[test]
@@ -854,6 +891,43 @@ pub(crate) mod tests {
         assert_eq!(*library, id);
         assert_eq!(*generation, 9);
         assert!(message.contains("worker stopped"), "{message}");
+    }
+
+    /// A launch failure for a library file must land in the library panel's
+    /// notice (as well as the launcher error line), not only in the Project
+    /// panel's status bar. `Ask` is rejected by the launcher planner without
+    /// starting any process, which makes the failure path testable.
+    #[test]
+    fn a_library_open_failure_is_reported_to_the_library_notice() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut service, _) = AssetLibrariesService::boot(project.path().to_path_buf());
+        let actions = service.execute(AssetLibrariesEffect::Open {
+            content_root: project.path().join("res"),
+            path: RelPath::parse("notes.xyz").unwrap(),
+            target: ResolvedTarget::Ask,
+            intent: OpenIntent::Open,
+        });
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::AssetLibraries(AssetLibrariesAction::Failed { message })
+                    if message.contains("chooser must resolve")
+            )),
+            "the library panel carries the failure: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::ExternalLaunchers(ExternalLaunchersAction::LaunchFailed { .. })
+            )),
+            "the launcher panel error line is kept: {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Project(ProjectAction::Failed { .. }))),
+            "no project status error is produced for a library file: {actions:?}"
+        );
     }
 
     /// A small complete local library: one material with a shader dependency,
@@ -1191,6 +1265,94 @@ pub(crate) mod tests {
                 .all(|diagnostic| diagnostic.kind != DiagnosticKind::InvalidIndex),
             "{:?}",
             repaired.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_library_move_moves_entries_and_sidecars_and_keeps_the_index_fresh() {
+        let project = tempfile::tempdir().unwrap();
+        let library_dir = tempfile::tempdir().unwrap();
+        let id = write_mini_library(library_dir.path());
+        let binding = LibraryBinding::local(id, library_dir.path());
+        let mut tree = ProjectTree::default();
+        tree.assemble(
+            &[
+                ScanEntry {
+                    path: RelPath::parse("materials").unwrap(),
+                    kind: NodeKind::Folder,
+                },
+                ScanEntry {
+                    path: RelPath::parse("shaders").unwrap(),
+                    kind: NodeKind::Folder,
+                },
+                ScanEntry {
+                    path: RelPath::parse("materials/brick.mat").unwrap(),
+                    kind: NodeKind::File,
+                },
+            ],
+            &[],
+            false,
+        );
+        let MovePlan::Ready(plan) = plan_move(
+            &tree,
+            &[RelPath::parse("materials/brick.mat").unwrap()],
+            &RelPath::parse("shaders").unwrap(),
+        ) else {
+            panic!("the move should plan");
+        };
+
+        let action = file_operation_action(
+            project.path(),
+            &binding,
+            43,
+            &LibraryPath::parse("assets").unwrap(),
+            &LibraryFileOperation::Move(plan),
+            &["meta"],
+            &builtin_contracts(),
+        );
+        let AssetLibrariesAction::Scanned {
+            result: Ok(snapshot),
+            ..
+        } = action
+        else {
+            panic!("move should succeed: {action:?}");
+        };
+        assert_eq!(snapshot.index_state, IndexState::Fresh);
+        assert!(
+            snapshot
+                .files
+                .iter()
+                .any(|file| file.path.as_str() == "shaders/brick.mat")
+        );
+        assert!(
+            snapshot
+                .files
+                .iter()
+                .any(|file| file.path.as_str() == "shaders/brick.mat.meta")
+        );
+        assert!(
+            !snapshot
+                .files
+                .iter()
+                .any(|file| file.path.as_str() == "materials/brick.mat")
+        );
+        assert!(
+            library_dir
+                .path()
+                .join("assets/shaders/brick.mat")
+                .is_file()
+        );
+        assert!(
+            library_dir
+                .path()
+                .join("assets/shaders/brick.mat.meta")
+                .is_file()
+        );
+        assert!(
+            !library_dir
+                .path()
+                .join("assets/materials/brick.mat")
+                .exists()
         );
     }
 

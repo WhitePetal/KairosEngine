@@ -27,47 +27,46 @@
 //! for a file). The two hit areas are separate on purpose, so clicking a row
 //! never navigates.
 
+pub(crate) mod browser_drag;
+pub(crate) mod browser_keyboard;
+pub(crate) mod browser_menu;
+mod browser_reveal;
 pub(crate) mod browser_shell;
+pub(crate) mod browser_zoom;
 pub(crate) mod content;
 mod row_edit;
 pub(crate) mod rows;
+mod search_session;
 pub(crate) mod selection;
 pub(crate) mod style;
 pub(crate) mod tag_menu;
 pub(crate) mod toolbar;
 
 pub(crate) use self::row_edit::{DeleteDialog, Pane, PendingCreate, RenameEdit};
+pub(crate) use self::search_session::{LocateSink, SearchSession};
 
-use std::path::PathBuf;
-
-use egui::{Context, CornerRadius, Key, Pos2, Rect, Sense, Ui, Vec2, WidgetText, pos2, vec2};
-use kairos_editor_core::external_launchers::ask_candidates;
-use kairos_editor_core::project::search::{SearchQuery, SearchScope};
-use kairos_editor_core::project::{
-    CONTENT_ICON_DEFAULT, CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, MovePlan,
-    MoveRefusal, Node, NodeId, ProjectState, ProjectTree, ProjectView, RelPath, SelectMode,
-    TagPath, accepts_drop, plan_move,
-};
-use kairos_editor_core::{
-    Action, AskCandidate, DetectedAppKind, ExternalLaunchersState, ProjectAction, ResolvedTarget,
-};
-use kairos_editor_widgets::color::ColorExt;
-use kairos_editor_widgets::menu::{self, MenuStyle};
-use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
-use kairos_editor_widgets::search::SearchField;
-use kairos_editor_widgets::slider::Slider;
-use kairos_editor_widgets::style::StyleFile;
-use kairos_editor_widgets::tree::{TreeOutput, TreeView};
-use kairos_editor_widgets::ui_image;
-use strum::IntoEnumIterator;
-
+use self::browser_drag::{DragAdvance, DragMove, MoveBlockedDialog};
+use self::browser_menu::{BrowserMenuCommand as MenuCommand, BrowserMenuTargets};
 use self::browser_shell::BrowserLayout;
+use self::browser_zoom::{ZoomControl, ZoomSink, zoom_slider_rect};
 use self::content::ContentOutput;
 pub(crate) use self::content::ContentState;
 use self::rows::{Icons, ProjectRows};
-use self::selection::{SelectGesture, active_directory, range_paths, selection_targets};
+use self::selection::{SelectGesture, active_directory};
 use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
+use egui::{Context, CornerRadius, Key, Pos2, Rect, Ui, Vec2, WidgetText, pos2};
+use kairos_editor_core::project::search::SearchScope;
+use kairos_editor_core::project::{
+    FileName, Node, NodeId, ProjectState, ProjectView, RelPath, TagPath,
+};
+use kairos_editor_core::{Action, ExternalLaunchersState, ProjectAction};
+use kairos_editor_widgets::color::ColorExt;
+use kairos_editor_widgets::menu;
+use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
+use kairos_editor_widgets::style::StyleFile;
+use kairos_editor_widgets::tree::{TreeOutput, TreeView};
+use kairos_editor_widgets::ui_image;
 use style::ProjectStyle;
 
 /// The row context menu: the row it targets, where it opened, and whether it is
@@ -89,84 +88,6 @@ struct RowMenu {
     background: bool,
 }
 
-/// A project drag in flight: the entries being moved, the pointer, and the
-/// directory the pointer would drop them into (validated against the tree).
-///
-/// It can start on a tree row or on a content cell; either way the payload, the
-/// ghost and the hit testing are the panel's, because the widgets have no
-/// domain types (T2). The move legality comes from the core's `plan_move`;
-/// `target_pane` says which pane owns the highlighted target.
-struct DragMove {
-    sources: Vec<RelPath>,
-    pos: Pos2,
-    target: Option<RelPath>,
-    target_pane: Option<Pane>,
-    /// What the ghost shows: the single entry's display name, or the count.
-    label: String,
-}
-
-/// The move-blocked dialog (T7): the drag ended on a directory that already has
-/// an entry with one of the dragged names, so nothing moves.
-struct MoveBlockedDialog {
-    path: RelPath,
-    target: RelPath,
-    offset: Vec2,
-}
-
-/// The panel's search state (per-frame intent, D13: not persisted).
-///
-/// The query text, the parsed form (re-parsed only when the text changes) and
-/// the scope tabs live here; the hit list itself is cached by [`ContentState`].
-/// Search is a Content-pane mode: it never mutates `ProjectView`.
-pub(crate) struct SearchState {
-    /// The text in the toolbar field.
-    pub(crate) text: String,
-    /// The parsed query for [`Self::text`].
-    pub(crate) query: SearchQuery,
-    /// The scope tab the header shows selected.
-    pub(crate) scope: SearchScope,
-    /// The text `query` was parsed from, so typing does not re-parse per frame.
-    parsed_for: String,
-}
-
-impl Default for SearchState {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            query: SearchQuery::parse(""),
-            scope: SearchScope::default(),
-            parsed_for: String::new(),
-        }
-    }
-}
-
-impl SearchState {
-    /// Whether the content pane currently shows search results.
-    pub(crate) fn is_active(&self) -> bool {
-        !self.text.trim().is_empty()
-    }
-
-    /// Re-parse the query when the text changed (the parse is cached otherwise).
-    pub(crate) fn sync(&mut self) {
-        if self.parsed_for != self.text {
-            self.query = SearchQuery::parse(&self.text);
-            self.parsed_for.clone_from(&self.text);
-        }
-    }
-
-    /// Drop the search and return to the active directory's contents.
-    pub(crate) fn clear(&mut self) {
-        self.text.clear();
-        self.query = SearchQuery::parse("");
-        self.parsed_for.clear();
-    }
-
-    /// Pick another scope tab (the query text stays as typed).
-    pub(crate) fn set_scope(&mut self, scope: SearchScope) {
-        self.scope = scope;
-    }
-}
-
 /// Put the whole search query in the field's selection range.
 ///
 /// The same cursor-state edit the field editors use when a click enters them;
@@ -182,6 +103,25 @@ pub(crate) fn select_all_search_text(ui: &Ui, id: egui::Id, chars: usize) {
     state.store(ui.ctx(), id);
 }
 
+/// Project-panel adapter for the shared search session: locating is a
+/// `ProjectAction::Locate` sent to the reducer.
+struct ProjectLocator<'a> {
+    project: &'a ProjectState,
+    out: &'a mut UiOut,
+}
+
+impl LocateSink for ProjectLocator<'_> {
+    fn project(&self) -> &ProjectState {
+        self.project
+    }
+
+    fn locate(&mut self, path: &RelPath) {
+        self.out.push(Action::Project(ProjectAction::Locate {
+            path: path.clone(),
+        }));
+    }
+}
+
 /// Panel view state. Everything here is disposable: closing the tab drops it and
 /// reopening rebuilds it from core's [`ProjectView`].
 pub(crate) struct ProjectPanel {
@@ -193,9 +133,6 @@ pub(crate) struct ProjectPanel {
     /// `ProjectView::tree_split`. The state is written once, when the drag ends,
     /// so a drag is not sixty actions per second (N3 of the plan's M2 定稿).
     split: Option<f32>,
-    /// Row to scroll into view on this pass: keyboard navigation moves the
-    /// selection off-screen otherwise.
-    scroll_to: Option<RelPath>,
     /// The tree had keyboard focus last pass. The widget reports it, because only
     /// the widget knows whether the last click landed on a row.
     tree_focused: bool,
@@ -217,25 +154,18 @@ pub(crate) struct ProjectPanel {
     /// The move-blocked dialog; `Some` means it is open.
     move_blocked: Option<MoveBlockedDialog>,
     /// Search text, parsed query and scope tab (view state, not persisted).
-    search: SearchState,
+    search: SearchSession,
     /// Transient state of the open Tag submenu (filter, expanded groups and
     /// the inline Create Tag form). It resets with the context menu.
     tag_menu: tag_menu::TagMenuState,
     /// The content pane's item list cache (directory children or search hits).
     content: ContentState,
-    /// The content item to reveal on this pass (keyboard move / reopen).
-    content_scroll_to: Option<RelPath>,
-    /// A path to scroll to on the next pass, queued after leaving a search so
-    /// both panes wait for the `Locate` action to move `active` and expand the
-    /// ancestor rows before consuming the scroll targets.
-    pending_reveal: Option<RelPath>,
     /// The content grid owned keyboard focus last pass.
     content_focused: bool,
     /// Column count the grid laid out last pass (arrow keys move by rows).
     content_columns: usize,
-    /// The zoom slider's in-flight value (normalised 0..=1) while dragged; `None`
-    /// follows `ProjectView::content_icon_size`, like the tree splitter.
-    zoom_drag: Option<f32>,
+    /// Shared zoom slider gesture/preview state.
+    zoom: ZoomControl,
 }
 
 impl Default for ProjectPanel {
@@ -244,7 +174,6 @@ impl Default for ProjectPanel {
             style: ProjectStyle::default(),
             rows: ProjectRows::default(),
             split: None,
-            scroll_to: None,
             tree_focused: false,
             reveal_selection: true,
             menu: None,
@@ -253,14 +182,12 @@ impl Default for ProjectPanel {
             delete_confirm: None,
             drag: None,
             move_blocked: None,
-            search: SearchState::default(),
+            search: SearchSession::default(),
             tag_menu: tag_menu::TagMenuState::default(),
             content: ContentState::new(),
-            content_scroll_to: None,
-            pending_reveal: None,
             content_focused: false,
             content_columns: 1,
-            zoom_drag: None,
+            zoom: ZoomControl::default(),
         }
     }
 }
@@ -314,7 +241,6 @@ impl Panel for ProjectPanel {
             style,
             rows,
             split,
-            scroll_to,
             tree_focused,
             reveal_selection,
             menu,
@@ -326,11 +252,9 @@ impl Panel for ProjectPanel {
             search,
             tag_menu,
             content: content_cache,
-            content_scroll_to,
-            pending_reveal,
             content_focused,
             content_columns,
-            zoom_drag,
+            zoom,
         } = self;
 
         // The three bands are laid out from measured rects, so egui's automatic
@@ -349,21 +273,7 @@ impl Panel for ProjectPanel {
             || move_blocked.is_some()
             || menu.is_some();
 
-        // Ctrl/Cmd+F focuses the search field (Unity's shortcut). A modal, a
-        // context menu or the inline rename editor owns the keyboard and is left
-        // alone; the widgets' own focus flags keep the tree/grid shortcuts off
-        // while the field is focused.
-        let ctrl_f = !modal_owner
-            && ui.input(|input| {
-                (input.modifiers.command || input.modifiers.ctrl) && input.key_pressed(Key::F)
-            });
-        if ctrl_f {
-            ui.memory_mut(|memory| memory.request_focus(search_id));
-        }
-
         let esc_pressed = ui.input(|input| input.key_pressed(Key::Escape));
-        let search_focused_before = ui.memory(|memory| memory.has_focus(search_id));
-        let search_was_active = search.is_active();
 
         // Escape abandons a project drag in flight: forget the payload now so
         // the release cannot turn into a move. The widget sessions still end on
@@ -375,6 +285,10 @@ impl Panel for ProjectPanel {
         if drag_cancelled {
             *drag = None;
         }
+
+        // Ctrl/Cmd+F focus, the field itself, Escape and the dismissal→locate
+        // handoff all live in the shared SearchSession used by both browsers.
+        search.begin_frame(ui, search_id, modal_owner);
 
         // The Create menu is drawn with the toolbar; its command is applied
         // after the bar returns so the popup closure never mutates panel state.
@@ -388,19 +302,6 @@ impl Panel for ProjectPanel {
             &mut toolbar_command,
             out,
         );
-        search.sync();
-        // The SearchField edits its text in place: Escape, the clear button and
-        // typing the query empty all end the search here. Remember the
-        // transition before the toolbar command below can clear the search for
-        // a create/navigation of its own (which already chooses its target).
-        let mut search_ended_in_field = search_was_active && !search.is_active();
-        if ctrl_f {
-            // Unity's find box enters with its whole query selected: typing
-            // after Ctrl/Cmd+F replaces the previous query instead of appending.
-            // Stored after the field drew: the TextEdit's focus-gain path would
-            // otherwise overwrite the cursor we set before the pass.
-            select_all_search_text(ui, search_id, search.text.chars().count());
-        }
         if let Some(command) = toolbar_command {
             apply_menu_command(
                 ui,
@@ -408,7 +309,6 @@ impl Panel for ProjectPanel {
                 command,
                 Pane::Content,
                 false,
-                scroll_to,
                 search,
                 rename,
                 pending_create,
@@ -416,30 +316,24 @@ impl Panel for ProjectPanel {
                 out,
             );
         }
+        let search_outcome = {
+            let mut locator = ProjectLocator { project, out };
+            search.finish_frame(ui, &mut locator, modal_owner, drag_cancelled)
+        };
 
-        // Esc belongs to the SearchField while it is focused: with text it
-        // clears the query and keeps the caret; when empty it releases focus.
-        // If a search is live while some other widget has focus (the user just
-        // clicked a result), the panel drops the filter here. Either way the
-        // tree/grid keyboard must not also act on the same Esc. A second Esc,
-        // once the search is gone, reaches them and clears the selection.
-        let search_focused_after = ui.memory(|memory| memory.has_focus(search_id));
-        let field_has_focus = search_focused_before || search_focused_after;
-        if esc_pressed && !modal_owner && !drag_cancelled && search_was_active && !field_has_focus {
-            search.clear();
-            search.sync();
-            search_ended_in_field = true;
+        // Unity/Tuanjie's F (Frame selected): exit the filter and reveal the
+        // active selection in its containing folder. The search field owns F
+        // while it is editing; tree/content own their panes only when focused.
+        let frame_selected = !modal_owner
+            && !search_outcome.field_focused
+            && ui.input(|input| {
+                input.key_pressed(Key::F)
+                    && !(input.modifiers.command || input.modifiers.ctrl || input.modifiers.alt)
+            });
+        if frame_selected && (*tree_focused || *content_focused) {
+            let mut locator = ProjectLocator { project, out };
+            let _ = search.frame_selection(&mut locator);
         }
-        let escape_handled =
-            esc_pressed && !modal_owner && (field_has_focus || search_was_active || drag_cancelled);
-
-        // Search results are picked with SelectContent, which deliberately
-        // leaves `active` alone while the filter is up. Once the search ends,
-        // follow the selected result again so both panes locate it (see the
-        // helper for the exact gesture).
-        let locate_selection = search_ended_in_field
-            .then(|| locate_selection_after_search(project, out))
-            .flatten();
 
         let body = Rect::from_min_max(pos2(ui.max_rect().left(), bar.bottom()), ui.max_rect().max);
         let layout = BrowserLayout::new(body, style, split.unwrap_or(project.view.tree_split));
@@ -481,16 +375,12 @@ impl Panel for ProjectPanel {
         let had_pending_create = pending_create.is_some();
         pending_create_ready(project, pending_create, rename);
         // The new row may sort off-screen (a long folder, a low scroll offset):
-        // bring its editor into view in whichever pane will draw it.
+        // bring its editor and row into view in both panes.
         if had_pending_create
             && pending_create.is_none()
             && let Some(edit) = rename.as_ref()
         {
-            if edit.pane == Pane::Content {
-                *content_scroll_to = Some(edit.path.clone());
-            } else {
-                *scroll_to = Some(edit.path.clone());
-            }
+            search.reveal_now(edit.path.clone());
         }
 
         // --- split geometry (measured before the content pane measures its grid) ---
@@ -502,9 +392,7 @@ impl Panel for ProjectPanel {
 
         // Effective zoom: the slider's local value wins while a drag is in flight
         // so the grid reflows under the pointer before the action lands.
-        let icon_size = zoom_drag
-            .map(slider_to_icon_size)
-            .unwrap_or(project.view.content_icon_size);
+        let icon_size = zoom.preview_icon_size(project.view.content_icon_size);
 
         // The content list this pass: the active folder's children, or the flat
         // search hits. Rebuilt only when its key changes.
@@ -527,7 +415,6 @@ impl Panel for ProjectPanel {
         });
         if hidden_content_rename {
             *rename = None;
-            *content_scroll_to = None;
         }
 
         // Keyboard first: the pass that moves the selection also scrolls it into
@@ -536,48 +423,16 @@ impl Panel for ProjectPanel {
             || delete_confirm.is_some()
             || move_blocked.is_some()
             || menu.is_some()
-            || escape_handled
-            || search_focused_after;
+            || search_outcome.escape_handled
+            || search_outcome.field_focused;
         if *tree_focused && !keyboard_owner {
-            keyboard(
-                ui,
-                project,
-                row_ids,
-                scroll_to,
-                rename,
-                delete_confirm,
-                search,
-                out,
-            );
+            let outcome = browser_keyboard::tree_keyboard(ui, project, row_ids, search);
+            apply_key_outcome_project(project, outcome, rename, delete_confirm, out);
         }
         if *content_focused && !keyboard_owner {
-            content_keyboard(
-                ui,
-                project,
-                content_items,
-                columns,
-                content_scroll_to,
-                rename,
-                delete_confirm,
-                search,
-                out,
-            );
-        }
-
-        // A search that just ended has queued a Locate action: wait for the
-        // next pass, when the ancestor rows are expanded and `active` has moved
-        // to the containing folder, before scrolling both panes to the entry.
-        if let Some(path) = pending_reveal.take() {
-            if scroll_to.is_none() {
-                *scroll_to = Some(path.clone());
-            }
-            if content_scroll_to.is_none()
-                && content_items
-                    .iter()
-                    .any(|id| project.tree.node(*id).is_some_and(|node| node.path == path))
-            {
-                *content_scroll_to = Some(path);
-            }
+            let outcome =
+                browser_keyboard::content_keyboard(ui, project, content_items, columns, search);
+            apply_key_outcome_project(project, outcome, rename, delete_confirm, out);
         }
 
         // Reopening the tab rebuilds this panel but core still holds the
@@ -585,40 +440,22 @@ impl Panel for ProjectPanel {
         // keyboard move on the same pass wins, because it already set the target.
         if *reveal_selection {
             *reveal_selection = false;
-            if scroll_to.is_none() {
-                *scroll_to = project
+            if !search.has_pending_reveal()
+                && let Some(path) = project
                     .view
                     .selection
                     .iter()
                     .next()
                     .cloned()
-                    .or_else(|| project.view.active.clone());
-            }
-            if content_scroll_to.is_none() {
-                *content_scroll_to = project
-                    .view
-                    .selection
-                    .iter()
-                    .find(|path| {
-                        content_items.iter().any(|id| {
-                            project
-                                .tree
-                                .node(*id)
-                                .is_some_and(|node| &node.path == *path)
-                        })
-                    })
-                    .cloned();
+                    .or_else(|| project.view.active.clone())
+            {
+                search.reveal_now(path);
             }
         }
-        // The Locate action is applied between passes, so its reveal waits for
-        // the next pass as well.
-        if let Some(path) = locate_selection {
-            *pending_reveal = Some(path);
-        }
-        let scroll_to_id = scroll_to.take().and_then(|path| project.tree.find(&path));
-        let content_scroll_id = content_scroll_to
-            .take()
-            .and_then(|path| project.tree.find(&path));
+        // One pending path resolves to both panes' scroll targets.
+        let reveal = search.take_reveal(project, content_items);
+        let scroll_to_id = reveal.tree;
+        let content_scroll_id = reveal.content;
 
         // --- folder tree ---
         let project_tree = &project.tree;
@@ -720,11 +557,9 @@ impl Panel for ProjectPanel {
         // search: the user asked to look at that folder, not at the old hits).
         if let Some(scope) = content_output.scope_clicked {
             search.set_scope(scope);
-            search.sync();
         }
         if let Some(path) = content_output.breadcrumb_clicked.clone() {
-            search.clear();
-            search.sync();
+            search.close_for_navigation();
             out.push(Action::Project(ProjectAction::Navigate { path }));
         }
         let modifiers = ui.input(|input| input.modifiers);
@@ -741,16 +576,40 @@ impl Panel for ProjectPanel {
         // captured on the start frame (whichever pane owns it), the target
         // follows the pointer across panes, and the release becomes one move
         // action or the blocked dialog (T7).
-        drag_actions(
+        let advance = browser_drag::advance(
             ui,
             project,
             style,
-            &tree_output,
-            &content_output,
+            &project.root,
+            browser_drag::PaneDrag::from_tree(&tree_output),
+            browser_drag::PaneDrag::from_content(&content_output),
             drag,
-            move_blocked,
-            out,
         );
+        match advance {
+            DragAdvance::None => {}
+            DragAdvance::Move { paths, target } => {
+                out.push(Action::Project(ProjectAction::MoveRequested {
+                    paths,
+                    target,
+                }));
+            }
+            DragAdvance::Blocked { path, target } => {
+                *move_blocked = Some(MoveBlockedDialog {
+                    path,
+                    target,
+                    offset: Vec2::ZERO,
+                });
+            }
+            DragAdvance::DragOut {
+                paths,
+                preview_icon,
+            } => {
+                out.push(Action::Project(ProjectAction::DragOutRequested {
+                    paths,
+                    preview_icon,
+                }));
+            }
+        }
 
         // One inline editor at a time, whichever pane owns it.
         let edit_committed = tree_output.edit_committed || content_output.edit_committed;
@@ -795,7 +654,7 @@ impl Panel for ProjectPanel {
             status_rect,
             boundary,
             rename.as_ref().and_then(|edit| edit.error.as_deref()),
-            zoom_drag,
+            zoom,
             out,
         );
 
@@ -803,7 +662,7 @@ impl Panel for ProjectPanel {
         // panes. It is drawn while the button is held, which is exactly the
         // window in which the drop target is being chosen.
         if let Some(state) = drag.as_ref() {
-            drag_ghost(ui, frame, project, style, state);
+            browser_drag::drag_ghost(ui, frame, project, style, state);
         }
 
         // Overlays last: the menu and the dialog are separate layers, but this is
@@ -820,11 +679,10 @@ impl Panel for ProjectPanel {
             rename,
             pending_create,
             delete_confirm,
-            scroll_to,
             out,
         );
         delete_dialog(ui, frame, delete_confirm, out);
-        move_blocked_dialog(ui, frame, move_blocked);
+        browser_drag::move_blocked_dialog(ui, frame, "project-move-blocked", move_blocked);
     }
 }
 
@@ -841,7 +699,7 @@ fn toolbar(
     ui: &mut Ui,
     style: &ProjectStyle,
     project: &ProjectState,
-    search: &mut SearchState,
+    search: &mut SearchSession,
     search_id: egui::Id,
     command: &mut Option<MenuCommand>,
     out: &mut UiOut,
@@ -902,44 +760,10 @@ fn toolbar(
     // narrow panel it collapses instead of overlapping the eye.
     if let Some(search_rect) = toolbar::toolbar_search_rect(row, style) {
         let field_style = style.search_field();
-        let _ = SearchField::new(search_id, &mut search.text, &field_style)
-            .placeholder("Search")
-            .show(ui, search_rect);
+        search.show_field(ui, search_id, &field_style, search_rect);
     }
 
     row
-}
-
-/// Bring the selected item back into view after the search that found it ends.
-///
-/// Search results are clicked with `SelectContent`, which deliberately leaves
-/// `active` alone while the filter is up. Leaving the search has to follow the
-/// selection again: `Locate` expands the ancestors and shows the selected
-/// entry's containing folder, keeping the selection intact. The caller queues
-/// the reveal scroll targets for the next pass, after the reducer has applied
-/// the action.
-fn locate_selection_after_search(project: &ProjectState, out: &mut UiOut) -> Option<RelPath> {
-    // The anchor is the row the user last picked; when it is gone or no longer
-    // selected, the first surviving selected path is the best target.
-    let target = project
-        .view
-        .anchor
-        .as_ref()
-        .filter(|path| project.view.selection.contains(*path) && project.tree.find(path).is_some())
-        .cloned()
-        .or_else(|| {
-            project
-                .view
-                .selection
-                .iter()
-                .find(|path| project.tree.find(path).is_some())
-                .cloned()
-        });
-    let path = target?;
-    out.push(Action::Project(ProjectAction::Locate {
-        path: path.clone(),
-    }));
-    Some(path)
 }
 
 /// Row interactions: the triangle toggles, a click selects, a double click opens.
@@ -952,7 +776,7 @@ fn row_actions(
     output: &TreeOutput<NodeId>,
     modifiers: egui::Modifiers,
     menu: &mut Option<RowMenu>,
-    search: &mut SearchState,
+    search: &mut SearchSession,
     out: &mut UiOut,
 ) {
     if let Some(id) = output.expander_toggled
@@ -967,7 +791,7 @@ fn row_actions(
             if node.is_folder() {
                 // Navigating in the tree asks for that folder's contents, not
                 // the search hits that were on screen.
-                search.clear();
+                search.close_for_navigation();
                 out.push(Action::Project(ProjectAction::Navigate {
                     path: node.path.clone(),
                 }));
@@ -986,6 +810,11 @@ fn row_actions(
         // toggles one row, a plain click replaces and re-anchors.
         let gesture = SelectGesture::tree_click(project, &node.path, modifiers);
         out.push(Action::Project(gesture.into_action()));
+        // Unity clears an All / In Assets / In Packages search when a tree row
+        // is picked and lets it keep filtering only in Selected folder scope.
+        if search.is_active() && search.scope() != SearchScope::SelectedFolder {
+            search.close_for_navigation();
+        }
     }
 
     // Unity's rule: right-clicking a row selects it unless it is already part of
@@ -995,6 +824,9 @@ fn row_actions(
     {
         if let Some(gesture) = SelectGesture::secondary_click(project, Pane::Tree, &node.path) {
             out.push(Action::Project(gesture.into_action()));
+            if search.is_active() && search.scope() != SearchScope::SelectedFolder {
+                search.close_for_navigation();
+            }
         }
         *menu = Some(RowMenu {
             path: node.path.clone(),
@@ -1004,44 +836,6 @@ fn row_actions(
             background: false,
         });
     }
-}
-
-/// What a clicked row-menu item asked the panel to do.
-///
-/// The menu callback runs while the popup owns the draw, so it records one
-/// command instead of mutating panel state mid-popup; the panel applies it once
-/// the menu has closed.
-enum MenuCommand {
-    /// The selection this menu should open: files, or one folder to enter.
-    Open {
-        targets: Vec<RelPath>,
-    },
-    /// One chosen application for one file, this time only.
-    OpenWith {
-        path: RelPath,
-        target: ResolvedTarget,
-    },
-    /// The native picker behind Open With -> Choose program….
-    OpenWithBrowse {
-        path: RelPath,
-    },
-    Create {
-        parent: RelPath,
-        name: &'static str,
-        kind: CreateKind,
-    },
-    Rename {
-        path: RelPath,
-    },
-    CopyPath {
-        path: RelPath,
-    },
-    Reveal {
-        path: RelPath,
-    },
-    Delete {
-        paths: Vec<RelPath>,
-    },
 }
 
 /// All Tags that the Project panel's picker can offer.
@@ -1085,11 +879,10 @@ fn row_context_menu(
     libraries: &kairos_editor_core::AssetLibrariesState,
     menu: &mut Option<RowMenu>,
     tag_menu: &mut tag_menu::TagMenuState,
-    search: &mut SearchState,
+    search: &mut SearchSession,
     rename: &mut Option<RenameEdit>,
     pending_create: &mut Option<PendingCreate>,
     delete_confirm: &mut Option<DeleteDialog>,
-    scroll_to: &mut Option<RelPath>,
     out: &mut UiOut,
 ) {
     let Some(state) = menu.as_mut() else {
@@ -1100,113 +893,26 @@ fn row_context_menu(
     let pos = state.pos;
     let pane = state.pane;
     let background = state.background;
-    let Some(node) = project.tree.get(&path) else {
+    let Some(targets) = BrowserMenuTargets::resolve(project, path.clone(), background) else {
         // The row vanished under the menu (a watcher rescan): drop it whole.
         *menu = None;
         tag_menu.reset();
         return;
     };
-    // A create lands in the right-clicked folder, or next to a right-clicked
-    // file: the two answers Unity gives for "new asset here".
-    let directory = if node.is_folder() {
-        path.clone()
-    } else {
-        path.parent().unwrap_or_default()
-    };
-    let is_root = path.is_root();
-    // The menu's Open commands act on the selection when the clicked row is
-    // already part of it (the same rule Delete follows), otherwise just the
-    // clicked row. Open With is the exception: it is only offered for one file.
-    let open_targets = if background {
-        // The content background's menu belongs to the active folder, not a
-        // selected row: there is nothing new for Open to do there.
-        Vec::new()
-    } else {
-        selection_targets(project, &path)
-    };
-    let single_file = open_targets.len() == 1
-        && project
-            .tree
-            .get(&open_targets[0])
-            .is_some_and(|node| !node.is_folder());
-    let single_folder = open_targets.len() == 1
-        && !is_root
-        && project
-            .tree
-            .get(&open_targets[0])
-            .is_some_and(Node::is_folder);
-    // A multi-selection may contain files and folders. The files open (each by
-    // its own effective target); folders are not batch-navigated — only the
-    // one-folder case has an unambiguous "enter it" meaning.
-    let can_open = single_file
-        || single_folder
-        || open_targets.iter().any(|target| {
-            project
-                .tree
-                .get(target)
-                .is_some_and(|node| !node.is_folder())
-        });
-    // Tag is a file operation, not a folder operation. In a mixed selection it
-    // applies to the regular files and leaves folders alone; the picker header
-    // shows the count it will actually edit.
-    let tag_targets = if background {
-        Vec::new()
-    } else {
-        open_targets
-            .iter()
-            .filter(|path| project.tree.get(path).is_some_and(|node| !node.is_folder()))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-
     let mut command: Option<MenuCommand> = None;
     let mut open = state.open;
-    let menu_style = MenuStyle::default();
+    let menu_style = browser_menu::menu_style();
+    let tag_targets = targets.tag_targets.clone();
     // Whether the popup was shown this pass is egui's business; the caller only
     // reads the open flag back.
     let _ = menu::context_menu(ui, &menu_style, &path, pos, &mut open, |ui| {
-        if can_open && menu::menu_item(ui, "Open").clicked() {
-            command = Some(MenuCommand::Open {
-                targets: open_targets.clone(),
-            });
-        }
-        if single_file {
-            let file = open_targets[0].clone();
-            let mut chosen = None;
-            let mut browse = false;
-            let _ = menu::submenu(ui, "Open With", |ui| {
-                open_with_menu(ui, external, &mut chosen, &mut browse);
-            });
-            if let Some(target) = chosen {
-                command = Some(MenuCommand::OpenWith { path: file, target });
-            } else if browse {
-                command = Some(MenuCommand::OpenWithBrowse { path: file });
+        let tag_ui = |ui: &mut Ui| {
+            if tag_targets.is_empty() {
+                return;
             }
-        }
-        if can_open {
-            menu::menu_separator(ui);
-        }
-        let mut create_choice = None;
-        menu::submenu(ui, "Create", |ui| {
-            toolbar::create_menu(
-                ui,
-                project.file_types.create_entries(),
-                &[],
-                &directory,
-                &mut create_choice,
-            );
-        });
-        if let Some(choice) = create_choice {
-            command = Some(MenuCommand::Create {
-                parent: choice.parent,
-                name: choice.name,
-                kind: choice.kind,
-            });
-        }
-        let mut tag_action = None;
-        if !tag_targets.is_empty() {
             let choices = project_tag_choices(project, libraries);
             let counts = tag_menu::selected_counts(&project.tags.index, &tag_targets);
+            let mut tag_action = None;
             menu::submenu(ui, "Tag", |ui| {
                 tag_action = tag_menu::contents(
                     ui,
@@ -1218,29 +924,16 @@ fn row_context_menu(
                     project.tags.writing,
                 );
             });
-        }
-        if let Some(tag_menu::TagMenuAction::Set { tag, attach }) = tag_action {
-            out.push(Action::Project(ProjectAction::SetTagRequested {
-                paths: tag_targets.clone(),
-                tag,
-                attach,
-            }));
-        }
-        menu::menu_separator(ui);
-        if menu::menu_item_enabled(ui, "Rename", !is_root).clicked() {
-            command = Some(MenuCommand::Rename { path: path.clone() });
-        }
-        if menu::menu_item_enabled(ui, "Copy Path", !is_root).clicked() {
-            command = Some(MenuCommand::CopyPath { path: path.clone() });
-        }
-        if menu::menu_item(ui, "Reveal").clicked() {
-            command = Some(MenuCommand::Reveal { path: path.clone() });
-        }
-        menu::menu_separator(ui);
-        if menu::menu_item_enabled(ui, "Delete", !is_root).clicked() {
-            command = Some(MenuCommand::Delete {
-                paths: selection_targets(project, &path),
-            });
+            if let Some(tag_menu::TagMenuAction::Set { tag, attach }) = tag_action {
+                out.push(Action::Project(ProjectAction::SetTagRequested {
+                    paths: tag_targets.clone(),
+                    tag,
+                    attach,
+                }));
+            }
+        };
+        if let Some(picked) = browser_menu::items(ui, project, external, &targets, tag_ui) {
+            command = Some(picked);
         }
     });
 
@@ -1258,68 +951,12 @@ fn row_context_menu(
             command,
             pane,
             background,
-            scroll_to,
             search,
             rename,
             pending_create,
             delete_confirm,
             out,
         );
-    }
-}
-
-/// One file's `Open With` submenu: the same candidate set as the Ask chooser,
-/// with the detected editors grouped the way External Launchers groups them.
-///
-/// `System default`, every detected app, every configured program not already
-/// in that list, and `Choose program…`. These are the Ask chooser's candidates
-/// exactly (`ask_candidates`), so the one-time menu offers no fewer choices;
-/// `Ask every time` and `Follow default` are settings, not one-open choices.
-fn open_with_menu(
-    ui: &mut Ui,
-    state: &ExternalLaunchersState,
-    chosen: &mut Option<ResolvedTarget>,
-    browse: &mut bool,
-) {
-    let candidates = ask_candidates(state);
-
-    if let Some(system) = candidates
-        .iter()
-        .find(|candidate| matches!(&candidate.target, ResolvedTarget::SystemDefault))
-        && menu::menu_item(ui, &system.label).clicked()
-    {
-        *chosen = Some(system.target.clone());
-    }
-
-    for kind in DetectedAppKind::iter() {
-        let group: Vec<&AskCandidate> = candidates
-            .iter()
-            .filter(|candidate| candidate.kind == Some(kind))
-            .collect();
-        if group.is_empty() {
-            continue;
-        }
-        let label = kind.to_string();
-        let _ = menu::submenu(ui, &label, |ui| {
-            for candidate in group {
-                if menu::menu_item(ui, &candidate.label).clicked() {
-                    *chosen = Some(candidate.target.clone());
-                }
-            }
-        });
-    }
-
-    for candidate in candidates.iter().filter(|candidate| {
-        candidate.kind.is_none() && !matches!(&candidate.target, ResolvedTarget::SystemDefault)
-    }) {
-        if menu::menu_item(ui, &candidate.label).clicked() {
-            *chosen = Some(candidate.target.clone());
-        }
-    }
-
-    menu::menu_separator(ui);
-    if menu::menu_item(ui, "Choose program…").clicked() {
-        *browse = true;
     }
 }
 
@@ -1331,8 +968,7 @@ fn apply_menu_command(
     command: MenuCommand,
     pane: Pane,
     background: bool,
-    scroll_to: &mut Option<RelPath>,
-    search: &mut SearchState,
+    search: &mut SearchSession,
     rename: &mut Option<RenameEdit>,
     pending_create: &mut Option<PendingCreate>,
     delete_confirm: &mut Option<DeleteDialog>,
@@ -1378,7 +1014,7 @@ fn apply_menu_command(
                 // Creating from the content pane leaves the search so the new
                 // row is visible to start its inline rename; a folder from a
                 // search result is opened first so the row lands on screen.
-                search.clear();
+                search.close_for_navigation();
                 if project.view.active.as_ref() != Some(&parent) {
                     out.push(Action::Project(ProjectAction::Navigate {
                         path: parent.clone(),
@@ -1416,7 +1052,7 @@ fn apply_menu_command(
                 if background {
                     // The active folder's row may be scrolled out of view; bring
                     // it back so its editor actually gets drawn and focused.
-                    *scroll_to = Some(path.clone());
+                    search.reveal_now(path.clone());
                 }
                 *rename = Some(RenameEdit::for_node(node, target_pane));
             }
@@ -1608,173 +1244,47 @@ fn delete_dialog(
     }
 }
 
-/// Keyboard navigation over the visible rows, Unity's bindings.
-///
-/// Handled only while the tree has focus, which the widget reports, so the
-/// search box (M6) can own the same keys. The arrow keys keep the cursor on a
-/// visible row; Shift+arrow extends the selection from core's anchor. The
-/// command keys are the panel's own (F2 rename, Delete trash, Ctrl+A select all,
-/// Escape clear).
-#[allow(clippy::too_many_arguments)]
-fn keyboard(
-    ui: &Ui,
+/// Apply one shared keyboard outcome to the ProjectPanel's action outbox and
+/// local edit dialogs.
+fn apply_key_outcome_project(
     project: &ProjectState,
-    row_ids: &[NodeId],
-    scroll_to: &mut Option<RelPath>,
+    outcome: browser_keyboard::BrowserKeyOutcome,
     rename: &mut Option<RenameEdit>,
     delete_confirm: &mut Option<DeleteDialog>,
-    search: &mut SearchState,
     out: &mut UiOut,
 ) {
-    let tree = &project.tree;
-    let view = &project.view;
-    // The keyboard starts from the anchor (the row the last click, toggle or
-    // arrow picked), falling back to the first selected row when the anchor is
-    // scrolled or collapsed out of view.
-    let visible = |path: &RelPath| {
-        row_ids
-            .iter()
-            .any(|id| tree.node(*id).is_some_and(|node| &node.path == path))
-    };
-    let current = view
-        .anchor
-        .clone()
-        .filter(|path| visible(path))
-        .or_else(|| view.selection.iter().next().cloned());
-    let index = current
-        .as_ref()
-        .and_then(|path| {
-            row_ids
-                .iter()
-                .position(|id| tree.node(*id).is_some_and(|node| &node.path == path))
-        })
-        .unwrap_or(0);
-    let selected = current.as_ref().and_then(|path| tree.get(path));
-    let last_index = row_ids.len().saturating_sub(1);
-
-    let mut next: Option<NodeId> = None;
-    let mut extend = false;
-    ui.input(|input| {
-        // Ctrl on Windows/Linux, Command on macOS; a synthetic RawInput may set
-        // only ctrl, so accept either spelling of "the command modifier".
-        if (input.modifiers.command || input.modifiers.ctrl) && input.key_pressed(Key::A) {
-            let paths: Vec<RelPath> = row_ids
-                .iter()
-                .filter_map(|id| tree.node(*id))
-                .map(|node| node.path.clone())
-                .collect();
-            if !paths.is_empty() {
-                out.push(Action::Project(ProjectAction::Select {
-                    paths,
-                    mode: SelectMode::Replace,
-                }));
-            }
-        } else if input.key_pressed(Key::F2) {
-            if let Some(path) = rename_target(project, view.anchor.as_ref())
-                && let Some(node) = tree.get(&path)
-            {
-                *rename = Some(RenameEdit::for_node(node, Pane::Tree));
-            }
-        } else if input.key_pressed(Key::Delete) {
-            let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
-            if !paths.is_empty() {
-                *delete_confirm = Some(DeleteDialog {
-                    paths,
-                    offset: Vec2::ZERO,
-                });
-            }
-        } else if input.key_pressed(Key::Escape) {
-            if !view.selection.is_empty() {
-                out.push(Action::Project(ProjectAction::Select {
-                    paths: Vec::new(),
-                    mode: SelectMode::Replace,
-                }));
-            }
-        } else if input.key_pressed(Key::ArrowDown) {
-            next = row_ids.get((index + 1).min(last_index)).copied();
-            extend = input.modifiers.shift;
-        } else if input.key_pressed(Key::ArrowUp) {
-            next = row_ids.get(index.saturating_sub(1)).copied();
-            extend = input.modifiers.shift;
-        } else if input.key_pressed(Key::Home) {
-            next = row_ids.first().copied();
-            extend = input.modifiers.shift;
-        } else if input.key_pressed(Key::End) {
-            next = row_ids.last().copied();
-            extend = input.modifiers.shift;
-        } else if input.key_pressed(Key::ArrowLeft) {
-            if let Some(node) = selected {
-                if node.is_folder() && view.expanded.contains(&node.path) {
-                    out.push(Action::Project(ProjectAction::ToggleFolder {
-                        path: node.path.clone(),
-                    }));
-                } else if let Some(parent) = node.path.parent() {
-                    out.push(Action::Project(ProjectAction::Select {
-                        paths: vec![parent],
-                        mode: SelectMode::Replace,
-                    }));
-                }
-            }
-        } else if input.key_pressed(Key::ArrowRight) {
-            if let Some(node) = selected
-                && node.is_folder()
-            {
-                if !view.expanded.contains(&node.path) {
-                    out.push(Action::Project(ProjectAction::ToggleFolder {
-                        path: node.path.clone(),
-                    }));
-                } else if let Some(parent) = tree.find(&node.path) {
-                    next = row_ids.iter().copied().find(|id| {
-                        tree.node(*id)
-                            .is_some_and(|child| child.parent == Some(parent))
-                    });
-                }
-            }
-        } else if input.key_pressed(Key::Enter) {
-            if let Some(node) = selected {
-                if node.is_folder() {
-                    search.clear();
-                    out.push(Action::Project(ProjectAction::Navigate {
-                        path: node.path.clone(),
-                    }));
-                } else {
-                    out.push(Action::Project(ProjectAction::OpenRequested {
-                        path: node.path.clone(),
-                    }));
-                }
-            }
-        }
-    });
-
-    if let Some(node) = next.and_then(|id| tree.node(id)) {
-        // Shift+arrow extends from the anchor (core keeps it put); a plain arrow
-        // replaces the selection and re-anchors on the row it moved to.
-        let (paths, mode) = if extend {
-            let anchor = view.anchor.clone().unwrap_or_else(|| node.path.clone());
-            (vec![anchor, node.path.clone()], SelectMode::Range)
-        } else {
-            (vec![node.path.clone()], SelectMode::Replace)
-        };
-        out.push(Action::Project(ProjectAction::Select { paths, mode }));
-        *scroll_to = Some(node.path.clone());
+    let browser_keyboard::BrowserKeyOutcome {
+        selection,
+        toggle_folder,
+        navigate,
+        open_file,
+        rename: rename_intent,
+        delete,
+    } = outcome;
+    if let Some(selection) = selection {
+        let gesture = SelectGesture::from_paths(selection.pane, selection.paths, selection.mode);
+        out.push(Action::Project(gesture.into_action()));
     }
-}
-
-/// The entry F2 renames: the selection anchor when it is still selected, else
-/// the first selected path. A multi-selection renames one entry at a time.
-fn rename_target(project: &ProjectState, anchor: Option<&RelPath>) -> Option<RelPath> {
-    if let Some(anchor) = anchor
-        && project.view.selection.contains(anchor)
-        && project.tree.find(anchor).is_some()
+    if let Some(path) = toggle_folder {
+        out.push(Action::Project(ProjectAction::ToggleFolder { path }));
+    }
+    if let Some(path) = navigate {
+        out.push(Action::Project(ProjectAction::Navigate { path }));
+    }
+    if let Some(path) = open_file {
+        out.push(Action::Project(ProjectAction::OpenRequested { path }));
+    }
+    if let Some(intent) = rename_intent
+        && let Some(node) = project.tree.get(&intent.path)
     {
-        return Some(anchor.clone());
+        *rename = Some(RenameEdit::for_node(node, intent.pane));
     }
-    project
-        .view
-        .selection
-        .iter()
-        .find(|path| project.tree.find(path).is_some())
-        .cloned()
+    if let Some(paths) = delete {
+        *delete_confirm = Some(DeleteDialog {
+            paths,
+            offset: Vec2::ZERO,
+        });
+    }
 }
 
 /// The content pane's pointer results: selection (which never moves `active`),
@@ -1785,13 +1295,13 @@ fn content_actions(
     output: &ContentOutput,
     modifiers: egui::Modifiers,
     menu: &mut Option<RowMenu>,
-    search: &mut SearchState,
+    search: &mut SearchSession,
     out: &mut UiOut,
 ) {
     if let Some(id) = output.double_clicked {
         if let Some(node) = project.tree.node(id) {
             if node.is_folder() {
-                search.clear();
+                search.close_for_navigation();
                 out.push(Action::Project(ProjectAction::Navigate {
                     path: node.path.clone(),
                 }));
@@ -1843,561 +1353,31 @@ fn content_actions(
     }
 }
 
-/// Keyboard navigation over the content grid / search results (Unity's binder).
-///
-/// Runs only while the grid reports focus, so the tree, the search field and
-/// open dialogs keep their own keys. Arrows move by `columns` in grid mode; Shift
-/// extends over the pane's own visible order; Enter opens, F2 renames, Delete
-/// trashes, Ctrl/Cmd+A selects all, Esc clears the selection.
-#[allow(clippy::too_many_arguments)]
-fn content_keyboard(
-    ui: &Ui,
-    project: &ProjectState,
-    items: &[NodeId],
-    columns: usize,
-    scroll_to: &mut Option<RelPath>,
-    rename: &mut Option<RenameEdit>,
-    delete_confirm: &mut Option<DeleteDialog>,
-    search: &mut SearchState,
-    out: &mut UiOut,
-) {
-    if items.is_empty() {
-        // An empty folder / empty search still owns focus through its empty-state
-        // surface: Escape is the one key that has something to do (clear the
-        // selection left over from the previous view).
-        if ui.input(|input| input.key_pressed(Key::Escape)) && !project.view.selection.is_empty() {
-            out.push(Action::Project(ProjectAction::SelectContent {
-                paths: Vec::new(),
-                mode: SelectMode::Replace,
-            }));
-        }
-        return;
-    }
-    let tree = &project.tree;
-    let view = &project.view;
-    let visible = |path: &RelPath| {
-        items
-            .iter()
-            .any(|id| tree.node(*id).is_some_and(|node| &node.path == path))
-    };
-    let current = view
-        .anchor
-        .clone()
-        .filter(|path| visible(path))
-        .or_else(|| view.selection.iter().find(|path| visible(path)).cloned());
-    let index = current
-        .as_ref()
-        .and_then(|path| {
-            items
-                .iter()
-                .position(|id| tree.node(*id).is_some_and(|node| &node.path == path))
-        })
-        .unwrap_or(0);
-    let has_current = current.is_some();
-    let selected = current.as_ref().and_then(|path| tree.get(path));
-    let columns = columns.max(1);
-    let last = items.len() - 1;
-
-    let mut next: Option<RelPath> = None;
-    let mut extend = false;
-    ui.input(|input| {
-        let command = input.modifiers.command || input.modifiers.ctrl;
-        if command && input.key_pressed(Key::A) {
-            let paths: Vec<RelPath> = items
-                .iter()
-                .filter_map(|id| tree.node(*id).map(|node| node.path.clone()))
-                .collect();
-            out.push(Action::Project(ProjectAction::SelectContent {
-                paths,
-                mode: SelectMode::Replace,
-            }));
-        } else if input.key_pressed(Key::F2) {
-            if let Some(path) = rename_target(project, view.anchor.as_ref())
-                && let Some(node) = tree.get(&path)
-            {
-                *rename = Some(RenameEdit::for_node(node, Pane::Content));
-            }
-        } else if input.key_pressed(Key::Delete) {
-            let paths: Vec<RelPath> = view.selection.iter().cloned().collect();
-            if !paths.is_empty() {
-                *delete_confirm = Some(DeleteDialog {
-                    paths,
-                    offset: Vec2::ZERO,
-                });
-            }
-        } else if input.key_pressed(Key::Escape) {
-            if !view.selection.is_empty() {
-                out.push(Action::Project(ProjectAction::SelectContent {
-                    paths: Vec::new(),
-                    mode: SelectMode::Replace,
-                }));
-            }
-        } else {
-            // With nothing selected every arrow lands on the first cell instead
-            // of stepping one row/column past it from a phantom index 0.
-            let target = |moving: usize| if has_current { moving } else { 0 };
-            let (movement, shift) = if input.key_pressed(Key::ArrowDown) {
-                (
-                    Some(target((index + columns).min(last))),
-                    input.modifiers.shift,
-                )
-            } else if input.key_pressed(Key::ArrowUp) {
-                (
-                    Some(target(index.saturating_sub(columns))),
-                    input.modifiers.shift,
-                )
-            } else if input.key_pressed(Key::ArrowRight) {
-                (Some(target((index + 1).min(last))), input.modifiers.shift)
-            } else if input.key_pressed(Key::ArrowLeft) {
-                (Some(target(index.saturating_sub(1))), input.modifiers.shift)
-            } else if input.key_pressed(Key::Home) {
-                (Some(0), input.modifiers.shift)
-            } else if input.key_pressed(Key::End) {
-                (Some(last), input.modifiers.shift)
-            } else if input.key_pressed(Key::Enter) {
-                if let Some(node) = selected {
-                    if node.is_folder() {
-                        search.clear();
-                        out.push(Action::Project(ProjectAction::Navigate {
-                            path: node.path.clone(),
-                        }));
-                    } else {
-                        out.push(Action::Project(ProjectAction::OpenRequested {
-                            path: node.path.clone(),
-                        }));
-                    }
-                }
-                (None, false)
-            } else {
-                (None, false)
-            };
-            if let Some(target) = movement {
-                next = items
-                    .get(target)
-                    .and_then(|id| tree.node(*id))
-                    .map(|node| node.path.clone());
-                extend = shift;
-            }
-        }
-    });
-
-    if let Some(path) = next {
-        let (paths, mode) = if extend {
-            let anchor = view.anchor.clone().unwrap_or_else(|| path.clone());
-            (
-                range_paths(project, items, &anchor, &path),
-                SelectMode::Replace,
-            )
-        } else {
-            (vec![path.clone()], SelectMode::Replace)
-        };
-        out.push(Action::Project(ProjectAction::SelectContent {
-            paths,
-            mode,
-        }));
-        *scroll_to = Some(path);
-    }
-}
-
-/// Advance a project drag, whichever pane it started in: capture the payload
-/// on the start frame, follow the pointer across both panes, and turn the
-/// release into one move action or the blocked dialog.
-///
-/// The widgets report drag_started / dragging / drop_target / drag_stopped; the
-/// payload and the ghost are the panel's (T2/T7). Whether a target accepts the
-/// move comes from the core's [`plan_move`] — the same answer the reducer gets
-/// for its own snapshot. A tree row resolves to the nearest folder owning it
-/// ([`drop_directory`]); a content item is a target only when it is itself a
-/// folder ([`content_drop_directory`]). Either pane can be the source or the
-/// target, so a content item can be dropped on a tree folder and a tree row on
-/// a content folder.
-fn drag_actions(
-    ui: &Ui,
-    project: &ProjectState,
-    style: &ProjectStyle,
-    tree_output: &TreeOutput<NodeId>,
-    content_output: &ContentOutput,
-    drag: &mut Option<DragMove>,
-    move_blocked: &mut Option<MoveBlockedDialog>,
-    out: &mut UiOut,
-) {
-    // The widget that owns the drag may not be drawn this pass (the content
-    // list went empty under the gesture) or the release may have landed outside
-    // every widget. If the button is up and neither pane reported a drag end,
-    // abandon the payload: a stale ghost must not revive and turn the next
-    // release into a move.
-    if !ui.input(|input| input.pointer.primary_down())
-        && drag.is_some()
-        && !tree_output.drag_stopped
-        && !content_output.drag_stopped
-    {
-        *drag = None;
-    }
-
-    if let Some(id) = tree_output.drag_started.or(content_output.drag_started) {
-        *drag = begin_drag(ui, project, id);
-    }
-
-    // The pointer left the editor window while the drag was in flight: egui's
-    // `hover_pos` goes away with the CursorLeft event, while `interact_pos`
-    // still carries the last inside position for that frame. A CursorMoved can
-    // trail the CursorLeft and carry an outside position instead (winit sends
-    // both while a button is held), so a hover position outside the window's
-    // content rect counts as left too. This is no longer a move within the
-    // project — hand the entries to the OS so another application (Blender,
-    // Finder, ...) can take the drop. The panel's drag ends with that hand-off
-    // so the widget's leftover session cannot later turn an unrelated release
-    // into a move.
-    let window_rect = ui.ctx().content_rect();
-    let pointer_left = ui.input(|input| match input.pointer.hover_pos() {
-        None => true,
-        Some(pos) => !window_rect.contains(pos),
-    });
-    let mut drag_out = None;
-
-    if let Some(state) = drag.as_mut() {
-        if pointer_left {
-            drag_out = Some(state.sources.clone());
-        } else {
-            if let Some(pos) = pointer_position(ui) {
-                state.pos = pos;
-            }
-            // The release frame reports where the drag ended, so it has to be
-            // resolved as well: otherwise the move would use the target the pointer
-            // was over one frame earlier. Both widgets report drop_target only while
-            // a drag is in flight (their own, or one the panel told them is active),
-            // so the pointer's pane is the one that supplies a target. A content
-            // cell is a target only if it is a folder; a tree row resolves to its
-            // nearest folder.
-            let content_target = content_output
-                .drop_target
-                .and_then(|id| content_drop_directory(&project.tree, &state.sources, id))
-                .map(|path| (path, Pane::Content));
-            let tree_target = tree_output
-                .drop_target
-                .and_then(|id| drop_directory(&project.tree, &state.sources, id))
-                .map(|path| (path, Pane::Tree));
-            let target = content_target.or(tree_target);
-            state.target = target.as_ref().map(|(path, _)| path.clone());
-            state.target_pane = target.map(|(_, pane)| pane);
-        }
-    }
-
-    if let Some(paths) = drag_out {
-        let preview_icon = drag_out_preview_icon(project, style, &paths);
-        out.push(Action::Project(ProjectAction::DragOutRequested {
-            paths,
-            preview_icon,
-        }));
-        *drag = None;
-    }
-
-    if (tree_output.drag_stopped || content_output.drag_stopped)
-        && let Some(state) = drag.take()
-        && let Some(target) = state.target
-    {
-        match plan_move(&project.tree, &state.sources, &target) {
-            MovePlan::Ready(plan) => {
-                let (paths, target) = plan.into_parts();
-                out.push(Action::Project(ProjectAction::MoveRequested {
-                    paths,
-                    target,
-                }));
-            }
-            // T7: a name that already exists in the target is a blocking dialog,
-            // not a half-done move. A stale snapshot only makes this check
-            // stricter; the reducer plans again before it asks the host.
-            MovePlan::Refused(MoveRefusal::NameTaken(path)) => {
-                *move_blocked = Some(MoveBlockedDialog {
-                    path,
-                    target,
-                    offset: Vec2::ZERO,
-                });
-            }
-            MovePlan::NoChange | MovePlan::Refused(MoveRefusal::IntoItself(_)) => {}
-        }
-    }
-}
-
-/// The icon file a native drag of `sources` follows the cursor with: the icon
-/// the tree row / content cell draws for the payload.
-///
-/// One entry uses its own icon — the folder icon, the family's type icon, or
-/// the generic file icon when the family has no artwork. Several entries use
-/// the generic file icon, like the ghost's `N items` row. Thumbnails are the
-/// one thing a row can show that this does not: a thumbnail is a decoded GPU
-/// texture, not a file the OS drag session can load.
+/// The OS drag image for a project payload: the entry's own icon, or the
+/// generic file icon for a multi-selection. Kept as the ProjectPanel-facing
+/// name for the shared drag module so tests can pin the payload policy.
+#[cfg(test)]
 fn drag_out_preview_icon(
     project: &ProjectState,
     style: &ProjectStyle,
     sources: &[RelPath],
-) -> Option<PathBuf> {
-    let [only] = sources else {
-        return Some(project.root.join(&style.icons.file));
-    };
-    let node = project.tree.get(only)?;
-    if node.is_folder() {
-        return Some(project.root.join(&style.icons.folder));
+) -> Option<std::path::PathBuf> {
+    browser_drag::preview_icon(project, style, &project.root, sources)
+}
+
+struct ProjectZoomSink<'a> {
+    project: &'a ProjectState,
+    out: &'a mut UiOut,
+}
+
+impl ZoomSink for ProjectZoomSink<'_> {
+    fn current_icon_size(&self) -> f32 {
+        self.project.view.content_icon_size
     }
-    let icon = match project.file_types.icon(node.name()) {
-        Some(icon) => format!("{}/{}", style.type_icon_root, icon),
-        None => style.icons.file.clone(),
-    };
-    Some(project.root.join(icon))
-}
 
-/// Capture the payload of a drag that just started on `id`, from either pane.
-///
-/// A selected source drags the whole selection (top-level entries only); an
-/// unselected source drags just itself. The label is the one entry's display
-/// name — the same stem the row/cell shows — or `N items` for a multi-selection.
-fn begin_drag(ui: &Ui, project: &ProjectState, id: NodeId) -> Option<DragMove> {
-    let node = project.tree.node(id)?;
-    let sources = if project.view.selection.contains(&node.path) {
-        let selected: Vec<RelPath> = project.view.selection.iter().cloned().collect();
-        project.tree.top_level_paths(&selected)
-    } else {
-        vec![node.path.clone()]
-    };
-    let label = match sources.as_slice() {
-        [only] => project
-            .tree
-            .get(only)
-            .map(|node| rows::display_name(node.name(), node.is_folder()).to_owned())
-            .unwrap_or_else(|| only.name().to_owned()),
-        sources => format!("{} items", sources.len()),
-    };
-    Some(DragMove {
-        sources,
-        pos: pointer_position(ui).unwrap_or_else(|| ui.max_rect().center()),
-        target: None,
-        target_pane: None,
-        label,
-    })
-}
-
-/// The pointer position in screen points while a drag is in flight.
-fn pointer_position(ui: &Ui) -> Option<Pos2> {
-    ui.input(|input| input.pointer.interact_pos())
-}
-
-/// The directory a drag would drop into, when the drop is a real move.
-///
-/// The target is the **nearest folder owning the hovered row**, not the row
-/// itself: pointing at a child of an expanded folder drops into that folder.
-/// Unity/Tuanjie behave the same way, and it is the only way to reach a folder
-/// whose children fill the viewport. Rejected here, before anything is
-/// highlighted: no folder above the row (impossible for a row), the dragged
-/// entry itself or a descendant of one (that would destroy it), and the
-/// directory every entry already lives in (a no-op).
-fn drop_directory(tree: &ProjectTree, sources: &[RelPath], hovered: NodeId) -> Option<RelPath> {
-    let mut cursor = Some(hovered);
-    while let Some(id) = cursor {
-        let node = tree.node(id)?;
-        if node.is_folder() {
-            return drop_into_folder(tree, sources, node);
-        }
-        cursor = node.parent;
-    }
-    None
-}
-
-/// The folder a content cell accepts a drop into, or `None`.
-///
-/// Unlike a tree row, a content cell is its own folder or nothing: pointing at
-/// a file does not mean "its parent directory" here, because in the normal
-/// directory view that parent is the folder every dragged entry already lives
-/// in. In search results the same rule keeps a file from becoming a surprise
-/// drop target for its parent folder.
-fn content_drop_directory(
-    tree: &ProjectTree,
-    sources: &[RelPath],
-    hovered: NodeId,
-) -> Option<RelPath> {
-    let node = tree.node(hovered)?;
-    if node.is_folder() {
-        drop_into_folder(tree, sources, node)
-    } else {
-        None
-    }
-}
-
-/// Whether the hovered folder should be highlighted for this drag.
-///
-/// A name collision still highlights: the blocking dialog belongs to the
-/// release, not to the hover. Self-nesting and an all-in-place selection are
-/// not move gestures at all, so they do not highlight and never open a dialog.
-fn drop_into_folder(tree: &ProjectTree, sources: &[RelPath], folder: &Node) -> Option<RelPath> {
-    if accepts_drop(tree, sources, &folder.path) {
-        Some(folder.path.clone())
-    } else {
-        None
-    }
-}
-
-/// What the drag ghost draws in its icon slot.
-enum GhostIcon {
-    /// The asset's own preview (a texture row, when the host decoded it).
-    Texture(egui::TextureId),
-    /// A skin icon file (a type icon, the folder, or the generic file icon).
-    File(String),
-}
-
-/// Draw the drag ghost: one row-like line with the entry's icon and its name, or
-/// the number of entries.
-///
-/// It is deliberately the shape of a tree row (icon + label, one line) instead
-/// of a bare text label: a long name used to wrap and made the ghost look like a
-/// second tree row had detached. The label is truncated, never wrapped.
-///
-/// It lives on the tooltip layer at the pointer. The plan mentions a
-/// TSTransform-followed sublayer; that exists for multi-viewport layers, and the
-/// editor has one viewport, so an Area at the pointer is the same thing without
-/// a transform to maintain.
-fn drag_ghost(
-    ui: &Ui,
-    frame: &Frame,
-    project: &ProjectState,
-    style: &ProjectStyle,
-    drag: &DragMove,
-) {
-    let icon = ghost_icon(ui.ctx(), frame, project, style, drag);
-    let label = egui::RichText::new(drag.label.clone())
-        .size(style.row_text_size)
-        .color(style.toolbar_text.to_egui());
-    egui::Area::new(egui::Id::unique("project-drag-ghost"))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(drag.pos + vec2(12.0, 8.0))
-        .interactable(false)
-        .show(ui.ctx(), |ui| {
-            // A cap, so a long name truncates instead of stretching the ghost
-            // across the panel.
-            ui.set_max_width(240.0);
-            egui::Frame::NONE
-                .fill(style.header_bg.to_egui())
-                .stroke(egui::Stroke::new(
-                    style.separator_width,
-                    style.separator.to_egui(),
-                ))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                        match &icon {
-                            GhostIcon::Texture(texture) => {
-                                ui.painter().image(
-                                    *texture,
-                                    rect,
-                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                    egui::Color32::WHITE,
-                                );
-                            }
-                            GhostIcon::File(path) => {
-                                ui_image::paint(ui, rect, path, egui::Color32::WHITE);
-                            }
-                        }
-                        ui.add(egui::Label::new(label).truncate());
-                    });
-                });
-        });
-}
-
-/// The icon the ghost shows for the dragged payload.
-///
-/// A single entry shows its own icon — the texture's preview when the host has
-/// it, otherwise the family icon or the folder icon. A multi-entry drag shows the
-/// generic file icon, because there is no one row to imitate.
-fn ghost_icon(
-    ctx: &egui::Context,
-    frame: &Frame,
-    project: &ProjectState,
-    style: &ProjectStyle,
-    drag: &DragMove,
-) -> GhostIcon {
-    let generic = || GhostIcon::File(style.icons.file.clone());
-    let [only] = drag.sources.as_slice() else {
-        return generic();
-    };
-    let Some(node) = project.tree.get(only) else {
-        return generic();
-    };
-    if node.is_folder() {
-        return GhostIcon::File(style.icons.folder.clone());
-    }
-    let Some(kind) = project.file_types.lookup(node.name()) else {
-        return generic();
-    };
-    if kind.thumbnail {
-        let root = project.root.to_string_lossy();
-        if let Some(texture) = frame.host.project_thumbnail(ctx, &root, only.as_str()) {
-            return GhostIcon::Texture(texture);
-        }
-    }
-    if !kind.icon.is_empty() {
-        return GhostIcon::File(format!("{}/{}", style.type_icon_root, kind.icon));
-    }
-    generic()
-}
-
-/// The move-blocked dialog (T7): inform, do not move, leave the tree alone.
-fn move_blocked_dialog(ui: &mut Ui, frame: &Frame, move_blocked: &mut Option<MoveBlockedDialog>) {
-    const BUTTONS: [ModalButton<'static>; 1] = [ModalButton::new("OK", ModalRole::Default)];
-    let Some(dialog) = move_blocked.as_mut() else {
-        return;
-    };
-    let body = format!(
-        "\"{}\" already exists in \"{}\". Nothing was moved.",
-        dialog.path.name(),
-        dialog.target.name()
-    );
-    let style = frame.modal_style();
-    let choice = Modal::new("project-move-blocked", "Cannot Move", &body)
-        .buttons(&BUTTONS)
-        .show_draggable(ui, &style, &mut dialog.offset);
-    if choice.is_some() {
-        *move_blocked = None;
-    }
-}
-
-/// Gap between the zoom slider and the status bar's right edge.
-const ZOOM_SLIDER_PAD: f32 = 6.0;
-
-/// The rect of the zoom slider inside the content half of the status bar.
-///
-/// Shared by the draw code and the panel tests so a click lands on the track
-/// without duplicating the arithmetic.
-fn zoom_slider_rect(rect: Rect, boundary: f32, style: &ProjectStyle) -> Rect {
-    let content = Rect::from_min_max(pos2(boundary.max(rect.left()), rect.top()), rect.max);
-    let width = style
-        .zoom_slider_width
-        .min((content.width() - 2.0 * ZOOM_SLIDER_PAD).max(0.0));
-    Rect::from_min_max(
-        pos2(content.right() - ZOOM_SLIDER_PAD - width, rect.top() + 2.0),
-        pos2(content.right() - ZOOM_SLIDER_PAD, rect.bottom() - 2.0),
-    )
-}
-
-/// Slider position (`0..=1`) for a stored content icon size. `0` is the list
-/// view; `24..=96` are grid icon sizes.
-fn zoom_to_slider(icon_size: f32) -> f32 {
-    if icon_size <= 0.0 {
-        0.0
-    } else {
-        ((icon_size - CONTENT_ICON_MIN_GRID) / (CONTENT_ICON_MAX - CONTENT_ICON_MIN_GRID))
-            .clamp(0.0, 1.0)
-    }
-}
-
-/// Icon size for a slider position. The far left is the one-per-row list; any
-/// position right of it is a grid of at least `CONTENT_ICON_MIN_GRID`.
-fn slider_to_icon_size(value: f32) -> f32 {
-    let value = value.clamp(0.0, 1.0);
-    if value <= 0.0 {
-        0.0
-    } else {
-        CONTENT_ICON_MIN_GRID + value * (CONTENT_ICON_MAX - CONTENT_ICON_MIN_GRID)
+    fn set_icon_size(&mut self, size: f32) {
+        self.out
+            .push(Action::Project(ProjectAction::SetContentIconSize(size)));
     }
 }
 
@@ -2414,12 +1394,12 @@ fn status_bar(
     ui: &mut Ui,
     style: &ProjectStyle,
     project: &ProjectState,
-    search: &SearchState,
+    search: &SearchSession,
     item_count: usize,
     rect: Rect,
     boundary: f32,
     local_error: Option<&str>,
-    zoom: &mut Option<f32>,
+    zoom: &mut ZoomControl,
     out: &mut UiOut,
 ) {
     browser_shell::status_chrome(ui, style, rect, boundary);
@@ -2446,51 +1426,8 @@ fn status_bar(
         slider_rect.left() - 8.0,
     );
 
-    if slider_rect.width() >= 24.0 && slider_rect.height() > 4.0 {
-        let released = ui.input(|input| input.pointer.any_released());
-        let had_local = zoom.is_some();
-        let mut value = zoom.unwrap_or_else(|| zoom_to_slider(project.view.content_icon_size));
-        let slider_style = style.zoom_slider();
-        let slider = Slider::new(
-            ui.make_persistent_id("project-zoom-slider"),
-            &mut value,
-            &slider_style,
-        )
-        .show(ui, slider_rect);
-        let mut finalize: Option<f32> = None;
-        if slider.double_clicked {
-            // Double-click is a completed gesture: restore the default size in
-            // one action, and drop the local override.
-            finalize = Some(CONTENT_ICON_DEFAULT);
-            *zoom = None;
-        } else if slider.drag_stopped || (released && had_local) {
-            // One action per completed gesture, like the column splitter: a drag
-            // and a plain click both end on release, carrying the final value.
-            let value_now = if slider.changed {
-                value
-            } else {
-                zoom.unwrap_or(value)
-            };
-            finalize = Some(slider_to_icon_size(value_now));
-            *zoom = None;
-        } else if slider.changed {
-            if slider.response.is_pointer_button_down_on() {
-                // A press/drag reflows the grid immediately from the local value;
-                // the action leaves once, when the pointer comes up.
-                *zoom = Some(value);
-            } else {
-                // Keyboard movement is a completed gesture in itself.
-                finalize = Some(slider_to_icon_size(value));
-                *zoom = None;
-            }
-        }
-        if let Some(size) = finalize {
-            out.push(Action::Project(ProjectAction::SetContentIconSize(size)));
-        }
-        let _ = slider
-            .response
-            .on_hover_text("Icon size (drag to the far left for a list)");
-    }
+    let mut sink = ProjectZoomSink { project, out };
+    zoom.show(ui, style, slider_rect, "project-zoom-slider", &mut sink);
 }
 
 #[cfg(test)]
@@ -2503,10 +1440,14 @@ mod tests {
     use super::*;
     use crate::frame::HostView;
     use crate::shared_style::SharedStyles;
-    use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput};
+    use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, vec2};
     use kairos_editor_core::EditorState;
-    use kairos_editor_core::project::{NodeKind, ScanEntry, TagIndex};
-    use kairos_editor_core::{DetectedApp, LauncherKey, LauncherProgram, LauncherTarget};
+    use kairos_editor_core::project::{
+        CONTENT_ICON_DEFAULT, CreateKind, NodeKind, ScanEntry, SelectMode, TagIndex,
+    };
+    use kairos_editor_core::{
+        DetectedApp, DetectedAppKind, LauncherKey, LauncherProgram, LauncherTarget, ResolvedTarget,
+    };
     use kairos_editor_widgets::modal::ModalStyle;
     use kairos_editor_widgets::style::Style;
 
@@ -3539,7 +2480,7 @@ mod tests {
 
         let mut faces: Vec<(Rect, String)> = Vec::new();
         for tab in content::SCOPES {
-            harness.panel.search.scope = tab.scope;
+            harness.panel.search.set_scope(tab.scope);
             let label = tab.label;
             let output = harness.frame_output(Vec::new());
             let mut painted = Vec::new();
@@ -3707,7 +2648,7 @@ mod tests {
             actions.is_empty(),
             "changing scope is view state: {actions:?}"
         );
-        assert_eq!(harness.panel.search.scope, SearchScope::SelectedFolder);
+        assert_eq!(harness.panel.search.scope(), SearchScope::SelectedFolder);
         let texts = harness.texts();
         assert!(
             texts.iter().any(|text| text == "Search: Selected folder"),
@@ -4488,7 +3429,7 @@ mod tests {
         let mut rename = None;
         let mut pending = None;
         let mut confirm = None;
-        let mut search = SearchState::default();
+        let mut search = SearchSession::default();
         let project = &harness.state.project;
         let output =
             kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
@@ -4500,7 +3441,6 @@ mod tests {
                     },
                     Pane::Tree,
                     false,
-                    &mut None,
                     &mut search,
                     &mut rename,
                     &mut pending,
@@ -4534,7 +3474,7 @@ mod tests {
         let mut rename = None;
         let mut pending = None;
         let mut confirm = None;
-        let mut search = SearchState::default();
+        let mut search = SearchSession::default();
         let project = &harness.state.project;
         let _ = kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
             apply_menu_command(
@@ -4547,7 +3487,6 @@ mod tests {
                 },
                 Pane::Tree,
                 false,
-                &mut None,
                 &mut search,
                 &mut rename,
                 &mut pending,
@@ -4584,7 +3523,7 @@ mod tests {
         let mut rename = None;
         let mut pending = None;
         let mut confirm = None;
-        let mut search = SearchState::default();
+        let mut search = SearchSession::default();
         let project = &harness.state.project;
         let _ = kairos_editor_widgets::test_util::run_ui(&harness.ctx, RawInput::default(), |ui| {
             apply_menu_command(
@@ -4597,7 +3536,6 @@ mod tests {
                 },
                 Pane::Tree,
                 false,
-                &mut None,
                 &mut search,
                 &mut rename,
                 &mut pending,
@@ -5567,7 +4505,7 @@ mod tests {
 
         // The query goes away without Escape (e.g. a host/rescan change): the
         // active folder is empty, so the grid is not drawn this pass.
-        harness.panel.search.clear();
+        harness.panel.search.close_for_navigation();
         let _ = harness.frame_output(Vec::new());
         assert!(
             harness.panel.drag.is_some(),
@@ -7243,6 +6181,128 @@ mod tests {
                 .iter()
                 .any(|rect| rect.center().x > boundary && rect.bottom() < CANVAS.y),
             "the content grid scrolled the selected cell into view: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn keyboard_navigation_scrolls_both_panes_to_the_selected_item() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state = tall_state(80);
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.frame_output(Vec::new());
+        let first = harness.click_content_text("item_00");
+        harness.apply(&first);
+        assert!(harness.panel.content_focused);
+
+        let actions = harness.key_with(egui::Key::End, Modifiers::NONE);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, mode: SelectMode::Replace })
+                    if paths == &vec![rel("res/item_79.png")]
+            )),
+            "End selects the last visible item: {actions:?}"
+        );
+        harness.apply(&actions);
+
+        let _ = harness.frame_output(Vec::new());
+        harness.time += 5.0;
+        let _ = harness.frame_output(Vec::new());
+        let output = harness.frame_output(Vec::new());
+        let boundary = 0.28 * CANVAS.x;
+        let painted: Vec<Rect> = text_rects(&output)
+            .into_iter()
+            .filter(|(text, _)| text == "item_79")
+            .map(|(_, rect)| rect)
+            .collect();
+        assert!(
+            painted
+                .iter()
+                .any(|rect| rect.center().x < boundary && rect.bottom() < CANVAS.y),
+            "keyboard navigation scrolled the tree row into view: {painted:?}"
+        );
+        assert!(
+            painted
+                .iter()
+                .any(|rect| rect.center().x > boundary && rect.bottom() < CANVAS.y),
+            "keyboard navigation scrolled the content cell into view: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn f_frames_the_selected_result_and_exits_search() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.type_search("red");
+        let actions = harness.click_content_text("red");
+        harness.apply(&actions);
+        assert!(
+            harness.panel.search.is_active(),
+            "the search stays active while a result is selected"
+        );
+
+        let actions = harness.key_with(egui::Key::F, Modifiers::NONE);
+        assert!(
+            !harness.panel.search.is_active(),
+            "F exits the search filter"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::Locate { path })
+                    if path == &rel("res/materials/red.mat")
+            )),
+            "F frames the selected asset in its containing folder: {actions:?}"
+        );
+        harness.apply(&actions);
+        assert_eq!(
+            harness.state.project.view.active,
+            Some(rel("res/materials"))
+        );
+        assert!(
+            harness
+                .state
+                .project
+                .view
+                .selection
+                .contains(&rel("res/materials/red.mat"))
+        );
+    }
+
+    #[test]
+    fn tree_click_closes_search_except_in_selected_folder_scope() {
+        let mut harness = ProjectHarness::content_fixture();
+        let _ = harness.type_search("blue");
+        let actions = harness.click_text("res");
+        assert!(
+            !harness.panel.search.is_active(),
+            "All / In Assets / In Packages close the search on a tree pick"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::Select { paths, mode: SelectMode::Replace })
+                    if paths == &vec![rel("res")]
+            )),
+            "the tree click still selects and navigates: {actions:?}"
+        );
+        harness.apply(&actions);
+
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.type_search("blue");
+        let _ = harness.click_text("Selected folder");
+        let actions = harness.click_text("Library");
+        assert!(
+            harness.panel.search.is_active(),
+            "Selected folder keeps the filter active and follows the tree pick"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::Select { paths, .. })
+                    if paths == &vec![rel("Library")]
+            )),
+            "{actions:?}"
         );
     }
 

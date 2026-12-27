@@ -117,8 +117,17 @@ impl Style for EditorFonts {
                     path: "Preferences/Fonts/Inter-Medium.otf".to_owned(),
                     priority: EditorFontPriority::Push,
                 },
+                FontEntry {
+                    name: "NotoSansSC".to_owned(),
+                    path: "Preferences/Fonts/NotoSansSC-Regular.ttf".to_owned(),
+                    priority: EditorFontPriority::Push,
+                },
             ],
-            monospace: Vec::new(),
+            monospace: vec![FontEntry {
+                name: "NotoSansSC".to_owned(),
+                path: "Preferences/Fonts/NotoSansSC-Regular.ttf".to_owned(),
+                priority: EditorFontPriority::Push,
+            }],
         }
     }
 
@@ -183,6 +192,54 @@ mod tests {
             config.proportional[0].path,
             PathBuf::from("Preferences/Fonts/Inter-Regular.otf")
         );
+    }
+
+    /// Windows reports I/O errors in the system UI language, so both the OS
+    /// error text and Chinese library paths can appear in the Asset Libraries
+    /// alert. The shipped font lists must cover those glyphs in proportional
+    /// and monospace families alike.
+    #[test]
+    fn the_default_font_lists_cover_chinese_ui_and_error_text() {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut config = EditorFonts::dark().config();
+        for file in config
+            .proportional
+            .iter_mut()
+            .chain(config.monospace.iter_mut())
+        {
+            if file.path.is_relative() {
+                file.path = workspace.join(&file.path);
+            }
+        }
+        let ctx = Context::default();
+        config.install(&ctx).expect("install the default fonts");
+
+        let samples = [
+            "系统找不到指定的路径。",
+            "D:/用户/下载/测试库/kairos.library.toml",
+        ];
+        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, Default::default(), |ui| {
+            for (label, font_id) in [
+                (
+                    "proportional",
+                    egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                ),
+                (
+                    "monospace",
+                    egui::FontId::new(12.0, egui::FontFamily::Monospace),
+                ),
+            ] {
+                for sample in samples {
+                    let covered = ui
+                        .ctx()
+                        .fonts_mut(|fonts| fonts.has_glyphs(&font_id, sample));
+                    assert!(
+                        covered,
+                        "the default {label} font list lacks glyphs for {sample:?}"
+                    );
+                }
+            }
+        });
     }
 
     /// The enum's variant order and labels come from strum, which is what the
@@ -301,7 +358,13 @@ mod tests {
                 "proportional.1.name",
                 "proportional.1.path",
                 "proportional.1.priority",
+                "proportional.2.name",
+                "proportional.2.path",
+                "proportional.2.priority",
                 "monospace",
+                "monospace.0.name",
+                "monospace.0.path",
+                "monospace.0.priority",
             ]
         );
     }
