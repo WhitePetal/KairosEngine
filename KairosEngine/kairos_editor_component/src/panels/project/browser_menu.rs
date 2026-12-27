@@ -31,6 +31,10 @@ pub(crate) enum BrowserMenuCommand {
     Open {
         targets: Vec<RelPath>,
     },
+    /// Import the selected library entry into the project.
+    Import {
+        paths: Vec<RelPath>,
+    },
     /// One chosen application for one file, this time only.
     OpenWith {
         path: RelPath,
@@ -92,6 +96,8 @@ pub(crate) struct BrowserMenuCapabilities {
     pub(crate) edits: bool,
     /// Files can be opened, opened with an application, or revealed locally.
     pub(crate) opens_content: bool,
+    /// Library entries offer `Import to Project…`.
+    pub(crate) imports: bool,
 }
 
 impl BrowserMenuCapabilities {
@@ -99,11 +105,19 @@ impl BrowserMenuCapabilities {
     pub(crate) const EDITABLE: Self = Self {
         edits: true,
         opens_content: true,
+        imports: false,
+    };
+    /// A local library browser: editable library files plus import.
+    pub(crate) const LIBRARY_EDITABLE: Self = Self {
+        edits: true,
+        opens_content: true,
+        imports: true,
     };
     /// A remote Git library: navigation and Copy Path only.
     pub(crate) const REMOTE_READ_ONLY: Self = Self {
         edits: false,
         opens_content: false,
+        imports: true,
     };
 }
 
@@ -200,6 +214,14 @@ pub(crate) fn items(
     if show_open && menu::menu_item(ui, "Open").clicked() {
         command = Some(BrowserMenuCommand::Open {
             targets: targets.open_targets.clone(),
+        });
+    }
+    if capabilities.imports
+        && let Some(file) = &targets.single_file
+        && menu::menu_item(ui, "Import to Project…").clicked()
+    {
+        command = Some(BrowserMenuCommand::Import {
+            paths: vec![file.clone()],
         });
     }
     if capabilities.opens_content

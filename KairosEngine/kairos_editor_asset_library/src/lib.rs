@@ -18,8 +18,8 @@
 //!
 //! Everything here is data and pure computation: no file system, no threads,
 //! no egui. Reading and writing live in `kairos_editor_app::asset_library`;
-//! `kairos_asset` is only read for its public, durable types and is never
-//! modified by this feature.
+//! `kairos_asset` supplies the durable project record that carries the
+//! imported asset's Library provenance in its own `.meta`.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +27,7 @@ pub mod binding;
 pub mod contracts;
 pub mod decisions;
 pub mod digest;
+pub mod import;
 pub mod index;
 pub mod manifest;
 pub mod remote;
@@ -41,10 +42,17 @@ pub use decisions::{
     ImportCollision, LocalAssetFacts, UpdateVerdict, classify_import, classify_update,
 };
 pub use digest::{ContentDigest, DigestParseError, EntryDigest, FileDigest, SourceFamilyDigest};
+pub use import::{
+    ImportBlocker, ImportDestination, ImportDisposition, ImportEntryPlan, ImportFilePlan,
+    ImportFileRole, ImportPlan, ImportRole, LibraryOrigin, ProjectAssetFacts, ProjectImportFacts,
+    plan_import,
+};
 pub use index::{
     DiagnosticKind, IndexError, IndexState, LIBRARY_INDEX_FORMAT_VERSION, LibraryDiagnostic,
     LibraryEntry, LibraryFile, LibraryIndex, LibraryRevision, LibrarySnapshot, SourceFamily,
 };
+/// The durable project-asset identity shared by snapshots and plans.
+pub use kairos_asset::import::AssetGuid;
 pub use manifest::{
     LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE, LIBRARY_MANIFEST_VERSION, LibraryId,
     LibraryManifest, ManifestError,

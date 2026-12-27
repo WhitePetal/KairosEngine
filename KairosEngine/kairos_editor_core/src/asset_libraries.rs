@@ -23,7 +23,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use kairos_editor_asset_library::{
-    BindingScope, LibraryBinding, LibraryId, LibrarySnapshot, LibrarySource,
+    AssetGuid, BindingScope, DependencySpec, ImportDestination, ImportPlan, LibraryBinding,
+    LibraryId, LibrarySnapshot, LibrarySource,
 };
 
 use crate::external_launchers::{
@@ -59,6 +60,18 @@ pub struct AssetLibrariesState {
     /// Monotonic token for an Add Git transaction. It pairs the list
     /// placeholder with the host completion that replaces or removes it.
     pub next_add_request: u64,
+    /// The open Import to Project dialog, if any. Planning and execution are
+    /// host work; the dialog owns the last reviewed plan and the editable
+    /// destination draft.
+    pub import_dialog: Option<ImportDialog>,
+    /// Monotonic token for import plan/execution requests. A late completion
+    /// that does not match the dialog's current token is discarded.
+    pub next_import_request: u64,
+    /// Imported project assets whose own `.meta` records a Library origin. This
+    /// maps a library entry identity to the project-relative file the import
+    /// wrote, so the Project panel can show the source alongside the asset and
+    /// replace its duplicate Library search hit with that one project item.
+    pub imported_assets: Vec<ImportedAssetLocation>,
 }
 
 impl AssetLibrariesState {
@@ -68,6 +81,35 @@ impl AssetLibrariesState {
             .iter()
             .find(|state| state.binding.id == library)
     }
+
+    /// The project-relative path of an imported library entry, if this session
+    /// or the project `.meta` provenance knows one.
+    pub fn imported_path(&self, library: LibraryId, entry: AssetGuid) -> Option<&str> {
+        self.imported_assets
+            .iter()
+            .find(|location| location.library == library && location.entry == entry)
+            .map(|location| location.path.as_str())
+    }
+
+    /// The Library origin of the project file at `path`, if it was imported.
+    pub fn provenance_for_path(&self, path: &str) -> Option<&ImportedAssetLocation> {
+        self.imported_assets
+            .iter()
+            .find(|location| location.path == path)
+    }
+}
+
+/// One imported library entry's current project-relative file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedAssetLocation {
+    /// The source library.
+    pub library: LibraryId,
+    /// The source library's display name (kept on the asset's `.meta`).
+    pub library_name: String,
+    /// The originating library entry GUID (`LibraryOrigin::source`).
+    pub entry: AssetGuid,
+    /// Project-relative path with `/` separators.
+    pub path: String,
 }
 
 /// The live state of one bound library.
@@ -131,6 +173,71 @@ pub struct GitBranchProbe {
     pub default_branch: Option<String>,
     /// Why listing branches failed, if it did.
     pub error: Option<String>,
+}
+
+/// One open Import to Project dialog.
+#[derive(Debug)]
+pub struct ImportDialog {
+    /// Token pairing this dialog's plan and execution host work.
+    pub request: u64,
+    /// The library whose snapshot is being imported from.
+    pub library: LibraryId,
+    /// The selected library entry GUIDs.
+    pub guids: Vec<AssetGuid>,
+    /// The project-relative destination the current plan was built for. The
+    /// first plan uses the matched project directory when one exists; later
+    /// plans use the folder chosen by the directory picker.
+    pub destination: String,
+    /// Whether optional source-family blocks are included.
+    pub include_source_families: bool,
+    /// A plan request is in flight.
+    pub loading: bool,
+    /// An import execution is in flight.
+    pub in_flight: bool,
+    /// The host's native destination folder picker is open.
+    pub choosing_destination: bool,
+    /// When the next plan contains no blockers, execute it immediately. Set
+    /// after the user picked a destination from the Import button.
+    pub execute_after_destination: bool,
+    /// The last successfully read plan.
+    pub plan: Option<ImportPlan>,
+    /// Files fetched/staged for the in-flight import.
+    pub progress_done: usize,
+    /// Total files expected for the in-flight import.
+    pub progress_total: usize,
+    /// Inline validation / host error shown in the dialog.
+    pub error: Option<String>,
+}
+
+/// What a successful import did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportOutcome {
+    /// The source library.
+    pub library: LibraryId,
+    /// The source library display name.
+    pub library_name: String,
+    /// The snapshot revision that was imported.
+    pub revision: String,
+    /// The destination directory.
+    pub destination: String,
+    /// Assets for which bytes were copied.
+    pub copied_entries: usize,
+    /// Files copied into the project.
+    pub copied_files: usize,
+    /// Entries that were already satisfied locally.
+    pub already_present: usize,
+    /// The library-entry → project-path rows written by this import.
+    pub locations: Vec<ImportedAssetLocation>,
+}
+
+/// Why import execution did not complete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportFailure {
+    /// The project files, catalog or `.meta` provenance changed after the plan was
+    /// reviewed. The dialog shows the freshly recomputed plan for confirmation.
+    PlanChanged(Box<ImportPlan>),
+    /// The host could not fetch, verify, stage or write the import.
+    Failed(String),
 }
 
 /// Why a refresh did not produce a new snapshot.
@@ -319,6 +426,47 @@ pub enum AssetLibrariesAction {
         generation: u64,
         message: String,
     },
+    /// The user asked to import one or more library entries into the project.
+    /// The destination is project-relative (`""` is the project root).
+    ImportDialogRequested {
+        library: LibraryId,
+        guids: Vec<AssetGuid>,
+        destination: String,
+    },
+    /// Rebuild the preview for a new asset selection or source-family choice.
+    ImportReplanRequested {
+        guids: Vec<AssetGuid>,
+        include_source_families: bool,
+    },
+    /// Close the import dialog (refused while execution is in flight).
+    ImportCancelRequested,
+    /// Confirming the reviewed plan asks the host to execute it.
+    ImportConfirmRequested,
+    /// The native destination picker answered for `request`; `None` means it
+    /// was cancelled and the preview stays open unchanged.
+    ImportDestinationChosen {
+        request: u64,
+        result: Result<Option<String>, String>,
+    },
+    /// The host read the project catalog `.meta` records and reports the currently
+    /// locatable imported assets.
+    ImportLocationsLoaded { imports: Vec<ImportedAssetLocation> },
+    /// The host answered a plan request.
+    ImportPlanLoaded {
+        request: u64,
+        result: Result<ImportPlan, String>,
+    },
+    /// The host fetched/staged another file for an in-flight import.
+    ImportProgress {
+        request: u64,
+        completed: usize,
+        total: usize,
+    },
+    /// The host finished an import execution.
+    ImportCompleted {
+        request: u64,
+        result: Result<ImportOutcome, ImportFailure>,
+    },
 }
 
 /// Host work for the Asset Libraries slice.
@@ -396,6 +544,32 @@ pub enum AssetLibrariesEffect {
         paths: Vec<RelPath>,
         preview_icon: Option<PathBuf>,
     },
+    /// Read project facts and compute a pure import plan from the snapshot.
+    PlanImport {
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        guids: Vec<AssetGuid>,
+        destination: ImportDestination,
+        include_source_families: bool,
+    },
+    /// Recompute the plan, fetch content, verify digests and stage/commit the
+    /// import. The completion is [`AssetLibrariesAction::ImportCompleted`].
+    ExecuteImport {
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        plan: ImportPlan,
+    },
+    /// Open the native folder picker for an import destination. The completion
+    /// is [`AssetLibrariesAction::ImportDestinationChosen`].
+    ChooseImportDestination {
+        request: u64,
+        root: PathBuf,
+        default_directory: String,
+    },
 }
 
 /// Install a newly added binding's snapshot into the live state.
@@ -446,6 +620,7 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             libraries.libraries.clear();
             libraries.pending_git_adds.clear();
             libraries.git_branches = None;
+            libraries.import_dialog = None;
             libraries.problems = problems;
             libraries.notice = None;
             for (scope, binding) in bindings {
@@ -709,6 +884,20 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                     row.error = Some(message);
                 }
             }
+            let scanned_name = row
+                .snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.manifest.id == library)
+                .map(|snapshot| snapshot.manifest.name.clone());
+            if let Some(name) = scanned_name {
+                // The asset's `.meta` carries the name captured at import time;
+                // a renamed bound library should still show its current name.
+                for location in &mut libraries.imported_assets {
+                    if location.library == library {
+                        location.library_name = name.clone();
+                    }
+                }
+            }
         }
         AssetLibrariesAction::RemoveRequested { library } => {
             libraries.notice = None;
@@ -738,6 +927,13 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             libraries
                 .libraries
                 .retain(|state| state.binding.id != library);
+            if libraries
+                .import_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.library == library)
+            {
+                libraries.import_dialog = None;
+            }
         }
         AssetLibrariesAction::CreateEntryRequested {
             library,
@@ -871,6 +1067,469 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             libraries.libraries[index].scanning = false;
             libraries.notice = Some(message);
         }
+        AssetLibrariesAction::ImportDialogRequested {
+            library,
+            guids,
+            destination,
+        } => {
+            libraries.notice = None;
+            let Some(row) = libraries
+                .libraries
+                .iter()
+                .find(|state| state.binding.id == library)
+            else {
+                libraries.notice = Some(format!("Asset Library {library} is no longer bound"));
+                return effects;
+            };
+            let Some(snapshot) = row.snapshot.clone() else {
+                libraries.notice = Some(String::from(
+                    "this Asset Library has no snapshot to import from yet; refresh it first",
+                ));
+                return effects;
+            };
+            let binding = row.binding.clone();
+            let destination = match ImportDestination::parse(&destination) {
+                Ok(destination) => destination,
+                Err(message) => {
+                    libraries.next_import_request += 1;
+                    libraries.import_dialog = Some(ImportDialog {
+                        request: libraries.next_import_request,
+                        library,
+                        guids,
+                        destination: String::new(),
+                        include_source_families: true,
+                        loading: false,
+                        in_flight: false,
+                        choosing_destination: false,
+                        execute_after_destination: false,
+                        plan: None,
+                        progress_done: 0,
+                        progress_total: 0,
+                        error: Some(message),
+                    });
+                    return effects;
+                }
+            };
+            libraries.next_import_request += 1;
+            let request = libraries.next_import_request;
+            libraries.import_dialog = Some(ImportDialog {
+                request,
+                library,
+                guids: guids.clone(),
+                destination: destination.as_str().to_owned(),
+                include_source_families: true,
+                loading: true,
+                in_flight: false,
+                choosing_destination: false,
+                execute_after_destination: false,
+                plan: None,
+                progress_done: 0,
+                progress_total: 0,
+                error: None,
+            });
+            effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanImport {
+                request,
+                root,
+                binding,
+                snapshot,
+                guids,
+                destination,
+                include_source_families: true,
+            }));
+        }
+        AssetLibrariesAction::ImportReplanRequested {
+            guids,
+            include_source_families,
+        } => {
+            libraries.notice = None;
+            let Some(dialog) = libraries.import_dialog.as_ref() else {
+                return effects;
+            };
+            if dialog.in_flight || dialog.choosing_destination {
+                libraries.notice = Some(String::from("the import is busy; wait for it to finish"));
+                return effects;
+            }
+            let (library, destination) = (dialog.library, dialog.destination.clone());
+            let destination = match ImportDestination::parse(&destination) {
+                Ok(destination) => destination,
+                Err(message) => {
+                    if let Some(dialog) = libraries.import_dialog.as_mut() {
+                        dialog.plan = None;
+                        dialog.loading = false;
+                        dialog.error = Some(message);
+                    }
+                    return effects;
+                }
+            };
+            let Some(row) = libraries
+                .libraries
+                .iter()
+                .find(|state| state.binding.id == library)
+            else {
+                libraries.notice = Some(format!("Asset Library {library} is no longer bound"));
+                return effects;
+            };
+            let Some(snapshot) = row.snapshot.clone() else {
+                if let Some(dialog) = libraries.import_dialog.as_mut() {
+                    dialog.loading = false;
+                    dialog.plan = None;
+                    dialog.error = Some(String::from(
+                        "this Asset Library has no snapshot to import from yet",
+                    ));
+                }
+                return effects;
+            };
+            let binding = row.binding.clone();
+            libraries.next_import_request += 1;
+            let request = libraries.next_import_request;
+            if let Some(dialog) = libraries.import_dialog.as_mut() {
+                dialog.request = request;
+                dialog.guids = guids.clone();
+                dialog.destination = destination.as_str().to_owned();
+                dialog.include_source_families = include_source_families;
+                dialog.loading = true;
+                dialog.in_flight = false;
+                dialog.execute_after_destination = false;
+                dialog.plan = None;
+                dialog.error = None;
+            }
+            effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanImport {
+                request,
+                root,
+                binding,
+                snapshot,
+                guids,
+                destination,
+                include_source_families,
+            }));
+        }
+        AssetLibrariesAction::ImportCancelRequested => {
+            if libraries
+                .import_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.in_flight || dialog.choosing_destination)
+            {
+                libraries.notice = Some(String::from("the import is busy; wait for it to finish"));
+            } else {
+                libraries.import_dialog = None;
+            }
+        }
+        AssetLibrariesAction::ImportConfirmRequested => {
+            libraries.notice = None;
+            let Some(dialog) = libraries.import_dialog.as_ref() else {
+                return effects;
+            };
+            if dialog.in_flight || dialog.loading || dialog.choosing_destination {
+                return effects;
+            }
+            let Some(plan) = dialog.plan.clone() else {
+                if let Some(dialog) = libraries.import_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "there is no reviewed import plan to confirm; rebuild the preview",
+                    ));
+                }
+                return effects;
+            };
+            if !plan.can_choose_destination() {
+                if let Some(dialog) = libraries.import_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "select at least one asset with no import blockers before importing",
+                    ));
+                }
+                return effects;
+            }
+            let library = dialog.library;
+            let guids = dialog.guids.clone();
+            let destination_text = dialog.destination.clone();
+            let include_source_families = dialog.include_source_families;
+            let stale = match libraries
+                .libraries
+                .iter()
+                .find(|state| state.binding.id == library)
+                .and_then(|row| row.snapshot.as_ref())
+            {
+                Some(snapshot) => {
+                    plan.library != library
+                        || plan.revision != snapshot.revision
+                        || plan.destination.as_str() != destination_text
+                        || plan.include_source_families != include_source_families
+                }
+                None => {
+                    if let Some(dialog) = libraries.import_dialog.as_mut() {
+                        dialog.error = Some(String::from(
+                            "this Asset Library no longer has a snapshot; rebuild the preview",
+                        ));
+                    }
+                    return effects;
+                }
+            };
+            if stale {
+                let Ok(destination) = ImportDestination::parse(&destination_text) else {
+                    return effects;
+                };
+                let Some(row) = libraries
+                    .libraries
+                    .iter()
+                    .find(|state| state.binding.id == library)
+                else {
+                    return effects;
+                };
+                let binding = row.binding.clone();
+                let Some(snapshot) = row.snapshot.clone() else {
+                    return effects;
+                };
+                libraries.next_import_request += 1;
+                let request = libraries.next_import_request;
+                if let Some(dialog) = libraries.import_dialog.as_mut() {
+                    dialog.request = request;
+                    dialog.loading = true;
+                    dialog.plan = None;
+                    dialog.error = Some(String::from(
+                        "the library snapshot changed; reviewing the fresh import plan",
+                    ));
+                }
+                effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanImport {
+                    request,
+                    root,
+                    binding,
+                    snapshot,
+                    guids,
+                    destination,
+                    include_source_families,
+                }));
+                return effects;
+            }
+            if let Some(dialog) = libraries.import_dialog.as_mut() {
+                dialog.choosing_destination = true;
+                dialog.error = None;
+                effects.push(Effect::AssetLibraries(
+                    AssetLibrariesEffect::ChooseImportDestination {
+                        request: dialog.request,
+                        root,
+                        default_directory: dialog.destination.clone(),
+                    },
+                ));
+            }
+        }
+        AssetLibrariesAction::ImportDestinationChosen { request, result } => {
+            let Some(dialog) = libraries.import_dialog.as_ref() else {
+                return effects;
+            };
+            if dialog.request != request || !dialog.choosing_destination {
+                return effects;
+            }
+            let destination = match result {
+                Ok(Some(destination)) => destination,
+                Ok(None) => {
+                    if let Some(dialog) = libraries.import_dialog.as_mut() {
+                        dialog.choosing_destination = false;
+                    }
+                    return effects;
+                }
+                Err(message) => {
+                    if let Some(dialog) = libraries.import_dialog.as_mut() {
+                        dialog.choosing_destination = false;
+                        dialog.error = Some(message);
+                    }
+                    return effects;
+                }
+            };
+            let destination = match ImportDestination::parse(&destination) {
+                Ok(destination) => destination,
+                Err(message) => {
+                    if let Some(dialog) = libraries.import_dialog.as_mut() {
+                        dialog.choosing_destination = false;
+                        dialog.error = Some(message);
+                    }
+                    return effects;
+                }
+            };
+            let (library, guids, include_source_families) = {
+                let dialog = libraries.import_dialog.as_ref().unwrap();
+                (
+                    dialog.library,
+                    dialog.guids.clone(),
+                    dialog.include_source_families,
+                )
+            };
+            let Some(row) = libraries
+                .libraries
+                .iter()
+                .find(|state| state.binding.id == library)
+            else {
+                libraries.notice = Some(format!("Asset Library {library} is no longer bound"));
+                return effects;
+            };
+            let Some(snapshot) = row.snapshot.clone() else {
+                if let Some(dialog) = libraries.import_dialog.as_mut() {
+                    dialog.choosing_destination = false;
+                    dialog.error = Some(String::from(
+                        "this Asset Library no longer has a snapshot; try again",
+                    ));
+                }
+                return effects;
+            };
+            let binding = row.binding.clone();
+            libraries.next_import_request += 1;
+            let request = libraries.next_import_request;
+            if let Some(dialog) = libraries.import_dialog.as_mut() {
+                dialog.request = request;
+                dialog.destination = destination.as_str().to_owned();
+                dialog.loading = true;
+                dialog.in_flight = false;
+                dialog.choosing_destination = false;
+                dialog.execute_after_destination = true;
+                dialog.plan = None;
+                dialog.error = None;
+            }
+            effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanImport {
+                request,
+                root,
+                binding,
+                snapshot,
+                guids,
+                destination,
+                include_source_families,
+            }));
+        }
+        AssetLibrariesAction::ImportPlanLoaded { request, result } => {
+            let Some(dialog) = libraries.import_dialog.as_mut() else {
+                return effects;
+            };
+            if dialog.request != request || dialog.in_flight || dialog.choosing_destination {
+                return effects;
+            }
+            dialog.loading = false;
+            match result {
+                Ok(plan) => {
+                    let execute = dialog.execute_after_destination && plan.can_import();
+                    dialog.execute_after_destination = false;
+                    dialog.plan = Some(plan.clone());
+                    dialog.error = None;
+                    if execute {
+                        let library = dialog.library;
+                        let Some(row) = libraries
+                            .libraries
+                            .iter()
+                            .find(|state| state.binding.id == library)
+                        else {
+                            if let Some(dialog) = libraries.import_dialog.as_mut() {
+                                dialog.error =
+                                    Some(format!("Asset Library {library} is no longer bound"));
+                            }
+                            return effects;
+                        };
+                        let Some(snapshot) = row.snapshot.clone() else {
+                            if let Some(dialog) = libraries.import_dialog.as_mut() {
+                                dialog.error = Some(String::from(
+                                    "this Asset Library no longer has a snapshot; try again",
+                                ));
+                            }
+                            return effects;
+                        };
+                        let binding = row.binding.clone();
+                        let progress_total = plan.files.len();
+                        if let Some(dialog) = libraries.import_dialog.as_mut() {
+                            dialog.in_flight = true;
+                            dialog.loading = true;
+                            dialog.progress_done = 0;
+                            dialog.progress_total = progress_total;
+                            dialog.error = None;
+                        }
+                        effects.push(Effect::AssetLibraries(
+                            AssetLibrariesEffect::ExecuteImport {
+                                request,
+                                root,
+                                binding,
+                                snapshot,
+                                plan,
+                            },
+                        ));
+                    }
+                }
+                Err(message) => {
+                    dialog.plan = None;
+                    dialog.execute_after_destination = false;
+                    dialog.error = Some(message);
+                }
+            }
+        }
+        AssetLibrariesAction::ImportProgress {
+            request,
+            completed,
+            total,
+        } => {
+            if let Some(dialog) = libraries.import_dialog.as_mut()
+                && dialog.request == request
+                && dialog.in_flight
+            {
+                dialog.progress_done = completed.min(total);
+                dialog.progress_total = total;
+            }
+        }
+        AssetLibrariesAction::ImportCompleted { request, result } => {
+            let Some(dialog) = libraries.import_dialog.as_mut() else {
+                return effects;
+            };
+            if dialog.request != request || !dialog.in_flight {
+                return effects;
+            }
+            dialog.in_flight = false;
+            dialog.loading = false;
+            match result {
+                Ok(outcome) => {
+                    for location in &outcome.locations {
+                        libraries.imported_assets.retain(|existing| {
+                            existing.library != location.library || existing.entry != location.entry
+                        });
+                        libraries.imported_assets.push(location.clone());
+                    }
+                    libraries
+                        .imported_assets
+                        .sort_by_key(|location| (location.library, location.entry));
+                    libraries.import_dialog = None;
+                    let destination = if outcome.destination.is_empty() {
+                        "Project root"
+                    } else {
+                        outcome.destination.as_str()
+                    };
+                    libraries.notice = Some(format!(
+                        "Imported {} asset(s) ({} file(s)) from {} into {}",
+                        outcome.copied_entries,
+                        outcome.copied_files,
+                        outcome.library_name,
+                        destination
+                    ));
+                }
+                Err(ImportFailure::PlanChanged(plan)) => {
+                    if let Some(dialog) = libraries.import_dialog.as_mut() {
+                        dialog.destination = plan.destination.as_str().to_owned();
+                        dialog.include_source_families = plan.include_source_families;
+                        dialog.plan = Some(*plan);
+                        dialog.loading = false;
+                        dialog.execute_after_destination = false;
+                        dialog.error = Some(String::from(
+                            "the project changed since this plan was reviewed; review the updated plan and confirm again",
+                        ));
+                    }
+                }
+                Err(ImportFailure::Failed(message)) => {
+                    if let Some(dialog) = libraries.import_dialog.as_mut() {
+                        dialog.error = Some(message);
+                        dialog.execute_after_destination = false;
+                    }
+                }
+            }
+        }
+        AssetLibrariesAction::ImportLocationsLoaded { imports } => {
+            libraries.imported_assets = imports;
+            libraries
+                .imported_assets
+                .sort_by_key(|location| (location.library, location.entry));
+            libraries
+                .imported_assets
+                .dedup_by_key(|location| (location.library, location.entry));
+        }
     }
     effects
 }
@@ -892,6 +1551,92 @@ pub(crate) fn local_content_root(state: &EditorState, library: LibraryId) -> Opt
         state.project.root.join(path)
     };
     Some(library_root.join(snapshot.manifest.content_root.as_path()))
+}
+
+/// Picks the project directory that matches a library's existing structure.
+///
+/// The library's `content_root` name wins when the project already has that
+/// directory (for example `res`). Otherwise every project directory is scored
+/// by how many of the selected closure's parent folders already exist below it;
+/// the best non-zero match wins, with shallower paths breaking ties. With no
+/// match the caller's fallback (normally the active Project folder) is kept.
+pub fn default_import_destination(
+    tree: &ProjectTree,
+    snapshot: &LibrarySnapshot,
+    guids: &[AssetGuid],
+    fallback: &str,
+) -> String {
+    let fallback = ImportDestination::parse(fallback)
+        .map(|destination| destination.as_str().to_owned())
+        .unwrap_or_default();
+    let content_root = snapshot.manifest.content_root.as_str();
+    if let Ok(path) = RelPath::parse(content_root)
+        && tree.get(&path).is_some_and(|node| node.is_folder())
+    {
+        return content_root.to_owned();
+    }
+
+    let mut pending: Vec<AssetGuid> = guids.to_vec();
+    let mut seen = BTreeSet::new();
+    let mut parents = BTreeSet::new();
+    while let Some(guid) = pending.pop() {
+        if !seen.insert(guid) {
+            continue;
+        }
+        let Some(entry) = snapshot.entry(guid) else {
+            continue;
+        };
+        if let Some((parent, _)) = entry.path.as_str().rsplit_once('/') {
+            parents.insert(parent.to_owned());
+        }
+        for dependency in &entry.dependencies {
+            if let DependencySpec::Asset { guid, .. } = dependency {
+                pending.push(*guid);
+            }
+        }
+    }
+    if parents.is_empty() {
+        return fallback;
+    }
+
+    let mut best: Option<(usize, &RelPath)> = None;
+    for folder in tree.paths() {
+        if !tree.get(folder).is_some_and(|node| node.is_folder()) {
+            continue;
+        }
+        if ImportDestination::parse(folder.as_str()).is_err() {
+            continue;
+        }
+        let mut score = 0;
+        for parent in &parents {
+            let Ok(parent) = RelPath::parse(parent) else {
+                continue;
+            };
+            let candidate = folder.join(&parent);
+            if tree.get(&candidate).is_some_and(|node| node.is_folder()) {
+                score += 1;
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((best_score, best_folder)) => {
+                score > best_score
+                    || (score == best_score
+                        && (folder.as_str().len(), folder.as_str())
+                            < (best_folder.as_str().len(), best_folder.as_str()))
+            }
+        };
+        if better {
+            best = Some((score, folder));
+        }
+    }
+    match best {
+        Some((_, folder)) => folder.as_str().to_owned(),
+        None => fallback,
+    }
 }
 
 /// Whether `path` names a file in the library's current snapshot.
@@ -2633,5 +3378,525 @@ mod tests {
             },
         );
         assert!(effects.is_empty(), "a stale payload never reaches the host");
+    }
+
+    fn fake_import_plan(
+        library: LibraryId,
+        name: &str,
+        revision: &str,
+        destination: &str,
+        guids: Vec<AssetGuid>,
+    ) -> ImportPlan {
+        ImportPlan {
+            library,
+            library_name: name.to_owned(),
+            revision: LibraryRevision::new(revision),
+            selection: guids,
+            destination: ImportDestination::parse(destination).unwrap(),
+            include_source_families: true,
+            entries: Vec::new(),
+            files: Vec::new(),
+            origins: Vec::new(),
+            provenance_changed: true,
+            blockers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn import_dialog_previews_then_chooses_a_folder_and_auto_executes() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+        let guid = AssetGuid::new();
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::ImportDialogRequested {
+                library: id,
+                guids: vec![guid],
+                destination: String::from("res/env"),
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::PlanImport {
+            request,
+            destination,
+            include_source_families,
+            ..
+        }) = &effects[0]
+        else {
+            panic!("expected an import plan effect: {effects:?}");
+        };
+        assert_eq!(destination.as_str(), "res/env");
+        assert!(*include_source_families);
+        let request = *request;
+        let plan = fake_import_plan(id, "Harbor Kit", "rev", "res/env", vec![guid]);
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportPlanLoaded {
+                request,
+                result: Ok(plan.clone()),
+            },
+        );
+        assert!(
+            !state
+                .asset_libraries
+                .import_dialog
+                .as_ref()
+                .unwrap()
+                .loading
+        );
+
+        // Clicking Import opens the destination picker, not the import itself.
+        let effects = reduce(&mut state, AssetLibrariesAction::ImportConfirmRequested);
+        assert!(
+            matches!(
+                &effects[0],
+                Effect::AssetLibraries(AssetLibrariesEffect::ChooseImportDestination { request: picker, default_directory, .. })
+                    if *picker == request && default_directory == "res/env"
+            ),
+            "{effects:?}"
+        );
+        assert!(
+            state
+                .asset_libraries
+                .import_dialog
+                .as_ref()
+                .unwrap()
+                .choosing_destination
+        );
+
+        // Cancelling the picker returns to the same preview.
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportDestinationChosen {
+                request,
+                result: Ok(None),
+            },
+        );
+        assert!(
+            !state
+                .asset_libraries
+                .import_dialog
+                .as_ref()
+                .unwrap()
+                .choosing_destination
+        );
+        assert!(reduce(&mut state, AssetLibrariesAction::ImportConfirmRequested).len() == 1);
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportDestinationChosen {
+                request,
+                result: Ok(Some(String::from("res/env"))),
+            },
+        );
+        let dialog = state.asset_libraries.import_dialog.as_ref().unwrap();
+        assert!(dialog.execute_after_destination);
+        assert!(dialog.loading);
+        assert!(dialog.plan.is_none());
+        let execute_request = dialog.request;
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::ImportPlanLoaded {
+                request: execute_request,
+                result: Ok(plan),
+            },
+        );
+        assert!(
+            matches!(
+                &effects[0],
+                Effect::AssetLibraries(AssetLibrariesEffect::ExecuteImport { request: execute, .. })
+                    if *execute == state.asset_libraries.import_dialog.as_ref().unwrap().request
+            ),
+            "a clean destination plan executes immediately: {effects:?}"
+        );
+        let request = state
+            .asset_libraries
+            .import_dialog
+            .as_ref()
+            .unwrap()
+            .request;
+        assert!(
+            state
+                .asset_libraries
+                .import_dialog
+                .as_ref()
+                .unwrap()
+                .in_flight
+        );
+        let outcome = ImportOutcome {
+            library: id,
+            library_name: String::from("Harbor Kit"),
+            revision: String::from("rev"),
+            destination: String::from("res/env"),
+            copied_entries: 1,
+            copied_files: 2,
+            already_present: 0,
+            locations: vec![ImportedAssetLocation {
+                library: id,
+                library_name: String::from("Harbor Kit"),
+                entry: guid,
+                path: String::from("res/env/materials/brick.mat"),
+            }],
+        };
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportCompleted {
+                request,
+                result: Ok(outcome),
+            },
+        );
+        assert!(state.asset_libraries.import_dialog.is_none());
+        assert_eq!(
+            state.asset_libraries.imported_path(id, guid).as_deref(),
+            Some("res/env/materials/brick.mat")
+        );
+        assert!(
+            state
+                .asset_libraries
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Imported 1 asset(s) (2 file(s))")),
+            "{:?}",
+            state.asset_libraries.notice
+        );
+    }
+
+    #[test]
+    fn selection_changes_replan_and_destination_conflicts_keep_the_preview_open() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+        let guid = AssetGuid::new();
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::ImportDialogRequested {
+                library: id,
+                guids: vec![guid],
+                destination: String::from("res"),
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::PlanImport { request, .. }) = &effects[0]
+        else {
+            panic!("expected plan");
+        };
+        let first_request = *request;
+        let plan = fake_import_plan(id, "Harbor Kit", "rev", "res", vec![guid]);
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportPlanLoaded {
+                request: first_request,
+                result: Ok(plan),
+            },
+        );
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::ImportReplanRequested {
+                guids: vec![guid],
+                include_source_families: false,
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::PlanImport {
+            request,
+            destination,
+            include_source_families,
+            ..
+        }) = &effects[0]
+        else {
+            panic!("expected replan: {effects:?}");
+        };
+        assert_ne!(*request, first_request);
+        assert_eq!(destination.as_str(), "res");
+        assert!(!include_source_families);
+        let mut fresh = fake_import_plan(id, "Harbor Kit", "rev", "res", vec![guid]);
+        fresh.include_source_families = false;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportPlanLoaded {
+                request: *request,
+                result: Ok(fresh),
+            },
+        );
+        assert!(reduce(&mut state, AssetLibrariesAction::ImportConfirmRequested).len() == 1);
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportDestinationChosen {
+                request: *request,
+                result: Ok(Some(String::from("res/env"))),
+            },
+        );
+        let destination_request = state
+            .asset_libraries
+            .import_dialog
+            .as_ref()
+            .unwrap()
+            .request;
+
+        // The chosen folder has a path conflict: the fresh plan stays open and
+        // does not execute; Import can be pressed again to pick another folder.
+        let mut blocked = fake_import_plan(id, "Harbor Kit", "rev", "res/env", vec![guid]);
+        blocked.include_source_families = false;
+        blocked.blockers.push(
+            kairos_editor_asset_library::ImportBlocker::TargetPathConflict {
+                path: LibraryPath::parse("res/env/materials/brick.mat").unwrap(),
+                existing_guid: None,
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::ImportPlanLoaded {
+                request: destination_request,
+                result: Ok(blocked),
+            },
+        );
+        assert!(
+            effects.is_empty(),
+            "a conflicting destination does not execute"
+        );
+        let dialog = state.asset_libraries.import_dialog.as_ref().unwrap();
+        assert!(!dialog.execute_after_destination);
+        assert!(!dialog.in_flight);
+        assert!(dialog.plan.as_ref().is_some_and(ImportPlan::is_blocked));
+        let confirm_request = dialog.request;
+        let effects = reduce(&mut state, AssetLibrariesAction::ImportConfirmRequested);
+        assert!(matches!(
+            &effects[0],
+            Effect::AssetLibraries(AssetLibrariesEffect::ChooseImportDestination { .. })
+        ));
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportDestinationChosen {
+                request: confirm_request,
+                result: Ok(None),
+            },
+        );
+        let request = confirm_request;
+        let mut clean = fake_import_plan(id, "Harbor Kit", "rev", "res/env", vec![guid]);
+        clean.include_source_families = false;
+        assert!(reduce(&mut state, AssetLibrariesAction::ImportConfirmRequested).len() == 1);
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportDestinationChosen {
+                request,
+                result: Ok(Some(String::from("res/env"))),
+            },
+        );
+        let execute_request = state
+            .asset_libraries
+            .import_dialog
+            .as_ref()
+            .unwrap()
+            .request;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportPlanLoaded {
+                request: execute_request,
+                result: Ok(clean),
+            },
+        );
+        let mut changed = fake_import_plan(id, "Harbor Kit", "rev-2", "res/env", vec![guid]);
+        changed.include_source_families = false;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportCompleted {
+                request: execute_request,
+                result: Err(ImportFailure::PlanChanged(Box::new(changed))),
+            },
+        );
+        let dialog = state.asset_libraries.import_dialog.as_ref().unwrap();
+        assert!(!dialog.in_flight);
+        assert_eq!(
+            dialog.plan.as_ref().map(|plan| plan.revision.as_str()),
+            Some("rev-2")
+        );
+        assert!(
+            dialog
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("review the updated plan"))
+        );
+    }
+
+    #[test]
+    fn default_destination_matches_content_root_or_existing_folder_structure() {
+        use kairos_asset::project::AssetTypeId;
+        use kairos_editor_asset_library::LibraryEntry;
+
+        let id = LibraryId::new();
+        let mut snapshot = snapshot_with_material(id);
+        let guid = AssetGuid::new();
+        snapshot.entries.push(LibraryEntry {
+            guid,
+            asset_type: AssetTypeId::new("material"),
+            path: LibraryPath::parse("materials/brick.mat").unwrap(),
+            digest: None,
+            dependencies: Vec::new(),
+            source_family: None,
+            importable: true,
+        });
+        let mut tree = ProjectTree::default();
+        tree.assemble(
+            &[
+                ScanEntry {
+                    path: RelPath::parse("res").unwrap(),
+                    kind: NodeKind::Folder,
+                },
+                ScanEntry {
+                    path: RelPath::parse("res/materials").unwrap(),
+                    kind: NodeKind::Folder,
+                },
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(
+            default_import_destination(&tree, &snapshot, &[guid], "res/env"),
+            "res",
+            "the existing materials folder under res matches the closure"
+        );
+        tree.assemble(
+            &[
+                ScanEntry {
+                    path: RelPath::parse("assets").unwrap(),
+                    kind: NodeKind::Folder,
+                },
+                ScanEntry {
+                    path: RelPath::parse("assets/materials").unwrap(),
+                    kind: NodeKind::Folder,
+                },
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(
+            default_import_destination(&tree, &snapshot, &[guid], "res/env"),
+            "assets",
+            "the exact content_root directory wins"
+        );
+        assert_eq!(
+            default_import_destination(&ProjectTree::default(), &snapshot, &[guid], "res/env"),
+            "res/env",
+            "no matching directory keeps the caller's fallback"
+        );
+    }
+
+    #[test]
+    fn imported_locations_loaded_are_replaced_and_deduplicated() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        let guid = AssetGuid::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ImportLocationsLoaded {
+                imports: vec![
+                    ImportedAssetLocation {
+                        library: id,
+                        library_name: String::from("Harbor Kit"),
+                        entry: guid,
+                        path: String::from("res/materials/brick.mat"),
+                    },
+                    ImportedAssetLocation {
+                        library: id,
+                        library_name: String::from("Harbor Kit"),
+                        entry: guid,
+                        path: String::from("res/materials/brick.mat"),
+                    },
+                ],
+            },
+        );
+        assert_eq!(state.asset_libraries.imported_assets.len(), 1);
+        assert_eq!(
+            state.asset_libraries.imported_path(id, guid),
+            Some("res/materials/brick.mat")
+        );
+    }
+
+    #[test]
+    fn a_project_move_keeps_imported_asset_paths_current() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        let entry = AssetGuid::new();
+        state
+            .asset_libraries
+            .imported_assets
+            .push(ImportedAssetLocation {
+                library: id,
+                library_name: String::from("Harbor Kit"),
+                entry,
+                path: String::from("res/materials/brick.mat"),
+            });
+        let _ = crate::reduce(
+            &mut state,
+            crate::Action::Project(crate::ProjectAction::FsCompleted {
+                op: crate::project::FsOpId(1),
+                result: Ok(crate::project::FsOutcome::Moved(vec![(
+                    RelPath::parse("res/materials").unwrap(),
+                    RelPath::parse("res/env/materials").unwrap(),
+                )])),
+            }),
+        );
+        assert_eq!(
+            state.asset_libraries.imported_path(id, entry),
+            Some("res/env/materials/brick.mat"),
+            "the path cache follows a moved folder; the source stays in .meta"
+        );
+    }
+
+    #[test]
+    fn import_progress_updates_only_the_matching_in_flight_dialog() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        state.asset_libraries.import_dialog = Some(ImportDialog {
+            request: 7,
+            library: id,
+            guids: Vec::new(),
+            destination: String::from("res"),
+            include_source_families: true,
+            loading: true,
+            in_flight: true,
+            choosing_destination: false,
+            execute_after_destination: false,
+            plan: None,
+            progress_done: 0,
+            progress_total: 0,
+            error: None,
+        });
+        let _ = reduce(
+            &mut state,
+            AssetLibrariesAction::ImportProgress {
+                request: 7,
+                completed: 2,
+                total: 5,
+            },
+        );
+        let dialog = state.asset_libraries.import_dialog.as_ref().unwrap();
+        assert_eq!((dialog.progress_done, dialog.progress_total), (2, 5));
+
+        let _ = reduce(
+            &mut state,
+            AssetLibrariesAction::ImportProgress {
+                request: 8,
+                completed: 4,
+                total: 5,
+            },
+        );
+        let dialog = state.asset_libraries.import_dialog.as_ref().unwrap();
+        assert_eq!(
+            (dialog.progress_done, dialog.progress_total),
+            (2, 5),
+            "a stale progress report is ignored"
+        );
     }
 }

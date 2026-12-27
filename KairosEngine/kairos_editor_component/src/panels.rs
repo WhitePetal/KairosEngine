@@ -57,6 +57,7 @@ pub use preferences::PREFERENCES;
 pub use preferences::style::PreferencesPanelStyle;
 pub use profiler::PROFILER;
 pub use project::PROJECT;
+pub(crate) use project::style::ProjectStyle;
 pub use scene::SCENE;
 
 use crate::panel::PanelCatalog;

@@ -111,6 +111,7 @@ pub(crate) fn row<'a>(
 }
 
 /// [`row`] with the file Tag index used for the optional hover detail.
+#[cfg(test)]
 pub(crate) fn row_with_tags<'a>(
     tree: &'a ProjectTree,
     view: &ProjectView,
@@ -270,13 +271,15 @@ pub(crate) fn library_content_item<'a>(
         .lookup(name)
         .and_then(|kind| icons.type_icon(kind.id))
         .unwrap_or(icons.file);
+    let mut detail = format!("Library: {}", hit.library_name);
+    if let Some(tags) = crate::panels::project::tag_menu::tooltip_detail_from_tags(&hit.tags) {
+        detail.push_str("\n\n");
+        detail.push_str(&tags);
+    }
     ContentGridItem {
         label: display_name(name, false),
         tooltip: Some(path),
-        detail: file_tooltip_detail(
-            crate::panels::project::tag_menu::tooltip_detail_from_tags(&hit.tags),
-            Some(&hit.library_name),
-        ),
+        detail: Some(detail),
         suffix: suffix(name),
         icon: Some(icon),
         thumbnail: None,

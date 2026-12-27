@@ -14,6 +14,8 @@
 pub(crate) mod bindings;
 pub(crate) mod contracts;
 pub(crate) mod git;
+pub(crate) mod imports;
+pub(crate) mod provenance;
 pub(crate) mod scan;
 pub(crate) mod service;
 

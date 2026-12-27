@@ -1054,7 +1054,13 @@ impl LibraryBrowser {
             browser_drag::drag_ghost(ui, frame, &self.model, style, state);
         }
 
-        self.menu(ui, row, &frame.state.external_launchers, out);
+        self.menu(
+            ui,
+            row,
+            &frame.state.external_launchers,
+            &frame.state.project,
+            out,
+        );
         if !read_only {
             self.delete_dialog(ui, frame, out);
             browser_drag::move_blocked_dialog(
@@ -1219,12 +1225,15 @@ impl LibraryBrowser {
         row: &LibraryBindingState,
         pane: Pane,
         background: bool,
+        project: &ProjectState,
         out: &mut UiOut,
     ) {
         if self.read_only
             && !matches!(
                 &command,
-                BrowserMenuCommand::Open { .. } | BrowserMenuCommand::CopyPath { .. }
+                BrowserMenuCommand::Open { .. }
+                    | BrowserMenuCommand::Import { .. }
+                    | BrowserMenuCommand::CopyPath { .. }
             )
         {
             self.status_error = Some(String::from(GIT_LIBRARY_READ_ONLY));
@@ -1269,6 +1278,48 @@ impl LibraryBrowser {
                         }
                     }
                 }
+            }
+            BrowserMenuCommand::Import { paths } => {
+                let Some(snapshot) = row.snapshot.as_ref() else {
+                    return;
+                };
+                let mut guids = Vec::new();
+                for path in paths {
+                    let Some(entry) = snapshot
+                        .entries
+                        .iter()
+                        .find(|entry| entry.path.as_str() == path.as_str())
+                    else {
+                        self.status_error = Some(String::from(
+                            "only project assets listed in the library snapshot can be imported",
+                        ));
+                        return;
+                    };
+                    guids.push(entry.guid);
+                }
+                if guids.is_empty() {
+                    return;
+                }
+                let fallback = project
+                    .view
+                    .active
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                let destination = kairos_editor_core::asset_libraries::default_import_destination(
+                    &project.tree,
+                    snapshot,
+                    &guids,
+                    &fallback,
+                );
+                self.status_error = None;
+                out.push(Action::AssetLibraries(
+                    AssetLibrariesAction::ImportDialogRequested {
+                        library: row.binding.id,
+                        guids,
+                        destination,
+                    },
+                ));
             }
             BrowserMenuCommand::OpenWith { path, target } => {
                 out.push(Action::AssetLibraries(
@@ -1393,6 +1444,7 @@ impl LibraryBrowser {
         ui: &mut Ui,
         row: &LibraryBindingState,
         external: &ExternalLaunchersState,
+        project: &ProjectState,
         out: &mut UiOut,
     ) {
         let Some(menu_state) = self.menu.as_mut() else {
@@ -1417,7 +1469,7 @@ impl LibraryBrowser {
         let capabilities = if read_only {
             BrowserMenuCapabilities::REMOTE_READ_ONLY
         } else {
-            BrowserMenuCapabilities::EDITABLE
+            BrowserMenuCapabilities::LIBRARY_EDITABLE
         };
         let _ = menu::context_menu(
             ui,
@@ -1470,7 +1522,7 @@ impl LibraryBrowser {
         if let Some(command) = command {
             self.menu = None;
             self.tag_menu.reset();
-            self.apply_menu_command(ui, command, row, pane, background, out);
+            self.apply_menu_command(ui, command, row, pane, background, project, out);
         }
     }
 

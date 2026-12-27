@@ -58,12 +58,12 @@ use self::selection::{SelectGesture, active_directory};
 use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
 use egui::{Context, CornerRadius, Key, Pos2, Rect, Ui, Vec2, WidgetText, pos2};
-use kairos_editor_asset_library::LibraryId;
+use kairos_editor_asset_library::{AssetGuid, LibraryId, LibrarySource};
 use kairos_editor_core::project::search::SearchScope;
 use kairos_editor_core::project::{
     FileName, Node, NodeId, ProjectState, ProjectView, RelPath, SelectMode, TagPath,
 };
-use kairos_editor_core::{Action, ExternalLaunchersState, ProjectAction};
+use kairos_editor_core::{Action, AssetLibrariesAction, ExternalLaunchersState, ProjectAction};
 use kairos_editor_widgets::color::ColorExt;
 use kairos_editor_widgets::menu;
 use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
@@ -89,6 +89,18 @@ struct RowMenu {
     /// itself, not a visible row. Creates still land in the content view, while
     /// Rename must use that folder's tree row because no content cell shows it.
     background: bool,
+}
+
+/// The context menu of one cross-library search hit. Library hits are not
+/// project rows, so they carry their own popup state and only offer import and
+/// path copy.
+struct LibraryHitMenu {
+    library: LibraryId,
+    library_name: String,
+    guid: AssetGuid,
+    path: String,
+    pos: Pos2,
+    open: bool,
 }
 
 /// Put the whole search query in the field's selection range.
@@ -145,6 +157,8 @@ pub(crate) struct ProjectPanel {
     reveal_selection: bool,
     /// The row context menu, while one is open.
     menu: Option<RowMenu>,
+    /// The cross-library search-hit context menu, while one is open.
+    library_menu: Option<LibraryHitMenu>,
     /// The inline rename in flight, if any.
     rename: Option<RenameEdit>,
     /// A create waiting for its row, so the new entry starts with its name
@@ -185,6 +199,7 @@ impl Default for ProjectPanel {
             tree_focused: false,
             reveal_selection: true,
             menu: None,
+            library_menu: None,
             rename: None,
             pending_create: None,
             delete_confirm: None,
@@ -253,6 +268,7 @@ impl Panel for ProjectPanel {
             tree_focused,
             reveal_selection,
             menu,
+            library_menu,
             rename,
             pending_create,
             delete_confirm,
@@ -281,7 +297,8 @@ impl Panel for ProjectPanel {
         let modal_owner = rename.is_some()
             || delete_confirm.is_some()
             || move_blocked.is_some()
-            || menu.is_some();
+            || menu.is_some()
+            || library_menu.is_some();
 
         let esc_pressed = ui.input(|input| input.key_pressed(Key::Escape));
 
@@ -432,6 +449,13 @@ impl Panel for ProjectPanel {
         {
             *selected_library_hit = None;
         }
+        if library_menu.as_ref().is_some_and(|library_menu| {
+            !library_hits.iter().any(|hit| {
+                hit.library == library_menu.library && hit.entry.guid == library_menu.guid
+            })
+        }) {
+            *library_menu = None;
+        }
         let selected_library_index = selected_library_hit.as_ref().and_then(|(library, path)| {
             library_hits
                 .iter()
@@ -521,7 +545,17 @@ impl Panel for ProjectPanel {
         ui.scope_builder(egui::UiBuilder::new().max_rect(tree_rect), |ui| {
             ui.shrink_clip_rect(tree_rect);
             let mut view = TreeView::new("project-tree", row_ids, &tree_style, |id| {
-                rows::row_with_tags(
+                let library = project_tree
+                    .node(id)
+                    .and_then(|node| {
+                        frame
+                            .state
+                            .asset_libraries
+                            .provenance_for_path(node.path.as_str())
+                    })
+                    .map(|location| location.library_name.as_str())
+                    .filter(|name| !name.is_empty());
+                rows::row_with_tags_and_library(
                     project_tree,
                     project_view,
                     &project.file_types,
@@ -529,6 +563,7 @@ impl Panel for ProjectPanel {
                     icons,
                     id,
                     &project.tags.index,
+                    library,
                 )
                 .unwrap_or_else(rows::missing_row)
             });
@@ -570,6 +605,7 @@ impl Panel for ProjectPanel {
         let mut content_output = ContentOutput::default();
         let content_libraries = content::ContentLibraries {
             hits: library_hits,
+            provenance: frame.state.asset_libraries.imported_assets.as_slice(),
             issues: library_issues,
             bound: bound_libraries,
             active: library_mode,
@@ -617,6 +653,42 @@ impl Panel for ProjectPanel {
                     }));
                 }
             }
+        }
+        if let Some(index) = content_output.library_double_clicked
+            && let Some(hit) = library_hits.get(index)
+        {
+            out.push(Action::AssetLibraries(
+                AssetLibrariesAction::ImportDialogRequested {
+                    library: hit.library,
+                    guids: vec![hit.entry.guid],
+                    destination: import_destination_for_hit(
+                        project,
+                        &frame.state.asset_libraries,
+                        hit,
+                    ),
+                },
+            ));
+        }
+        if let Some(index) = content_output.library_secondary_clicked
+            && let Some(hit) = library_hits.get(index)
+        {
+            *selected_library_hit = Some((hit.library, hit.entry.path.as_str().to_owned()));
+            if !project.view.selection.is_empty() {
+                out.push(Action::Project(ProjectAction::SelectContent {
+                    paths: Vec::new(),
+                    mode: SelectMode::Replace,
+                }));
+            }
+            *library_menu = Some(LibraryHitMenu {
+                library: hit.library,
+                library_name: hit.library_name.clone(),
+                guid: hit.entry.guid,
+                path: hit.entry.path.as_str().to_owned(),
+                pos: content_output
+                    .secondary_pos
+                    .unwrap_or_else(|| pos2(0.0, 0.0)),
+                open: true,
+            });
         }
         if content_output.clicked.is_some()
             || content_output.double_clicked.is_some()
@@ -713,13 +785,25 @@ impl Panel for ProjectPanel {
         let item_count = content_items.len();
         let library_count = if library_mode { library_hits.len() } else { 0 };
         let selected_library_label = selected_library_index.map(|index| {
-            format!(
+            let label = format!(
                 "{} / {}",
                 library_hits[index].library_name, library_hits[index].entry.path
-            )
+            );
+            label
         });
-        let selection_detail =
+        let mut selection_detail =
             selected_library_label.unwrap_or_else(|| browser_shell::selection_label(project));
+        if selected_library_index.is_none() && project.view.selection.len() == 1 {
+            let path = project.view.selection.iter().next().unwrap();
+            if let Some(location) = frame
+                .state
+                .asset_libraries
+                .provenance_for_path(path.as_str())
+                .filter(|location| !location.library_name.is_empty())
+            {
+                selection_detail.push_str(&format!(" · Library: {}", location.library_name));
+            }
+        }
         status_bar(
             ui,
             style,
@@ -759,6 +843,7 @@ impl Panel for ProjectPanel {
             delete_confirm,
             out,
         );
+        library_hit_menu(ui, frame, library_menu, out);
         delete_dialog(ui, frame, delete_confirm, out);
         browser_drag::move_blocked_dialog(ui, frame, "project-move-blocked", move_blocked);
     }
@@ -1099,6 +1184,10 @@ fn apply_menu_command(
                 }
             }
         }
+        MenuCommand::Import { .. } => {
+            // The Project panel's own rows are not library entries; only the
+            // Library Browser offers Import to Project… through this menu.
+        }
         MenuCommand::OpenWith { path, target } => {
             out.push(Action::Project(ProjectAction::OpenWithRequested {
                 path,
@@ -1297,6 +1386,130 @@ fn edit_actions(
             path,
             name: name.to_string(),
         }));
+    }
+}
+
+fn import_destination_for_hit(
+    project: &ProjectState,
+    libraries: &kairos_editor_core::AssetLibrariesState,
+    hit: &kairos_editor_core::project::LibraryHit,
+) -> String {
+    let fallback = project
+        .view
+        .active
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let Some(snapshot) = libraries
+        .library(hit.library)
+        .and_then(|row| row.snapshot.as_ref())
+    else {
+        return fallback;
+    };
+    kairos_editor_core::asset_libraries::default_import_destination(
+        &project.tree,
+        snapshot,
+        &[hit.entry.guid],
+        &fallback,
+    )
+}
+
+/// The context menu for one cross-library search hit: import or copy its
+/// library-relative path. A hit is not a project row, so it never gets the
+/// standard Project context menu.
+fn library_hit_menu(
+    ui: &mut Ui,
+    frame: &Frame,
+    state: &mut Option<LibraryHitMenu>,
+    out: &mut UiOut,
+) {
+    let Some(open_state) = state.as_mut() else {
+        return;
+    };
+    let mut open = open_state.open;
+    let pos = open_state.pos;
+    let can_reveal = frame
+        .state
+        .asset_libraries
+        .library(open_state.library)
+        .is_some_and(|row| matches!(row.binding.source, LibrarySource::Local { .. }));
+    let menu_style = browser_menu::menu_style();
+    let mut command: Option<usize> = None;
+    let _ = menu::context_menu(
+        ui,
+        &menu_style,
+        "project-library-hit-context",
+        pos,
+        &mut open,
+        |ui| {
+            if menu::menu_item(ui, "Import to Project…").clicked() {
+                command = Some(0);
+            }
+            if menu::menu_item(ui, "Copy Path").clicked() {
+                command = Some(1);
+            }
+            if can_reveal && menu::menu_item_enabled(ui, "Reveal in Library", can_reveal).clicked()
+            {
+                command = Some(2);
+            }
+        },
+    );
+    open_state.open = open && command.is_none();
+    let Some(command) = command else {
+        if !open_state.open {
+            *state = None;
+        }
+        return;
+    };
+    let Some(menu_state) = state.take() else {
+        return;
+    };
+    match command {
+        0 => {
+            let fallback = frame
+                .state
+                .project
+                .view
+                .active
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let destination = frame
+                .state
+                .asset_libraries
+                .library(menu_state.library)
+                .and_then(|row| row.snapshot.as_ref())
+                .map(|snapshot| {
+                    kairos_editor_core::asset_libraries::default_import_destination(
+                        &frame.state.project.tree,
+                        snapshot,
+                        &[menu_state.guid],
+                        &fallback,
+                    )
+                })
+                .unwrap_or(fallback);
+            out.push(Action::AssetLibraries(
+                AssetLibrariesAction::ImportDialogRequested {
+                    library: menu_state.library,
+                    guids: vec![menu_state.guid],
+                    destination,
+                },
+            ));
+        }
+        1 => ui
+            .ctx()
+            .copy_text(format!("{} / {}", menu_state.library_name, menu_state.path)),
+        2 => {
+            if let Ok(path) = RelPath::parse(&menu_state.path) {
+                out.push(Action::AssetLibraries(
+                    AssetLibrariesAction::RevealRequested {
+                        library: menu_state.library,
+                        path,
+                    },
+                ));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -5917,6 +6130,258 @@ mod tests {
             Some((id, String::from("textures/brick_tile.png")))
         );
         assert!(harness.state.project.view.selection.is_empty());
+    }
+
+    #[test]
+    fn double_clicking_a_library_hit_requests_import_in_the_active_folder() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let id = install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[("materials/brick.mat", "material", &[])],
+        );
+        let guid = harness
+            .state
+            .asset_libraries
+            .library(id)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .guid;
+        let _ = harness.type_search("brick");
+        // Let the click into the search field age out of egui's double-click
+        // window so the two clicks on the hit form a double click.
+        harness.time += 1.0;
+        let rect = harness
+            .content_text_rect("brick")
+            .expect("the Library hit is painted");
+        let actions = harness.double_click(rect.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::AssetLibraries(AssetLibrariesAction::ImportDialogRequested {
+                    library,
+                    guids,
+                    destination,
+                }) if *library == id && guids == &vec![guid] && destination == "res"
+            )),
+            "double-click opens the import dialog with the active content folder: {actions:?}"
+        );
+        assert!(
+            actions.iter().all(|action| !matches!(
+                action,
+                Action::Project(ProjectAction::OpenRequested { .. })
+            )),
+            "the library entry is imported, never opened as a project file: {actions:?}"
+        );
+    }
+
+    fn imported_project_fixture() -> ProjectHarness {
+        let mut state = EditorState::default();
+        state.project = ProjectState::at("D:/project");
+        state.project.tree.assemble(
+            &[
+                entry("res", NodeKind::Folder),
+                entry("res/env", NodeKind::Folder),
+                entry("res/env/materials", NodeKind::Folder),
+                entry("res/env/materials/brick.mat", NodeKind::File),
+                entry("Library", NodeKind::Folder),
+            ],
+            &[String::from("Library")],
+            false,
+        );
+        ProjectHarness::from_state(state)
+    }
+
+    #[test]
+    fn an_imported_library_entry_is_the_project_item_and_shows_its_library_origin() {
+        let mut harness = imported_project_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let id = install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[("materials/brick.mat", "material", &[])],
+        );
+        let guid = harness
+            .state
+            .asset_libraries
+            .library(id)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .guid;
+        harness.state.project.tree.assemble(
+            &[
+                entry("res", NodeKind::Folder),
+                entry("res/env", NodeKind::Folder),
+                entry("res/env/materials", NodeKind::Folder),
+                entry("res/env/materials/brick.mat", NodeKind::File),
+                entry("Library", NodeKind::Folder),
+            ],
+            &[String::from("Library")],
+            false,
+        );
+        harness.state.asset_libraries.imported_assets.push(
+            kairos_editor_core::ImportedAssetLocation {
+                library: id,
+                library_name: String::from("Harbor Kit"),
+                entry: guid,
+                path: String::from("res/env/materials/brick.mat"),
+            },
+        );
+        let _ = harness.type_search("brick");
+        harness.time += 1.0;
+        let output = harness.frame_output(Vec::new());
+        let brick_cells = text_rects(&output)
+            .into_iter()
+            .filter(|(text, rect)| text == "brick" && rect.center().y > 100.0)
+            .count();
+        assert_eq!(
+            brick_cells, 1,
+            "the imported asset is one project item, with no duplicate Library row"
+        );
+        assert!(
+            harness.texts().iter().any(|text| text == "Harbor Kit"),
+            "the project item keeps showing its Library source badge"
+        );
+        let rect = harness
+            .content_text_rect("brick")
+            .expect("the project item is painted");
+        let actions = harness.click(rect.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::SelectContent { paths, .. })
+                    if paths == &vec![rel("res/env/materials/brick.mat")]
+            )),
+            "clicking selects the imported project file: {actions:?}"
+        );
+        assert!(harness.panel.selected_library_hit.is_none());
+        harness.time += 1.0;
+        let actions = harness.double_click(rect.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::OpenRequested { path })
+                    if path == &rel("res/env/materials/brick.mat")
+            )),
+            "double-click opens the project file itself: {actions:?}"
+        );
+        assert!(
+            actions.iter().all(|action| !matches!(
+                action,
+                Action::AssetLibraries(AssetLibrariesAction::ImportDialogRequested { .. })
+                    | Action::Project(ProjectAction::Locate { .. })
+            )),
+            "the imported item is neither re-imported nor treated as a separate Library hit: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn imported_project_files_show_their_library_in_badges_tooltips_and_status() {
+        let mut harness = imported_project_fixture();
+        harness.state.project.view.active = Some(rel("res/env/materials"));
+        let id = install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[("materials/brick.mat", "material", &[])],
+        );
+        let guid = harness
+            .state
+            .asset_libraries
+            .library(id)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .guid;
+        harness.state.asset_libraries.imported_assets.push(
+            kairos_editor_core::ImportedAssetLocation {
+                library: id,
+                library_name: String::from("Harbor Kit"),
+                entry: guid,
+                path: String::from("res/env/materials/brick.mat"),
+            },
+        );
+        harness.ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Harbor Kit"),
+            "the directory listing carries the Library badge: {texts:?}"
+        );
+        let cell = harness
+            .content_text_rect("brick")
+            .expect("the imported project file cell is painted");
+        let mut texts = harness.painted_text(vec![Event::PointerMoved(cell.center())]);
+        for _ in 0..10 {
+            if texts
+                .iter()
+                .any(|text| text.contains("Library: Harbor Kit"))
+            {
+                break;
+            }
+            texts = harness.painted_text(Vec::new());
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Library: Harbor Kit")),
+            "the project file's tooltip names its Library: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn right_clicking_a_library_hit_offers_import_and_copy_path() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let id = install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[("materials/brick.mat", "material", &[])],
+        );
+        let guid = harness
+            .state
+            .asset_libraries
+            .library(id)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .guid;
+        let _ = harness.type_search("brick");
+        let rect = harness
+            .content_text_rect("brick")
+            .expect("the Library hit is painted");
+        let _ = harness.right_click(rect.center());
+        harness.time += 2.0;
+        let texts = harness.texts();
+        for label in ["Import to Project…", "Copy Path"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the library hit menu offers {label:?}: {texts:?}"
+            );
+        }
+        let actions = harness.click_text("Import to Project…");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::ImportDialogRequested {
+                    library: id,
+                    guids: vec![guid],
+                    destination: String::from("res"),
+                }
+            )]
+        );
     }
 
     #[test]

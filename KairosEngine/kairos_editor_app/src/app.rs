@@ -8,7 +8,7 @@ use kairos_editor_component::{
     PanelInstanceId, UiOut, panels, play_toolbar::PlayToolBar, shared_style::SharedStyles,
     shared_style::StyleCatalog, toolbar::ToolBar,
 };
-use kairos_editor_core::project::{ScanReason, SelectMode};
+use kairos_editor_core::project::{RelPath, ScanReason, SelectMode};
 use kairos_editor_core::{
     Action, AppAction, AssetLibrariesAction, EditorState, Effect, ExternalLaunchersAction,
     GameAction, LayoutAction, LayoutState, PanelId, PlayMode, ProjectAction, ProjectState,
@@ -562,7 +562,33 @@ impl EditorApp {
         let scanned = batch
             .iter()
             .any(|action| matches!(action, Action::Project(ProjectAction::Scanned { .. })));
+        let imported = batch.iter().any(|action| {
+            matches!(
+                action,
+                Action::AssetLibraries(AssetLibrariesAction::ImportCompleted { result: Ok(_), .. })
+            )
+        });
+        let imported_focus = batch.iter().find_map(|action| match action {
+            Action::AssetLibraries(AssetLibrariesAction::ImportCompleted {
+                result: Ok(outcome),
+                ..
+            }) => outcome
+                .locations
+                .first()
+                .and_then(|location| RelPath::parse(&location.path).ok()),
+            _ => None,
+        });
         self.apply_actions(batch);
+        if imported {
+            // The project watcher may also report these files, but the import
+            // completion explicitly asks for a rescan so the new rows and the
+            // refreshed asset catalog appear without waiting for the debounce.
+            self.inbox
+                .push_back(Action::Project(ProjectAction::ScanRequested {
+                    reason: ScanReason::ExternalChange,
+                    focus: imported_focus,
+                }));
+        }
         if scanned && !self.state.project.scan.running {
             // The tree now names only paths that exist: release the old-path
             // aliases a completed rename kept alive for the preceding frames.
@@ -1120,6 +1146,55 @@ fn describe(action: &Action) -> String {
             AssetLibrariesAction::FileOperationFailed {
                 library, message, ..
             } => format!("asset library file operation failed: {library}: {message}"),
+            AssetLibrariesAction::ImportDialogRequested { library, guids, .. } => format!(
+                "asset library import dialog: {library} ({} selected)",
+                guids.len()
+            ),
+            AssetLibrariesAction::ImportReplanRequested {
+                guids,
+                include_source_families,
+            } => format!(
+                "asset library import preview requested: {} selected (source families: {include_source_families})",
+                guids.len()
+            ),
+            AssetLibrariesAction::ImportCancelRequested => {
+                "asset library import cancelled".to_owned()
+            }
+            AssetLibrariesAction::ImportConfirmRequested => {
+                "asset library import confirmed".to_owned()
+            }
+            AssetLibrariesAction::ImportDestinationChosen { request, result } => match result {
+                Ok(Some(destination)) => {
+                    format!("asset library import {request}: destination {destination}")
+                }
+                Ok(None) => format!("asset library import {request}: destination picker cancelled"),
+                Err(message) => {
+                    format!("asset library import {request}: destination failed: {message}")
+                }
+            },
+            AssetLibrariesAction::ImportLocationsLoaded { imports } => format!(
+                "asset library imported locations loaded: {} row(s)",
+                imports.len()
+            ),
+            AssetLibrariesAction::ImportPlanLoaded { request, result } => match result {
+                Ok(plan) => format!(
+                    "asset library import plan {request}: {} entries, {} files, {} blockers",
+                    plan.entries.len(),
+                    plan.files.len(),
+                    plan.blockers.len()
+                ),
+                Err(message) => format!("asset library import plan {request} failed: {message}"),
+            },
+            AssetLibrariesAction::ImportProgress {
+                completed, total, ..
+            } => format!("asset library import progress: {completed} / {total} files"),
+            AssetLibrariesAction::ImportCompleted { request, result } => match result {
+                Ok(outcome) => format!(
+                    "asset library import {request} completed: {} entries, {} files",
+                    outcome.copied_entries, outcome.copied_files
+                ),
+                Err(_) => format!("asset library import {request} failed"),
+            },
         },
         Action::SourceSync(action) => match action {
             SourceSyncAction::CheckRequested => "source sync check".to_owned(),
@@ -1145,6 +1220,7 @@ fn may_change_project_records(action: &Action) -> bool {
         action,
         Action::Project(ProjectAction::FsCompleted { result: Ok(_), .. })
             | Action::Project(ProjectAction::Scanned { .. })
+            | Action::AssetLibraries(AssetLibrariesAction::ImportCompleted { result: Ok(_), .. })
             | Action::SourceSync(
                 SourceSyncAction::ReimportRequested
                     | SourceSyncAction::ExportRequested
@@ -1168,6 +1244,7 @@ fn is_quiet(action: &Action) -> bool {
         action,
         Action::Style(StyleAction::Replace { .. })
             | Action::SharedStyle(SharedStyleAction::Replace { .. })
+            | Action::AssetLibraries(AssetLibrariesAction::ImportProgress { .. })
             // The arguments field emits one edit action per keystroke; the write
             // it schedules is debounced, and typing noise carries no information
             // the resulting settings line does not.
@@ -1273,6 +1350,9 @@ impl EditorApp {
                 // may be closed, and the answer is a host operation on the
                 // source file. Draw it over the dock like the open-with chooser.
                 kairos_editor_component::source_sync::show(ui, &frame, &mut out);
+                // The import dialog is shared by the Project panel and the
+                // Asset Libraries Browser, so it is drawn once above the dock.
+                kairos_editor_component::import_dialog::show(ui, &frame, &mut out);
             }
 
             if !ui.ctx().will_discard() {
@@ -3323,5 +3403,137 @@ mod tests {
         assert_eq!(row.error, None);
         assert_eq!(snapshot.entries.len(), 2);
         assert_eq!(snapshot.importable_count(), 2);
+    }
+
+    fn wait_until(
+        app: &mut EditorApp,
+        ctx: &egui::Context,
+        mut ready: impl FnMut(&EditorApp) -> bool,
+    ) {
+        for _ in 0..500 {
+            if ready(app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.begin_frame(ctx);
+        }
+        panic!("the background host work did not finish within five seconds");
+    }
+
+    #[test]
+    fn importing_a_library_entry_copies_the_closure_writes_meta_provenance_and_rescans_project() {
+        use kairos_editor_asset_library::{BindingScope, BindingsFile, LibraryBinding};
+
+        scratch_style_root();
+        let root = fresh_root("asset-library-import");
+        let library = tempfile::tempdir().expect("library temp dir");
+        let id = crate::asset_library::service::tests::write_mini_library(library.path());
+        let mut file = BindingsFile::default();
+        file.upsert(LibraryBinding::local(id, library.path()));
+        crate::asset_library::bindings::write_bindings(&root, BindingScope::Local, &file)
+            .expect("write the local binding");
+
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::with_root(&ctx, root.clone());
+        app.begin_frame(&ctx);
+        wait_until(&mut app, &ctx, |app| {
+            app.state
+                .asset_libraries
+                .libraries
+                .get(0)
+                .is_some_and(|row| row.snapshot.is_some() && !row.scanning)
+        });
+        let guid = app.state.asset_libraries.libraries[0]
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|entry| entry.path.as_str() == "materials/brick.mat")
+            .expect("the mini library has a material")
+            .guid;
+
+        apply(
+            &mut app,
+            Action::AssetLibraries(AssetLibrariesAction::ImportDialogRequested {
+                library: id,
+                guids: vec![guid],
+                destination: String::from("res/env"),
+            }),
+            &ctx,
+        );
+        wait_until(&mut app, &ctx, |app| {
+            app.state
+                .asset_libraries
+                .import_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.plan.is_some() && !dialog.loading)
+        });
+        let plan = app.state.asset_libraries.import_dialog.as_ref().unwrap();
+        let plan = plan.plan.as_ref().unwrap();
+        assert!(!plan.is_blocked(), "{:?}", plan.blockers);
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(plan.files.len(), 4);
+        assert!(plan.can_import());
+        apply(
+            &mut app,
+            Action::AssetLibraries(AssetLibrariesAction::ImportConfirmRequested),
+            &ctx,
+        );
+        wait_until(&mut app, &ctx, |app| {
+            app.state.asset_libraries.import_dialog.is_none()
+        });
+        assert!(
+            app.state
+                .asset_libraries
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Imported 2 asset(s) (4 file(s))")),
+            "{:?}",
+            app.state.asset_libraries.notice
+        );
+        for relative in [
+            "res/env/materials/brick.mat",
+            "res/env/materials/brick.mat.meta",
+            "res/env/shaders/light.wgsl",
+            "res/env/shaders/light.wgsl.meta",
+        ] {
+            assert!(
+                root.join(relative).is_file(),
+                "{relative} was copied into the project"
+            );
+        }
+        assert!(
+            !root.join("kairos.library-imports.toml").exists(),
+            "the obsolete ledger file is not written"
+        );
+        assert_eq!(
+            app.state.asset_libraries.imported_path(id, guid),
+            Some("res/env/materials/brick.mat")
+        );
+        let catalog = kairos_engine::asset::project::AssetCatalog::load(&root)
+            .expect("the copied assets rebuild the project catalog");
+        assert_eq!(catalog.len(), 2);
+        assert!(catalog.get(guid).is_some());
+        let provenance = catalog
+            .get(guid)
+            .unwrap()
+            .library
+            .as_ref()
+            .expect("the imported asset's own .meta records the Library origin");
+        assert_eq!(provenance.library, id.to_string());
+        assert_eq!(provenance.library_name, "Mini");
+        assert_eq!(provenance.entry, guid);
+        assert!(!provenance.base.is_empty());
+        assert!(!provenance.revision.is_empty());
+
+        // The successful import asks for a project rescan; the new files become
+        // ordinary project rows and the first imported asset becomes the focus.
+        let imported_path =
+            kairos_editor_core::project::RelPath::parse("res/env/materials/brick.mat").unwrap();
+        wait_until(&mut app, &ctx, |app| {
+            app.state.project.tree.find(&imported_path).is_some()
+                && app.state.project.view.selection.contains(&imported_path)
+        });
     }
 }

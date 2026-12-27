@@ -17,8 +17,8 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Ui, UiBuilder, pos2,
     vec2,
 };
-use kairos_editor_asset_library::{LibraryId, LibraryRevision};
-use kairos_editor_core::asset_libraries::AssetLibrariesState;
+use kairos_editor_asset_library::{AssetGuid, LibraryId, LibraryRevision};
+use kairos_editor_core::asset_libraries::{AssetLibrariesState, ImportedAssetLocation};
 use kairos_editor_core::project::search::{
     LibraryHit, LibrarySearchIndex, LibrarySearchIssue, SearchQuery, SearchScope,
 };
@@ -107,6 +107,10 @@ pub(crate) struct ContentOutput {
     /// A Library result cell was clicked; the index is into the pass's
     /// `ContentLibraries::hits`.
     pub library_clicked: Option<usize>,
+    /// A Library result cell was double-clicked: open its import dialog.
+    pub library_double_clicked: Option<usize>,
+    /// A Library result cell was right-clicked: open its context menu.
+    pub library_secondary_clicked: Option<usize>,
     /// A breadcrumb segment was clicked: the panel navigates there (and clears a
     /// running search).
     pub breadcrumb_clicked: Option<RelPath>,
@@ -130,6 +134,10 @@ pub(crate) struct ContentOutput {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ContentLibraries<'a> {
     pub(crate) hits: &'a [LibraryHit],
+    /// Project files whose own `.meta` records a Library origin. A hit whose
+    /// entry already has one of these is represented by that project item,
+    /// never by a second Library row.
+    pub(crate) provenance: &'a [ImportedAssetLocation],
     pub(crate) issues: &'a [LibrarySearchIssue],
     pub(crate) bound: usize,
     pub(crate) active: bool,
@@ -203,6 +211,9 @@ enum ContentKey {
         /// Snapshot generation/revision signature when cross-library search is
         /// active; `None` keeps the pre-M2 project-only cache key.
         libraries: Option<Vec<LibrarySignature>>,
+        /// Imported-entry → project-path rows; an import completion changes
+        /// which Library hits are merged with project hits.
+        imported: Option<Vec<(LibraryId, AssetGuid, String)>>,
     },
 }
 
@@ -292,6 +303,19 @@ impl ContentState {
                 tags: project.tags.index.revision(),
                 active,
                 libraries: signature.clone(),
+                imported: if library_mode {
+                    libraries.map(|state| {
+                        state
+                            .imported_assets
+                            .iter()
+                            .map(|location| {
+                                (location.library, location.entry, location.path.clone())
+                            })
+                            .collect()
+                    })
+                } else {
+                    None
+                },
             };
             if self.key.as_ref() != Some(&key) {
                 if let (Some(state), Some(signature)) = (libraries, signature) {
@@ -314,8 +338,28 @@ impl ContentState {
                     &project.tags.index,
                     self.library_mode.then_some(&self.library_index),
                 );
-                self.items = results.project;
-                self.library_hits = results.libraries;
+                let mut items = results.project;
+                let mut library_hits = Vec::with_capacity(results.libraries.len());
+                for hit in results.libraries {
+                    let imported_id = libraries
+                        .and_then(|state| state.imported_path(hit.library, hit.entry.guid))
+                        .and_then(|path| RelPath::parse(path).ok())
+                        .and_then(|path| project.tree.find(&path));
+                    if let Some(id) = imported_id {
+                        // The Library entry and this project file are one
+                        // imported asset now. Keep the project item (which
+                        // shows its Library origin from its own .meta) and drop
+                        // the duplicate Library row. A query that matched only
+                        // the Library-relative path still surfaces the item.
+                        if !items.contains(&id) {
+                            items.push(id);
+                        }
+                    } else {
+                        library_hits.push(hit);
+                    }
+                }
+                self.items = items;
+                self.library_hits = library_hits;
                 self.key = Some(key);
                 true
             } else {
@@ -541,7 +585,15 @@ pub(crate) fn content(
         // second rectangle produces visible seams around the header and grid.
         grid_style.bg = Color32::TRANSPARENT;
     }
-    if !library_hits.is_empty() {
+    let has_imported_items = items.iter().any(|id| {
+        tree.node(*id).is_some_and(|node| {
+            libraries
+                .provenance
+                .iter()
+                .any(|location| location.path == node.path.as_str())
+        })
+    });
+    if !library_hits.is_empty() || has_imported_items {
         grid_style.badge_height = 15.0;
     }
 
@@ -552,26 +604,52 @@ pub(crate) fn content(
             icon_size,
             &grid_style,
             |entry| match entry {
-                ContentEntry::Project(id) => rows::content_item_with_tags_and_library(
-                    tree,
-                    view,
-                    types,
-                    root,
-                    icons,
-                    id,
-                    &project.tags.index,
-                    project_library,
-                )
-                .unwrap_or(ContentGridItem {
-                    label: "",
-                    tooltip: None,
-                    detail: None,
-                    suffix: None,
-                    icon: None,
-                    thumbnail: None,
-                    selected: false,
-                    badge: None,
-                }),
+                ContentEntry::Project(id) => {
+                    let library = tree
+                        .node(id)
+                        .and_then(|node| {
+                            libraries
+                                .provenance
+                                .iter()
+                                .find(|location| location.path == node.path.as_str())
+                        })
+                        .map(|location| location.library_name.as_str())
+                        .filter(|name| !name.is_empty())
+                        .or(project_library);
+                    let mut item = rows::content_item_with_tags_and_library(
+                        tree,
+                        view,
+                        types,
+                        root,
+                        icons,
+                        id,
+                        &project.tags.index,
+                        library,
+                    )
+                    .unwrap_or(ContentGridItem {
+                        label: "",
+                        tooltip: None,
+                        detail: None,
+                        suffix: None,
+                        icon: None,
+                        thumbnail: None,
+                        selected: false,
+                        badge: None,
+                    });
+                    if let Some(origin) = libraries
+                        .provenance
+                        .iter()
+                        .find(|location| {
+                            tree.node(id)
+                                .is_some_and(|node| location.path == node.path.as_str())
+                        })
+                        .map(|location| location.library_name.as_str())
+                        .filter(|name| !name.is_empty())
+                    {
+                        item.badge = Some(origin);
+                    }
+                    item
+                }
                 ContentEntry::Library(index) => rows::library_content_item(
                     &library_hits[index],
                     types,
@@ -604,12 +682,20 @@ pub(crate) fn content(
             Some(ContentEntry::Library(index)) => Some(index),
             _ => None,
         };
+        output.library_double_clicked = match grid.double_clicked {
+            Some(ContentEntry::Library(index)) => Some(index),
+            _ => None,
+        };
         output.double_clicked = match grid.double_clicked {
             Some(ContentEntry::Project(id)) => Some(id),
             _ => None,
         };
         output.secondary_clicked = match grid.secondary_clicked {
             Some(ContentEntry::Project(id)) => Some(id),
+            _ => None,
+        };
+        output.library_secondary_clicked = match grid.secondary_clicked {
+            Some(ContentEntry::Library(index)) => Some(index),
             _ => None,
         };
         output.secondary_pos = grid.secondary_pos;

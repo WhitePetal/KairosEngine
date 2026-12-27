@@ -55,8 +55,8 @@ One library file carrying a `project.asset` record: identity `(LibraryId, AssetG
 **EntryDigest**:
 The versioned update-comparison summary of an entry: BLAKE3 over its `AssetTypeId`, content digest and canonical definition (the parsed loader/processor action). Paths, mtime, `ImportRecord` and cache data are excluded. Different versions are never compared.
 
-**LibraryOrigin**:
-The editor-only provenance ledger record for an imported asset (`kairos.library-imports.toml`), keyed by local `AssetGuid`: library, source GUID, last-synced base digest and revision. It is never written into `.meta` and `kairos_asset` does not know it.
+**LibraryProvenance / LibraryOrigin**:
+The Library origin and update baseline stored in an imported asset's own `.meta` `project.library`: library id/name, source GUID, last-synced base digest, revision and optional source-family digest. The old `kairos.library-imports.toml` ledger was removed.
 
 **Import**:
 Copy the selected entries and their complete hard dependency closure from a library snapshot into the project, preserving GUID and type and keeping the content-root-relative layout. A snapshot, not a subscription. (M3; not in the current slice.)

@@ -19,13 +19,14 @@ use kairos_editor_asset_library::{
 };
 use kairos_editor_core::project::FsOpKind;
 use kairos_editor_core::{
-    Action, AssetLibrariesAction, AssetLibrariesEffect, LibraryFileOperation, LibraryScanFailure,
-    ProjectAction,
+    Action, AssetLibrariesAction, AssetLibrariesEffect, ImportFailure, LibraryFileOperation,
+    LibraryScanFailure, ProjectAction,
 };
 
 use super::bindings;
 use super::contracts::builtin_contracts;
 use super::git::{self, GitCli, GitSnapshotError};
+use super::imports;
 use super::scan;
 
 /// File name of the icon copied into every newly created local library. The
@@ -69,6 +70,8 @@ enum JobKind {
     CreateLocal,
     Scan { library: LibraryId, generation: u64 },
     FileOperation { library: LibraryId, generation: u64 },
+    PlanImport { request: u64 },
+    ExecuteImport { request: u64 },
 }
 
 impl JobKind {
@@ -116,6 +119,18 @@ impl JobKind {
                     "Asset Library file operation: the worker stopped without a result; refresh to retry",
                 ),
             },
+            Self::PlanImport { request } => AssetLibrariesAction::ImportPlanLoaded {
+                request: *request,
+                result: Err(String::from(
+                    "the import planning worker stopped without a result; try again",
+                )),
+            },
+            Self::ExecuteImport { request } => AssetLibrariesAction::ImportCompleted {
+                request: *request,
+                result: Err(ImportFailure::Failed(String::from(
+                    "the import worker stopped without a result; review the plan and try again",
+                ))),
+            },
         }
     }
 }
@@ -130,6 +145,8 @@ impl AssetLibrariesService {
             bindings: loaded.bindings,
             problems: loaded.problems,
         };
+        let contracts = builtin_contracts();
+        let imported = imports::load_imported_locations(&root);
         let git = match GitCli::discover() {
             Ok(git) => Some(git),
             Err(error) => {
@@ -139,11 +156,16 @@ impl AssetLibrariesService {
         };
         (
             Self {
-                contracts: builtin_contracts(),
+                contracts,
                 git,
                 jobs: Vec::new(),
             },
-            vec![Action::AssetLibraries(action)],
+            vec![
+                Action::AssetLibraries(action),
+                Action::AssetLibraries(AssetLibrariesAction::ImportLocationsLoaded {
+                    imports: imported,
+                }),
+            ],
         )
     }
 
@@ -152,6 +174,32 @@ impl AssetLibrariesService {
         let mut actions = Vec::new();
         let mut still_running = Vec::with_capacity(self.jobs.len());
         for job in self.jobs.drain(..) {
+            if matches!(job.kind, JobKind::ExecuteImport { .. }) {
+                let mut keep = true;
+                loop {
+                    match job.result.try_recv() {
+                        Ok(action) => {
+                            let terminal =
+                                matches!(action, AssetLibrariesAction::ImportCompleted { .. });
+                            actions.push(Action::AssetLibraries(action));
+                            if terminal {
+                                keep = false;
+                                break;
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            actions.push(Action::AssetLibraries(job.kind.disconnected_action()));
+                            keep = false;
+                            break;
+                        }
+                    }
+                }
+                if keep {
+                    still_running.push(job);
+                }
+                continue;
+            }
             match job.result.try_recv() {
                 Ok(action) => actions.push(Action::AssetLibraries(action)),
                 Err(TryRecvError::Empty) => still_running.push(job),
@@ -243,6 +291,46 @@ impl AssetLibrariesService {
                     companions,
                 );
                 Vec::new()
+            }
+            AssetLibrariesEffect::PlanImport {
+                request,
+                root,
+                binding,
+                snapshot,
+                guids,
+                destination,
+                include_source_families,
+            } => {
+                self.spawn_plan_import(
+                    request,
+                    root,
+                    binding,
+                    snapshot,
+                    guids,
+                    destination,
+                    include_source_families,
+                );
+                Vec::new()
+            }
+            AssetLibrariesEffect::ExecuteImport {
+                request,
+                root,
+                binding,
+                snapshot,
+                plan,
+            } => {
+                self.spawn_execute_import(request, root, binding, snapshot, plan);
+                Vec::new()
+            }
+            AssetLibrariesEffect::ChooseImportDestination {
+                request,
+                root,
+                default_directory,
+            } => {
+                let result = pick_import_destination(&root, &default_directory);
+                vec![Action::AssetLibraries(
+                    AssetLibrariesAction::ImportDestinationChosen { request, result },
+                )]
             }
             AssetLibrariesEffect::Open {
                 content_root,
@@ -544,6 +632,104 @@ impl AssetLibrariesService {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_plan_import(
+        &mut self,
+        request: u64,
+        root: PathBuf,
+        _binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        guids: Vec<kairos_editor_asset_library::AssetGuid>,
+        destination: kairos_editor_asset_library::ImportDestination,
+        include_source_families: bool,
+    ) {
+        let contracts = self.contracts.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-import-plan"))
+            .spawn(move || {
+                let result = imports::plan_import_for_project(
+                    &root,
+                    &snapshot,
+                    &guids,
+                    &destination,
+                    include_source_families,
+                    &contracts,
+                );
+                let _ = sender.send(AssetLibrariesAction::ImportPlanLoaded { request, result });
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::PlanImport { request },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::ImportPlanLoaded {
+                    request,
+                    result: Err(format!("cannot start the import planning worker: {error}")),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::PlanImport { request },
+                });
+            }
+        }
+    }
+
+    fn spawn_execute_import(
+        &mut self,
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        plan: kairos_editor_asset_library::ImportPlan,
+    ) {
+        let contracts = self.contracts.clone();
+        let git = self.git.clone();
+        let (sender, receiver) = mpsc::channel();
+        let progress_sender = sender.clone();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-import-execute"))
+            .spawn(move || {
+                let result = imports::execute_import_reporting(
+                    &root,
+                    &binding,
+                    &snapshot,
+                    &plan,
+                    &contracts,
+                    git.as_ref(),
+                    &mut |completed, total| {
+                        let _ = progress_sender.send(AssetLibrariesAction::ImportProgress {
+                            request,
+                            completed,
+                            total,
+                        });
+                    },
+                );
+                let _ = sender.send(AssetLibrariesAction::ImportCompleted { request, result });
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::ExecuteImport { request },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::ImportCompleted {
+                    request,
+                    result: Err(ImportFailure::Failed(format!(
+                        "cannot start the import worker: {error}"
+                    ))),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::ExecuteImport { request },
+                });
+            }
+        }
+    }
 }
 
 #[cfg(not(test))]
@@ -568,6 +754,84 @@ fn pick_create_folder() -> Option<PathBuf> {
 #[cfg(test)]
 fn pick_create_folder() -> Option<PathBuf> {
     None
+}
+
+#[cfg(not(test))]
+fn pick_import_destination(root: &Path, default_directory: &str) -> Result<Option<String>, String> {
+    let default = if default_directory.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(default_directory)
+    };
+    let start = if default.is_dir() {
+        default
+    } else {
+        root.to_path_buf()
+    };
+    let Some(selected) = rfd::FileDialog::new()
+        .set_title("Import Asset Library: Choose Destination Folder")
+        .set_directory(&start)
+        .pick_folder()
+    else {
+        return Ok(None);
+    };
+    relative_import_destination(root, &selected).map(Some)
+}
+
+#[cfg(test)]
+fn pick_import_destination(
+    _root: &Path,
+    _default_directory: &str,
+) -> Result<Option<String>, String> {
+    // A headless test cannot drive the native folder picker. Accept the
+    // default directory so the full Import -> picker -> execute flow is tested
+    // with the same path the UI would start on.
+    Ok(Some(_default_directory.to_owned()))
+}
+
+fn relative_import_destination(root: &Path, selected: &Path) -> Result<String, String> {
+    let root = fs::canonicalize(root).map_err(|error| {
+        format!(
+            "cannot resolve the project root {}: {error}",
+            root.display()
+        )
+    })?;
+    let selected = fs::canonicalize(selected).map_err(|error| {
+        format!(
+            "cannot resolve the chosen folder {}: {error}",
+            selected.display()
+        )
+    })?;
+    if !selected.starts_with(&root) {
+        return Err(format!(
+            "{} is outside the current project; choose a folder inside {}",
+            selected.display(),
+            root.display()
+        ));
+    }
+    let relative = selected.strip_prefix(&root).unwrap_or(Path::new(""));
+    let mut text = String::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return Err(format!(
+                "{} is not a simple project-relative folder",
+                selected.display()
+            ));
+        };
+        let segment = segment.to_str().ok_or_else(|| {
+            format!(
+                "the chosen folder {} is not valid UTF-8",
+                selected.display()
+            )
+        })?;
+        if !text.is_empty() {
+            text.push('/');
+        }
+        text.push_str(segment);
+    }
+    kairos_editor_asset_library::ImportDestination::parse(&text)
+        .map(|destination| destination.as_str().to_owned())
+        .map_err(|error| format!("cannot import into {}: {error}", selected.display()))
 }
 
 fn scan_binding(
@@ -1171,6 +1435,72 @@ pub(crate) mod tests {
         assert!(message.contains("worker stopped"), "{message}");
     }
 
+    #[test]
+    fn an_execute_import_job_streams_progress_until_completion() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut service, _) = AssetLibrariesService::boot(project.path().to_path_buf());
+        let (sender, result) = mpsc::channel::<AssetLibrariesAction>();
+        let request = 42;
+        sender
+            .send(AssetLibrariesAction::ImportProgress {
+                request,
+                completed: 1,
+                total: 3,
+            })
+            .unwrap();
+        sender
+            .send(AssetLibrariesAction::ImportProgress {
+                request,
+                completed: 2,
+                total: 3,
+            })
+            .unwrap();
+        service.jobs.push(Job {
+            result,
+            kind: JobKind::ExecuteImport { request },
+        });
+        let actions = service.poll();
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::AssetLibraries(AssetLibrariesAction::ImportProgress {
+                    completed: 1,
+                    total: 3,
+                    ..
+                })
+            )),
+            "{actions:?}"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::AssetLibraries(AssetLibrariesAction::ImportProgress {
+                    completed: 2,
+                    total: 3,
+                    ..
+                })
+            )),
+            "both progress reports are drained before the worker is polled again: {actions:?}"
+        );
+        assert_eq!(service.jobs.len(), 1, "the import is still running");
+
+        sender
+            .send(AssetLibrariesAction::ImportCompleted {
+                request,
+                result: Err(ImportFailure::Failed(String::from("test failure"))),
+            })
+            .unwrap();
+        let actions = service.poll();
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::AssetLibraries(AssetLibrariesAction::ImportCompleted { .. })
+            )),
+            "{actions:?}"
+        );
+        assert!(service.jobs.is_empty(), "completion retires the job");
+    }
+
     /// A launch failure for a library file must land in the library panel's
     /// notice (as well as the launcher error line), not only in the Project
     /// panel's status bar. `Ask` is rejected by the launcher planner without
@@ -1270,7 +1600,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn init_git_mini_library(project: &Path, remote: &Path, git: &GitCli) -> LibraryId {
+    pub(crate) fn init_git_mini_library(project: &Path, remote: &Path, git: &GitCli) -> LibraryId {
         let id = write_mini_library(remote);
         let contracts = builtin_contracts();
         let snapshot = scan::scan_local_library(project, remote, Some(id), &contracts).unwrap();
@@ -2205,5 +2535,23 @@ pub(crate) mod tests {
             }
             other => panic!("unexpected delete result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_import_destination_picker_maps_folders_to_project_relative_paths() {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("res/env")).unwrap();
+        fs::create_dir_all(project.path().join("res/materials")).unwrap();
+        assert_eq!(
+            relative_import_destination(project.path(), &project.path().join("res/env")).unwrap(),
+            "res/env"
+        );
+        assert_eq!(
+            relative_import_destination(project.path(), project.path()).unwrap(),
+            ""
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let error = relative_import_destination(project.path(), outside.path()).unwrap_err();
+        assert!(error.contains("outside the current project"), "{error}");
     }
 }

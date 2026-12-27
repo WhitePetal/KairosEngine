@@ -28,6 +28,14 @@ Once bound, a Git library's metadata snapshot opens in the same embedded Library
 in read-only mode: folders, the content grid, search and Copy Path work, while Create,
 Rename, Delete, Tag editing, Reveal, drag/drop and opening uncached content are not
 offered. File bytes are fetched on demand only when import/content access is wired.
+Import to Project… is wired: it fetches just the selected entry's dependency closure
+from the pinned commit, verifies every file digest, stages the copy, writes the
+Library origin and update baseline into each imported asset's own `.meta` (there is no
+separate ledger file). Remote
+preview/opening of uncached bytes is still not offered.
+The import dialog shows a file-progress bar while the closure is fetched and staged;
+colliding project names are automatically numbered (`name 1.ext`, `name 2.ext`) in the
+project without changing the Library source.
 
 The remote twin has its own manifest `LibraryId`
 (`927a771d-16a1-4d7b-a1e7-6094bfe0bf04`), so it can be bound alongside the local

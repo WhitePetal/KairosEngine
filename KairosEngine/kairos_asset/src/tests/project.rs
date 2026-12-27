@@ -5,8 +5,8 @@ use crate::asset::Asset;
 use crate::import::{AssetGuid, AssetKind, Fingerprint, ImportEntry, ImportRecord, SourceLocator};
 use crate::meta::{AssetAction, AssetMeta, AssetMetaDyn};
 use crate::project::{
-    AssetCatalog, AssetRef, AssetTypeId, CatalogError, ProjectAssetType, ProjectRecord,
-    ResolveAssetRefError, project_record_path,
+    AssetCatalog, AssetRef, AssetTypeId, CatalogError, LibraryProvenance, ProjectAssetType,
+    ProjectRecord, ResolveAssetRefError, project_record_path,
 };
 use crate::server::AssetServer;
 use crate::{UntypedAssetId, VisitAssetDependencies};
@@ -100,6 +100,7 @@ fn a_record_with_neither_asset_nor_source_role_is_invalid() {
                 format_version: 1,
                 asset: None,
                 import_record: None,
+                library: None,
             }),
         ),
     )
@@ -111,6 +112,58 @@ fn a_record_with_neither_asset_nor_source_role_is_invalid() {
             .0
             .iter()
             .any(|issue| matches!(issue, CatalogError::InvalidRecord { .. }))
+    );
+}
+
+#[test]
+fn a_library_origin_is_part_of_the_asset_record_and_survives_a_catalog_scan() {
+    let project = tempfile::tempdir().unwrap();
+    let guid = AssetGuid::new();
+    let source = AssetGuid::new();
+    let asset_path = project.path().join("res/materials/brick.mat");
+    fs::create_dir_all(asset_path.parent().unwrap()).unwrap();
+    fs::write(&asset_path, b"value").unwrap();
+    let record = ProjectRecord::for_asset(guid, AssetTypeId::new("material")).with_library(
+        LibraryProvenance {
+            library: String::from("927a771d-16a1-4d7b-a1e7-6094bfe0bf04"),
+            library_name: String::from("Harbor Kit"),
+            entry: source,
+            base: String::from("kairos.entry-digest.v1:0123456789abcdef"),
+            revision: String::from("rev-1"),
+            source_base: None,
+        },
+    );
+    let meta = AssetMeta::<(), ()>::new(AssetAction::Ignore).with_project_record(record);
+    fs::write(
+        project_record_path(&asset_path),
+        AssetMetaDyn::serialize(&meta),
+    )
+    .unwrap();
+
+    let catalog = AssetCatalog::load(project.path()).unwrap();
+    let asset = catalog.get(guid).unwrap();
+    let library = asset.library.as_ref().expect("the origin is catalogued");
+    assert_eq!(library.library, "927a771d-16a1-4d7b-a1e7-6094bfe0bf04");
+    assert_eq!(library.library_name, "Harbor Kit");
+    assert_eq!(library.entry, source);
+    assert_eq!(library.base, "kairos.entry-digest.v1:0123456789abcdef");
+    assert_eq!(library.revision, "rev-1");
+
+    // A record written before the field existed stays valid and simply has no
+    // library origin.
+    fs::write(project.path().join("res/old.png"), b"value").unwrap();
+    fs::write(
+        project.path().join("res/old.png.meta"),
+        "(meta_format_version: \"1.0\", project: Some((format_version: 1, asset: Some((guid: \"00000000-0000-0000-0000-000000000002\", asset_type: \"texture\")))), asset: Ignore,)",
+    )
+    .unwrap();
+    let catalog = AssetCatalog::load(project.path()).unwrap();
+    assert!(
+        catalog
+            .get("00000000-0000-0000-0000-000000000002".parse().unwrap())
+            .unwrap()
+            .library
+            .is_none()
     );
 }
 

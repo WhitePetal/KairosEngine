@@ -26,7 +26,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::asset_libraries::{local_content_root, snapshot_has_file};
+use crate::asset_libraries::{AssetLibrariesState, local_content_root, snapshot_has_file};
 use crate::external_launchers::{
     BrowseTarget, ExternalLaunchersEffect, OpenFileRef, PendingAsk, ResolvedTarget,
     effective_launcher, key_for_path,
@@ -221,7 +221,12 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             move_requested(&mut state.project, &paths, target)
         }
         ProjectAction::DeleteRequested { paths } => delete_requested(&mut state.project, &paths),
-        ProjectAction::FsCompleted { op, result } => fs_completed(&mut state.project, op, result),
+        ProjectAction::FsCompleted { op, result } => {
+            if let Ok(outcome) = &result {
+                rewrite_imported_locations(&mut state.asset_libraries, outcome);
+            }
+            fs_completed(&mut state.project, op, result)
+        }
         ProjectAction::RevealRequested { path } => {
             let project = &state.project;
             if project.tree.find(&path).is_none() {
@@ -849,6 +854,49 @@ fn fs_completed(
             // halfway, and the tree must show what is actually on disk.
             request_scan(project, ScanReason::Manual, None)
         }
+    }
+}
+
+/// Keep the Project panel's imported-asset rows aligned with a successful
+/// rename/move/delete. The Library origin itself lives in the asset's `.meta`;
+/// this only updates the in-memory path cache used to replace the duplicate
+/// Library hit and draw its badge.
+fn rewrite_imported_locations(libraries: &mut AssetLibrariesState, outcome: &FsOutcome) {
+    match outcome {
+        FsOutcome::Moved(pairs) => {
+            for location in &mut libraries.imported_assets {
+                let Ok(path) = RelPath::parse(&location.path) else {
+                    continue;
+                };
+                for (from, to) in pairs {
+                    let remapped = if &path == from {
+                        Some(to.clone())
+                    } else if path.is_under(from) {
+                        let suffix = path
+                            .strip_prefix(from)
+                            .expect("a path under `from` has a suffix");
+                        Some(to.join(&suffix))
+                    } else {
+                        None
+                    };
+                    if let Some(remapped) = remapped {
+                        location.path = remapped.as_str().to_owned();
+                        break;
+                    }
+                }
+            }
+        }
+        FsOutcome::Trashed(paths) => {
+            libraries.imported_assets.retain(|location| {
+                let Ok(path) = RelPath::parse(&location.path) else {
+                    return true;
+                };
+                !paths
+                    .iter()
+                    .any(|trashed| &path == trashed || path.is_under(trashed))
+            });
+        }
+        FsOutcome::Created(_) => {}
     }
 }
 

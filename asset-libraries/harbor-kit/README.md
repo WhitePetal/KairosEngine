@@ -57,11 +57,22 @@ current project's `res/` assets.
 - **Search (M2):** `brick` matches the material, texture and shader. Try
   `t:material`, `p:props` (the rope pair lives under `props/`), `rope`, or a
   bare `bell` that matches the audio asset and its source.
-- **Import (M3):** import `materials/brick.mat`; its full closure is the
+- **Import (M3, implemented):** double-click a search hit, use the Library
+  Browser's Import to Project… menu, or right-click a library result and import
+  `materials/brick.mat`; its full closure is the
   material, `textures/brick.png` and `shaders/brick.wgsl`.
   `materials/planks.mat` shares that shader; `materials/iron.mat` needs only
   the shader. Import `models/crate.mesh` with the source family to get the
   optional block. Import `audio/bell.audio` for an audio → audio_source edge.
+  The import panel shows the package's assets as an expanded folder tree with
+  checkboxes; pressing Import opens the destination folder picker, defaulting
+  to the matching project folder (`res` for this sample). The imported file's
+  `.meta` records its Library origin (`project.library`) and is the single
+  project item after import: Project search shows it with the Library badge
+  and opens the project file instead of a duplicate Library result. While
+  importing, the dialog shows a progress bar for the fetched/staged files;
+  name collisions are automatically numbered (`brick 1.mat`, `brick 2.mat`)
+  in the project without renaming anything in the Library.
 - **Update (M4):** change `textures/brick.png` (or a texture setting in its
   `.meta`), rebuild the index, Refresh. `textures/brick.png`'s `EntryDigest`
   changes while `materials/brick.mat`'s stays the same (it only references the

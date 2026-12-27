@@ -924,10 +924,14 @@ fn write_asset_file<F: SourceFormat>(
         loader: spec.loader_name.to_owned(),
         settings: (),
     });
-    meta.project = Some(ProjectRecord::for_asset(
-        guid,
-        AssetTypeId::new(spec.project_type),
-    ));
+    let mut record = ProjectRecord::for_asset(guid, AssetTypeId::new(spec.project_type));
+    // Re-materialising an imported asset from its source must not erase the
+    // Library origin carried by its existing project record.
+    record.library = read_project_record(root, relative)
+        .ok()
+        .flatten()
+        .and_then(|existing| existing.library);
+    meta.project = Some(record);
     write_atomic(
         &root.join(project_record_path(relative)),
         &AssetMetaDyn::serialize(&meta),

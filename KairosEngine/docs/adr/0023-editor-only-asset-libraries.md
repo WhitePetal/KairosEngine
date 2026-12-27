@@ -12,7 +12,7 @@ Status: accepted
 
 项目需要把本地其他项目或仓库绑定为**资产库（Asset Library）**，浏览、搜索其中的
 资产，并把它们导入当前项目；本地资产也可以发布回库。资产库横跨清单、索引、摘要、
-依赖闭包、来源账本和三方更新，容易被误做成运行时加载的一部分：把库挂成
+依赖闭包、来源记录和三方更新，容易被误做成运行时加载的一部分：把库挂成
 `AssetSource` 会让导出、cook 和离线运行都依赖库的位置，删库即断引用。另一个诱因是
 「绑定库 = 复制整库」：大库（或远端库）无法承受，而真正需要的往往只是导一个材质和
 它的几个依赖。
@@ -21,10 +21,11 @@ Status: accepted
 
 1. **资产库是编辑器（authoring）概念。** 新增纯 domain crate
    `kairos_editor_asset_library`；它只读使用 `kairos_asset` 已公开的 `AssetGuid`、
-   `AssetTypeId`、`ProjectRecord`、`ImportRecord` 等类型。`kairos_asset` **零修改**：
-   没有 library 类型、字段或注册项，没有 library-aware resolver。不把库挂成 named
-   `AssetSource`，不把库内容扫进项目 `AssetCatalog`。绑定、浏览、导入都不形成运行时
-   依赖；导入后的资产是普通项目资产。
+   `AssetTypeId`、`ProjectRecord`、`ImportRecord` 等类型。`kairos_asset` 不增加资产库
+   模块、索引类型或 library-aware resolver；2026-12-28 修订仅给 `ProjectRecord` 加一个
+   不参与加载的可选 `library` provenance 字段，让来源随导入资产一起保存。不把库挂成
+   named `AssetSource`，不把库内容扫进项目 `AssetCatalog`。绑定、浏览、导入都不形成
+   运行时依赖；导入后的资产是普通项目资产。
 2. **索引与内容分离。** 绑定只取**元数据快照**
    [`LibrarySnapshot`](../../kairos_editor_asset_library/src/index.rs)：清单、条目、
    `EntryDigest`、依赖边、源文件产物组、文件→字节摘要表、诊断与
@@ -32,7 +33,7 @@ Status: accepted
    顶层 `format_version = 1`）；本地目录每次扫描都从 `.meta` 和文件字节重建同一份
    索引并核对，缺索引可绑定，索引不一致或不可解析则记 `IndexStale`/`InvalidIndex`，
    `index_state = Stale`，浏览仍可用但可导入性归零。`.meta` + 内容才是权威。
-   内容按需获取的接口留给 M3（local 目录 + Git blob 共用），本阶段不下载全库。
+   内容按需获取由 M3 的 Import 统一使用（local 目录 + Git blob 共用），绑定/搜索不下载全库。
 3. **摘要冻结为版本化类型。** `EntryDigest` v1 是 BLAKE3 over：域串
    `kairos.entry-digest.v1` → 长度框的 `AssetTypeId` → content 段（tag + 32 字节：
    `Semantic` 或 `Bytes`）→ 长度框的 **canonical definition**。definition 由类型的
@@ -77,9 +78,9 @@ Status: accepted
    做文件 IO、后台扫描、原生目录选择器和加绑定事务。添加本地目录先校验并扫描成功，
    才写入本机绑定文件（失败不留半个绑定）；每次 Refresh 重读清单并校验 `LibraryId`
    未变。临时读不到/解析失败时保留上次成功快照并标「未更新」；只有 `LibraryId`
-   不一致才丢掉旧快照，避免它冒充另一个库。`.meta` 的 `ProjectRecord` 与来源账本格式
-   没有修改；`kairos.library-imports.toml` 与 Import/Update/Publish 的落地位于后续
-   M3/M4。
+   不一致才丢掉旧快照，避免它冒充另一个库。`.meta` 的 loader/processor 语义不变；
+   M3 已落地普通 Import、自动重名编号、导入进度条及 `.meta` 的 Library provenance，
+   Update/Publish 仍位于后续 M4。
 
 ## 2026-12-25 补充：本地库内嵌浏览器
 
@@ -117,8 +118,8 @@ eye 之间，两侧有紧贴按钮背景的工具栏分割线，和 hidden-files
 `tag:` 与裸词直接读快照里的 Tag。库搜索只读内存快照，不读盘/联网；`ContentState` 的缓存
 键包含各绑定的 generation + snapshot revision 签名与开关，刷新后旧命中立即失效。未取到
 快照或仍在扫描的库在结果区有状态行，无绑定时有明确提示，不假装成“没有命中”。状态栏写法
-为 `N results · M in libraries`。当前 M2 只做到结果展示与单击选中；导入对话框与
-Import/Reveal/Copy Path 等库结果动作仍留在 M3。
+为 `N results · M in libraries`。M2 当时只做到结果展示与单击选中；M3 已补上双击
+Import、右键 Import/Reveal（仅本地库）/Copy Path。
 
 ## 2026-12-27 补充：Git 远程库只读来源（M5 第一段）
 
@@ -140,9 +141,9 @@ Git 缓存（裸仓库与 `snapshot.ron`）和按摘要寻址的 blob 缓存都�
 `Library/asset_libraries/` 下，已加入 `.gitignore`。Refresh 失败时保留上次成功快照并
 标「未更新」；离线重启后也能从持久化的元数据快照恢复。若清单的 LibraryId 改变，则按
 既有规则丢弃旧快照并清除该库缓存。Remove 删除绑定及该库的 Git 元数据缓存，不删除共享的
-内容寻址 blob。按需取单个 blob 并核对 `LibraryFile.digest` 的实现已就绪，但 M3 Import
-尚未接入调用；Git 发布/推送与 M4 Update/Publish 也仍未实现，所以这里只把 Git 只读
-来源视为 M5 的第一段落地，不宣称完整 M5 完成。示例远库为
+内容寻址 blob。按需取单个 blob 并核对 `LibraryFile.digest` 的实现已由 M3 Import 接入；
+Git 发布/推送与 M4 Update/Publish 仍未实现，所以这里只把 Git 只读来源视为 M5 的第一段
+落地，不宣称完整 M5 完成。示例远库为
 [WhitePetal/Kairos-Harbor-Kit](https://github.com/WhitePetal/Kairos-Harbor-Kit)。
 
 Add Git 的交互拆成两步：先输入 URL/SSH，再由后台 `git ls-remote --symref`
@@ -156,16 +157,53 @@ Add Git 的交互拆成两步：先输入 URL/SSH，再由后台 `git ls-remote 
 2026-12-28 补充：Git 绑定在有快照时也挂载内嵌 Library Browser，但运行在只读模式。
 浏览器的合成模型仍只由 `LibrarySnapshot` 投影，Git 源使用空的合成根、禁用本地缩略图；
 目录树、网格、搜索、选择、隐藏文件眼睛与 Copy Path 保留。工具栏不绘制 Create 并以
-`Read-only` / `read-only` 标注，右键菜单经 `BrowserMenuCapabilities` 只保留文件夹 Open
-与 Copy Path，Create / Rename / Delete / Tag / Reveal / Open With / 文件 Open 均不提供。
+`Read-only` / `read-only` 标注，右键菜单经 `BrowserMenuCapabilities` 保留文件夹 Open、
+Copy Path 与导入入口，Create / Rename / Delete / Tag / Reveal / Open With / 文件 Open
+均不提供。
 读写入口（工具栏、右键、F2/Delete/Enter、双击文件、拖拽移动与拖出）在只读模式下
-不会发出写或打开动作，而用状态栏解释只读或内容未缓存。Git 的远端字节仍未接入浏览器
-读取，按需 blob 取回只作为 M3 Import 的原语存在。
+不会发出写或打开动作，而用状态栏解释只读或内容未缓存。Git 远端字节现在由 M3 Import
+按闭包取回并校验；浏览器仍不能把未取回的远端内容当成已缓存文件直接预览/打开。
 
 2026-12-28 补充：库刷新（`scanning`，本地与 Git 相同）在列表行和选中详情绘制与
 pending Git add 共用实现的不定进度条。Library Browser 的文件 tooltip 与 ProjectPanel
 跨库搜索结果 tooltip 增加 `Library: <名称>` 段（Tags 保留在其后）；项目自身文件与
-文件夹不显示 Library 段，导入资产的来源账本仍未接入 UI。
+文件夹不显示 Library 段；导入资产在自身 `.meta` 中记录来源，并在 Project 面板显示
+Library 来源，但 Inspector 的来源/更新展示仍未接入。
+
+## 2026-12-28 补充：M3 Import
+
+普通 Import 已落地到域、core、host 和 app 级对话框：
+
+- 纯域 `plan_import` 解析硬依赖闭包与可选 source family，检查 GUID 的类型/摘要/来源
+  碰撞矩阵、目标目录与项目文件冲突（含隐藏/保护目录和大小写规则）和缺失/错类型依赖，
+  输出 `ImportPlan { entries, files, origins, blockers }`；不允许普通 Import 擅自
+  Attach、替换、Re-import 或 Update。
+- 导入资产的 `.meta` 在其 `ProjectRecord.library` 记录 LibraryId、库名、源条目 GUID、
+  base、revision、source_base；来源和更新基线随资产移动/复制，不参与加载和
+  `EntryDigest`。`AlreadySatisfied` 不复制也不偷偷挂来源，同库同摘要只推进
+  `.meta` 的 revision/base。
+- host 在执行前重算计划并要求与确认的计划相等；随后从本地库读取或从 Git pinned commit
+  取回每个闭包文件，核对 `FileDigest`，写入 `Library/asset_libraries/import-staging/`
+  后以 create-new 安装、并更新已存在同库资产的 `.meta` 基线。安装或基线更新失败
+  回滚本次创建的文件与目录并恢复已修改的 `.meta`；计划或项目变化返回 PlanChanged
+  让用户重新确认。
+- 成功导入后 app 标脏运行时 catalog 并显式请求项目重扫，以首个导入路径为 focus 选中
+  并定位项目文件；删除库目录/断网不影响已复制的普通项目资产。Browser 文件菜单、
+  ProjectPanel 跨库命中双击与右键 Import/Reveal/Copy Path 共用这一个对话框；按
+  Unity/Tuanjie `Import Unity Package` 的交互，第一页按库内相对路径把闭包画成可展开的
+  文件夹树与复选资产行，点击 Import 后再选目标目录（匹配库内容根/现有目录结构时默认
+  给匹配目录），无冲突立即执行；不同 GUID 的目标路径冲突自动在项目内给导入文件和
+  `.meta` 加 ` 1`、` 2` 编号，不动源 Library；同 GUID 的来源冲突仍阻塞。导入执行
+  期间弹窗显示文件进度条与计数，本地和 Git 来源共用。
+
+2026-12-28 后续：导入资产与源 Library 条目是同一个资产。来源写在资产自己的
+`.meta`（`ProjectRecord.library`），boot 时从 `AssetCatalog` 读取；来源只在导入
+staging 时写入。跨库搜索结果不再出现重复的 Library 命中，
+保留项目文件自身，并用其 `.meta` 来源显示 Library badge、
+tooltip 和状态栏来源；双击打开项目文件。导入完成后的焦点重扫选中并定位该文件。
+
+仍然未实现的是 M4 的 Update/Publish、显式 Attach/Re-import/替换流程、Git 发布/推送及
+Inspector 中的来源/更新状态展示。
 
 ## 考虑过的替代
 
@@ -183,8 +221,10 @@ pending Git add 共用实现的不定进度条。Library Browser 的文件 toolt
 ## 后果
 
 - `Cargo.toml` 新增 workspace 成员 `kairos_editor_asset_library`；app、core、component
-  各加一个单向依赖（domain/material 既有方向不变）；没有修改 `kairos_asset`、
-  `AssetMeta`、`AssetRef`、`ProjectAssetResolver`。
+  各加一个单向依赖（domain/material 既有方向不变）。2026-12-28 修订：`kairos_asset`
+  的 `ProjectRecord` 增加可选 `library: Option<LibraryProvenance>` 字段（不抬
+  `format_version`），用于随资产保存来源；`AssetMeta` 的加载动作、`AssetRef`、
+  `ProjectAssetResolver` 和运行时加载链不变。
 - 新管理面板 `Assets ▸ Asset Libraries…`：单列可选列表（`+` / `−` 贴在列表右下角，
   同一共享 List 控件的页脚样式；`+` 菜单直接是 `Add Local Library…` / `Create Local
   Library…`，两项用分隔线隔开，`−` 只解除选中绑定），下方是
@@ -195,9 +235,9 @@ pending Git add 共用实现的不定进度条。Library Browser 的文件 toolt
   可选），缺失时回退引擎图标。绑定文件问题、操作失败和扫描/索引错误都通过模态错误弹窗
   报告，确认后在错误仍存在期间不再重复弹出。绑定与扫描在 boot 进入 inbox；扫描完成按
   generation 合并。
-- M0 契约、M1 本地库/绑定、本地库内嵌浏览器、文件 Tag、M2 ProjectPanel 跨库搜索与
-  Git 远程库只读来源（M5 第一段：绑定/刷新/离线缓存/按需 blob 原语）已落地；Import
-  （M3）、Update/Publish 本地库（M4）、Git 发布/推送仍未实现。对已有目录的
+- M0 契约、M1 本地库/绑定、本地库内嵌浏览器、文件 Tag、M2 ProjectPanel 跨库搜索、
+  M3 Import（本地与 Git 来源）与 Git 远程库只读来源（M5 第一段：绑定/刷新/离线缓存/
+  按需取 blob）已落地；Update/Publish 本地库（M4）、Git 发布/推送仍未实现。对已有目录的
   `Initialize as Library…` 仍留到后续；当前能读、能核对索引，测试构造索引验证 stale。
-- ADR 0021/0022 的资产身份、`AssetRef` 与单一 `.meta` 模型保持有效；本决定只加
-  编辑器侧的发现/导入来源，不改变运行时资产模型。
+- ADR 0021/0022 的资产身份、`AssetRef` 与单一 `.meta` 模型保持有效；本决定加的是
+  编辑器侧的发现/导入来源，运行时资产模型只多了一个不参与加载的身份旁注字段。

@@ -141,6 +141,7 @@ pub(crate) mod __sealed {
 }
 pub mod console;
 pub mod frame;
+pub mod import_dialog;
 pub mod panel;
 pub mod panels;
 pub mod play_toolbar;

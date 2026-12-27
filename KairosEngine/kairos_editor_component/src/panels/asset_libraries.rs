@@ -5600,4 +5600,48 @@ mod tests {
             Some(crate::panels::project::Pane::Tree)
         );
     }
+
+    #[test]
+    fn browser_remote_file_menu_imports_the_underlying_library_entry() {
+        use kairos_editor_asset_library::{AssetGuid, LibraryEntry};
+        let (mut state, id) = state_with_git_browser_library();
+        let guid = AssetGuid::new();
+        state.asset_libraries.libraries[0]
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .entries
+            .push(LibraryEntry {
+                guid,
+                asset_type: kairos_asset::project::AssetTypeId::new("material"),
+                path: LibraryPath::parse("materials/brick.mat").unwrap(),
+                digest: None,
+                dependencies: Vec::new(),
+                source_family: None,
+                importable: true,
+            });
+        state.project.view.active = Some(RelPath::parse("res/env").unwrap());
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let _ = harness.secondary_click_text("brick");
+        harness.time += 2.0;
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Import to Project…"),
+            "a remote file menu offers Import even though it is otherwise read-only: {texts:?}"
+        );
+        let actions = harness.click_text("Import to Project…");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::ImportDialogRequested {
+                    library: id,
+                    guids: vec![guid],
+                    destination: String::from("res/env"),
+                }
+            )]
+        );
+    }
 }

@@ -214,6 +214,13 @@ pub struct ProjectRecord {
     /// Present when the file was a source for one or more assets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_record: Option<ImportRecord>,
+    /// Present when the file was imported from an editor Asset Library.
+    ///
+    /// The origin is part of the file's own project record, so it travels
+    /// with a moved or copied asset and does not depend on an editor-side
+    /// ledger. It is never part of the asset's value or loader definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<LibraryProvenance>,
 }
 
 impl ProjectRecord {
@@ -223,6 +230,7 @@ impl ProjectRecord {
             format_version: PROJECT_RECORD_VERSION,
             asset: Some(AssetIdentity { guid, asset_type }),
             import_record: None,
+            library: None,
         }
     }
 
@@ -232,12 +240,19 @@ impl ProjectRecord {
             format_version: PROJECT_RECORD_VERSION,
             asset: None,
             import_record: Some(import_record),
+            library: None,
         }
     }
 
     /// Adds the source-side import ledger to this record.
     pub fn with_import_record(mut self, import_record: ImportRecord) -> Self {
         self.import_record = Some(import_record);
+        self
+    }
+
+    /// Records the Asset Library this file was imported from.
+    pub fn with_library(mut self, library: LibraryProvenance) -> Self {
+        self.library = Some(library);
         self
     }
 
@@ -269,6 +284,30 @@ impl ProjectRecord {
             .expect("a project record is serializable")
             .into_bytes()
     }
+}
+
+/// Identity of the editor Asset Library entry an imported file came from.
+///
+/// The editor-side library crates own the full library format; this is the
+/// small, stable provenance surface the project record persists. The library
+/// identifier is kept as text so the runtime asset crate does not depend on
+/// the editor's Asset Library domain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryProvenance {
+    /// The source library's stable identifier.
+    pub library: String,
+    /// The source library's display name when the file was imported.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub library_name: String,
+    /// The source entry GUID inside the library.
+    pub entry: AssetGuid,
+    /// The versioned `EntryDigest` text at the last successful sync.
+    pub base: String,
+    /// The library revision at the last successful sync.
+    pub revision: String,
+    /// The optional source-family digest text at the last successful sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_base: Option<String>,
 }
 
 /// The path of the project record belonging to `asset_path`.
@@ -306,6 +345,8 @@ pub struct ProjectAsset {
     pub asset_type: AssetTypeId,
     /// The asset file's path, relative to the project root.
     pub path: PathBuf,
+    /// The Asset Library entry this asset was imported from, if any.
+    pub library: Option<LibraryProvenance>,
 }
 
 /// Every project asset currently recorded in a project.
@@ -421,6 +462,7 @@ impl AssetCatalog {
                 guid,
                 asset_type,
                 path: relative_asset,
+                library: record.library,
             };
             catalog.by_path.insert(asset.path.clone(), guid);
             catalog.by_guid.insert(guid, asset);
