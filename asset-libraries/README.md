@@ -8,7 +8,43 @@ refused because its `.meta` records would enter the project catalog.
 | Library | What it covers |
 | --- | --- |
 | [Harbor Kit](./harbor-kit/README.md) | 11 importable entries (materials, textures, a shader, audio, a mesh), hard dependency closures and one source family. |
+| [Kairos-Harbor-Kit (GitHub)](https://github.com/WhitePetal/Kairos-Harbor-Kit) | The same Harbor Kit content published as a Git remote sample for Asset Libraries testing. |
 
 These directories are authoring fixtures, not runtime asset sources. Bind one
 from `Assets ▸ Asset Libraries…`, or through `KairosEngine/kairos.libraries.toml`
 (Harbor Kit is already bound there).
+
+## Remote Git sample
+
+`https://github.com/WhitePetal/Kairos-Harbor-Kit.git` is the public remote twin of
+Harbor Kit. Add it from `Assets ▸ Asset Libraries… ▸ + ▸ Add Git Repository…`: enter the
+repository URL (HTTPS, SSH or local path), wait for **Fetch Branches**, then choose a
+branch and confirm with **Add**. The editor fetches only the manifest and
+`kairos.library.index`, pins the resolved commit as the snapshot revision, and caches the
+metadata under `Library/asset_libraries/git/`. Git libraries are read-only in this
+milestone; **Refresh** fetches the latest commit's metadata explicitly. While the add is
+in flight, the Libraries list shows a placeholder row with an animated progress bar.
+Once bound, a Git library's metadata snapshot opens in the same embedded Library Browser
+in read-only mode: folders, the content grid, search and Copy Path work, while Create,
+Rename, Delete, Tag editing, Reveal, drag/drop and opening uncached content are not
+offered. File bytes are fetched on demand only when import/content access is wired.
+
+The remote twin has its own manifest `LibraryId`
+(`927a771d-16a1-4d7b-a1e7-6094bfe0bf04`), so it can be bound alongside the local
+`harbor-kit/` sample in the same project. Add it from the UI, or write the shared binding:
+
+```toml
+version = 1
+
+[[libraries]]
+id = "927a771d-16a1-4d7b-a1e7-6094bfe0bf04"
+
+[libraries.source]
+type = "git"
+url = "https://github.com/WhitePetal/Kairos-Harbor-Kit.git"
+reference = "main"
+```
+
+The checked-in binding stays on the local sample for offline development; the GitHub URL
+and the ignored `the_github_harbor_kit_sample_binds_as_a_real_remote_library` test cover
+the remote flow.

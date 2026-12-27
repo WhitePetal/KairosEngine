@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use kairos_editor_asset_library::{
     AssetTypeRegistry, DiagnosticKind, IndexState, LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE,
     LibraryBinding, LibraryId, LibraryManifest, LibraryPath, LibrarySnapshot, LibrarySource,
+    validate_git_reference, validate_git_url,
 };
 use kairos_editor_core::project::FsOpKind;
 use kairos_editor_core::{
@@ -24,6 +25,7 @@ use kairos_editor_core::{
 
 use super::bindings;
 use super::contracts::builtin_contracts;
+use super::git::{self, GitCli, GitSnapshotError};
 use super::scan;
 
 /// File name of the icon copied into every newly created local library. The
@@ -43,6 +45,9 @@ const ENGINE_ICON_PNG: &[u8] = include_bytes!(concat!(
 /// Host side of the Asset Libraries slice.
 pub(crate) struct AssetLibrariesService {
     contracts: AssetTypeRegistry,
+    /// `None` when Git is not installed. Local libraries still work; a Git
+    /// add/refresh reports this reason instead of failing to start the editor.
+    git: Option<GitCli>,
     jobs: Vec<Job>,
 }
 
@@ -56,9 +61,11 @@ struct Job {
     kind: JobKind,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum JobKind {
     AddLocal,
+    AddGit { request: u64 },
+    FetchGitBranches { url: String },
     CreateLocal,
     Scan { library: LibraryId, generation: u64 },
     FileOperation { library: LibraryId, generation: u64 },
@@ -70,6 +77,18 @@ impl JobKind {
             Self::AddLocal => AssetLibrariesAction::Failed {
                 message: String::from(
                     "an Asset Library add worker stopped without a result; try again",
+                ),
+            },
+            Self::AddGit { request } => AssetLibrariesAction::AddGitFailed {
+                request: *request,
+                message: String::from(
+                    "an Asset Library Git add worker stopped without a result; try again",
+                ),
+            },
+            Self::FetchGitBranches { url } => AssetLibrariesAction::GitBranchesFailed {
+                url: url.clone(),
+                message: String::from(
+                    "the Git branch lookup worker stopped without a result; try again",
                 ),
             },
             Self::CreateLocal => AssetLibrariesAction::Failed {
@@ -111,9 +130,17 @@ impl AssetLibrariesService {
             bindings: loaded.bindings,
             problems: loaded.problems,
         };
+        let git = match GitCli::discover() {
+            Ok(git) => Some(git),
+            Err(error) => {
+                kairos_log::warn!(target: "kairos_editor", "asset libraries: {error}");
+                None
+            }
+        };
         (
             Self {
                 contracts: builtin_contracts(),
+                git,
                 jobs: Vec::new(),
             },
             vec![Action::AssetLibraries(action)],
@@ -146,6 +173,19 @@ impl AssetLibrariesService {
                 }
                 Vec::new()
             }
+            AssetLibrariesEffect::FetchGitBranches { url } => {
+                self.spawn_fetch_git_branches(url);
+                Vec::new()
+            }
+            AssetLibrariesEffect::AddGitRepository {
+                request,
+                root,
+                url,
+                reference,
+            } => {
+                self.spawn_add_git(request, root, url, reference);
+                Vec::new()
+            }
             AssetLibrariesEffect::CreateLocalLibrary { root, name } => {
                 if let Some(path) = pick_create_folder() {
                     self.spawn_create_local(root, path, name);
@@ -174,7 +214,12 @@ impl AssetLibrariesService {
                 scope,
             } => {
                 let action = match bindings::remove_binding(&root, scope, library) {
-                    Ok(_) => AssetLibrariesAction::Removed { library },
+                    Ok(removed) => {
+                        if removed {
+                            git::remove_cache(&root, library);
+                        }
+                        AssetLibrariesAction::Removed { library }
+                    }
                     Err(message) => AssetLibrariesAction::Failed {
                         message: format!("Remove Asset Library: {message}"),
                     },
@@ -235,12 +280,13 @@ impl AssetLibrariesService {
 
     fn spawn_scan(&mut self, root: PathBuf, binding: LibraryBinding, generation: u64) {
         let contracts = self.contracts.clone();
+        let git = self.git.clone();
         let library = binding.id;
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name(String::from("asset-library-scan"))
             .spawn(move || {
-                let result = scan_binding(&root, &binding, &contracts);
+                let result = scan_binding(&root, &binding, &contracts, git.as_ref());
                 let _ = sender.send(AssetLibrariesAction::Scanned {
                     library,
                     generation,
@@ -279,12 +325,13 @@ impl AssetLibrariesService {
 
     fn spawn_repair_index(&mut self, root: PathBuf, binding: LibraryBinding, generation: u64) {
         let contracts = self.contracts.clone();
+        let git = self.git.clone();
         let library = binding.id;
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name(String::from("asset-library-index-repair"))
             .spawn(move || {
-                let result = repair_library_index(&root, &binding, &contracts);
+                let result = repair_library_index(&root, &binding, &contracts, git.as_ref());
                 let _ = sender.send(AssetLibrariesAction::Scanned {
                     library,
                     generation,
@@ -341,6 +388,77 @@ impl AssetLibrariesService {
                 self.jobs.push(Job {
                     result: receiver,
                     kind: JobKind::AddLocal,
+                });
+            }
+        }
+    }
+
+    fn spawn_fetch_git_branches(&mut self, url: String) {
+        let git = self.git.clone();
+        let worker_url = url.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-git-branches"))
+            .spawn(move || {
+                let action = fetch_git_branches_action(&worker_url, git.as_ref());
+                let _ = sender.send(action);
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::FetchGitBranches { url },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::GitBranchesFailed {
+                    url: url.clone(),
+                    message: format!("cannot start the Git branch lookup worker: {error}"),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::FetchGitBranches { url },
+                });
+            }
+        }
+    }
+
+    fn spawn_add_git(
+        &mut self,
+        request: u64,
+        root: PathBuf,
+        url: String,
+        reference: Option<String>,
+    ) {
+        let contracts = self.contracts.clone();
+        let git = self.git.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-git-add"))
+            .spawn(move || {
+                let action = add_git_repository(
+                    request,
+                    &root,
+                    &url,
+                    reference.as_deref(),
+                    &contracts,
+                    git.as_ref(),
+                );
+                let _ = sender.send(action);
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::AddGit { request },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::AddGitFailed {
+                    request,
+                    message: format!("cannot start the Git Asset Library add worker: {error}"),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::AddGit { request },
                 });
             }
         }
@@ -456,6 +574,7 @@ fn scan_binding(
     root: &Path,
     binding: &LibraryBinding,
     contracts: &AssetTypeRegistry,
+    git: Option<&GitCli>,
 ) -> Result<LibrarySnapshot, LibraryScanFailure> {
     match &binding.source {
         LibrarySource::Local { path } => {
@@ -485,9 +604,45 @@ fn scan_binding(
                 },
             )
         }
-        LibrarySource::Git { .. } => Err(LibraryScanFailure::Unavailable(String::from(
-            "Git library sources are not enabled yet (M5)",
-        ))),
+        LibrarySource::Git { url, reference } => {
+            let Some(git) = git else {
+                return Err(LibraryScanFailure::Unavailable(String::from(
+                    "Git was not found; install Git, add it to PATH, or set KAIROS_GIT to the git \
+                     executable",
+                )));
+            };
+            let cache = git::cache_dir(root, binding.id);
+            match git::fetch_snapshot_at(
+                &cache,
+                Some(binding.id),
+                url,
+                reference.as_deref(),
+                contracts,
+                git,
+            ) {
+                Ok(snapshot) => Ok(snapshot),
+                Err(GitSnapshotError::IdentityMismatch(message)) => {
+                    // The same cache directory must not keep serving the old
+                    // library under this LibraryId.
+                    git::remove_cache(root, binding.id);
+                    Err(LibraryScanFailure::IdentityMismatch(message))
+                }
+                Err(GitSnapshotError::Unavailable(message)) => {
+                    // A fetch failure keeps the last successful metadata
+                    // snapshot, including across an editor restart. The row
+                    // shows it as "not updated" with the fetch reason.
+                    if let Some(snapshot) = git::load_cached_snapshot(&cache, binding.id, contracts)
+                    {
+                        Err(LibraryScanFailure::UnavailableWithSnapshot {
+                            message,
+                            snapshot: Box::new(snapshot),
+                        })
+                    } else {
+                        Err(LibraryScanFailure::Unavailable(message))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -501,8 +656,9 @@ fn repair_library_index(
     root: &Path,
     binding: &LibraryBinding,
     contracts: &AssetTypeRegistry,
+    git: Option<&GitCli>,
 ) -> Result<LibrarySnapshot, LibraryScanFailure> {
-    let snapshot = scan_binding(root, binding, contracts)?;
+    let snapshot = scan_binding(root, binding, contracts, git)?;
     if !snapshot.is_stale() {
         return Ok(snapshot);
     }
@@ -534,7 +690,7 @@ fn repair_library_index(
     fs::write(&index_path, replacement.to_index().serialize()).map_err(|error| {
         LibraryScanFailure::Unavailable(format!("cannot write {}: {error}", index_path.display()))
     })?;
-    scan_binding(root, binding, contracts)
+    scan_binding(root, binding, contracts, git)
 }
 
 /// Apply one browser-originated file operation, then rebuild and persist the
@@ -720,6 +876,128 @@ fn try_add_local_folder(
         },
     };
     bindings::add_local_binding(root, binding.clone())?;
+    Ok((binding, snapshot))
+}
+
+/// Lists the branches advertised by `url` off the UI thread and answers the
+/// Add Git dialog's URL step. This does not fetch objects or write bindings.
+pub(crate) fn fetch_git_branches_action(url: &str, git: Option<&GitCli>) -> AssetLibrariesAction {
+    let Some(git) = git else {
+        return AssetLibrariesAction::GitBranchesFailed {
+            url: url.to_owned(),
+            message: String::from(
+                "Git was not found; install Git, add it to PATH, or set KAIROS_GIT to the git \
+                 executable",
+            ),
+        };
+    };
+    match git::list_branches(git, url) {
+        Ok(remote) => AssetLibrariesAction::GitBranchesLoaded {
+            url: url.to_owned(),
+            branches: remote.branches,
+            default_branch: remote.default_branch,
+        },
+        Err(message) => AssetLibrariesAction::GitBranchesFailed {
+            url: url.to_owned(),
+            message,
+        },
+    }
+}
+
+/// The whole Add Git Repository transaction, off the UI thread.
+///
+/// The initial fetch uses a staging cache so a failed add, a wrong manifest
+/// identity or a duplicate LibraryId leaves the project's binding files and any
+/// existing library cache untouched. Only after the metadata is valid and the
+/// shared binding has been written is the staging cache moved into its final
+/// per-library slot. Content bytes are never downloaded here.
+pub(crate) fn add_git_repository(
+    request: u64,
+    root: &Path,
+    url: &str,
+    reference: Option<&str>,
+    contracts: &AssetTypeRegistry,
+    git: Option<&GitCli>,
+) -> AssetLibrariesAction {
+    match try_add_git_repository(root, url, reference, contracts, git) {
+        Ok((binding, snapshot)) => AssetLibrariesAction::AddGitCompleted {
+            request,
+            binding,
+            snapshot,
+        },
+        Err(message) => AssetLibrariesAction::AddGitFailed {
+            request,
+            message: format!("Add Git Repository: {message}"),
+        },
+    }
+}
+
+fn try_add_git_repository(
+    root: &Path,
+    url: &str,
+    reference: Option<&str>,
+    contracts: &AssetTypeRegistry,
+    git: Option<&GitCli>,
+) -> Result<(LibraryBinding, LibrarySnapshot), String> {
+    let url = url.trim();
+    validate_git_url(url)?;
+    let reference = reference
+        .map(str::trim)
+        .filter(|reference| !reference.is_empty());
+    if let Some(reference) = reference {
+        validate_git_reference(reference)?;
+    }
+    let git = git.ok_or_else(|| {
+        String::from(
+            "Git was not found; install Git, add it to PATH, or set KAIROS_GIT to the git \
+             executable",
+        )
+    })?;
+
+    let base = git::cache_base(root);
+    fs::create_dir_all(&base)
+        .map_err(|error| format!("cannot create {}: {error}", base.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix("add-")
+        .tempdir_in(&base)
+        .map_err(|error| {
+            format!(
+                "cannot create a staging cache in {}: {error}",
+                base.display()
+            )
+        })?;
+    let snapshot = git::fetch_snapshot_at(staging.path(), None, url, reference, contracts, git)
+        .map_err(|error| error.message().to_owned())?;
+
+    let loaded = bindings::load_binding_files(root);
+    if loaded
+        .bindings
+        .iter()
+        .any(|(_, bound)| bound.id == snapshot.manifest.id)
+    {
+        return Err(format!(
+            "LibraryId {} is already bound; remove that binding first",
+            snapshot.manifest.id
+        ));
+    }
+
+    let binding = LibraryBinding {
+        id: snapshot.manifest.id,
+        source: LibrarySource::Git {
+            url: url.to_owned(),
+            reference: reference.map(str::to_owned),
+        },
+    };
+    bindings::add_shared_binding(root, binding.clone())?;
+    if let Err(error) = git::persist_cache(root, binding.id, staging.path()) {
+        // The binding and snapshot are valid; the cache is disposable and the
+        // next Refresh can rebuild it. Report the failure in the log, not as a
+        // failed add that actually wrote the declaration.
+        kairos_log::warn!(
+            target: "kairos_editor",
+            "asset libraries: {error}"
+        );
+    }
     Ok((binding, snapshot))
 }
 
@@ -974,6 +1252,51 @@ pub(crate) mod tests {
         id
     }
 
+    fn git_output(git: &GitCli, cwd: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new(git.program())
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run Git for a test fixture")
+    }
+
+    fn git_ok(git: &GitCli, cwd: &Path, args: &[&str]) {
+        let output = git_output(git, cwd, args);
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_git_mini_library(project: &Path, remote: &Path, git: &GitCli) -> LibraryId {
+        let id = write_mini_library(remote);
+        let contracts = builtin_contracts();
+        let snapshot = scan::scan_local_library(project, remote, Some(id), &contracts).unwrap();
+        fs::write(
+            remote.join(LIBRARY_INDEX_FILE),
+            snapshot.to_index().serialize(),
+        )
+        .unwrap();
+        git_ok(git, remote, &["init", "-q", "-b", "main"]);
+        git_ok(git, remote, &["config", "user.name", "Kairos Test"]);
+        git_ok(
+            git,
+            remote,
+            &["config", "user.email", "kairos@example.invalid"],
+        );
+        git_ok(git, remote, &["config", "uploadpack.allowFilter", "true"]);
+        git_ok(
+            git,
+            remote,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        git_ok(git, remote, &["add", "-A"]);
+        git_ok(git, remote, &["commit", "-q", "-m", "initial"]);
+        id
+    }
+
     #[test]
     fn add_local_folder_scans_then_writes_a_local_binding() {
         let project = tempfile::tempdir().unwrap();
@@ -1029,6 +1352,320 @@ pub(crate) mod tests {
         let second = add_local_folder(project.path(), library_dir.path(), &builtin_contracts());
         assert!(
             matches!(second, AssetLibrariesAction::Failed { message } if message.contains("already bound"))
+        );
+    }
+
+    #[test]
+    fn fetch_git_branches_lists_remote_heads_with_the_default_first() {
+        let Some(git) = GitCli::discover().ok() else {
+            return;
+        };
+        let project = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        init_git_mini_library(project.path(), remote.path(), &git);
+        git_ok(&git, remote.path(), &["branch", "dev"]);
+        let url = remote.path().to_string_lossy().into_owned();
+
+        let action = fetch_git_branches_action(&url, Some(&git));
+        let AssetLibrariesAction::GitBranchesLoaded {
+            url: listed_url,
+            branches,
+            default_branch,
+        } = action
+        else {
+            panic!("listing branches should complete: {action:?}");
+        };
+        assert_eq!(listed_url, url);
+        assert_eq!(branches, vec!["main", "dev"]);
+        assert_eq!(default_branch.as_deref(), Some("main"));
+
+        let failed = fetch_git_branches_action("--upload-pack=evil", Some(&git));
+        assert!(matches!(
+            failed,
+            AssetLibrariesAction::GitBranchesFailed { .. }
+        ));
+        let no_git = fetch_git_branches_action(&url, None);
+        assert!(
+            matches!(no_git, AssetLibrariesAction::GitBranchesFailed { message, .. } if message.contains("Git was not found"))
+        );
+    }
+
+    #[test]
+    fn add_git_repository_fetches_metadata_writes_a_shared_binding_and_persists_its_cache() {
+        let Some(git) = GitCli::discover().ok() else {
+            return;
+        };
+        let project = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let id = init_git_mini_library(project.path(), remote.path(), &git);
+        let url = remote.path().to_string_lossy().into_owned();
+
+        let action = add_git_repository(
+            7,
+            project.path(),
+            &url,
+            Some("main"),
+            &builtin_contracts(),
+            Some(&git),
+        );
+        let AssetLibrariesAction::AddGitCompleted {
+            request,
+            binding,
+            snapshot,
+        } = action
+        else {
+            panic!("Git add should complete: {action:?}");
+        };
+        assert_eq!(request, 7);
+        assert_eq!(binding.id, id);
+        assert_eq!(
+            binding.source,
+            LibrarySource::Git {
+                url: url.clone(),
+                reference: Some(String::from("main")),
+            }
+        );
+        assert_eq!(snapshot.manifest.id, id);
+        assert_eq!(snapshot.entries.len(), 2);
+        assert!(snapshot.entries.iter().all(|entry| entry.importable));
+        assert!(
+            snapshot.diagnostics.is_empty(),
+            "{:?}",
+            snapshot.diagnostics
+        );
+
+        let shared = fs::read_to_string(project.path().join("kairos.libraries.toml"))
+            .expect("Git bindings are project-shared");
+        assert!(shared.contains("type = \"git\""), "{shared}");
+        assert!(shared.contains("reference = \"main\""), "{shared}");
+        assert!(
+            !project.path().join("Library/asset_libraries.toml").exists(),
+            "a Git add must not write a machine-local binding"
+        );
+        let loaded = bindings::load_binding_files(project.path());
+        assert_eq!(loaded.bindings.len(), 1);
+        assert_eq!(
+            loaded.bindings[0].0,
+            kairos_editor_asset_library::BindingScope::Shared
+        );
+        assert!(
+            git::cache_dir(project.path(), id).join("repo.git").is_dir(),
+            "the successful add persists its reusable bare cache"
+        );
+        let entries: Vec<_> = fs::read_dir(git::cache_base(project.path()))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "the staging cache was moved, not copied or left behind"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_git_add_leaves_the_binding_cache_and_working_metadata_untouched() {
+        let Some(git) = GitCli::discover().ok() else {
+            return;
+        };
+        let project = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        init_git_mini_library(project.path(), remote.path(), &git);
+        let url = remote.path().to_string_lossy().into_owned();
+        let first = add_git_repository(
+            1,
+            project.path(),
+            &url,
+            None,
+            &builtin_contracts(),
+            Some(&git),
+        );
+        assert!(matches!(
+            &first,
+            AssetLibrariesAction::AddGitCompleted { .. }
+        ));
+        let binding_path = project.path().join("kairos.libraries.toml");
+        let binding_before = fs::read(&binding_path).unwrap();
+        let cache_before = {
+            let cache = git::cache_dir(
+                project.path(),
+                match &first {
+                    AssetLibrariesAction::AddGitCompleted { binding, .. } => binding.id,
+                    _ => unreachable!(),
+                },
+            );
+            fs::read(cache.join("snapshot.ron")).unwrap()
+        };
+
+        let second = add_git_repository(
+            2,
+            project.path(),
+            &url,
+            Some("main"),
+            &builtin_contracts(),
+            Some(&git),
+        );
+        assert!(
+            matches!(&second, AssetLibrariesAction::AddGitFailed { message, .. } if message.contains("already bound")),
+            "{second:?}"
+        );
+        assert_eq!(fs::read(&binding_path).unwrap(), binding_before);
+        let AssetLibrariesAction::AddGitCompleted { binding, .. } = first else {
+            unreachable!();
+        };
+        assert_eq!(
+            fs::read(git::cache_dir(project.path(), binding.id).join("snapshot.ron")).unwrap(),
+            cache_before,
+            "a refused duplicate add must not replace the existing library's cache"
+        );
+    }
+
+    #[test]
+    fn an_offline_git_refresh_keeps_the_last_successful_metadata_snapshot() {
+        let Some(git) = GitCli::discover().ok() else {
+            return;
+        };
+        let project = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let url = remote.path().to_string_lossy().into_owned();
+        init_git_mini_library(project.path(), remote.path(), &git);
+        let action = add_git_repository(
+            3,
+            project.path(),
+            &url,
+            Some("main"),
+            &builtin_contracts(),
+            Some(&git),
+        );
+        let AssetLibrariesAction::AddGitCompleted {
+            binding, snapshot, ..
+        } = action
+        else {
+            panic!("add should complete: {action:?}");
+        };
+
+        // Simulate the remote going away, including across an editor restart:
+        // the next scan only has the persisted cache to answer with.
+        let moved = project.path().join("remote-moved");
+        fs::rename(remote.path(), &moved).unwrap();
+        let result = scan_binding(project.path(), &binding, &builtin_contracts(), Some(&git));
+        let Err(LibraryScanFailure::UnavailableWithSnapshot {
+            message,
+            snapshot: cached,
+        }) = result
+        else {
+            panic!("offline refresh should fall back to the cached snapshot: {result:?}");
+        };
+        assert!(!message.is_empty());
+        assert_eq!(cached.manifest.id, binding.id);
+        assert_eq!(*cached, snapshot);
+    }
+
+    #[test]
+    fn add_git_validates_the_source_before_spawning_any_work_or_writing_files() {
+        let project = tempfile::tempdir().unwrap();
+        let failed = add_git_repository(1, project.path(), "   ", None, &builtin_contracts(), None);
+        assert!(matches!(failed, AssetLibrariesAction::AddGitFailed { .. }));
+        let failed = add_git_repository(
+            2,
+            project.path(),
+            "https://example.com/kit.git",
+            Some("bad ref"),
+            &builtin_contracts(),
+            None,
+        );
+        assert!(matches!(failed, AssetLibrariesAction::AddGitFailed { .. }));
+        assert!(!project.path().join("kairos.libraries.toml").exists());
+        assert!(!project.path().join("Library/asset_libraries").exists());
+    }
+
+    #[test]
+    #[ignore = "requires network access to the public GitHub Harbor Kit sample"]
+    fn the_github_harbor_kit_sample_binds_as_a_real_remote_library() {
+        let git = GitCli::discover().expect("Git is required");
+        let project = tempfile::tempdir().unwrap();
+        let local =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../asset-libraries/harbor-kit");
+        let local_action = add_local_folder(project.path(), &local, &builtin_contracts());
+        let AssetLibrariesAction::AddLocalCompleted {
+            binding: local_binding,
+            ..
+        } = local_action
+        else {
+            panic!("the local Harbor Kit should bind first: {local_action:?}");
+        };
+        let listed = fetch_git_branches_action(
+            "https://github.com/WhitePetal/Kairos-Harbor-Kit.git",
+            Some(&git),
+        );
+        let AssetLibrariesAction::GitBranchesLoaded {
+            branches: branch_names,
+            default_branch,
+            ..
+        } = listed
+        else {
+            panic!("the real remote should list its branches: {listed:?}");
+        };
+        assert_eq!(branch_names, vec!["main"]);
+        assert_eq!(default_branch.as_deref(), Some("main"));
+        let action = add_git_repository(
+            11,
+            project.path(),
+            "https://github.com/WhitePetal/Kairos-Harbor-Kit.git",
+            Some("main"),
+            &builtin_contracts(),
+            Some(&git),
+        );
+        let AssetLibrariesAction::AddGitCompleted {
+            request,
+            binding,
+            snapshot,
+        } = action
+        else {
+            panic!("the real GitHub library should bind: {action:?}");
+        };
+        assert_eq!(request, 11);
+        assert_eq!(
+            binding.id.to_string(),
+            "927a771d-16a1-4d7b-a1e7-6094bfe0bf04"
+        );
+        assert_ne!(
+            local_binding.id, binding.id,
+            "the remote sample can coexist with the local Harbor Kit binding"
+        );
+        let loaded = bindings::load_binding_files(project.path());
+        assert_eq!(loaded.bindings.len(), 2);
+        assert_eq!(loaded.problems, Vec::<String>::new());
+        assert!(matches!(binding.source, LibrarySource::Git { .. }));
+        assert_eq!(snapshot.manifest.name, "Harbor Kit Remote");
+        assert_eq!(snapshot.entries.len(), 11);
+        assert_eq!(snapshot.importable_count(), 11);
+        assert_eq!(snapshot.source_families.len(), 1);
+        assert!(
+            snapshot.diagnostics.is_empty(),
+            "{:?}",
+            snapshot.diagnostics
+        );
+        assert_eq!(snapshot.revision.as_str().len(), 40);
+        assert!(project.path().join("kairos.libraries.toml").is_file());
+
+        let material = snapshot
+            .files
+            .iter()
+            .find(|file| file.path.as_str() == "materials/brick.mat")
+            .expect("Harbor Kit lists materials/brick.mat");
+        let bytes = git::fetch_file(
+            project.path(),
+            binding.id,
+            &snapshot.revision,
+            &snapshot.manifest.content_root,
+            material,
+            &git,
+        )
+        .expect("one content blob is fetched on demand from GitHub");
+        assert_eq!(
+            kairos_editor_asset_library::FileDigest::from_bytes(&bytes),
+            material.digest
         );
     }
 
@@ -1230,7 +1867,7 @@ pub(crate) mod tests {
         assert_eq!(stale.index_state, IndexState::Stale);
         let old_index = fs::read(&index_path).unwrap();
 
-        let repaired = repair_library_index(project.path(), &binding, &contracts).unwrap();
+        let repaired = repair_library_index(project.path(), &binding, &contracts, None).unwrap();
         assert_eq!(repaired.index_state, IndexState::Fresh);
         assert!(
             repaired.diagnostics.iter().all(|diagnostic| !matches!(
@@ -1256,7 +1893,7 @@ pub(crate) mod tests {
 
         // An unreadable index is stale too: repair replaces it as well.
         fs::write(&index_path, b"not an index").unwrap();
-        let repaired = repair_library_index(project.path(), &binding, &contracts).unwrap();
+        let repaired = repair_library_index(project.path(), &binding, &contracts, None).unwrap();
         assert_eq!(repaired.index_state, IndexState::Fresh);
         assert!(
             repaired

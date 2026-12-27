@@ -369,6 +369,8 @@ impl ContentState {
 /// `items` is the list [`ContentState::update`] produced for this pass;
 /// `scroll_to` is the node a keyboard move wants revealed; `rename` is the shared
 /// inline editor (only drawn here when it was started from the content pane).
+/// `project_library` is the owning Library's display name when the synthetic
+/// project is a Library Browser's snapshot view, so file tooltips can name it.
 /// With `opaque_surfaces` false the caller's own frame is the background: the
 /// header and grid leave their `ProjectStyle` fills transparent.
 #[allow(clippy::too_many_arguments)]
@@ -382,6 +384,7 @@ pub(crate) fn content(
     id_salt: &str,
     items: &[NodeId],
     root: &str,
+    project_library: Option<&str>,
     icons: Icons<'_>,
     icon_size: f32,
     scroll_to: Option<NodeId>,
@@ -549,7 +552,7 @@ pub(crate) fn content(
             icon_size,
             &grid_style,
             |entry| match entry {
-                ContentEntry::Project(id) => rows::content_item_with_tags(
+                ContentEntry::Project(id) => rows::content_item_with_tags_and_library(
                     tree,
                     view,
                     types,
@@ -557,6 +560,7 @@ pub(crate) fn content(
                     icons,
                     id,
                     &project.tags.index,
+                    project_library,
                 )
                 .unwrap_or(ContentGridItem {
                     label: "",

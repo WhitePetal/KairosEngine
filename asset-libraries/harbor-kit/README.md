@@ -4,6 +4,12 @@ Harbor Kit is a small, fully valid local Asset Library used to develop and
 debug the editor's Asset Libraries features (search, import, update, publish,
 diagnostics and cache invalidation).
 
+Its public remote twin is
+[WhitePetal/Kairos-Harbor-Kit](https://github.com/WhitePetal/Kairos-Harbor-Kit),
+used to exercise the editor's Git source without cloning content into the
+project. The remote twin has its own manifest `LibraryId`, so both samples can
+be bound in the same project.
+
 It lives at the repository root in `asset-libraries/harbor-kit/`, beside the
 Rust workspace `KairosEngine/` rather than inside that editor project root. A
 local library inside the project root is refused because its `.meta` records

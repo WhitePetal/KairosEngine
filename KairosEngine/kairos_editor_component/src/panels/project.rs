@@ -46,7 +46,9 @@ pub(crate) use self::row_edit::{DeleteDialog, Pane, PendingCreate, RenameEdit};
 pub(crate) use self::search_session::{LocateSink, SearchSession};
 
 use self::browser_drag::{DragAdvance, DragMove, MoveBlockedDialog};
-use self::browser_menu::{BrowserMenuCommand as MenuCommand, BrowserMenuTargets};
+use self::browser_menu::{
+    BrowserMenuCapabilities, BrowserMenuCommand as MenuCommand, BrowserMenuTargets,
+};
 use self::browser_shell::BrowserLayout;
 use self::browser_zoom::{ZoomControl, ZoomSink, zoom_slider_rect};
 use self::content::ContentOutput;
@@ -584,6 +586,7 @@ impl Panel for ProjectPanel {
                 "project-content",
                 content_items,
                 &root,
+                None,
                 icons,
                 icon_size,
                 content_scroll_id,
@@ -1023,7 +1026,14 @@ fn row_context_menu(
                 }));
             }
         };
-        if let Some(picked) = browser_menu::items(ui, project, external, &targets, tag_ui) {
+        if let Some(picked) = browser_menu::items(
+            ui,
+            project,
+            external,
+            &targets,
+            BrowserMenuCapabilities::EDITABLE,
+            tag_ui,
+        ) {
             command = Some(picked);
         }
     });
@@ -5757,6 +5767,41 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "Harbor Kit"),
             "turning it back on restores the Library hits: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn library_search_hit_tooltips_name_their_library() {
+        let mut harness = ProjectHarness::content_fixture();
+        install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[("materials/brick.mat", "material", &["CombatSystem/Buffer"])],
+        );
+        harness.ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let _ = harness.type_search("brick");
+        let _ = harness.frame_output(Vec::new());
+        let cell = harness
+            .content_text_rect("brick")
+            .expect("the Library hit cell is painted");
+        let mut texts = harness.painted_text(vec![Event::PointerMoved(cell.center())]);
+        for _ in 0..10 {
+            if texts
+                .iter()
+                .any(|text| text.contains("Library: Harbor Kit"))
+            {
+                break;
+            }
+            texts = harness.painted_text(Vec::new());
+        }
+        assert!(
+            texts.iter().any(|text| {
+                text.contains("Library: Harbor Kit") && text.contains("Tags\nCombatSystem / Buffer")
+            }),
+            "a cross-library search hit names its Library ahead of its Tags: {texts:?}"
         );
     }
 

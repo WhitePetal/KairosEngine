@@ -15,3 +15,6 @@
 # project data. Shared libraries belong in kairos.libraries.toml instead.
 /Library/asset_libraries.toml
 /Library/.asset_libraries.toml.tmp
+# Asset Library Git caches, metadata snapshots and content-addressed blobs are
+# disposable machine-local caches, never project source.
+/Library/asset_libraries/

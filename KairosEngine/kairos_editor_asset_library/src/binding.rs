@@ -62,6 +62,120 @@ impl LibraryBinding {
             source: LibrarySource::Local { path: path.into() },
         }
     }
+
+    /// A binding to a Git repository, validating the URL and optional reference
+    /// as they would be written into a shared binding file.
+    pub fn git(
+        id: LibraryId,
+        url: impl Into<String>,
+        reference: Option<String>,
+    ) -> Result<Self, String> {
+        let mut url = url.into();
+        validate_git_url(&url)?;
+        url = url.trim().to_owned();
+        let reference = reference
+            .map(|reference| reference.trim().to_owned())
+            .filter(|reference| !reference.is_empty());
+        if let Some(reference) = reference.as_deref() {
+            validate_git_reference(reference)?;
+        }
+        Ok(Self {
+            id,
+            source: LibrarySource::Git { url, reference },
+        })
+    }
+}
+
+/// Checks a Git repository URL before it is written into a project binding.
+///
+/// Authentication belongs to Git's own configuration (credential helper, SSH
+/// agent), never to a committed binding file. HTTP(S)/Git URL userinfo is
+/// refused because it commonly carries a token or password. An `ssh://` URL may
+/// name its SSH user (`ssh://git@host/...`), but still rejects a password in
+/// the authority. SCP-like addresses (`git@host:owner/repo.git`), local paths
+/// and `file://` URLs stay valid.
+pub fn validate_git_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(String::from("Git repository URL cannot be empty"));
+    }
+    if url.chars().any(char::is_control) {
+        return Err(String::from(
+            "Git repository URL cannot contain control characters or newlines",
+        ));
+    }
+    if url.starts_with('-') {
+        return Err(String::from("Git repository URL cannot start with '-'"));
+    }
+    if let Some((scheme, after_scheme)) = url.split_once("://") {
+        let authority_end = after_scheme
+            .find(|character| matches!(character, '/' | '?' | '#'))
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        let ssh_user_only = scheme.eq_ignore_ascii_case("ssh")
+            && authority
+                .rsplit_once('@')
+                .is_some_and(|(userinfo, _)| !userinfo.contains(':'));
+        if authority.contains('@') && !ssh_user_only {
+            return Err(String::from(
+                "Git repository URL must not include credentials in its authority; \
+                 Git handles authentication",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks an optional Git branch, tag or commit reference.
+///
+/// This is the common subset of `git check-ref-format` plus raw commit ids:
+/// an empty string is allowed here because callers treat it as "remote default
+/// branch", while a non-empty reference must not look like an option or contain
+/// revision syntax that changes what is fetched.
+pub fn validate_git_reference(reference: &str) -> Result<(), String> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return Ok(());
+    }
+    if reference.chars().any(char::is_control) {
+        return Err(String::from(
+            "Git reference cannot contain control characters or newlines",
+        ));
+    }
+    if reference.chars().any(char::is_whitespace) {
+        return Err(String::from("Git reference cannot contain whitespace"));
+    }
+    if reference == "@" {
+        return Err(String::from("Git reference cannot be '@'"));
+    }
+    if reference.starts_with(['-', '+', '/']) || reference.ends_with(['-', '+', '/', '.']) {
+        return Err(String::from(
+            "Git reference cannot start with '-', '+', '/' or end with '-', '+', '/', '.'",
+        ));
+    }
+    if reference.ends_with(".lock") {
+        return Err(String::from("Git reference cannot end with '.lock'"));
+    }
+    if reference.contains("..")
+        || reference.contains("@{")
+        || reference.contains("//")
+        || reference
+            .chars()
+            .any(|character| matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+    {
+        return Err(String::from(
+            "Git reference contains invalid revision or ref syntax",
+        ));
+    }
+    if reference
+        .split('/')
+        .any(|component| component.is_empty() || component.starts_with('.'))
+    {
+        return Err(String::from(
+            "Git reference path components cannot be empty or start with '.'",
+        ));
+    }
+    Ok(())
 }
 
 /// Which binding file a declaration came from.
@@ -315,5 +429,120 @@ mod tests {
         assert_eq!(merged.bindings.len(), 1);
         assert_eq!(merged.bindings[0].0, BindingScope::Local);
         assert_eq!(merged.bindings[0].1.id, id(2));
+    }
+
+    #[test]
+    fn git_url_validation_accepts_remote_forms_but_refuses_credentials_and_options() {
+        for valid in [
+            "https://github.com/WhitePetal/Kairos-Harbor-Kit.git",
+            "ssh://git.example.com/art/harbor-kit.git",
+            "ssh://git@github.com/WhitePetal/Kairos-Harbor-Kit.git",
+            "file:///tmp/harbor-kit",
+            "git@github.com:WhitePetal/Kairos-Harbor-Kit.git",
+            "/tmp/harbor-kit",
+            r"C:\Libraries\Harbor Kit",
+            "  https://example.com/art/kit.git  ",
+        ] {
+            assert_eq!(validate_git_url(valid), Ok(()), "{valid:?}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            "--upload-pack=evil",
+            "https://user:secret@example.com/art/kit.git",
+            "https://token@example.com/art/kit.git",
+            "ssh://git:secret@example.com/art/kit.git",
+            "https://example.com/art/kit.git\n--upload-pack=evil",
+            "https://example.com/art/\tkit.git",
+        ] {
+            let error = validate_git_url(invalid).expect_err("must be refused");
+            assert!(!error.is_empty(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn git_reference_validation_accepts_branches_tags_and_commit_ids() {
+        for valid in [
+            "",
+            "   ",
+            "main",
+            "v1",
+            "release/1.0",
+            "feature/remote-libraries",
+            "0123456789abcdef0123456789abcdef01234567",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert_eq!(validate_git_reference(valid), Ok(()), "{valid:?}");
+        }
+        for invalid in [
+            "--upload-pack=evil",
+            "-main",
+            "+main",
+            "/main",
+            "main/",
+            "main-",
+            "main+",
+            "main.",
+            "release//1.0",
+            "release/./1.0",
+            ".hidden",
+            "has space",
+            "has\ttab",
+            "has\nnewline",
+            "@",
+            "main..next",
+            "main@{1}",
+            "bad~ref",
+            "bad^ref",
+            "bad:ref",
+            "bad?ref",
+            "bad*ref",
+            "bad[ref",
+            r"bad\ref",
+            "main.lock",
+        ] {
+            let error = validate_git_reference(invalid).expect_err("must be refused");
+            assert!(!error.is_empty(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn git_binding_constructor_trims_and_normalises_the_optional_reference() {
+        let binding = LibraryBinding::git(
+            id(1),
+            "  https://github.com/WhitePetal/Kairos-Harbor-Kit.git  ",
+            Some("  main  ".into()),
+        )
+        .expect("valid Git binding");
+        assert_eq!(
+            binding.source,
+            LibrarySource::Git {
+                url: "https://github.com/WhitePetal/Kairos-Harbor-Kit.git".into(),
+                reference: Some("main".into()),
+            }
+        );
+
+        let default_reference = LibraryBinding::git(
+            id(2),
+            "git@github.com:WhitePetal/Kairo-Harbor-Kit.git",
+            Some("  ".into()),
+        )
+        .expect("empty reference means the remote default branch");
+        assert!(matches!(
+            default_reference.source,
+            LibrarySource::Git {
+                reference: None,
+                ..
+            }
+        ));
+        assert!(LibraryBinding::git(id(3), " ", None).is_err());
+        assert!(
+            LibraryBinding::git(
+                id(4),
+                "https://example.com/kit.git",
+                Some("bad..ref".into())
+            )
+            .is_err()
+        );
     }
 }

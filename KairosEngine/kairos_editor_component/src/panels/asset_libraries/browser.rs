@@ -1,11 +1,14 @@
-//! The embedded, Project-panel-shaped browser for one local Asset Library.
+//! The embedded, Project-panel-shaped browser for one Asset Library.
 //!
 //! It browses the **content root** (the same paths the scan/index use), not
 //! the library's manifest/index/icon. The library snapshot is the data source:
 //! the tree is a pure projection of `snapshot.files` + `snapshot.directories`,
 //! and search runs through the Project panel's own query engine over that
-//! tree. File operations leave through [`UiOut`] as Asset Libraries actions;
-//! this module never touches the file system.
+//! tree. A local library is editable: file operations leave through [`UiOut`]
+//! as Asset Libraries actions, and this module never touches the file system.
+//! A Git library is browsed read-only from its metadata snapshot; content is
+//! not fetched while browsing, so open, reveal, tag writing, create, rename,
+//! delete, move and drag-out are not offered.
 //!
 //! The view state is deliberately local to the Asset Libraries panel, like the
 //! manager's selected library: closing the tab forgets it. A successful
@@ -16,7 +19,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use egui::{Color32, CornerRadius, Pos2, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2};
 use kairos_editor_asset_library::{
     LibraryId, LibraryPath, LibraryRevision, LibrarySnapshot, LibrarySource,
 };
@@ -35,7 +38,9 @@ use kairos_editor_widgets::tree::{TreeOutput, TreeView};
 use crate::frame::{Frame, UiOut};
 use crate::panels::project::browser_drag::{self, DragAdvance, DragMove, MoveBlockedDialog};
 use crate::panels::project::browser_keyboard;
-use crate::panels::project::browser_menu::{self, BrowserMenuCommand, BrowserMenuTargets};
+use crate::panels::project::browser_menu::{
+    self, BrowserMenuCapabilities, BrowserMenuCommand, BrowserMenuTargets,
+};
 use crate::panels::project::browser_shell::{self, BrowserLayout};
 use crate::panels::project::browser_zoom::{ZoomControl, ZoomSink, zoom_slider_rect};
 use crate::panels::project::content::{self, ContentOutput, SearchScopeTab};
@@ -54,6 +59,14 @@ const DELETE_BUTTONS: [ModalButton<'static>; 2] = [
     ModalButton::new("Cancel", ModalRole::Default),
     ModalButton::new("Delete", ModalRole::Danger),
 ];
+
+/// The status-bar explanation for a file action that would need downloaded
+/// content in a read-only remote browser.
+const REMOTE_CONTENT_NOT_CACHED: &str =
+    "Remote file content is not cached; only the metadata index is available.";
+
+/// The status-bar explanation for a write command attempted on a Git library.
+const GIT_LIBRARY_READ_ONLY: &str = "This Git library is read-only.";
 
 const SEARCH_SCOPES: [SearchScopeTab; 2] = [
     SearchScopeTab {
@@ -110,6 +123,7 @@ fn apply_key_outcome_browser(
     model: &mut ProjectState,
     library: LibraryId,
     outcome: browser_keyboard::BrowserKeyOutcome,
+    read_only: bool,
     rename: &mut Option<RenameEdit>,
     delete_confirm: &mut Option<DeleteDialog>,
     status_error: &mut Option<String>,
@@ -136,20 +150,32 @@ fn apply_key_outcome_browser(
     }
     if let Some(path) = open_file {
         *status_error = None;
-        out.push(Action::AssetLibraries(
-            AssetLibrariesAction::OpenRequested { library, path },
-        ));
+        if read_only {
+            *status_error = Some(String::from(REMOTE_CONTENT_NOT_CACHED));
+        } else {
+            out.push(Action::AssetLibraries(
+                AssetLibrariesAction::OpenRequested { library, path },
+            ));
+        }
     }
     if let Some(intent) = rename_intent
         && let Some(node) = model.tree.get(&intent.path)
     {
-        *rename = Some(RenameEdit::for_node(node, intent.pane));
+        if read_only {
+            *status_error = Some(String::from(GIT_LIBRARY_READ_ONLY));
+        } else {
+            *rename = Some(RenameEdit::for_node(node, intent.pane));
+        }
     }
     if let Some(paths) = delete {
-        *delete_confirm = Some(DeleteDialog {
-            paths,
-            offset: Vec2::ZERO,
-        });
+        if read_only {
+            *status_error = Some(String::from(GIT_LIBRARY_READ_ONLY));
+        } else {
+            *delete_confirm = Some(DeleteDialog {
+                paths,
+                offset: Vec2::ZERO,
+            });
+        }
     }
 }
 
@@ -185,6 +211,9 @@ enum BrowserCommand {
 /// One embedded library browser, kept alive with the Asset Libraries panel.
 pub(crate) struct LibraryBrowser {
     active: Option<LibraryId>,
+    /// True for a Git binding: the snapshot is browsable, but its file contents
+    /// are not local, so every mutating or content-opening command is omitted.
+    read_only: bool,
     /// A synthetic ProjectState so the Project panel's pure tree/search/row
     /// projections can be reused without exposing any project action or tree.
     model: ProjectState,
@@ -214,6 +243,7 @@ impl Default for LibraryBrowser {
     fn default() -> Self {
         Self {
             active: None,
+            read_only: false,
             model: ProjectState::default(),
             revision: None,
             directories: Vec::new(),
@@ -240,10 +270,17 @@ impl Default for LibraryBrowser {
 }
 
 impl LibraryBrowser {
-    fn reset(&mut self, library: LibraryId, snapshot: &LibrarySnapshot, root: PathBuf) {
+    fn reset(
+        &mut self,
+        library: LibraryId,
+        snapshot: &LibrarySnapshot,
+        root: PathBuf,
+        read_only: bool,
+    ) {
         let mut model = ProjectState::at(root);
         model.name = snapshot.manifest.name.clone();
         self.active = Some(library);
+        self.read_only = read_only;
         self.model = model;
         self.revision = None;
         self.directories.clear();
@@ -269,8 +306,8 @@ impl LibraryBrowser {
 
     /// Make the browser's synthetic ProjectState match this library binding.
     ///
-    /// Returns `false` when the selected binding is not a local library with a
-    /// snapshot: the caller then keeps showing the manager's own detail area.
+    /// Returns `false` when the selected binding has no snapshot: the caller
+    /// then keeps showing the manager's own detail area.
     fn prepare(
         &mut self,
         row: &LibraryBindingState,
@@ -280,18 +317,26 @@ impl LibraryBrowser {
         let Some(snapshot) = row.snapshot.as_ref() else {
             return false;
         };
-        let LibrarySource::Local { path } = &row.binding.source else {
-            return false;
+        let (content_root, read_only) = match &row.binding.source {
+            LibrarySource::Local { path } => {
+                let library_root = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    project_root.join(path)
+                };
+                (
+                    library_root.join(snapshot.manifest.content_root.as_path()),
+                    false,
+                )
+            }
+            // A Git library has no local content root while browsing. The
+            // synthetic model only projects the metadata snapshot; every path
+            // that would read this root is disabled by `read_only`.
+            LibrarySource::Git { .. } => (PathBuf::new(), true),
         };
-        let library_root = if path.is_absolute() {
-            path.clone()
-        } else {
-            project_root.join(path)
-        };
-        let content_root = library_root.join(snapshot.manifest.content_root.as_path());
 
-        if self.active != Some(row.binding.id) {
-            self.reset(row.binding.id, snapshot, content_root.clone());
+        if self.active != Some(row.binding.id) || self.read_only != read_only {
+            self.reset(row.binding.id, snapshot, content_root.clone(), read_only);
         } else {
             self.model.root = content_root;
             self.model.name.clone_from(&snapshot.manifest.name);
@@ -517,6 +562,7 @@ impl LibraryBrowser {
         // vertical item spacing would leave a strip of page background between
         // them and break the browser group into separate pieces.
         ui.spacing_mut().item_spacing.y = 0.0;
+        let read_only = self.read_only;
         let search_id = ui.make_persistent_id("asset-libraries-browser-search");
         let modal_owner = self.menu.is_some()
             || self.rename.is_some()
@@ -531,7 +577,7 @@ impl LibraryBrowser {
 
         // Toolbar.
         let mut command = None;
-        self.toolbar(ui, style, &mut command);
+        self.toolbar(ui, style, &mut command, read_only);
         if let Some(command) = command {
             self.apply_command(command, row, out);
         }
@@ -580,6 +626,7 @@ impl LibraryBrowser {
                 &mut self.model,
                 row.binding.id,
                 outcome,
+                read_only,
                 &mut self.rename,
                 &mut self.delete_confirm,
                 &mut self.status_error,
@@ -598,6 +645,7 @@ impl LibraryBrowser {
                 &mut self.model,
                 row.binding.id,
                 outcome,
+                read_only,
                 &mut self.rename,
                 &mut self.delete_confirm,
                 &mut self.status_error,
@@ -608,6 +656,7 @@ impl LibraryBrowser {
         let reveal = self.search.take_reveal(&self.model, content_items);
         let scroll_id = reveal.tree;
         let reveal_scroll = reveal.content;
+        let library_name = self.model.name.clone();
         let icon_size = self
             .zoom
             .preview_icon_size(self.model.view.content_icon_size);
@@ -618,6 +667,8 @@ impl LibraryBrowser {
         let ctx = ui.ctx().clone();
         let thumbnails =
             move |root: &str, relative: &str| host.project_thumbnail(&ctx, root, relative);
+        let thumbnail_sink: Option<&dyn Fn(&str, &str) -> Option<egui::TextureId>> =
+            if read_only { None } else { Some(&thumbnails) };
         let type_icon_paths: Vec<(&'static str, String)> = self
             .model
             .file_types
@@ -634,7 +685,7 @@ impl LibraryBrowser {
             folder_open: &style.icons.folder_open,
             file: &style.icons.file,
             types: &type_icons,
-            thumbnails: Some(&thumbnails),
+            thumbnails: thumbnail_sink,
         };
         let tree_editing = self
             .rename
@@ -655,7 +706,7 @@ impl LibraryBrowser {
             tree_style.bg = Color32::TRANSPARENT;
             let mut view =
                 TreeView::new("asset-libraries-browser-tree", row_ids, &tree_style, |id| {
-                    rows::row_with_tags(
+                    rows::row_with_tags_and_library(
                         &self.model.tree,
                         &self.model.view,
                         &self.model.file_types,
@@ -663,6 +714,7 @@ impl LibraryBrowser {
                         icons,
                         id,
                         &self.model.tags.index,
+                        Some(library_name.as_str()),
                     )
                     .unwrap_or_else(rows::missing_row)
                 });
@@ -684,8 +736,9 @@ impl LibraryBrowser {
 
         // Apply tree pointer actions through the same gestures the Project
         // panel uses: a click selects (Shift extends, Ctrl/Cmd toggles), a
-        // chevron toggles expansion, and a double-click on a folder
-        // navigates. Files have no in-editor open action in this browser yet.
+        // chevron toggles expansion, and a double-click on a folder navigates.
+        // A local file opens; a remote file only explains that its bytes are
+        // not cached.
         if let Some(id) = tree_output.expander_toggled
             && let Some(node) = self.model.tree.node(id)
             && node.is_folder()
@@ -702,12 +755,16 @@ impl LibraryBrowser {
                     self.status_error = None;
                 } else {
                     self.status_error = None;
-                    out.push(Action::AssetLibraries(
-                        AssetLibrariesAction::OpenRequested {
-                            library: row.binding.id,
-                            path,
-                        },
-                    ));
+                    if read_only {
+                        self.status_error = Some(String::from(REMOTE_CONTENT_NOT_CACHED));
+                    } else {
+                        out.push(Action::AssetLibraries(
+                            AssetLibrariesAction::OpenRequested {
+                                library: row.binding.id,
+                                path,
+                            },
+                        ));
+                    }
                 }
             }
         } else if let Some(id) = tree_output.clicked
@@ -743,7 +800,7 @@ impl LibraryBrowser {
 
         // Content pane: the shared header (breadcrumb normally, the library's
         // two search scopes while searching), content body and grid.
-        let content_drag_active = drag_in_flight || tree_output.dragging;
+        let content_drag_active = !read_only && (drag_in_flight || tree_output.dragging);
         let content_highlight = self
             .drag
             .as_ref()
@@ -769,6 +826,7 @@ impl LibraryBrowser {
                 "asset-libraries-browser-content",
                 content_items,
                 &root_string,
+                Some(library_name.as_str()),
                 icons,
                 icon_size,
                 reveal_scroll,
@@ -804,12 +862,16 @@ impl LibraryBrowser {
                     self.status_error = None;
                 } else {
                     self.status_error = None;
-                    out.push(Action::AssetLibraries(
-                        AssetLibrariesAction::OpenRequested {
-                            library: row.binding.id,
-                            path,
-                        },
-                    ));
+                    if read_only {
+                        self.status_error = Some(String::from(REMOTE_CONTENT_NOT_CACHED));
+                    } else {
+                        out.push(Action::AssetLibraries(
+                            AssetLibrariesAction::OpenRequested {
+                                library: row.binding.id,
+                                path,
+                            },
+                        ));
+                    }
                 }
             }
         } else if let Some(id) = content_output.clicked
@@ -842,70 +904,79 @@ impl LibraryBrowser {
             });
         }
         if content_output.background_secondary_clicked {
-            self.menu = Some(BrowserMenu {
-                path: active_directory(&self.model),
-                pos: content_output.secondary_pos.unwrap_or(area_center(ui)),
-                open: true,
-                pane: Pane::Content,
-                background: true,
-            });
+            let directory = active_directory(&self.model);
+            // At the read-only library's root there is no path to copy and no
+            // command to run, so do not open an empty popup.
+            if !read_only || !directory.is_root() {
+                self.menu = Some(BrowserMenu {
+                    path: directory,
+                    pos: content_output.secondary_pos.unwrap_or(area_center(ui)),
+                    open: true,
+                    pane: Pane::Content,
+                    background: true,
+                });
+            }
         }
 
-        let advance = browser_drag::advance(
-            ui,
-            &self.model,
-            style,
-            &frame.state.project.root,
-            browser_drag::PaneDrag::from_tree(&tree_output),
-            browser_drag::PaneDrag::from_content(&content_output),
-            &mut self.drag,
-        );
-        match advance {
-            DragAdvance::None => {}
-            DragAdvance::Move { paths, target } => {
-                if row.scanning {
-                    self.status_error =
-                        Some(String::from("wait for the current library scan to finish"));
-                } else {
-                    let moved: Vec<RelPath> = paths
-                        .iter()
-                        .filter_map(|path| target.child(path.name()).ok())
-                        .collect();
-                    if !moved.is_empty() {
-                        self.pending_move = Some(PendingMove {
-                            paths: moved,
-                            target: target.clone(),
-                            generation: row.generation,
-                        });
+        // A read-only remote browser consumes no drag: neither a move inside
+        // the library nor a native drag-out of content that is not local.
+        if !read_only {
+            let advance = browser_drag::advance(
+                ui,
+                &self.model,
+                style,
+                &frame.state.project.root,
+                browser_drag::PaneDrag::from_tree(&tree_output),
+                browser_drag::PaneDrag::from_content(&content_output),
+                &mut self.drag,
+            );
+            match advance {
+                DragAdvance::None => {}
+                DragAdvance::Move { paths, target } => {
+                    if row.scanning {
+                        self.status_error =
+                            Some(String::from("wait for the current library scan to finish"));
+                    } else {
+                        let moved: Vec<RelPath> = paths
+                            .iter()
+                            .filter_map(|path| target.child(path.name()).ok())
+                            .collect();
+                        if !moved.is_empty() {
+                            self.pending_move = Some(PendingMove {
+                                paths: moved,
+                                target: target.clone(),
+                                generation: row.generation,
+                            });
+                        }
+                        self.status_error = None;
+                        out.push(Action::AssetLibraries(
+                            AssetLibrariesAction::MoveEntriesRequested {
+                                library: row.binding.id,
+                                paths,
+                                target,
+                            },
+                        ));
                     }
-                    self.status_error = None;
+                }
+                DragAdvance::Blocked { path, target } => {
+                    self.move_blocked = Some(MoveBlockedDialog {
+                        path,
+                        target,
+                        offset: Vec2::ZERO,
+                    });
+                }
+                DragAdvance::DragOut {
+                    paths,
+                    preview_icon,
+                } => {
                     out.push(Action::AssetLibraries(
-                        AssetLibrariesAction::MoveEntriesRequested {
+                        AssetLibrariesAction::DragOutRequested {
                             library: row.binding.id,
                             paths,
-                            target,
+                            preview_icon,
                         },
                     ));
                 }
-            }
-            DragAdvance::Blocked { path, target } => {
-                self.move_blocked = Some(MoveBlockedDialog {
-                    path,
-                    target,
-                    offset: Vec2::ZERO,
-                });
-            }
-            DragAdvance::DragOut {
-                paths,
-                preview_icon,
-            } => {
-                out.push(Action::AssetLibraries(
-                    AssetLibrariesAction::DragOutRequested {
-                        library: row.binding.id,
-                        paths,
-                        preview_icon,
-                    },
-                ));
             }
         }
 
@@ -950,6 +1021,9 @@ impl LibraryBrowser {
         if self.model.tree.truncated() {
             left.push_str(" · truncated");
         }
+        if read_only {
+            left.push_str(" · read-only");
+        }
         let error = self
             .status_error
             .as_deref()
@@ -981,36 +1055,57 @@ impl LibraryBrowser {
         }
 
         self.menu(ui, row, &frame.state.external_launchers, out);
-        self.delete_dialog(ui, frame, out);
-        browser_drag::move_blocked_dialog(
-            ui,
-            frame,
-            "asset-libraries-browser-move-blocked",
-            &mut self.move_blocked,
-        );
+        if !read_only {
+            self.delete_dialog(ui, frame, out);
+            browser_drag::move_blocked_dialog(
+                ui,
+                frame,
+                "asset-libraries-browser-move-blocked",
+                &mut self.move_blocked,
+            );
+        }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, style: &ProjectStyle, command: &mut Option<BrowserCommand>) {
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        style: &ProjectStyle,
+        command: &mut Option<BrowserCommand>,
+        read_only: bool,
+    ) {
         let row = toolbar::toolbar_band(ui, style);
         let painter = ui.painter().clone();
         let directory = active_directory(&self.model);
         let create_rect = toolbar::toolbar_create_rect(row, style);
-        if let Some(choice) = toolbar::create_button(
-            ui,
-            style,
-            "asset-libraries-browser-create",
-            create_rect,
-            self.model.file_types.create_entries(),
-            &directory,
-        ) {
-            *command = Some(BrowserCommand::Create(choice));
+        if read_only {
+            ui.painter().text(
+                pos2(
+                    create_rect.left() + toolbar::TOOLBAR_EDGE_PAD,
+                    create_rect.center().y,
+                ),
+                egui::Align2::LEFT_CENTER,
+                "Read-only",
+                egui::FontId::proportional(style.row_text_size),
+                style.toolbar_text.to_egui(),
+            );
+        } else {
+            if let Some(choice) = toolbar::create_button(
+                ui,
+                style,
+                "asset-libraries-browser-create",
+                create_rect,
+                self.model.file_types.create_entries(),
+                &directory,
+            ) {
+                *command = Some(BrowserCommand::Create(choice));
+            }
+            let _ = toolbar::toolbar_separator(
+                &painter,
+                row,
+                style,
+                create_rect.right() + toolbar::TOOLBAR_RULE_GAP,
+            );
         }
-        let _ = toolbar::toolbar_separator(
-            &painter,
-            row,
-            style,
-            create_rect.right() + toolbar::TOOLBAR_RULE_GAP,
-        );
 
         if toolbar::hidden_files_toggle(
             ui,
@@ -1037,6 +1132,10 @@ impl LibraryBrowser {
     ) {
         match command {
             BrowserCommand::Create(choice) => {
+                if self.read_only {
+                    self.status_error = Some(String::from(GIT_LIBRARY_READ_ONLY));
+                    return;
+                }
                 if row.scanning {
                     self.status_error =
                         Some(String::from("wait for the current library scan to finish"));
@@ -1054,6 +1153,10 @@ impl LibraryBrowser {
         pane: Pane,
         out: &mut UiOut,
     ) {
+        if self.read_only {
+            self.status_error = Some(String::from(GIT_LIBRARY_READ_ONLY));
+            return;
+        }
         let toolbar::CreateChoice {
             parent,
             name: default_stem,
@@ -1118,6 +1221,15 @@ impl LibraryBrowser {
         background: bool,
         out: &mut UiOut,
     ) {
+        if self.read_only
+            && !matches!(
+                &command,
+                BrowserMenuCommand::Open { .. } | BrowserMenuCommand::CopyPath { .. }
+            )
+        {
+            self.status_error = Some(String::from(GIT_LIBRARY_READ_ONLY));
+            return;
+        }
         if row.scanning
             && matches!(
                 &command,
@@ -1138,6 +1250,8 @@ impl LibraryBrowser {
                     let path = only.clone();
                     self.model.navigate(&path);
                     self.status_error = None;
+                } else if self.read_only {
+                    self.status_error = Some(String::from(REMOTE_CONTENT_NOT_CACHED));
                 } else {
                     for path in targets {
                         if self
@@ -1207,6 +1321,11 @@ impl LibraryBrowser {
     }
 
     fn commit_rename(&mut self, row: &LibraryBindingState, out: &mut UiOut) {
+        if self.read_only {
+            self.rename = None;
+            self.status_error = Some(String::from(GIT_LIBRARY_READ_ONLY));
+            return;
+        }
         if row.scanning {
             self.status_error = Some(String::from("wait for the current library scan to finish"));
             return;
@@ -1294,6 +1413,12 @@ impl LibraryBrowser {
         let mut open = menu_state.open;
         let menu_style = browser_menu::menu_style();
         let tag_targets = targets.tag_targets.clone();
+        let read_only = self.read_only;
+        let capabilities = if read_only {
+            BrowserMenuCapabilities::REMOTE_READ_ONLY
+        } else {
+            BrowserMenuCapabilities::EDITABLE
+        };
         let _ = menu::context_menu(
             ui,
             &menu_style,
@@ -1302,7 +1427,7 @@ impl LibraryBrowser {
             &mut open,
             |ui| {
                 let tag_ui = |ui: &mut Ui| {
-                    if tag_targets.is_empty() {
+                    if read_only || tag_targets.is_empty() {
                         return;
                     }
                     let all_tags = self.model.tags.index.all_tags();
@@ -1331,7 +1456,7 @@ impl LibraryBrowser {
                     }
                 };
                 if let Some(picked) =
-                    browser_menu::items(ui, &self.model, external, &targets, tag_ui)
+                    browser_menu::items(ui, &self.model, external, &targets, capabilities, tag_ui)
                 {
                     command = Some(picked);
                 }
@@ -1350,6 +1475,10 @@ impl LibraryBrowser {
     }
 
     fn delete_dialog(&mut self, ui: &mut Ui, frame: &Frame, out: &mut UiOut) {
+        if self.read_only {
+            self.delete_confirm = None;
+            return;
+        }
         let Some(dialog) = self.delete_confirm.as_mut() else {
             return;
         };
@@ -1428,6 +1557,14 @@ impl LibraryBrowser {
 
     pub(crate) fn test_drag_in_flight(&self) -> bool {
         self.drag.is_some()
+    }
+
+    pub(crate) fn test_is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) fn test_status_error(&self) -> Option<&str> {
+        self.status_error.as_deref()
     }
 
     pub(crate) fn test_rename_buffer(&self) -> Option<&str> {

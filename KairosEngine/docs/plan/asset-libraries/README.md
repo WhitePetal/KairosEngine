@@ -18,6 +18,31 @@
 > 支持单击选中并高亮（不进入项目树/项目选择）；双击 Import、右键 Import/Reveal/Copy
 > Path 等动作留给 M3 Import 一起接。落点见 §8.1–§8.3、§9 与 §11 的 M2。
 >
+> **Git 远程库只读来源（M5 第一段，2026-12-27 已落地）**：`Add Git Repository…` 以
+> 项目共享绑定写入 `kairos.libraries.toml`。绑定/Refresh 通过裸的 blobless Git 缓存
+> 仓库只取 `kairos.library.toml` 与 `kairos.library.index`，不 checkout、不拉资产内容；
+> 远端索引由纯域 `snapshot_from_index` 重新检查类型契约、digest、文件记录、依赖闭包、
+> GUID 与 source family，不直接相信索引里的 `importable`。`LibraryRevision` 是解析后的
+> commit；默认取远端默认分支，`reference` 可钉 branch/tag/commit。缓存位于
+> `Library/asset_libraries/git/<LibraryId>/`（已忽略），刷新失败或重启离线时回退到上次
+> 成功快照并标「未更新」；同一 `LibraryId` 的清单变化仍按 `IdentityMismatch` 丢弃旧快照。
+> 内容取回原语已实现：按固定 commit 只取单个 blob，按索引的文件摘要校验后进入
+> `Library/asset_libraries/blobs/<digest>`，供 M3 Import 使用。Git 库只读；M3 Import、
+> M4 Update/Publish 与 Git 发布/推送仍未接入，因此本节不把完整 M5 标为完成。
+> 2026-12-28 起，快照可用的 Git 库也显示只读 Library Browser：目录树、网格、搜索、
+> 选择、隐藏文件眼睛与 Copy Path 可用；工具栏不画 Create，右键菜单不提供
+> Create/Rename/Delete/Tag/Reveal/Open With 与文件 Open，拖拽移动/拖出以及快捷键
+> 重命名/删除/打开都被禁用并说明原因。未取回的远端内容不能在浏览器打开。
+> 刷新期间（本地与 Git 库）在库列表行和详情状态行绘制与 pending add 相同的动态
+> 进度条。Browser 内文件的 tooltip 与 ProjectPanel 跨库搜索命中的 tooltip 均以
+> `Library: <名称>` 标出所属库，原有 Tags 小节保留在空行之后。
+> 示例远库：[WhitePetal/Kairos-Harbor-Kit](https://github.com/WhitePetal/Kairos-Harbor-Kit)。
+> 添加流程是两步：先填 URL（含 SSH），后台 `git ls-remote` 取分支后选择分支再确认；
+> 点击 Add 后 `Libraries` 列表立即出现带动态进度条的占位条目，成功替换为真实库、
+> 失败移除并通过统一错误弹窗说明原因。占位条目不是绑定，不进入搜索或可编辑状态。
+> 2026-12-27 修订：示例远库使用独立的 `LibraryId`
+> （`927a771d-16a1-4d7b-a1e7-6094bfe0bf04`），可与本地 Harbor Kit 同时绑定。
+>
 > **本地库浏览器（2026-12-25，已落地）**：`Asset Libraries` 面板的 `Entries` 文本列表
 > 已替换为**内嵌的 ProjectPanel 风格 Library Browser**，不新增独立 Panel。按与用户
 > 对齐的范围，本轮做浏览、查找、创建、删除：搜索沿用 ProjectPanel 的语法与控件，
@@ -46,7 +71,8 @@
 > Libraries…`）是 Blender 式的单列可选列表 + 选中项详情，详情底部为内嵌的
 > ProjectPanel 风格 Library Browser（2026-12-25 起，见 §8.6）；`+` / `−` 是贴在列表
 > 右下角的两个相邻格子（同共享 List 控件），
-> `+` 菜单只有 `Add Local Library…` / `Create Local Library…`，`−` 只解除选中绑定；
+> `+` 菜单含 `Add Local Library…` / `Add Git Repository…` / `Create Local Library…`，
+> `−` 只解除选中绑定；
 > 绑定文件的读取问题、操作失败和扫描/索引错误用同一个明确的模态弹窗报告，不再在面板
 > 里塞警告行（输入框的即时校验仍在表单字段下）。
 > Refresh 在详情里。`Create Local Library…` 输入名称后选一个父目录，自动建
@@ -60,7 +86,9 @@
 > 是手动测试/调试 Asset Libraries 的小型本地库（11 条可导入条目 + 1 个
 > source family，索引 Fresh），通过项目共享绑定 `kairos.libraries.toml`
 > 的 `../asset-libraries/harbor-kit` 接入。改库内容后用它的 README 中的
-> `regenerate_example_library_index` 测试重建索引。
+> `regenerate_example_library_index` 测试重建索引。远程示例库是
+> [WhitePetal/Kairos-Harbor-Kit](https://github.com/WhitePetal/Kairos-Harbor-Kit)；
+> 它使用独立 `LibraryId`，可与本地示例同时绑定。
 >
 > **第三轮补充**：v1 仍不做代码模块 / Prefab 脚本组件，但把它们要用的依赖边、versioned
 > index、provider requirement 等扩展缝留在 §10.2；不预埋空实现。
@@ -835,8 +863,8 @@ Copy Path 等动作随 M3 Import 一起接入。
 - 单击树行选中并更新当前目录（文件 → 父目录），双击文件夹导航/清空搜索；
   Content 中单击只改选择。Ctrl/Cmd-click 与 Shift-click 走和 ProjectPanel 相同的
   选择手势（树行用可见行范围，Content 按自己的可见顺序）。文件双击打开、任意重命名、
-  拖拽移动与文件外部打开仍待后续轮次；键盘导航、缩放和双栏 reveal 已在 2026-12-27
-  Round 2 与 ProjectPanel 共享（见下）。
+  拖拽移动与文件外部打开在后续轮次落地（见下）；Git 只读模式不提供这些命令。键盘
+  导航、缩放和双栏 reveal 已在 2026-12-27 Round 2 与 ProjectPanel 共享（见下）。
 
 2026-12-27 搜索定位与交互共享修订：ProjectPanel 与 Library Browser 的搜索生命周期
 统一由 `project::SearchSession` 持有，查询文本/范围/解析缓存和 pending reveal 不再
@@ -883,6 +911,23 @@ target 解析、ghost 内容、`DragAdvance` 输出、Cannot Move 冲突弹窗�
 发出带真实 content-root 路径与预览图标的 `DragOutRequested`；宿主
 `AssetLibrariesEffect::DragOut` 由拥有窗口的 `EffectExecutor` 走与 ProjectPanel
 相同的原生拖放会话，失败进入 Asset Libraries notice。
+
+2026-12-28 远程只读 Browser：Git 绑定的快照同样投影到内嵌 Library Browser，但使用空
+的合成根，永远不读取本地 `content_root`，也不请求本地缩略图。工具栏在本地库的 Create
+位置显示 `Read-only`，状态栏计数后缀为 `read-only`；Create 菜单不绘制，右键菜单经
+共享 `BrowserMenuCapabilities` 只保留文件夹 Open 与 Copy Path，ProjectPanel 与本地库
+继续使用完整命令集。Create/Rename/Delete/Tag/Reveal/Open With 与文件 Open 在远程库
+不提供；F2、Delete、Enter 打开、双击文件、拖拽移动/拖出在只读模式下不发出任何写或
+打开动作，仅用状态栏提示只读或内容未缓存。仍待 M3/内容取回接入的是按需读取 blob 后的
+预览、打开与导入，而不是元数据浏览本身。
+
+2026-12-28 刷新与悬停反馈：`row.scanning` 为真时，库列表行与选中库详情中的扫描状态
+都会绘制同一条 `paint_indeterminate_progress` 不定进度条（列表行沿用 24 px 行底部
+进度条，内容整体上移 1 px，与 pending Git add 占位行一致）。`rows` 的文件行与内容单元
+新增 owning Library 参数，Browser 从所选快照的 manifest 名称传入，tooltip 顺序为
+文件名（网格模式）→ `Library: <名称>` → 原有 `Tags` 小节；ProjectPanel 跨库搜索命中
+`library_content_item` 同样把库名放进 tooltip，badge 不变。项目自身文件与文件夹不
+增加 Library 行。
 
 2026-12-25 反馈修订：浏览器外面套一层 `browser_group_*` 的深色圆角 frame（1 px
 outline + 3 px inset），把 toolbar、header、两栏和 status bar 收成一个视觉 group；

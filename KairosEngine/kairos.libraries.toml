@@ -6,3 +6,11 @@ id = "ffd2dea0-5003-4024-bf49-a40e1a290b56"
 [libraries.source]
 type = "local"
 path = "../asset-libraries/harbor-kit"
+
+[[libraries]]
+id = "927a771d-16a1-4d7b-a1e7-6094bfe0bf04"
+
+[libraries.source]
+type = "git"
+url = "git@github.com:WhitePetal/Kairos-Harbor-Kit.git"
+reference = "main"

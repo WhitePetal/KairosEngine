@@ -120,6 +120,21 @@ pub(crate) fn row_with_tags<'a>(
     id: NodeId,
     tags: &TagIndex,
 ) -> Option<TreeRow<'a>> {
+    row_with_tags_and_library(tree, view, types, root, icons, id, tags, None)
+}
+
+/// [`row_with_tags`] plus the owning Library's display name. The Library is
+/// shown in the hover tooltip of files (never folders), ahead of their Tags.
+pub(crate) fn row_with_tags_and_library<'a>(
+    tree: &'a ProjectTree,
+    view: &ProjectView,
+    types: &'a FileTypeRegistry,
+    root: &'a str,
+    icons: Icons<'a>,
+    id: NodeId,
+    tags: &TagIndex,
+    library: Option<&str>,
+) -> Option<TreeRow<'a>> {
     let node = tree.node(id)?;
     let path = &node.path;
     let name = node.name();
@@ -134,9 +149,14 @@ pub(crate) fn row_with_tags<'a>(
     Some(TreeRow {
         depth: depth(path),
         label: display_name(name, is_folder),
-        detail: (!is_folder)
-            .then(|| crate::panels::project::tag_menu::tooltip_detail(tags, path))
-            .flatten(),
+        detail: if is_folder {
+            None
+        } else {
+            file_tooltip_detail(
+                crate::panels::project::tag_menu::tooltip_detail(tags, path),
+                library,
+            )
+        },
         suffix: if is_folder { None } else { suffix(name) },
         icon,
         thumbnail,
@@ -175,11 +195,21 @@ pub(crate) fn content_item<'a>(
     icons: Icons<'a>,
     id: NodeId,
 ) -> Option<ContentGridItem<'a>> {
-    content_item_with_tags(tree, view, types, root, icons, id, &TagIndex::default())
+    content_item_with_tags_and_library(
+        tree,
+        view,
+        types,
+        root,
+        icons,
+        id,
+        &TagIndex::default(),
+        None,
+    )
 }
 
-/// [`content_item`] with the file Tag index used for the optional hover detail.
-pub(crate) fn content_item_with_tags<'a>(
+/// Widget props for a project-shaped content item, with its file Tag index and
+/// an optional owning Library display name for the hover detail.
+pub(crate) fn content_item_with_tags_and_library<'a>(
     tree: &'a ProjectTree,
     view: &'a ProjectView,
     types: &'a FileTypeRegistry,
@@ -187,6 +217,7 @@ pub(crate) fn content_item_with_tags<'a>(
     icons: Icons<'a>,
     id: NodeId,
     tags: &TagIndex,
+    library: Option<&str>,
 ) -> Option<ContentGridItem<'a>> {
     let node = tree.node(id)?;
     let path = &node.path;
@@ -205,9 +236,14 @@ pub(crate) fn content_item_with_tags<'a>(
         // file's visible label drops the extension (the list's suffix column
         // carries it only in list mode).
         tooltip: Some(name),
-        detail: (!is_folder)
-            .then(|| crate::panels::project::tag_menu::tooltip_detail(tags, path))
-            .flatten(),
+        detail: if is_folder {
+            None
+        } else {
+            file_tooltip_detail(
+                crate::panels::project::tag_menu::tooltip_detail(tags, path),
+                library,
+            )
+        },
         suffix: if is_folder { None } else { suffix(name) },
         icon,
         thumbnail,
@@ -237,12 +273,27 @@ pub(crate) fn library_content_item<'a>(
     ContentGridItem {
         label: display_name(name, false),
         tooltip: Some(path),
-        detail: crate::panels::project::tag_menu::tooltip_detail_from_tags(&hit.tags),
+        detail: file_tooltip_detail(
+            crate::panels::project::tag_menu::tooltip_detail_from_tags(&hit.tags),
+            Some(&hit.library_name),
+        ),
         suffix: suffix(name),
         icon: Some(icon),
         thumbnail: None,
         selected,
         badge: Some(hit.library_name.as_str()),
+    }
+}
+
+/// The hover detail of a file: optional owning Library first, then the Tags
+/// section, separated by a blank line so both stay readable.
+fn file_tooltip_detail(tags: Option<String>, library: Option<&str>) -> Option<String> {
+    let library = library.map(|name| format!("Library: {name}"));
+    match (library, tags) {
+        (Some(library), Some(tags)) => Some(format!("{library}\n\n{tags}")),
+        (Some(library), None) => Some(library),
+        (None, Some(tags)) => Some(tags),
+        (None, None) => None,
     }
 }
 
@@ -762,5 +813,81 @@ mod tests {
         assert!(cell("res").selected);
         assert!(!cell("Cargo.toml").selected);
         assert_eq!(cell("res/Suzanne.png").icon, Some("types/texture.png"));
+    }
+
+    #[test]
+    fn library_file_tooltips_prefix_the_library_and_keep_tags() {
+        let project = project();
+        let id = project.tree.find(&rel("res/readme.md")).expect("fixture");
+        let tags = TagIndex::from_records(
+            vec![(
+                rel("res/readme.md"),
+                vec![String::from("CombatSystem/Buffer")],
+            )],
+            1,
+        );
+        let expected = "Library: Harbor Kit\n\nTags\nCombatSystem / Buffer";
+        let row = row_with_tags_and_library(
+            &project.tree,
+            &project.view,
+            &project.file_types,
+            ROOT,
+            ICONS,
+            id,
+            &tags,
+            Some("Harbor Kit"),
+        )
+        .expect("tree row");
+        assert_eq!(row.detail.as_deref(), Some(expected));
+
+        let cell = content_item_with_tags_and_library(
+            &project.tree,
+            &project.view,
+            &project.file_types,
+            ROOT,
+            ICONS,
+            id,
+            &tags,
+            Some("Harbor Kit"),
+        )
+        .expect("content cell");
+        assert_eq!(cell.detail.as_deref(), Some(expected));
+        assert_eq!(
+            cell.tooltip,
+            Some("readme.md"),
+            "the grid tooltip still starts with the complete file name"
+        );
+
+        let folder = project.tree.find(&rel("res")).expect("fixture folder");
+        let folder_row = row_with_tags_and_library(
+            &project.tree,
+            &project.view,
+            &project.file_types,
+            ROOT,
+            ICONS,
+            folder,
+            &tags,
+            Some("Harbor Kit"),
+        )
+        .expect("folder row");
+        assert_eq!(folder_row.detail, None, "folders do not name a Library");
+
+        assert_eq!(
+            file_tooltip_detail(
+                Some(String::from("Tags\nCombatSystem / Buffer")),
+                Some("Harbor Kit")
+            )
+            .as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            file_tooltip_detail(None, Some("Harbor Kit")).as_deref(),
+            Some("Library: Harbor Kit")
+        );
+        assert_eq!(
+            file_tooltip_detail(Some(String::from("Tags\nA")), None).as_deref(),
+            Some("Tags\nA")
+        );
+        assert_eq!(file_tooltip_detail(None, None), None);
     }
 }

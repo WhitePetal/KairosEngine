@@ -1,6 +1,6 @@
 //! Asset Libraries manager: one selectable list of the libraries bound to this
-//! project, the detail of the selected library, and (for a local snapshot) its
-//! embedded ProjectPanel-shaped content browser.
+//! project, the detail of the selected library, and its embedded
+//! ProjectPanel-shaped content browser when a snapshot is available.
 //!
 //! The panel is a view over `EditorState::asset_libraries`; it never touches a
 //! library file. The list is one column on purpose (like Blender's Asset
@@ -8,23 +8,26 @@
 //! are the connected pair hanging under the list's right edge (the shared List
 //! widget's footer), and the area under the list always describes the selected
 //! library. The browser (see `browser.rs`) replaces the former read-only Entries
-//! text list: it browses `content_root` and requests local create/delete
-//! operations; the panel itself still never touches the file system. Binding an
-//! existing local folder or creating a new local library both go through the
-//! host. Refresh asks the host for a rescan, Remove deletes only the binding
-//! declaration — never library content — and the browser's own create/delete
-//! actions go through separate Asset Libraries effects.
+//! text list: it browses a library snapshot and, for local libraries, requests
+//! create/delete operations; the panel itself still never touches the file
+//! system. Binding an existing local folder or creating a new local library
+//! both go through the host. Refresh asks the host for a rescan, Remove deletes
+//! only the binding declaration — never library content — and the browser's own
+//! create/delete actions go through separate Asset Libraries effects.
 //!
 //! A row only labels its source (`Local` / `Git`); the detail pane's Binding
 //! row names the scope: `This machine` (`Library/asset_libraries.toml`) or
-//! `Project shared` (`kairos.libraries.toml`). Git bindings can appear (the
-//! binding files are shared) but their source is not enabled yet (M5); the row
-//! and the detail pane show why.
+//! `Project shared` (`kairos.libraries.toml`). Git bindings are added from a
+//! repository URL as a shared read-only source. Their snapshot gets the same
+//! browser in read-only mode: folders, search, selection and Copy Path work,
+//! while create/rename/delete/move/tag/reveal and opening uncached content are
+//! omitted. A Git add in flight is shown as a pending row after the real
+//! libraries until the host resolves it.
 //!
 //! # View state
 //!
-//! Selection, the neighbour to select after a removal, the Create Local Library
-//! dialog and the read/acknowledge state of the error alert are panel view
+//! Selection, the neighbour to select after a removal, the pending Git add
+//! selection, the Add Git dialog step and the read/acknowledge state of the error alert are panel view
 //! state. They are not in core: closing the tab deliberately forgets them. A
 //! selection whose LibraryId disappears falls back to the same position in the
 //! new list (or the last row when the list shrank). Errors are shown in that
@@ -48,16 +51,19 @@ use egui::{
     Align, Color32, CornerRadius, Id, Key, Layout, Margin, Rect, Response, Sense, Stroke, Ui,
     WidgetText, pos2, vec2,
 };
-use kairos_editor_asset_library::{BindingScope, LibraryId, LibrarySource};
+use kairos_editor_asset_library::{BindingScope, LibraryId, LibrarySource, validate_git_url};
 use kairos_editor_core::project::FileName;
-use kairos_editor_core::{Action, AssetLibrariesAction, AssetLibrariesState, LibraryBindingState};
-use kairos_editor_widgets::button::{Button, ButtonAlign};
+use kairos_editor_core::{
+    Action, AssetLibrariesAction, AssetLibrariesState, LibraryBindingState, PendingLibraryAdd,
+};
+use kairos_editor_widgets::button::{Button, ButtonAlign, ButtonStyle};
 use kairos_editor_widgets::color::ColorExt;
 use kairos_editor_widgets::divider::Divider;
-use kairos_editor_widgets::field::{ListChromeStyle, TextField};
+use kairos_editor_widgets::field::{FieldStyle, ListChromeStyle, TextField};
 use kairos_editor_widgets::menu;
 use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
 use kairos_editor_widgets::style::StyleFile;
+use kairos_editor_widgets::text::TextStyle;
 use kairos_editor_widgets::ui_image;
 
 use crate::frame::{Frame, UiOut};
@@ -77,6 +83,11 @@ fn row_id(library: LibraryId) -> Id {
     Id::unique(("kairos.asset-libraries.row", library))
 }
 
+/// Stable id of one pending Git add row: tests click the real row through it.
+fn pending_row_id(request: u64) -> Id {
+    Id::unique(("kairos.asset-libraries.pending-row", request))
+}
+
 /// Stable id of one library's Refresh button.
 fn refresh_button_id(library: LibraryId) -> Id {
     Id::unique(("kairos.asset-libraries.refresh", library))
@@ -92,10 +103,38 @@ fn create_name_id() -> Id {
     Id::unique("kairos.asset-libraries.create.name")
 }
 
+/// Stable id of the repository URL field in the Add Git Repository dialog.
+fn git_url_id() -> Id {
+    Id::unique("kairos.asset-libraries.git.url")
+}
+
+/// Stable id of the branch dropdown trigger in the Add Git dialog.
+fn git_branch_trigger_id() -> Id {
+    Id::unique("kairos.asset-libraries.git.branch-trigger")
+}
+
+/// Stable id of one branch menu item in the Add Git dialog.
+fn git_branch_item_id(branch: &str) -> Id {
+    Id::unique(("kairos.asset-libraries.git.branch-item", branch))
+}
+
 /// The dialog's two buttons, in the shared modal's left-to-right order.
 const CREATE_LOCAL_BUTTONS: [ModalButton<'static>; 2] = [
     ModalButton::new("Cancel", ModalRole::Default),
     ModalButton::new("Create", ModalRole::Default),
+];
+
+/// The URL step of the Add Git dialog: Cancel and Fetch Branches.
+const ADD_GIT_URL_BUTTONS: [ModalButton<'static>; 2] = [
+    ModalButton::new("Cancel", ModalRole::Default),
+    ModalButton::new("Fetch Branches", ModalRole::Default),
+];
+
+/// The branch step of the Add Git dialog: Cancel, Back and Add.
+const ADD_GIT_BRANCH_BUTTONS: [ModalButton<'static>; 3] = [
+    ModalButton::new("Cancel", ModalRole::Default),
+    ModalButton::new("Back", ModalRole::Default),
+    ModalButton::new("Add", ModalRole::Default),
 ];
 
 /// The single acknowledgement button of the Asset Libraries error alert.
@@ -128,7 +167,9 @@ struct AssetLibraryError {
 #[derive(Default)]
 struct Commands {
     select: Option<LibraryId>,
+    select_pending: Option<u64>,
     add_local: bool,
+    add_git: bool,
     create_local: bool,
     refresh: Option<LibraryId>,
     repair_index: Option<LibraryId>,
@@ -146,6 +187,42 @@ struct CreateLocalDialog {
     focus: bool,
 }
 
+/// Which step of the two-step Add Git dialog is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitDialogStep {
+    Url,
+    Branches,
+}
+
+/// The open Add Git Repository dialog. All of it is disposable panel state.
+#[derive(Default)]
+struct AddGitDialog {
+    /// The URL step's field, preserved when walking Back from the branch step.
+    url: String,
+    /// The branch step is only reached after this dialog receives a branch
+    /// probe for the URL it explicitly fetched.
+    step: GitDialogStep,
+    /// True after Fetch Branches was issued for `requested_url`.
+    awaiting_branches: bool,
+    /// The URL for which this dialog issued Fetch Branches. A probe left over
+    /// from an earlier dialog cannot match because this starts as `None`.
+    requested_url: Option<String>,
+    /// Inline validation error for the URL step.
+    error: Option<String>,
+    /// The field that should take (or keep) keyboard focus on the next frame.
+    focus_url: bool,
+    /// The chosen branch on the branch step.
+    selected_branch: Option<String>,
+    /// Set when Add is pressed without a branch selection.
+    branch_error: bool,
+}
+
+impl Default for GitDialogStep {
+    fn default() -> Self {
+        Self::Url
+    }
+}
+
 /// The manager panel.
 pub struct AssetLibrariesPanel {
     style: AssetLibrariesPanelStyle,
@@ -156,6 +233,10 @@ pub struct AssetLibrariesPanel {
     project_style: ProjectStyle,
     /// The selected library, kept by identity so a rescan cannot lose it.
     selected: Option<LibraryId>,
+    /// The selected pending Git add, when the detail pane describes an add in
+    /// flight instead of a real binding. Cleared as soon as that request leaves
+    /// `AssetLibrariesState::pending_git_adds`.
+    selected_pending: Option<u64>,
     /// Where the selected row sat, so a removal can pick its neighbour.
     selected_index: usize,
     /// The LibraryIds the previous pass saw. An id that appears on a later
@@ -164,6 +245,8 @@ pub struct AssetLibrariesPanel {
     known: Vec<LibraryId>,
     /// The Create Local Library dialog, while one is open.
     create_local: Option<CreateLocalDialog>,
+    /// The Add Git Repository dialog, while one is open.
+    add_git: Option<AddGitDialog>,
     /// Errors the user has already acknowledged while they are still active.
     /// Keys whose error disappeared are dropped on the next pass, so the same
     /// failure announces itself again after a retry.
@@ -177,9 +260,11 @@ impl Default for AssetLibrariesPanel {
             browser: LibraryBrowser::default(),
             project_style: ProjectStyle::default(),
             selected: None,
+            selected_pending: None,
             selected_index: 0,
             known: Vec::new(),
             create_local: None,
+            add_git: None,
             acknowledged_errors: HashSet::new(),
         }
     }
@@ -223,7 +308,8 @@ impl Panel for AssetLibrariesPanel {
     fn ui(&mut self, ui: &mut Ui, frame: &Frame, out: &mut UiOut) {
         let style = self.style.clone();
         let state = &frame.state.asset_libraries;
-        self.sync_selection(&state.libraries);
+        self.sync_selection(&state.libraries, &state.pending_git_adds);
+        let selected_pending = self.selected_pending;
         let selected = self.selected;
         let mut commands = Commands::default();
 
@@ -250,11 +336,24 @@ impl Panel for AssetLibrariesPanel {
                 );
                 ui.add_space(style.section_gap);
 
-                list_section(ui, &style, frame, state, selected, &mut commands);
+                list_section(
+                    ui,
+                    &style,
+                    frame,
+                    state,
+                    selected,
+                    selected_pending,
+                    &mut commands,
+                );
 
-                if let Some(library) = selected
-                    && let Some(row) = state.library(library)
-                {
+                let pending_selected = selected_pending.and_then(|request| {
+                    state
+                        .pending_git_adds
+                        .iter()
+                        .find(|pending| pending.request == request)
+                });
+                let selected_library = selected.and_then(|library| state.library(library));
+                if pending_selected.is_some() || selected_library.is_some() {
                     ui.add_space(style.section_gap);
                     ui.add(
                         Divider::horizontal()
@@ -262,16 +361,20 @@ impl Panel for AssetLibrariesPanel {
                             .color(style.divider.to_egui()),
                     );
                     ui.add_space(style.section_gap);
-                    detail_section(
-                        ui,
-                        &style,
-                        &self.project_style,
-                        frame,
-                        row,
-                        &mut self.browser,
-                        &mut commands,
-                        out,
-                    );
+                    if let Some(pending) = pending_selected {
+                        pending_detail_section(ui, &style, pending);
+                    } else if let Some(row) = selected_library {
+                        detail_section(
+                            ui,
+                            &style,
+                            &self.project_style,
+                            frame,
+                            row,
+                            &mut self.browser,
+                            &mut commands,
+                            out,
+                        );
+                    }
                 }
             });
 
@@ -279,6 +382,9 @@ impl Panel for AssetLibrariesPanel {
 
         if self.create_local.is_some() {
             self.create_local_dialog(ui, frame, out);
+        }
+        if self.add_git.is_some() {
+            self.add_git_dialog(ui, frame, out);
         }
 
         // Draw last so the alert sits above the panel and the Create dialog:
@@ -296,16 +402,42 @@ impl Panel for AssetLibrariesPanel {
 }
 
 impl AssetLibrariesPanel {
-    /// Keep the selection pointing at a live library without ever inventing one
-    /// from nothing. A missing id falls back to its old index (the next row, or
-    /// the last row when the list shrank).
-    fn sync_selection(&mut self, libraries: &[LibraryBindingState]) {
+    /// Keep the selection pointing at a live library or a live pending add
+    /// without ever inventing one from nothing. A missing library id falls
+    /// back to its old index (the next row, or the last row when the list
+    /// shrank); a pending request that left the state is forgotten so the
+    /// real library selection (or the newly installed library) takes over.
+    fn sync_selection(
+        &mut self,
+        libraries: &[LibraryBindingState],
+        pending_git_adds: &[PendingLibraryAdd],
+    ) {
+        if let Some(request) = self.selected_pending
+            && !pending_git_adds
+                .iter()
+                .any(|pending| pending.request == request)
+        {
+            self.selected_pending = None;
+        }
+
         let added = libraries
             .iter()
             .map(|row| row.binding.id)
             .filter(|id| !self.known.contains(id))
             .collect::<Vec<_>>();
         self.known = libraries.iter().map(|row| row.binding.id).collect();
+
+        // A pending add owns the detail pane while it exists. Its completion
+        // clears that selection above, then the normal real-library rules
+        // below (including selecting a just-installed library) run.
+        if self.selected_pending.is_some() {
+            if let Some(selected) = self.selected
+                && let Some(index) = libraries.iter().position(|row| row.binding.id == selected)
+            {
+                self.selected_index = index;
+            }
+            return;
+        }
 
         // An Add/Create completion adds a new id to the list. Select it (the
         // last new one, which is where completed adds are appended) once there
@@ -339,7 +471,11 @@ impl AssetLibrariesPanel {
     /// Turn the commands recorded by this pass's popup/modal closures into
     /// actions and view-state changes. Runs once, after every closure is done.
     fn apply_commands(&mut self, state: &AssetLibrariesState, commands: Commands, out: &mut UiOut) {
+        if let Some(request) = commands.select_pending {
+            self.selected_pending = Some(request);
+        }
         if let Some(library) = commands.select {
+            self.selected_pending = None;
             self.selected = Some(library);
             self.selected_index = state
                 .libraries
@@ -356,6 +492,12 @@ impl AssetLibrariesPanel {
             self.create_local = Some(CreateLocalDialog {
                 focus: true,
                 ..CreateLocalDialog::default()
+            });
+        }
+        if commands.add_git {
+            self.add_git = Some(AddGitDialog {
+                focus_url: true,
+                ..AddGitDialog::default()
             });
         }
         if let Some(library) = commands.refresh {
@@ -540,6 +682,276 @@ impl AssetLibrariesPanel {
             self.create_local = Some(dialog);
         }
     }
+
+    /// Draw the two-step Add Git Repository dialog.
+    ///
+    /// Step one validates the repository URL locally and asks the host for the
+    /// remote's branches. Only a probe this dialog requested for its current
+    /// URL can advance it to step two; leaving and reopening the dialog starts
+    /// at the URL step even when the slice still remembers an older probe.
+    /// Step two selects one returned branch and hands the final shared Git
+    /// binding request to the host. Cancel, Escape and the title close circle
+    /// dismiss the disposable view state without an action.
+    fn add_git_dialog(&mut self, ui: &mut Ui, frame: &Frame, out: &mut UiOut) {
+        let Some(mut dialog) = self.add_git.take() else {
+            return;
+        };
+        let state = &frame.state.asset_libraries;
+        let style = self.style.clone();
+        let modal_style = frame.modal_style();
+        let mut field_style = frame.field_style();
+        // Match the Create dialog's measured field height so the egui caret
+        // fits inside the field instead of being clipped.
+        let field_font = field_style.text.font_id(ui.style());
+        let field_row_height = ui.fonts_mut(|fonts| fonts.row_height(&field_font));
+        field_style.height = field_style.height.max(field_row_height.ceil() + 8.0);
+
+        let url_id = git_url_id();
+        let url_had_focus = ui.memory(|memory| memory.has_focus(url_id));
+        let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
+
+        // Only a probe requested by this dialog instance for this exact URL
+        // can advance it. A loaded probe left by an earlier dialog is ignored.
+        let probe_matches_request = |dialog: &AddGitDialog| {
+            dialog.step == GitDialogStep::Url
+                && dialog.awaiting_branches
+                && dialog.requested_url.as_deref() == Some(dialog.url.as_str())
+        };
+        if probe_matches_request(&dialog)
+            && let Some(probe) = state.git_branches.as_ref()
+            && probe.url == dialog.url
+            && !probe.loading
+            && probe.error.is_none()
+        {
+            dialog.step = GitDialogStep::Branches;
+            let ordered = ordered_branch_names(&probe.branches, probe.default_branch.as_deref());
+            dialog.selected_branch = probe
+                .default_branch
+                .clone()
+                .filter(|default| ordered.iter().any(|branch| branch == default))
+                .or_else(|| ordered.first().cloned());
+            dialog.branch_error = false;
+            dialog.error = None;
+        }
+
+        let matching_probe = if probe_matches_request(&dialog) {
+            state
+                .git_branches
+                .as_ref()
+                .filter(|probe| probe.url == dialog.url)
+        } else {
+            None
+        };
+        let fetching = matching_probe.is_some_and(|probe| probe.loading);
+        let probe_error = matching_probe.and_then(|probe| probe.error.as_deref());
+        let mut fetch = false;
+        let mut add = false;
+
+        let choice = match dialog.step {
+            GitDialogStep::Url => {
+                Modal::new("asset-libraries-add-git", "Add Git Repository", "")
+                    .buttons(&ADD_GIT_URL_BUTTONS)
+                    .show_ui(ui, &modal_style, |ui| {
+                        ui.add(
+                            egui::Label::new(style.body().rich(
+                                "Bind a Git Asset Library from a repository URL. First fetch its \
+                                 branches, then choose the branch to use. The editor reads only \
+                                 the manifest and metadata index; authentication uses your Git \
+                                 configuration.",
+                            ))
+                            .wrap(),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            style
+                                .secondary()
+                                .strong()
+                                .rich("Repository URL (HTTPS or SSH)"),
+                        );
+                        ui.add_space(3.0);
+                        if dialog.focus_url {
+                            ui.memory_mut(|memory| memory.request_focus(url_id));
+                        }
+                        let (url_rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), field_style.height),
+                            Sense::hover(),
+                        );
+                        let url_field = TextField::new(url_id, &mut dialog.url, &field_style)
+                            .show(ui, url_rect);
+                        ui.add_space(4.0);
+                        if let Some(error) = &dialog.error {
+                            warning_line(ui, &style, error);
+                            ui.add_space(3.0);
+                        } else if let Some(error) = probe_error {
+                            warning_line(ui, &style, error);
+                            ui.add_space(3.0);
+                        }
+                        ui.add(
+                            egui::Label::new(style.secondary().rich(
+                                "HTTPS, SSH (git@host:owner/repo.git), or a local Git path.",
+                            ))
+                            .wrap(),
+                        );
+                        if fetching {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(style.secondary().rich("Fetching branches…"));
+                            });
+                        }
+
+                        // Enter in the focused URL field fetches branches.
+                        // Consume it before the shared modal's button row
+                        // would press Cancel, its first non-danger button.
+                        let url_has_focus = url_had_focus || url_field.response.has_focus();
+                        if dialog.focus_url && url_has_focus {
+                            dialog.focus_url = false;
+                        }
+                        if enter_pressed && url_has_focus {
+                            ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::NONE, Key::Enter);
+                            });
+                            fetch = true;
+                        }
+                    })
+            }
+            GitDialogStep::Branches => {
+                let (branches, default_branch) = state
+                    .git_branches
+                    .as_ref()
+                    .filter(|probe| probe.url == dialog.url)
+                    .map(|probe| {
+                        (
+                            ordered_branch_names(&probe.branches, probe.default_branch.as_deref()),
+                            probe.default_branch.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                Modal::new("asset-libraries-add-git", "Add Git Repository", "")
+                    .buttons(&ADD_GIT_BRANCH_BUTTONS)
+                    .show_ui(ui, &modal_style, |ui| {
+                        ui.add(
+                            egui::Label::new(style.body().rich(
+                                "Choose the branch to bind. The Git library is read-only and \
+                                 shared with this project once added.",
+                            ))
+                            .wrap(),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(style.secondary().strong().rich("Repository URL"));
+                        ui.add_space(3.0);
+                        ui.add(egui::Label::new(style.body().rich(dialog.url.clone())).wrap());
+                        ui.add_space(10.0);
+                        ui.label(style.secondary().strong().rich("Branch"));
+                        ui.add_space(3.0);
+                        if branches.is_empty() {
+                            warning_line(
+                                ui,
+                                &style,
+                                "No branches were returned by this repository.",
+                            );
+                        } else if branch_dropdown(
+                            ui,
+                            &field_style,
+                            &branches,
+                            default_branch.as_deref(),
+                            &mut dialog.selected_branch,
+                        ) {
+                            dialog.branch_error = false;
+                        }
+                        if dialog.branch_error {
+                            ui.add_space(4.0);
+                            warning_line(ui, &style, "Select a branch before adding the library.");
+                        }
+
+                        // A form dialog's Enter submits the branch choice
+                        // instead of letting the modal press Cancel.
+                        if enter_pressed {
+                            ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::NONE, Key::Enter);
+                            });
+                            if dialog.selected_branch.is_some() {
+                                add = true;
+                            } else {
+                                dialog.branch_error = true;
+                            }
+                        }
+                    })
+            }
+        };
+
+        let mut back = false;
+        match dialog.step {
+            GitDialogStep::Url => match choice {
+                Some(ModalChoice::Button(1)) => fetch = true,
+                Some(_) => return,
+                None => {}
+            },
+            GitDialogStep::Branches => match choice {
+                Some(ModalChoice::Button(1)) => back = true,
+                Some(ModalChoice::Button(2)) => add = true,
+                Some(_) => return,
+                None => {}
+            },
+        }
+
+        if back {
+            dialog.step = GitDialogStep::Url;
+            dialog.awaiting_branches = false;
+            dialog.requested_url = None;
+            dialog.selected_branch = None;
+            dialog.branch_error = false;
+            dialog.error = None;
+            dialog.focus_url = true;
+            self.add_git = Some(dialog);
+            return;
+        }
+
+        if fetch {
+            if fetching {
+                // The branch lookup is already in flight; keep the dialog
+                // open without issuing a duplicate request.
+                self.add_git = Some(dialog);
+                return;
+            }
+            let url = dialog.url.trim().to_owned();
+            if let Err(message) = validate_git_url(&url) {
+                dialog.error = Some(message);
+                dialog.focus_url = true;
+                self.add_git = Some(dialog);
+            } else {
+                dialog.url = url.clone();
+                dialog.error = None;
+                dialog.awaiting_branches = true;
+                dialog.requested_url = Some(url.clone());
+                dialog.selected_branch = None;
+                dialog.branch_error = false;
+                out.push(Action::AssetLibraries(
+                    AssetLibrariesAction::ListGitBranchesRequested { url },
+                ));
+                self.add_git = Some(dialog);
+            }
+            return;
+        }
+
+        if add {
+            let Some(branch) = dialog.selected_branch.clone() else {
+                dialog.branch_error = true;
+                self.add_git = Some(dialog);
+                return;
+            };
+            out.push(Action::AssetLibraries(
+                AssetLibrariesAction::AddGitRepositoryRequested {
+                    url: dialog.url.trim().to_owned(),
+                    reference: Some(branch),
+                },
+            ));
+            return;
+        }
+
+        self.add_git = Some(dialog);
+    }
 }
 
 /// Every error currently present in the Asset Libraries slice, in a stable
@@ -593,7 +1005,7 @@ fn asset_library_errors(state: &AssetLibrariesState) -> Vec<AssetLibraryError> {
     errors
 }
 
-/// The immediate validation line of the Create Local Library form. Operation
+/// The immediate validation line of an Asset Libraries form. Operation
 /// failures and scan errors are raised in the modal error alert instead.
 fn warning_line(ui: &mut Ui, style: &AssetLibrariesPanelStyle, message: &str) {
     let text = style
@@ -613,9 +1025,11 @@ fn list_section(
     frame: &Frame,
     state: &AssetLibrariesState,
     selected: Option<LibraryId>,
+    selected_pending: Option<u64>,
     commands: &mut Commands,
 ) {
     let libraries = &state.libraries;
+    let pending_git_adds = &state.pending_git_adds;
 
     ui.label(style.body().strong().rich("Libraries"));
     ui.add_space(4.0);
@@ -623,7 +1037,8 @@ fn list_section(
     let cap = (ui.available_height() * style.list_max_fraction)
         .min(style.list_max_height)
         .max(style.list_min_height);
-    let viewport = (libraries.len() as f32 * style.row_height + 2.0)
+    let row_count = libraries.len() + pending_git_adds.len();
+    let viewport = (row_count as f32 * style.row_height + 2.0)
         .max(style.list_min_height)
         .min(cap);
     let list_width = ui.available_width();
@@ -631,7 +1046,12 @@ fn list_section(
     let menu_style = field_style.menu.clone();
     let chrome = frame.list_style().tokens(&field_style);
     let project_root = &frame.state.project.root;
-    let remove_enabled = selected.is_some_and(|id| {
+    let selected_real = if selected_pending.is_some() {
+        None
+    } else {
+        selected
+    };
+    let remove_enabled = selected_real.is_some_and(|id| {
         libraries
             .iter()
             .any(|row| row.binding.id == id && !row.scanning)
@@ -649,7 +1069,7 @@ fn list_section(
                 ui.set_max_width(list_width);
                 list_frame(style).show(ui, |ui| {
                     ui.set_min_height(viewport - 2.0);
-                    if libraries.is_empty() {
+                    if libraries.is_empty() && pending_git_adds.is_empty() {
                         ui.add_space(22.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
@@ -673,11 +1093,20 @@ fn list_section(
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 for row in libraries {
-                                    let selected_here = Some(row.binding.id) == selected;
+                                    let selected_here = selected_pending.is_none()
+                                        && Some(row.binding.id) == selected;
                                     let response =
                                         library_row(ui, style, row, selected_here, project_root);
                                     if response.clicked() {
                                         commands.select = Some(row.binding.id);
+                                    }
+                                }
+                                for pending in pending_git_adds {
+                                    let selected_here = selected_pending == Some(pending.request);
+                                    let response =
+                                        pending_git_row(ui, style, pending, selected_here);
+                                    if response.clicked() {
+                                        commands.select_pending = Some(pending.request);
                                     }
                                 }
                             });
@@ -690,7 +1119,7 @@ fn list_section(
             &chrome,
             &menu_style,
             list_width,
-            selected,
+            selected_real,
             remove_enabled,
             commands,
         );
@@ -745,6 +1174,9 @@ fn list_controls(
         |ui| {
             if menu::menu_item(ui, "Add Local Library…").clicked() {
                 commands.add_local = true;
+            }
+            if menu::menu_item(ui, "Add Git Repository…").clicked() {
+                commands.add_git = true;
             }
             menu::menu_separator(ui);
             if menu::menu_item(ui, "Create Local Library…").clicked() {
@@ -826,6 +1258,191 @@ fn list_frame(style: &AssetLibrariesPanelStyle) -> egui::Frame {
         .inner_margin(Margin::same(1))
 }
 
+/// Branch names in display order: the remote default first when it is in the
+/// returned list, then the remaining branches in the host's order, de-duplicated.
+fn ordered_branch_names(branches: &[String], default_branch: Option<&str>) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(branches.len());
+    if let Some(default) = default_branch
+        && branches.iter().any(|branch| branch == default)
+    {
+        ordered.push(default.to_owned());
+    }
+    for branch in branches {
+        if !ordered.iter().any(|existing| existing == branch) {
+            ordered.push(branch.clone());
+        }
+    }
+    ordered
+}
+
+/// The full-width branch dropdown in the Add Git dialog's second step. Its
+/// trigger and popup reuse the shared EditorField/Menu look: the trigger shows
+/// the current branch and a caret, and the popup rows carry the selected check
+/// with the remote default branch labelled `(Default)`.
+fn branch_dropdown(
+    ui: &mut Ui,
+    field: &FieldStyle,
+    branches: &[String],
+    default_branch: Option<&str>,
+    selected: &mut Option<String>,
+) -> bool {
+    let id = git_branch_trigger_id();
+    let open = egui::Popup::is_id_open(ui.ctx(), id.with("popup"));
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), field.height), Sense::hover());
+    let hovered = ui.rect_contains_pointer(rect);
+    let outline = if open {
+        field.accent
+    } else if hovered {
+        field.edge_hover
+    } else {
+        field.menu_button_edge
+    };
+    let current = selected.as_deref().unwrap_or("");
+    let response = ui
+        .put(
+            rect,
+            Button::new(current, &field.menu_button_style(outline))
+                .id(id)
+                .width(rect.width())
+                .height(rect.height())
+                .caret()
+                .selected(open),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let selected_now = selected.clone();
+    let mut chosen = None;
+    egui::Popup::menu(&response)
+        .style(field.menu.style_modifier())
+        .gap(1.0)
+        .width(rect.width().max(field.menu.popup_min_width))
+        .show(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("kairos.asset-libraries.git.branch-menu")
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for branch in branches {
+                        let is_default = default_branch == Some(branch.as_str());
+                        let is_selected = selected_now.as_deref() == Some(branch.as_str());
+                        if branch_menu_choice(ui, &field.menu, branch, is_default, is_selected) {
+                            chosen = Some(branch.clone());
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    if let Some(branch) = chosen {
+        *selected = Some(branch);
+        true
+    } else {
+        false
+    }
+}
+
+/// One branch row in the dropdown popup, with the shared menu checks and
+/// sizing. The selected current branch paints a vector check in the leading
+/// column; the menu label reserves that column for every choice.
+fn branch_menu_choice(
+    ui: &mut Ui,
+    menu: &menu::MenuStyle,
+    branch: &str,
+    is_default: bool,
+    selected: bool,
+) -> bool {
+    let label = if is_default {
+        format!("{branch}  (Default)")
+    } else {
+        branch.to_owned()
+    };
+    let height = menu.item_height;
+    let width = ui.available_width();
+    let (row, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let hovered = ui.rect_contains_pointer(row);
+    let color = if selected || hovered {
+        Color32::WHITE
+    } else {
+        menu.text
+    };
+    let style = ButtonStyle::new(TextStyle::sized(color, menu.text_size))
+        .fills(menu.item_fill, menu.item_hover_fill, menu.item_active_fill)
+        .corner_radius(menu.item_corner_radius)
+        .padding(vec2(menu.item_padding.x + 14.0, menu.item_padding.y))
+        .height(height);
+    let response = ui.put(
+        row,
+        Button::new(&label, &style)
+            .id(git_branch_item_id(branch))
+            .width(width)
+            .height(height)
+            .selected(selected),
+    );
+    if selected {
+        paint_check(
+            ui,
+            pos2(row.left() + menu.item_padding.x + 4.0, row.center().y),
+            10.0,
+            color,
+        );
+    }
+    response.clicked()
+}
+
+/// Draw the popup's selected check mark as two vector segments because the
+/// editor fonts have no check glyph.
+fn paint_check(ui: &Ui, center: egui::Pos2, size: f32, colour: Color32) {
+    let stroke = Stroke::new((size * 0.16).max(1.2), colour);
+    let left = pos2(center.x - size * 0.45, center.y + size * 0.02);
+    let low = pos2(center.x - size * 0.1, center.y + size * 0.32);
+    let right = pos2(center.x + size * 0.45, center.y - size * 0.32);
+    ui.painter().line_segment([left, low], stroke);
+    ui.painter().line_segment([low, right], stroke);
+}
+
+/// The repository name shown for a pending Git add: the last `/` or `:` path
+/// segment without a `.git` suffix, falling back to `Git Library`.
+fn pending_library_name(url: &str) -> String {
+    let segment = url
+        .rsplit(|character| character == '/' || character == ':')
+        .next()
+        .unwrap_or("");
+    let name = segment.strip_suffix(".git").unwrap_or(segment);
+    if name.is_empty() {
+        String::from("Git Library")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Paint one skin-coloured indeterminate progress track. The accent segment
+/// travels left-to-right and back while the editor keeps repainting; callers
+/// choose the geometry so the same animation works inside a row or a detail.
+fn paint_indeterminate_progress(ui: &Ui, track: Rect, style: &AssetLibrariesPanelStyle) {
+    if track.width() <= 1.0 || track.height() <= 0.0 {
+        return;
+    }
+    let radius = CornerRadius::same((track.height() * 0.5).round().max(1.0) as u8);
+    ui.painter()
+        .rect_filled(track, radius, style.list_border.to_egui());
+    let segment_width = (track.width() * 0.28).max(18.0).min(track.width());
+    let travel = (track.width() - segment_width).max(0.0);
+    let phase = ((ui.input(|input| input.time) / 1.3) % 1.0) as f32;
+    let triangle = if phase < 0.5 {
+        phase * 2.0
+    } else {
+        (1.0 - phase) * 2.0
+    };
+    let segment = Rect::from_min_size(
+        pos2(track.left() + travel * triangle, track.top()),
+        vec2(segment_width, track.height()),
+    );
+    ui.painter()
+        .rect_filled(segment, radius, style.accent.to_egui());
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(16));
+}
+
 /// One selectable library row: library icon and name at the left, source
 /// (plus a warning glyph when the last scan failed or the index is stale) at
 /// the right.
@@ -860,10 +1477,17 @@ fn library_row(
         );
     }
 
+    // A scanning row reserves the same bottom strip for its progress track as
+    // a pending Git add, so the shared 24 px row stays balanced.
+    let content_center_y = if row.scanning {
+        rect.center().y - 1.0
+    } else {
+        rect.center().y
+    };
     let icon_rect = Rect::from_min_size(
         pos2(
             rect.left() + style.row_inset,
-            rect.center().y - style.icon_size * 0.5,
+            content_center_y - style.icon_size * 0.5,
         ),
         vec2(style.icon_size, style.icon_size),
     );
@@ -877,7 +1501,7 @@ fn library_row(
     };
     let meta_galley = meta_style.layout(ui, &meta);
     let meta_left = rect.right() - style.row_inset - meta_galley.size().x;
-    let meta_top = rect.center().y - meta_galley.size().y * 0.5;
+    let meta_top = content_center_y - meta_galley.size().y * 0.5;
     painter.galley(
         pos2(meta_left, meta_top),
         meta_galley,
@@ -896,7 +1520,7 @@ fn library_row(
         pos2(text_left, rect.top()),
         pos2((meta_left - 8.0).max(text_left), rect.bottom()),
     );
-    let name_top = rect.center().y - name_galley.size().y * 0.5;
+    let name_top = content_center_y - name_galley.size().y * 0.5;
     ui.painter()
         .with_clip_rect(name_clip.intersect(ui.clip_rect()))
         .galley(
@@ -905,6 +1529,97 @@ fn library_row(
             name_style.text_color(),
         );
 
+    if row.scanning {
+        let track = Rect::from_min_max(
+            pos2(rect.left() + style.row_inset, rect.bottom() - 4.0),
+            pos2(rect.right() - style.row_inset, rect.bottom() - 1.0),
+        );
+        paint_indeterminate_progress(ui, track, style);
+    }
+
+    response
+}
+
+/// One in-flight Add Git Library row: default icon, derived repository name,
+/// `Git · Adding…` at the right and an indeterminate progress track along the
+/// bottom edge so it stays readable within the shared 24 px row height.
+fn pending_git_row(
+    ui: &mut Ui,
+    style: &AssetLibrariesPanelStyle,
+    pending: &PendingLibraryAdd,
+    selected: bool,
+) -> Response {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), style.row_height), Sense::hover());
+    let response = ui.interact(rect, pending_row_id(pending.request), Sense::click());
+    let painter = ui.painter();
+
+    if selected {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(style.list_radius),
+            style.row_selected.to_egui(),
+        );
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(style.accent_width, rect.height())),
+            CornerRadius::ZERO,
+            style.accent.to_egui(),
+        );
+    } else if response.hovered() {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(style.list_radius),
+            style.row_hover.to_egui(),
+        );
+    }
+
+    let content_center_y = rect.center().y - 1.0;
+    let icon_rect = Rect::from_min_size(
+        pos2(
+            rect.left() + style.row_inset,
+            content_center_y - style.icon_size * 0.5,
+        ),
+        vec2(style.icon_size, style.icon_size),
+    );
+    ui_image::paint(ui, icon_rect, &style.default_icon, Color32::WHITE);
+
+    let meta = "Git · Adding…";
+    let meta_style = style.secondary();
+    let meta_galley = meta_style.layout(ui, meta);
+    let meta_left = rect.right() - style.row_inset - meta_galley.size().x;
+    let meta_top = content_center_y - meta_galley.size().y * 0.5;
+    painter.galley(
+        pos2(meta_left, meta_top),
+        meta_galley,
+        meta_style.text_color(),
+    );
+
+    let name = pending_library_name(&pending.url);
+    let name_style = if selected {
+        style.body().strong().color(style.title_text.to_egui())
+    } else {
+        style.body().strong()
+    };
+    let name_galley = name_style.layout(ui, &name);
+    let text_left = icon_rect.right() + style.icon_gap;
+    let name_clip = Rect::from_min_max(
+        pos2(text_left, rect.top()),
+        pos2((meta_left - 8.0).max(text_left), rect.bottom()),
+    );
+    let name_top = content_center_y - name_galley.size().y * 0.5;
+    ui.painter()
+        .with_clip_rect(name_clip.intersect(ui.clip_rect()))
+        .galley(
+            pos2(text_left, name_top),
+            name_galley,
+            name_style.text_color(),
+        );
+
+    let track = Rect::from_min_max(
+        pos2(rect.left() + style.row_inset, rect.bottom() - 4.0),
+        pos2(rect.right() - style.row_inset, rect.bottom() - 1.0),
+    );
+    paint_indeterminate_progress(ui, track, style);
     response
 }
 
@@ -998,6 +1713,7 @@ fn detail_section(
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.is_stale())
+                && matches!(row.binding.source, LibrarySource::Local { .. })
             {
                 let repair = ui.add(
                     Button::new("Repair Index", &style.button_style())
@@ -1013,6 +1729,17 @@ fn detail_section(
         });
     });
     ui.add_space(style.section_gap);
+
+    if matches!(row.binding.source, LibrarySource::Git { .. }) {
+        ui.add(
+            egui::Label::new(style.secondary().rich(
+                "Git libraries are read-only; the browser shows the metadata index. \
+                     File contents are not cached yet and cannot be opened from the browser.",
+            ))
+            .wrap(),
+        );
+        ui.add_space(style.detail_row_gap);
+    }
 
     if let Some(snapshot) = &row.snapshot {
         let entries = snapshot.entries.len();
@@ -1055,15 +1782,51 @@ fn detail_section(
             "Scanning the library metadata…"
         };
         ui.add(egui::Label::new(style.secondary().rich(message)).wrap());
+        ui.add_space(4.0);
+        let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
+        paint_indeterminate_progress(ui, track, style);
     }
     if row.snapshot.is_none() && !row.scanning && row.error.is_none() {
         ui.add(egui::Label::new(style.secondary().rich("No snapshot has been read yet.")).wrap());
     }
 
-    if row.snapshot.is_some() && matches!(row.binding.source, LibrarySource::Local { .. }) {
+    if row.snapshot.is_some() {
         ui.add_space(style.section_gap);
         browser.show(ui, frame, row, project_style, style, out);
     }
+}
+
+/// Detail for the selected pending Git add: what is being fetched, where from,
+/// the selected reference when one was chosen, and progress. It deliberately
+/// has no Refresh/Reload controls and no local Library Browser.
+fn pending_detail_section(
+    ui: &mut Ui,
+    style: &AssetLibrariesPanelStyle,
+    pending: &PendingLibraryAdd,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = style.icon_gap;
+        let (icon_rect, _) =
+            ui.allocate_exact_size(vec2(style.icon_size, style.icon_size), Sense::hover());
+        ui_image::paint(ui, icon_rect, &style.default_icon, Color32::WHITE);
+        ui.label(style.title().strong().rich("Adding Git Library"));
+    });
+    ui.add_space(style.section_gap);
+    detail_row(ui, style, "Name", pending_library_name(&pending.url));
+    detail_row(ui, style, "URL", pending.url.clone());
+    if let Some(reference) = &pending.reference {
+        detail_row(ui, style, "Reference", reference.clone());
+    }
+    ui.add(
+        egui::Label::new(style.secondary().rich(
+            "The editor is fetching this repository's manifest and metadata index. \
+             The library appears in the list when the add finishes.",
+        ))
+        .wrap(),
+    );
+    ui.add_space(style.detail_row_gap + 4.0);
+    let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+    paint_indeterminate_progress(ui, track, style);
 }
 
 /// The metadata the manager showed before the embedded browser took the
@@ -1193,7 +1956,7 @@ mod tests {
         LibrarySource,
     };
     use kairos_editor_core::project::{CONTENT_ICON_DEFAULT, CreateKind, FileName, RelPath};
-    use kairos_editor_core::{EditorState, LibraryBindingState, reduce};
+    use kairos_editor_core::{EditorState, GitBranchProbe, LibraryBindingState, reduce};
     use kairos_editor_widgets::style::Style;
 
     struct NoHost;
@@ -1236,6 +1999,48 @@ mod tests {
             generation: 1,
         });
         id
+    }
+
+    fn add_git_library(state: &mut EditorState, name: &str, url: &str) -> LibraryId {
+        let id = add_library(state, name, "");
+        let row = state
+            .asset_libraries
+            .libraries
+            .iter_mut()
+            .find(|row| row.binding.id == id)
+            .expect("the added library row exists");
+        row.binding.source = LibrarySource::Git {
+            url: url.into(),
+            reference: Some("main".into()),
+        };
+        row.scope = BindingScope::Shared;
+        id
+    }
+
+    const GIT_TEST_URL: &str = "https://github.com/WhitePetal/Kairos-Harbor-Kit.git";
+
+    fn git_probe(
+        url: &str,
+        loading: bool,
+        branches: &[&str],
+        default_branch: Option<&str>,
+        error: Option<&str>,
+    ) -> GitBranchProbe {
+        GitBranchProbe {
+            url: url.into(),
+            loading,
+            branches: branches.iter().map(|branch| (*branch).into()).collect(),
+            default_branch: default_branch.map(str::to_owned),
+            error: error.map(str::to_owned),
+        }
+    }
+
+    fn pending_add(request: u64, url: &str, reference: Option<&str>) -> PendingLibraryAdd {
+        PendingLibraryAdd {
+            request,
+            url: url.into(),
+            reference: reference.map(str::to_owned),
+        }
     }
 
     fn state_with_library() -> (EditorState, LibraryId) {
@@ -1281,6 +2086,13 @@ mod tests {
 
     fn state_with_browser_library() -> (EditorState, LibraryId) {
         let (mut state, id) = state_with_library();
+        state.asset_libraries.libraries[0].snapshot = Some(snapshot_with_browser_files(id));
+        (state, id)
+    }
+
+    fn state_with_git_browser_library() -> (EditorState, LibraryId) {
+        let mut state = EditorState::new();
+        let id = add_git_library(&mut state, "Harbor Kit Remote", GIT_TEST_URL);
         state.asset_libraries.libraries[0].snapshot = Some(snapshot_with_browser_files(id));
         (state, id)
     }
@@ -1370,6 +2182,30 @@ mod tests {
         out
     }
 
+    /// How many painted line segments lie wholly inside `area`. The popup's
+    /// selected check mark is two vector segments and no other popup row paints
+    /// lines, so this measures whether the current branch is checked.
+    fn line_segments_inside(output: &egui::FullOutput, area: Rect) -> usize {
+        fn walk(shape: &egui::Shape, area: Rect, count: &mut usize) {
+            match shape {
+                egui::Shape::LineSegment { points, .. }
+                    if points.iter().all(|point| area.contains(*point)) =>
+                {
+                    *count += 1;
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| walk(shape, area, count));
+                }
+                _ => {}
+            }
+        }
+        let mut count = 0;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, area, &mut count);
+        }
+        count
+    }
+
     struct Harness {
         ctx: Context,
         state: EditorState,
@@ -1424,6 +2260,29 @@ mod tests {
                 .into_iter()
                 .map(|(text, _)| text)
                 .collect()
+        }
+
+        /// Hover `center` with the tooltip delay removed and collect every
+        /// painted text once the tooltip appears.
+        fn hover_texts(&mut self, center: Pos2) -> Vec<String> {
+            self.ctx.all_styles_mut(|style| {
+                style.interaction.tooltip_delay = 0.0;
+                style.interaction.show_tooltips_only_when_still = false;
+            });
+            let mut texts = text_rects(&self.frame(vec![Event::PointerMoved(center)]))
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>();
+            for _ in 0..12 {
+                if texts.iter().any(|text| text.contains("Library: ")) {
+                    break;
+                }
+                texts = text_rects(&self.frame(Vec::new()))
+                    .into_iter()
+                    .map(|(text, _)| text)
+                    .collect();
+            }
+            texts
         }
 
         fn text_rect(&mut self, label: &str) -> Rect {
@@ -1718,6 +2577,19 @@ mod tests {
             let _ = self.click_text("+");
             let _ = self.frame(Vec::new());
         }
+
+        fn open_add_git_dialog(&mut self) {
+            self.open_add_menu();
+            let _ = self.click_text("Add Git Repository…");
+            let _ = self.frame(Vec::new());
+        }
+
+        /// Deliver an asynchronous branch-probe answer through the same state
+        /// slot the core reducer fills, then draw the resulting frame.
+        fn inject_git_probe(&mut self, probe: GitBranchProbe) {
+            self.state.asset_libraries.git_branches = Some(probe);
+            let _ = self.frame(Vec::new());
+        }
     }
 
     #[test]
@@ -1839,7 +2711,7 @@ mod tests {
     }
 
     #[test]
-    fn the_add_menu_offers_the_two_local_actions_directly() {
+    fn the_add_menu_offers_local_git_and_create_actions_directly() {
         let (state, _) = state_with_library();
         let mut harness = Harness::new(state);
         harness.open_add_menu();
@@ -1859,13 +2731,24 @@ mod tests {
             "{texts:?}"
         );
         assert!(
+            texts.iter().any(|text| text == "Add Git Repository…"),
+            "{texts:?}"
+        );
+        assert!(
             texts.iter().any(|text| text == "Create Local Library…"),
             "{texts:?}"
         );
-        let add_y = rects
+        let add_local_y = rects
             .iter()
             .find(|(text, _)| text == "Add Local Library…")
             .expect("Add action")
+            .1
+            .center()
+            .y;
+        let add_git_y = rects
+            .iter()
+            .find(|(text, _)| text == "Add Git Repository…")
+            .expect("Add Git action")
             .1
             .center()
             .y;
@@ -1877,8 +2760,12 @@ mod tests {
             .center()
             .y;
         assert!(
-            create_y - add_y > 24.0,
-            "a full-width rule separates the two 22 px actions: {add_y} -> {create_y}"
+            add_git_y - add_local_y > 16.0,
+            "the two Add actions are adjacent 22 px rows: {add_local_y} -> {add_git_y}"
+        );
+        assert!(
+            create_y - add_git_y > 24.0,
+            "a full-width rule separates the Add actions from Create: {add_git_y} -> {create_y}"
         );
 
         let actions = harness.click_text("Add Local Library…");
@@ -1887,6 +2774,30 @@ mod tests {
             vec![Action::AssetLibraries(
                 AssetLibrariesAction::AddLocalFolderRequested
             )]
+        );
+    }
+
+    #[test]
+    fn the_add_menu_opens_the_add_git_repository_dialog() {
+        let (state, _) = state_with_library();
+        let mut harness = Harness::new(state);
+        harness.open_add_git_dialog();
+        assert!(harness.panel.add_git.is_some(), "the dialog opens");
+        let texts = harness.texts();
+        for expected in [
+            "Add Git Repository",
+            "Repository URL (HTTPS or SSH)",
+            "Fetch Branches",
+            "Cancel",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?}: {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|text| text == "Reference (optional)"),
+            "the URL step does not ask for a free-form reference: {texts:?}"
         );
     }
 
@@ -1908,6 +2819,66 @@ mod tests {
         assert!(
             actions.is_empty(),
             "Refresh is disabled while the library's scan is in flight: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn refreshing_a_library_paints_an_animated_progress_bar_in_its_row_and_detail() {
+        let (mut state, id) = state_with_library();
+        state.asset_libraries.libraries[0].scanning = true;
+        let mut harness = Harness::new(state);
+        let style = harness.panel.style.clone();
+        let output = harness.frame(Vec::new());
+        let row_rect = harness.rect_of(row_id(id));
+        let painted = painted_rects(&output);
+        let accent = style.accent.to_egui();
+        let is_progress_segment = |painted: &PaintedRect| {
+            painted.fill == accent
+                && painted.rect.height() <= 4.0
+                && painted.rect.width() > style.accent_width + 2.0
+        };
+        let row_segment = painted
+            .iter()
+            .find(|painted| {
+                is_progress_segment(painted) && row_rect.contains(painted.rect.center())
+            })
+            .expect("the scanning library row paints an animated progress segment");
+        let before = row_segment.rect.center().x;
+        assert!(
+            painted.iter().any(|painted| {
+                painted.fill == style.list_border.to_egui()
+                    && painted.rect.height() <= 4.0
+                    && painted.rect.width() > 20.0
+                    && row_rect.contains(painted.rect.center())
+            }),
+            "the scanning row has the same progress track as a pending add"
+        );
+        assert!(
+            painted
+                .iter()
+                .filter(|painted| is_progress_segment(painted))
+                .any(|painted| !row_rect.contains(painted.rect.center())),
+            "the selected library's detail also paints a progress bar"
+        );
+
+        harness.time += 0.4;
+        let output = harness.frame(Vec::new());
+        let row_rect = harness.rect_of(row_id(id));
+        let after = painted_rects(&output)
+            .into_iter()
+            .find(|painted| {
+                painted.fill == accent
+                    && painted.rect.height() <= 4.0
+                    && painted.rect.width() > style.accent_width + 2.0
+                    && row_rect.contains(painted.rect.center())
+            })
+            .expect("the row progress segment stays painted")
+            .rect
+            .center()
+            .x;
+        assert!(
+            (after - before).abs() > 0.5,
+            "the indeterminate segment moves with the frame time: {before} -> {after}"
         );
     }
 
@@ -1990,6 +2961,1009 @@ mod tests {
     }
 
     #[test]
+    fn the_add_git_dialog_fetches_branches_then_adds_the_selected_branch() {
+        let (state, _) = state_with_library();
+        let mut harness = Harness::new(state);
+        harness.open_add_git_dialog();
+        assert!(
+            harness.ctx.memory(|memory| memory.has_focus(git_url_id())),
+            "the URL field takes focus when the dialog opens"
+        );
+
+        let raw_url = format!("  {GIT_TEST_URL}  ");
+        let _ = harness.frame(vec![Event::Text(raw_url)]);
+        let actions = harness.click_text("Fetch Branches");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::ListGitBranchesRequested {
+                    url: GIT_TEST_URL.into(),
+                }
+            )]
+        );
+        let dialog = harness.panel.add_git.as_ref().unwrap();
+        assert_eq!(dialog.url, GIT_TEST_URL, "the submitted URL is trimmed");
+        assert_eq!(dialog.step, GitDialogStep::Url);
+        assert!(dialog.awaiting_branches);
+        assert_eq!(dialog.requested_url.as_deref(), Some(GIT_TEST_URL));
+
+        harness.inject_git_probe(git_probe(GIT_TEST_URL, true, &[], None, None));
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Fetching branches…"),
+            "loading shows an explicit fetching status: {texts:?}"
+        );
+        assert_eq!(
+            harness.panel.add_git.as_ref().unwrap().step,
+            GitDialogStep::Url,
+            "loading keeps the dialog on the URL step"
+        );
+        let actions = harness.click_text("Fetch Branches");
+        assert!(
+            actions.is_empty(),
+            "Fetch Branches is disabled while the same lookup is in flight: {actions:?}"
+        );
+
+        harness.inject_git_probe(git_probe(
+            GIT_TEST_URL,
+            false,
+            &["feature/x", "main", "release/1.0"],
+            Some("main"),
+            None,
+        ));
+        let dialog = harness.panel.add_git.as_ref().unwrap();
+        assert_eq!(dialog.step, GitDialogStep::Branches);
+        assert_eq!(
+            dialog.selected_branch.as_deref(),
+            Some("main"),
+            "the remote default branch is selected by default"
+        );
+
+        // Let the modal's new branch-step geometry settle before clicking its
+        // stable widget ids.
+        let _ = harness.frame(Vec::new());
+        let output = harness.frame(Vec::new());
+        let trigger_rect = harness.rect_of(git_branch_trigger_id());
+        assert!(
+            trigger_rect.width() > 300.0,
+            "the branch trigger is a full-width field: {trigger_rect:?}"
+        );
+        let carets: Vec<Rect> = painted_polygons(&output)
+            .into_iter()
+            .filter(|(rect, _)| {
+                trigger_rect.contains(rect.center()) && rect.width() <= 12.0 && rect.height() <= 8.0
+            })
+            .map(|(rect, _)| rect)
+            .collect();
+        assert!(
+            carets
+                .iter()
+                .any(|rect| (rect.width() - 7.0).abs() < 0.5 && (rect.height() - 4.0).abs() < 0.5),
+            "the trigger paints the shared 7x4 dropdown caret: {carets:?} in {trigger_rect:?}"
+        );
+        let texts: Vec<String> = text_rects(&output)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        for expected in [GIT_TEST_URL, "main", "Back", "Add", "Cancel"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} on the branch step: {texts:?}"
+            );
+        }
+        for closed in [
+            "feature/x",
+            "release/1.0",
+            "main  (Default)",
+            "Fetch Branches",
+        ] {
+            assert!(
+                !texts.iter().any(|text| text == closed),
+                "the closed dropdown only shows the current branch ({closed:?}): {texts:?}"
+            );
+        }
+
+        let _ = harness.click_id(git_branch_trigger_id());
+        let _ = harness.frame(Vec::new());
+        let output = harness.frame(Vec::new());
+        let rects = text_rects(&output);
+        let menu_texts: Vec<String> = rects.iter().map(|(text, _)| text.clone()).collect();
+        for expected in ["main  (Default)", "feature/x", "release/1.0"] {
+            assert!(
+                menu_texts.iter().any(|text| text == expected),
+                "the opened dropdown lists {expected:?}: {menu_texts:?}"
+            );
+        }
+        let branch_y = |name: &str| {
+            rects
+                .iter()
+                .find(|(text, _)| text == name)
+                .unwrap_or_else(|| panic!("missing menu item {name:?}"))
+                .1
+                .center()
+                .y
+        };
+        assert!(
+            branch_y("main  (Default)") < branch_y("feature/x"),
+            "the default branch is listed first and marked Default"
+        );
+        let main_item_rect = harness.rect_of(git_branch_item_id("main"));
+        assert!(
+            line_segments_inside(&output, main_item_rect) >= 2,
+            "the selected menu item paints its check mark: item {main_item_rect:?}"
+        );
+
+        let actions = harness.click_id(git_branch_item_id("feature/x"));
+        assert!(
+            actions.is_empty(),
+            "selecting a branch from the menu emits no action: {actions:?}"
+        );
+        let _ = harness.frame(Vec::new());
+        assert_eq!(
+            harness
+                .panel
+                .add_git
+                .as_ref()
+                .unwrap()
+                .selected_branch
+                .as_deref(),
+            Some("feature/x")
+        );
+        assert!(
+            !egui::Popup::is_id_open(&harness.ctx, git_branch_trigger_id().with("popup")),
+            "selecting a branch closes the dropdown"
+        );
+        let trigger_texts = harness.texts();
+        assert!(
+            trigger_texts.iter().any(|text| text == "feature/x"),
+            "the trigger displays the newly selected branch: {trigger_texts:?}"
+        );
+        assert!(
+            !trigger_texts
+                .iter()
+                .any(|text| text == "release/1.0" || text == "main  (Default)"),
+            "the menu contents disappear after selection: {trigger_texts:?}"
+        );
+        let actions = harness.click_text("Add");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::AddGitRepositoryRequested {
+                    url: GIT_TEST_URL.into(),
+                    reference: Some("feature/x".into()),
+                }
+            )]
+        );
+        assert!(
+            harness.panel.add_git.is_none(),
+            "the dialog closes once Add emits its request"
+        );
+    }
+
+    #[test]
+    fn the_add_git_dialog_selects_the_first_branch_when_no_default_is_reported() {
+        let (state, _) = state_with_library();
+        let mut harness = Harness::new(state);
+        harness.open_add_git_dialog();
+        let _ = harness.frame(vec![Event::Text(GIT_TEST_URL.into())]);
+        let _ = harness.click_text("Fetch Branches");
+        harness.inject_git_probe(git_probe(
+            GIT_TEST_URL,
+            false,
+            &["zeta", "alpha"],
+            None,
+            None,
+        ));
+
+        let dialog = harness.panel.add_git.as_ref().unwrap();
+        assert_eq!(dialog.step, GitDialogStep::Branches);
+        assert_eq!(dialog.selected_branch.as_deref(), Some("zeta"));
+        let texts = harness.texts();
+        assert!(
+            !texts.iter().any(|text| text == "Default"),
+            "no branch is falsely labelled Default: {texts:?}"
+        );
+        let actions = harness.click_text("Add");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::AddGitRepositoryRequested {
+                    url: GIT_TEST_URL.into(),
+                    reference: Some("zeta".into()),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn the_add_git_dialog_cannot_add_without_a_selected_branch() {
+        let (state, _) = state_with_library();
+        let mut harness = Harness::new(state);
+        harness.open_add_git_dialog();
+        let _ = harness.frame(vec![Event::Text(GIT_TEST_URL.into())]);
+        let _ = harness.click_text("Fetch Branches");
+        harness.inject_git_probe(git_probe(GIT_TEST_URL, false, &[], None, None));
+        assert_eq!(
+            harness.panel.add_git.as_ref().unwrap().selected_branch,
+            None
+        );
+
+        let actions = harness.click_text("Add");
+        assert!(
+            actions.is_empty(),
+            "Add cannot request a binding with no selected branch: {actions:?}"
+        );
+        assert!(
+            harness.ctx.read_response(git_branch_trigger_id()).is_none(),
+            "no empty branch dropdown is drawn when the repository returned no branches"
+        );
+        assert!(harness.panel.add_git.is_some(), "the dialog stays open");
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Select a branch before adding the library.")),
+            "the form explains the blocked Add: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_add_git_dialog_rejects_empty_and_invalid_urls_without_fetching() {
+        let (state, _) = state_with_library();
+        let mut harness = Harness::new(state);
+        harness.open_add_git_dialog();
+
+        let empty_url_error = validate_git_url("").unwrap_err();
+        let actions = harness.click_text("Fetch Branches");
+        assert!(
+            actions.is_empty(),
+            "an empty URL cannot ask for branches: {actions:?}"
+        );
+        assert!(harness.panel.add_git.is_some(), "the dialog stays open");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text.contains(&empty_url_error)),
+            "the form shows the empty URL error inline: {texts:?}"
+        );
+        let _ = harness.frame(Vec::new());
+
+        let invalid_url = "--upload-pack=evil";
+        let invalid_url_error = validate_git_url(invalid_url).unwrap_err();
+        let _ = harness.frame(vec![Event::Text(invalid_url.into())]);
+        let actions = harness.click_text("Fetch Branches");
+        assert!(
+            actions.is_empty(),
+            "an invalid URL cannot ask for branches: {actions:?}"
+        );
+        assert!(harness.panel.add_git.is_some(), "the dialog stays open");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text.contains(&invalid_url_error)),
+            "the form shows the invalid URL error inline: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_add_git_dialog_enter_fetches_and_a_probe_error_can_be_retried() {
+        let (state, _) = state_with_library();
+        let mut harness = Harness::new(state);
+        harness.open_add_git_dialog();
+        let _ = harness.frame(vec![Event::Text(GIT_TEST_URL.into())]);
+        let actions = harness.key(egui::Key::Enter);
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::ListGitBranchesRequested {
+                    url: GIT_TEST_URL.into(),
+                }
+            )],
+            "Enter in the focused URL field fetches branches instead of pressing Cancel"
+        );
+        assert!(harness.panel.add_git.is_some());
+
+        let failure = "could not resolve host: example.invalid";
+        harness.inject_git_probe(git_probe(GIT_TEST_URL, false, &[], None, Some(failure)));
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text.contains(failure)),
+            "the branch-probe failure is shown inline under the URL: {texts:?}"
+        );
+        assert_eq!(
+            harness.panel.add_git.as_ref().unwrap().step,
+            GitDialogStep::Url
+        );
+
+        let actions = harness.click_text("Fetch Branches");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::ListGitBranchesRequested {
+                    url: GIT_TEST_URL.into(),
+                }
+            )],
+            "Fetch Branches retries after the probe failure"
+        );
+    }
+
+    #[test]
+    fn the_add_git_dialog_back_cancel_and_escape_dismiss_without_adding() {
+        let (state, _) = state_with_library();
+        let mut harness = Harness::new(state);
+        harness.open_add_git_dialog();
+        let _ = harness.frame(vec![Event::Text(GIT_TEST_URL.into())]);
+        let _ = harness.click_text("Fetch Branches");
+        harness.inject_git_probe(git_probe(
+            GIT_TEST_URL,
+            false,
+            &["main"],
+            Some("main"),
+            None,
+        ));
+        assert_eq!(
+            harness.panel.add_git.as_ref().unwrap().step,
+            GitDialogStep::Branches
+        );
+
+        let actions = harness.click_text("Back");
+        assert!(actions.is_empty(), "Back emits no action: {actions:?}");
+        let dialog = harness.panel.add_git.as_ref().unwrap();
+        assert_eq!(dialog.step, GitDialogStep::Url);
+        assert_eq!(dialog.url, GIT_TEST_URL, "Back keeps the URL");
+        assert!(!dialog.awaiting_branches);
+        assert_eq!(dialog.selected_branch, None);
+        for _ in 0..4 {
+            let _ = harness.frame(Vec::new());
+        }
+        assert_eq!(
+            harness.panel.add_git.as_ref().unwrap().step,
+            GitDialogStep::Url,
+            "the old loaded probe cannot pull the dialog back to the branch step"
+        );
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Fetch Branches")
+                && !texts.iter().any(|text| text == "Default"),
+            "Back returns to the URL step without branch rows: {texts:?}"
+        );
+
+        let _ = harness.click_text("Fetch Branches");
+        let actions = harness.click_text("Cancel");
+        assert!(actions.is_empty(), "Cancel emits no action: {actions:?}");
+        assert!(harness.panel.add_git.is_none());
+
+        harness.open_add_git_dialog();
+        let _ = harness.frame(vec![Event::Text(GIT_TEST_URL.into())]);
+        let actions = harness.key(egui::Key::Escape);
+        assert!(actions.is_empty(), "Escape emits no action: {actions:?}");
+        assert!(harness.panel.add_git.is_none());
+    }
+
+    #[test]
+    fn a_residual_loaded_branch_probe_does_not_advance_a_new_dialog() {
+        let (mut state, _) = state_with_library();
+        state.asset_libraries.git_branches = Some(git_probe(
+            GIT_TEST_URL,
+            false,
+            &["main"],
+            Some("main"),
+            None,
+        ));
+        let mut harness = Harness::new(state);
+        harness.open_add_git_dialog();
+
+        let dialog = harness.panel.add_git.as_ref().unwrap();
+        assert_eq!(dialog.step, GitDialogStep::Url);
+        assert!(!dialog.awaiting_branches);
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Fetch Branches"),
+            "the dialog starts on the URL step: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "main" || text == "Default"),
+            "a probe left by an earlier dialog is not shown before Fetch Branches: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_git_library_shows_a_read_only_metadata_browser() {
+        let (state, _) = state_with_git_browser_library();
+        let mut harness = Harness::new(state);
+        assert!(
+            harness.panel.browser.test_is_read_only(),
+            "a Git binding opens the browser in read-only mode"
+        );
+
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("File contents are not cached yet")),
+            "Git details explain that content is not cached: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Git" || text == "⚠ Git"),
+            "the row still labels the source: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Read-only"),
+            "the browser toolbar carries a read-only label: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "materials")
+                && texts.iter().any(|text| text == "shaders"),
+            "the metadata snapshot's folders are browsable: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "2 items · read-only"),
+            "the status bar names the read-only item count: {texts:?}"
+        );
+        let _ = harness.browser_group_rect();
+
+        // The Create trigger is not drawn: clicking its old geometry opens no
+        // menu and emits no Asset Libraries action.
+        let create = harness.browser_create_rect();
+        let actions = harness.click_at(create.center());
+        assert!(
+            actions.is_empty(),
+            "there is no Create command: {actions:?}"
+        );
+        let texts = harness.texts();
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Folder" || text == "Create"),
+            "the read-only browser opens no create menu: {texts:?}"
+        );
+
+        let _ = harness.click_text("Library details");
+        for _ in 0..12 {
+            let _ = harness.frame(Vec::new());
+        }
+        let texts = harness.texts();
+        for expected in [
+            &format!("{GIT_TEST_URL} @ main"),
+            "Revision",
+            "Snapshot",
+            "Project shared · kairos.libraries.toml",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "Git details keep {expected:?}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_git_browser_searches_navigates_and_copies_paths_without_editing() {
+        let (state, _) = state_with_git_browser_library();
+        let mut harness = Harness::new(state);
+
+        harness.panel.browser.test_set_search("brick");
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Whole library"),
+            "search scopes are available read-only: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "2 results · read-only"),
+            "search reads the metadata snapshot: {texts:?}"
+        );
+        harness.panel.browser.test_set_search("");
+        let _ = harness.frame(Vec::new());
+
+        let _ = harness.double_click_text("materials");
+        let _ = harness.frame(Vec::new());
+        assert_eq!(
+            harness.panel.browser.test_view().active,
+            Some(RelPath::parse("materials").unwrap()),
+            "double-clicking a folder navigates in the remote browser"
+        );
+        assert!(
+            harness.texts().iter().any(|text| text == "brick"),
+            "the folder's metadata files are listed"
+        );
+
+        harness.panel.browser.test_set_active("");
+        let _ = harness.frame(Vec::new());
+        let _ = harness.secondary_click_text("shaders");
+        harness.time += 2.0;
+        let texts = harness.texts();
+        for label in ["Open", "Copy Path"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the remote folder menu keeps {label:?}: {texts:?}"
+            );
+        }
+        for label in ["Open With", "Create", "Tag", "Rename", "Reveal", "Delete"] {
+            assert!(
+                !texts.iter().any(|text| text == label),
+                "the remote folder menu never offers {label:?}: {texts:?}"
+            );
+        }
+        let _ = harness.key(egui::Key::Escape);
+        let _ = harness.frame(Vec::new());
+
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let _ = harness.secondary_click_text("brick");
+        harness.time += 2.0;
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Copy Path"),
+            "a remote file still offers Copy Path: {texts:?}"
+        );
+        for label in [
+            "Open",
+            "Open With",
+            "Create",
+            "Tag",
+            "Rename",
+            "Reveal",
+            "Delete",
+        ] {
+            assert!(
+                !texts.iter().any(|text| text == label),
+                "a remote file menu never offers {label:?}: {texts:?}"
+            );
+        }
+        let output = harness.click_text_output("Copy Path");
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    egui::OutputCommand::CopyText(text) if text == "materials/brick.mat"
+                )),
+            "Copy Path writes the library-relative path: {:?}",
+            output.platform_output.commands
+        );
+    }
+
+    #[test]
+    fn a_git_browser_refuses_content_opens_file_edits_and_drags() {
+        let (state, _) = state_with_git_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let actions = harness.double_click_text("brick");
+        assert!(
+            actions.is_empty(),
+            "double-clicking an uncached remote file asks the host for nothing: {actions:?}"
+        );
+        assert!(
+            harness
+                .panel
+                .browser
+                .test_status_error()
+                .is_some_and(|message| message.contains("not cached")),
+            "the status bar says why the remote file did not open"
+        );
+
+        let _ = harness.click_content_text("brick");
+        let actions = harness.key(egui::Key::Enter);
+        assert!(
+            actions.is_empty(),
+            "Enter on a remote file emits no OpenRequested: {actions:?}"
+        );
+
+        let actions = harness.key(egui::Key::F2);
+        assert!(
+            actions.is_empty(),
+            "F2 emits no rename request: {actions:?}"
+        );
+        assert_eq!(
+            harness.panel.browser.test_rename_buffer(),
+            None,
+            "no inline rename editor is armed in a remote browser"
+        );
+
+        let actions = harness.key(egui::Key::Delete);
+        assert!(
+            actions.is_empty(),
+            "Delete emits no delete request: {actions:?}"
+        );
+        let texts = harness.texts();
+        assert!(
+            !texts.iter().any(|text| {
+                text == "Delete Asset Library Entry" || text == "Delete Asset Library Entries"
+            }),
+            "no delete confirmation opens for a remote library: {texts:?}"
+        );
+
+        harness.time += 1.0;
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let brick = harness.text_center_rightmost("brick");
+        let shaders = harness.text_center_leftmost("shaders");
+        let actions = harness.drag_pointer(brick, shaders);
+        assert!(
+            actions.is_empty(),
+            "dragging a remote entry emits no move or drag-out: {actions:?}"
+        );
+        assert!(
+            !harness.panel.browser.test_drag_in_flight(),
+            "no drag session starts in a read-only remote browser"
+        );
+
+        let create = harness.browser_create_rect();
+        let actions = harness.click_at(create.center());
+        assert!(
+            actions.is_empty(),
+            "the removed Create trigger emits no action: {actions:?}"
+        );
+        assert!(
+            !harness.texts().iter().any(|text| text == "Folder"),
+            "the removed Create trigger opens no menu"
+        );
+    }
+
+    #[test]
+    fn switching_between_local_and_git_libraries_changes_browser_mode() {
+        let (mut state, local) = state_with_browser_library();
+        let git = add_git_library(&mut state, "Harbor Kit Remote", GIT_TEST_URL);
+        state.asset_libraries.libraries[1].snapshot = Some(snapshot_with_browser_files(git));
+        let mut harness = Harness::new(state);
+        assert!(
+            !harness.panel.browser.test_is_read_only(),
+            "the local library keeps its editable browser"
+        );
+
+        let _ = harness.click_id(row_id(git));
+        let _ = harness.frame(Vec::new());
+        assert!(
+            harness.panel.browser.test_is_read_only(),
+            "selecting the Git library switches the browser to read-only"
+        );
+
+        let _ = harness.click_id(row_id(local));
+        let _ = harness.frame(Vec::new());
+        assert!(
+            !harness.panel.browser.test_is_read_only(),
+            "returning to the local library restores edit commands"
+        );
+    }
+
+    #[test]
+    fn browser_file_tooltips_name_the_owning_library_and_keep_tags() {
+        let (mut state, _) = state_with_git_browser_library();
+        let snapshot = state.asset_libraries.libraries[0]
+            .snapshot
+            .as_mut()
+            .unwrap();
+        for file in &mut snapshot.files {
+            if file.path.as_str() == "materials/brick.mat" {
+                file.tags = vec![String::from("Architecture/Walls")];
+            }
+        }
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let brick_cell = harness.text_center_rightmost("brick");
+        let texts = harness.hover_texts(brick_cell);
+        assert!(
+            texts.iter().any(|text| {
+                text.contains("Library: Harbor Kit") && text.contains("Tags\nArchitecture / Walls")
+            }),
+            "a grid file tooltip names the Library ahead of its Tags: {texts:?}"
+        );
+
+        for _ in 0..3 {
+            let _ = harness.frame(vec![Event::PointerMoved(Pos2::ZERO)]);
+        }
+        let brick_tree = harness.text_center_leftmost("brick");
+        let texts = harness.hover_texts(brick_tree);
+        assert!(
+            texts.iter().any(|text| {
+                text.contains("Library: Harbor Kit") && text.contains("Tags\nArchitecture / Walls")
+            }),
+            "a tree file tooltip names the Library ahead of its Tags: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn pending_git_adds_render_names_progress_and_select_into_their_own_detail() {
+        assert_eq!(
+            pending_library_name("https://github.com/WhitePetal/Kairos-Harbor-Kit.git"),
+            "Kairos-Harbor-Kit"
+        );
+        assert_eq!(
+            pending_library_name("git@github.com:WhitePetal/Other.git"),
+            "Other"
+        );
+        assert_eq!(pending_library_name("https://example.com/"), "Git Library");
+
+        let (mut state, real_id) = state_with_library();
+        state.asset_libraries.pending_git_adds = vec![
+            pending_add(7, GIT_TEST_URL, Some("main")),
+            pending_add(8, "git@github.com:WhitePetal/Other.git", None),
+            pending_add(9, "https://example.com/", None),
+        ];
+        let mut harness = Harness::new(state);
+        let texts = harness.texts();
+        for expected in ["Kairos-Harbor-Kit", "Other", "Git Library"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "pending rows derive the repository name {expected:?}: {texts:?}"
+            );
+        }
+        assert_eq!(
+            texts.iter().filter(|text| *text == "Git · Adding…").count(),
+            3,
+            "every pending row carries its busy label: {texts:?}"
+        );
+        let real_rect = harness.rect_of(row_id(real_id));
+        let first_pending = harness.rect_of(pending_row_id(7));
+        assert!(
+            first_pending.top() >= real_rect.bottom() - 0.5,
+            "pending rows follow the real libraries: {real_rect:?} -> {first_pending:?}"
+        );
+
+        let actions = harness.click_id(pending_row_id(7));
+        assert!(
+            actions.is_empty(),
+            "selecting a pending row emits no domain action: {actions:?}"
+        );
+        let _ = harness.frame(Vec::new());
+        assert_eq!(harness.panel.selected_pending, Some(7));
+        assert_eq!(
+            harness.panel.selected,
+            Some(real_id),
+            "the real selection is retained as the fallback when the pending add clears"
+        );
+        let texts = harness.texts();
+        for expected in [
+            "Adding Git Library",
+            "Kairos-Harbor-Kit",
+            GIT_TEST_URL,
+            "main",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "pending detail shows {expected:?}: {texts:?}"
+            );
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("fetching this repository's manifest")),
+            "pending detail explains what is in flight: {texts:?}"
+        );
+        for forbidden in ["Refresh", "Reload", "materials", "2 items"] {
+            assert!(
+                !texts.iter().any(|text| text == forbidden),
+                "pending detail has no real-library controls or browser: {texts:?}"
+            );
+        }
+
+        let remove = harness
+            .ctx
+            .read_response(remove_button_id())
+            .expect("the − control is allocated");
+        assert!(
+            !remove.enabled(),
+            "− is disabled while a pending Git add is selected"
+        );
+        let actions = harness.click_id(remove_button_id());
+        assert!(
+            actions.is_empty(),
+            "clicking the disabled − cannot remove anything: {actions:?}"
+        );
+
+        let style = harness.panel.style.clone();
+        let output = harness.frame(Vec::new());
+        let row_rect = harness.rect_of(pending_row_id(7));
+        let painted = painted_rects(&output);
+        let accent = style.accent.to_egui();
+        let is_progress_segment = |painted: &PaintedRect| {
+            painted.fill == accent
+                && painted.rect.height() <= 4.0
+                && painted.rect.width() > style.accent_width + 2.0
+                && row_rect.contains(painted.rect.center())
+        };
+        let before = painted
+            .iter()
+            .find(|painted| is_progress_segment(painted))
+            .expect("the selected pending row paints its animated accent segment")
+            .rect
+            .center()
+            .x;
+        assert!(
+            painted.iter().any(|painted| {
+                painted.fill == style.list_border.to_egui()
+                    && painted.rect.height() <= 4.0
+                    && painted.rect.width() > 20.0
+                    && row_rect.contains(painted.rect.center())
+            }),
+            "the progress track follows the panel skin"
+        );
+        assert!(
+            painted.iter().any(|painted| {
+                painted.fill == style.row_selected.to_egui()
+                    && painted.rect.intersects(row_rect)
+                    && painted.rect.width() >= row_rect.width() - 1.0
+            }),
+            "the pending row itself is highlighted"
+        );
+        let real_rect = harness.rect_of(row_id(real_id));
+        let real_selected: Vec<_> = painted
+            .iter()
+            .filter(|painted| {
+                painted.fill == style.row_selected.to_egui()
+                    && real_rect.contains(painted.rect.center())
+                    && painted.rect.width() >= real_rect.width() - 1.0
+                    && painted.rect.height() >= real_rect.height() - 1.0
+            })
+            .collect();
+        assert!(
+            real_selected.is_empty(),
+            "selecting a pending row suppresses the real row's highlight: \
+             real {real_rect:?}, painted {real_selected:?}"
+        );
+        assert!(
+            !painted
+                .iter()
+                .any(|painted| painted.fill == style.browser_group_background.to_egui()),
+            "pending detail does not paint the local Library Browser group"
+        );
+
+        harness.time += 0.4;
+        let output = harness.frame(Vec::new());
+        let row_rect = harness.rect_of(pending_row_id(7));
+        let after = painted_rects(&output)
+            .into_iter()
+            .find(|painted| {
+                painted.fill == accent
+                    && painted.rect.height() <= 4.0
+                    && painted.rect.width() > style.accent_width + 2.0
+                    && row_rect.contains(painted.rect.center())
+            })
+            .expect("the progress segment is still painted")
+            .rect
+            .center()
+            .x;
+        assert!(
+            (after - before).abs() > 0.5,
+            "the indeterminate segment moves with the frame time: {before} -> {after}"
+        );
+
+        // A pending add without a reference hides the Reference row.
+        let _ = harness.click_id(pending_row_id(8));
+        let _ = harness.frame(Vec::new());
+        assert_eq!(harness.panel.selected_pending, Some(8));
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "Other"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text == "Reference"),
+            "Reference is only shown when the pending add has one: {texts:?}"
+        );
+
+        // Selecting a real library clears the pending selection and restores −.
+        let _ = harness.click_id(row_id(real_id));
+        let _ = harness.frame(Vec::new());
+        let _ = harness.frame(Vec::new());
+        assert_eq!(harness.panel.selected_pending, None);
+        assert_eq!(harness.panel.selected, Some(real_id));
+        let remove = harness.ctx.read_response(remove_button_id()).unwrap();
+        assert!(
+            remove.enabled(),
+            "− is enabled again once a real library is selected"
+        );
+    }
+
+    #[test]
+    fn clearing_pending_git_adds_restores_the_real_selection_or_selects_the_added_library() {
+        // Removal/failure with a real library present: fall back to that library.
+        let (mut state, real_id) = state_with_library();
+        state
+            .asset_libraries
+            .pending_git_adds
+            .push(pending_add(11, GIT_TEST_URL, Some("main")));
+        let mut harness = Harness::new(state);
+        let _ = harness.click_id(pending_row_id(11));
+        let _ = harness.frame(Vec::new());
+        assert_eq!(harness.panel.selected_pending, Some(11));
+
+        harness.state.asset_libraries.pending_git_adds.clear();
+        let _ = harness.frame(Vec::new());
+        assert_eq!(harness.panel.selected_pending, None);
+        assert_eq!(
+            harness.panel.selected,
+            Some(real_id),
+            "the real library selection returns when the pending request disappears"
+        );
+        let texts = harness.texts();
+        assert!(
+            !texts.iter().any(|text| text == "Adding Git Library"),
+            "the pending detail disappears with its request: {texts:?}"
+        );
+        assert!(
+            harness
+                .ctx
+                .read_response(remove_button_id())
+                .unwrap()
+                .enabled(),
+            "− returns with the real library selection"
+        );
+
+        // Successful add with a real library present: the new real id wins,
+        // preserving the existing "newly added library is selected" rule.
+        let (mut state, _) = state_with_library();
+        state
+            .asset_libraries
+            .pending_git_adds
+            .push(pending_add(12, GIT_TEST_URL, Some("main")));
+        let mut harness = Harness::new(state);
+        let _ = harness.click_id(pending_row_id(12));
+        let _ = harness.frame(Vec::new());
+        assert_eq!(harness.panel.selected_pending, Some(12));
+
+        harness.state.asset_libraries.pending_git_adds.clear();
+        let new_id = add_git_library(&mut harness.state, "Harbor Kit", GIT_TEST_URL);
+        let _ = harness.frame(Vec::new());
+        assert_eq!(harness.panel.selected_pending, None);
+        assert_eq!(
+            harness.panel.selected,
+            Some(new_id),
+            "the just-installed real library becomes selected"
+        );
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| {
+                text.contains("Git libraries are read-only")
+                    && text.contains("File contents are not cached yet")
+            }),
+            "the successful library's real detail is shown: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn pending_only_lists_use_the_scroll_viewport_instead_of_the_empty_state() {
+        let mut state = EditorState::new();
+        for index in 0..8u64 {
+            state.asset_libraries.pending_git_adds.push(pending_add(
+                index + 1,
+                &format!("https://example.com/repo-{index}.git"),
+                None,
+            ));
+        }
+        let mut harness = Harness::new(state);
+        let texts = harness.texts();
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "No Asset Libraries in this project."),
+            "pending rows are list content, not the empty state: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "repo-7"),
+            "all pending rows are listed: {texts:?}"
+        );
+
+        let output = harness.frame(Vec::new());
+        let style = harness.panel.style.clone();
+        let list_rect = painted_rects(&output)
+            .into_iter()
+            .filter(|painted| painted.fill == style.list_background.to_egui())
+            .max_by(|left, right| left.rect.height().total_cmp(&right.rect.height()))
+            .expect("the list frame is painted")
+            .rect;
+        assert!(
+            list_rect.height() >= 190.0,
+            "the list viewport height includes all pending rows (8 * 24 + 2): {list_rect:?}"
+        );
+        let last_row = harness.rect_of(pending_row_id(8));
+        assert!(
+            last_row.bottom() <= list_rect.bottom() + 0.5,
+            "the last pending row sits inside the scroll viewport: {last_row:?} in {list_rect:?}"
+        );
+    }
+
+    #[test]
     fn the_empty_state_still_offers_the_add_menu() {
         let mut harness = Harness::new(EditorState::new());
         let texts = harness.texts();
@@ -2005,6 +3979,12 @@ mod tests {
                 .texts()
                 .iter()
                 .any(|text| text == "Add Local Library…")
+        );
+        assert!(
+            harness
+                .texts()
+                .iter()
+                .any(|text| text == "Add Git Repository…")
         );
     }
 

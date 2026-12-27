@@ -80,6 +80,33 @@ pub(crate) struct BrowserMenuTargets {
     pub(crate) delete_targets: Vec<RelPath>,
 }
 
+/// Which browser commands a surface may offer.
+///
+/// The Project panel and local Asset Libraries are fully editable. A remote Git
+/// library is browsed from its metadata snapshot only: folders can still be
+/// opened for navigation and their library-relative path copied, but nothing
+/// can be created, renamed, deleted, tagged, revealed or opened from local disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserMenuCapabilities {
+    /// Create, Rename, Delete and the caller's Tag submenu are offered.
+    pub(crate) edits: bool,
+    /// Files can be opened, opened with an application, or revealed locally.
+    pub(crate) opens_content: bool,
+}
+
+impl BrowserMenuCapabilities {
+    /// A local Project panel or local library: every command is available.
+    pub(crate) const EDITABLE: Self = Self {
+        edits: true,
+        opens_content: true,
+    };
+    /// A remote Git library: navigation and Copy Path only.
+    pub(crate) const REMOTE_READ_ONLY: Self = Self {
+        edits: false,
+        opens_content: false,
+    };
+}
+
 impl BrowserMenuTargets {
     /// Resolve menu targets against the visible tree. Returns `None` when the
     /// row vanished under an open menu (for example after a watcher rescan).
@@ -153,15 +180,31 @@ pub(crate) fn items(
     project: &ProjectState,
     external: &ExternalLaunchersState,
     targets: &BrowserMenuTargets,
+    capabilities: BrowserMenuCapabilities,
     tag: impl FnOnce(&mut Ui),
 ) -> Option<BrowserMenuCommand> {
     let mut command = None;
-    if targets.can_open && menu::menu_item(ui, "Open").clicked() {
+    let single_folder = targets.open_targets.len() == 1
+        && !targets.is_root
+        && project
+            .tree
+            .get(&targets.open_targets[0])
+            .is_some_and(Node::is_folder);
+    // A read-only remote library can still enter a folder; files have no local
+    // bytes to open.
+    let show_open = if capabilities.opens_content {
+        targets.can_open
+    } else {
+        single_folder
+    };
+    if show_open && menu::menu_item(ui, "Open").clicked() {
         command = Some(BrowserMenuCommand::Open {
             targets: targets.open_targets.clone(),
         });
     }
-    if let Some(file) = &targets.single_file {
+    if capabilities.opens_content
+        && let Some(file) = &targets.single_file
+    {
         let mut chosen = None;
         let mut browse = false;
         let _ = menu::submenu(ui, "Open With", |ui| {
@@ -176,29 +219,31 @@ pub(crate) fn items(
             command = Some(BrowserMenuCommand::OpenWithBrowse { path: file.clone() });
         }
     }
-    if targets.can_open {
+    if show_open {
         menu::menu_separator(ui);
     }
-    let mut create_choice = None;
-    menu::submenu(ui, "Create", |ui| {
-        toolbar::create_menu(
-            ui,
-            project.file_types.create_entries(),
-            &[],
-            &targets.directory,
-            &mut create_choice,
-        );
-    });
-    if let Some(choice) = create_choice {
-        command = Some(BrowserMenuCommand::Create {
-            parent: choice.parent,
-            name: choice.name,
-            kind: choice.kind,
+    if capabilities.edits {
+        let mut create_choice = None;
+        menu::submenu(ui, "Create", |ui| {
+            toolbar::create_menu(
+                ui,
+                project.file_types.create_entries(),
+                &[],
+                &targets.directory,
+                &mut create_choice,
+            );
         });
+        if let Some(choice) = create_choice {
+            command = Some(BrowserMenuCommand::Create {
+                parent: choice.parent,
+                name: choice.name,
+                kind: choice.kind,
+            });
+        }
+        tag(ui);
+        menu::menu_separator(ui);
     }
-    tag(ui);
-    menu::menu_separator(ui);
-    if menu::menu_item_enabled(ui, "Rename", !targets.is_root).clicked() {
+    if capabilities.edits && menu::menu_item_enabled(ui, "Rename", !targets.is_root).clicked() {
         command = Some(BrowserMenuCommand::Rename {
             path: targets.path.clone(),
         });
@@ -208,16 +253,18 @@ pub(crate) fn items(
             path: targets.path.clone(),
         });
     }
-    if menu::menu_item(ui, "Reveal").clicked() {
+    if capabilities.opens_content && menu::menu_item(ui, "Reveal").clicked() {
         command = Some(BrowserMenuCommand::Reveal {
             path: targets.path.clone(),
         });
     }
-    menu::menu_separator(ui);
-    if menu::menu_item_enabled(ui, "Delete", !targets.is_root).clicked() {
-        command = Some(BrowserMenuCommand::Delete {
-            paths: targets.delete_targets.clone(),
-        });
+    if capabilities.edits {
+        menu::menu_separator(ui);
+        if menu::menu_item_enabled(ui, "Delete", !targets.is_root).clicked() {
+            command = Some(BrowserMenuCommand::Delete {
+                paths: targets.delete_targets.clone(),
+            });
+        }
     }
     command
 }

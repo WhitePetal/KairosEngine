@@ -40,6 +40,13 @@ use crate::{EditorState, Effect};
 pub struct AssetLibrariesState {
     /// One state per valid binding, in binding order.
     pub libraries: Vec<LibraryBindingState>,
+    /// Git libraries being fetched and validated right now. They are list
+    /// placeholders, not bindings: they are not searched, edited or removed
+    /// until the host answers with a valid snapshot.
+    pub pending_git_adds: Vec<PendingLibraryAdd>,
+    /// The most recent branch-list request for the Add Git dialog. The host
+    /// answers asynchronously; a response for another URL is ignored.
+    pub git_branches: Option<GitBranchProbe>,
     /// Binding-file problems (unreadable files, duplicate ids, parse errors)
     /// shown by the manager; these bindings are not in `libraries`.
     pub problems: Vec<String>,
@@ -49,6 +56,9 @@ pub struct AssetLibrariesState {
     /// Monotonic scan generation. A completion carries the generation of the
     /// request it answers; the reducer ignores every other value.
     pub next_generation: u64,
+    /// Monotonic token for an Add Git transaction. It pairs the list
+    /// placeholder with the host completion that replaces or removes it.
+    pub next_add_request: u64,
 }
 
 impl AssetLibrariesState {
@@ -97,6 +107,32 @@ impl LibraryBindingState {
     }
 }
 
+/// One in-flight Add Git Repository transaction shown as a placeholder row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingLibraryAdd {
+    /// Token pairing this placeholder with the host's completion.
+    pub request: u64,
+    /// The repository URL being fetched.
+    pub url: String,
+    /// The branch, tag or commit selected for the binding.
+    pub reference: Option<String>,
+}
+
+/// The state of the Add Git dialog's asynchronous branch lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitBranchProbe {
+    /// The repository URL the branches belong to.
+    pub url: String,
+    /// Whether the host is still running `git ls-remote`.
+    pub loading: bool,
+    /// Branch names returned by the remote, sorted with the default first.
+    pub branches: Vec<String>,
+    /// The remote default branch, when the host reported it.
+    pub default_branch: Option<String>,
+    /// Why listing branches failed, if it did.
+    pub error: Option<String>,
+}
+
 /// Why a refresh did not produce a new snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryScanFailure {
@@ -108,6 +144,14 @@ pub enum LibraryScanFailure {
     /// malformed manifest, a temporary error). The last successful snapshot is
     /// kept and shown as "not updated".
     Unavailable(String),
+    /// The source could not be reached, but the host still has the last
+    /// successful snapshot on disk (for example a Git library while offline).
+    /// The manager shows that snapshot as "not updated" instead of an empty
+    /// row; `message` is the reason the refresh failed.
+    UnavailableWithSnapshot {
+        message: String,
+        snapshot: Box<LibrarySnapshot>,
+    },
 }
 
 /// One file operation in a local library's content root.
@@ -156,6 +200,31 @@ pub enum AssetLibrariesAction {
         binding: LibraryBinding,
         snapshot: LibrarySnapshot,
     },
+    /// The user asked to add a Git repository; the host fetches its manifest
+    /// and index, checks the identity and writes a project-shared binding.
+    AddGitRepositoryRequested {
+        url: String,
+        reference: Option<String>,
+    },
+    /// The host fetched, validated and saved a new Git binding.
+    AddGitCompleted {
+        request: u64,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+    },
+    /// A Git add failed. Removing the matching placeholder and reporting the
+    /// reason happen together so the list never keeps a stuck pending row.
+    AddGitFailed { request: u64, message: String },
+    /// The Add Git dialog asked the host for the remote's branches.
+    ListGitBranchesRequested { url: String },
+    /// The host listed the remote's branches for an Add Git dialog.
+    GitBranchesLoaded {
+        url: String,
+        branches: Vec<String>,
+        default_branch: Option<String>,
+    },
+    /// The host could not list branches for a repository URL.
+    GitBranchesFailed { url: String, message: String },
     /// The user asked to create a new local library. The host picks a parent
     /// folder, creates a new folder named after the library (manifest, index,
     /// `res` and `scripts`) there, then binds it.
@@ -258,6 +327,19 @@ pub enum AssetLibrariesEffect {
     /// Open the native folder picker; on selection the host validates and scans
     /// the library before it writes a binding. Cancelling produces no action.
     ChooseLocalFolder { root: PathBuf },
+    /// List the remote branches advertised by a repository URL. This is the
+    /// second step of the Add Git dialog: URL first, then pick a branch.
+    FetchGitBranches { url: String },
+    /// Fetch a Git repository's manifest and index without cloning its content,
+    /// then write a project-shared binding. The initial fetch uses a staging
+    /// cache so a failed or duplicate add leaves existing caches untouched.
+    /// `request` pairs the work with the list placeholder.
+    AddGitRepository {
+        request: u64,
+        root: PathBuf,
+        url: String,
+        reference: Option<String>,
+    },
     /// Open the native folder picker for the new library's parent. After a
     /// folder is chosen, the host creates `<parent>/<name>/` and binds it.
     CreateLocalLibrary { root: PathBuf, name: String },
@@ -316,14 +398,16 @@ pub enum AssetLibrariesEffect {
     },
 }
 
-/// Install a local binding's freshly scanned snapshot into the live state.
+/// Install a newly added binding's snapshot into the live state.
 ///
-/// Add and Create produce the same row: a machine-local binding with one
-/// successful snapshot and no in-flight scan. Replacing an existing row keeps
-/// the "one binding per LibraryId" invariant the merge rule relies on.
-fn install_local_snapshot(
+/// Add Local and Create produce a machine-local row; Add Git produces a
+/// project-shared row. Every new row has one successful snapshot and no
+/// in-flight scan. Replacing an existing row keeps the "one binding per
+/// LibraryId" invariant the merge rule relies on.
+fn install_snapshot(
     libraries: &mut AssetLibrariesState,
     binding: LibraryBinding,
+    scope: BindingScope,
     snapshot: LibrarySnapshot,
 ) {
     // Installing a snapshot consumes a fresh token. After remove + re-add the
@@ -333,7 +417,7 @@ fn install_local_snapshot(
     let generation = libraries.next_generation;
     let row = LibraryBindingState {
         binding: binding.clone(),
-        scope: BindingScope::Local,
+        scope,
         snapshot: Some(snapshot),
         scanning: false,
         error: None,
@@ -360,40 +444,29 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
     match action {
         AssetLibrariesAction::Loaded { bindings, problems } => {
             libraries.libraries.clear();
+            libraries.pending_git_adds.clear();
+            libraries.git_branches = None;
             libraries.problems = problems;
             libraries.notice = None;
             for (scope, binding) in bindings {
-                match &binding.source {
-                    LibrarySource::Local { .. } => {
-                        libraries.next_generation += 1;
-                        let generation = libraries.next_generation;
-                        effects.push(Effect::AssetLibraries(AssetLibrariesEffect::Scan {
-                            root: root.clone(),
-                            binding: binding.clone(),
-                            generation,
-                        }));
-                        libraries.libraries.push(LibraryBindingState {
-                            binding,
-                            scope,
-                            snapshot: None,
-                            scanning: true,
-                            error: None,
-                            generation,
-                        });
-                    }
-                    LibrarySource::Git { .. } => {
-                        libraries.libraries.push(LibraryBindingState {
-                            binding,
-                            scope,
-                            snapshot: None,
-                            scanning: false,
-                            error: Some(String::from(
-                                "Git library sources are not enabled yet (M5)",
-                            )),
-                            generation: 0,
-                        });
-                    }
-                }
+                // Local folders are scanned and Git repositories fetch their
+                // manifest + index on the host worker. Both answer with the
+                // same `Scanned` completion and enter the same row shape.
+                libraries.next_generation += 1;
+                let generation = libraries.next_generation;
+                effects.push(Effect::AssetLibraries(AssetLibrariesEffect::Scan {
+                    root: root.clone(),
+                    binding: binding.clone(),
+                    generation,
+                }));
+                libraries.libraries.push(LibraryBindingState {
+                    binding,
+                    scope,
+                    snapshot: None,
+                    scanning: true,
+                    error: None,
+                    generation,
+                });
             }
         }
         AssetLibrariesAction::AddLocalFolderRequested => {
@@ -411,7 +484,86 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 ));
                 return effects;
             }
-            install_local_snapshot(libraries, binding, snapshot);
+            install_snapshot(libraries, binding, BindingScope::Local, snapshot);
+        }
+        AssetLibrariesAction::AddGitRepositoryRequested { url, reference } => {
+            libraries.notice = None;
+            libraries.next_add_request += 1;
+            let request = libraries.next_add_request;
+            libraries.git_branches = None;
+            libraries.pending_git_adds.push(PendingLibraryAdd {
+                request,
+                url: url.clone(),
+                reference: reference.clone(),
+            });
+            effects.push(Effect::AssetLibraries(
+                AssetLibrariesEffect::AddGitRepository {
+                    request,
+                    root,
+                    url,
+                    reference,
+                },
+            ));
+        }
+        AssetLibrariesAction::AddGitCompleted {
+            request,
+            binding,
+            snapshot,
+        } => {
+            libraries
+                .pending_git_adds
+                .retain(|pending| pending.request != request);
+            libraries.notice = None;
+            if snapshot.manifest.id != binding.id {
+                libraries.notice = Some(format!(
+                    "the added Git library snapshot names {}, not the binding's {}",
+                    snapshot.manifest.id, binding.id
+                ));
+                return effects;
+            }
+            install_snapshot(libraries, binding, BindingScope::Shared, snapshot);
+        }
+        AssetLibrariesAction::AddGitFailed { request, message } => {
+            libraries
+                .pending_git_adds
+                .retain(|pending| pending.request != request);
+            libraries.notice = Some(message);
+        }
+        AssetLibrariesAction::ListGitBranchesRequested { url } => {
+            libraries.git_branches = Some(GitBranchProbe {
+                url: url.clone(),
+                loading: true,
+                branches: Vec::new(),
+                default_branch: None,
+                error: None,
+            });
+            effects.push(Effect::AssetLibraries(
+                AssetLibrariesEffect::FetchGitBranches { url },
+            ));
+        }
+        AssetLibrariesAction::GitBranchesLoaded {
+            url,
+            branches,
+            default_branch,
+        } => {
+            if let Some(probe) = libraries.git_branches.as_mut()
+                && probe.url == url
+                && probe.loading
+            {
+                probe.loading = false;
+                probe.branches = branches;
+                probe.default_branch = default_branch;
+                probe.error = None;
+            }
+        }
+        AssetLibrariesAction::GitBranchesFailed { url, message } => {
+            if let Some(probe) = libraries.git_branches.as_mut()
+                && probe.url == url
+                && probe.loading
+            {
+                probe.loading = false;
+                probe.error = Some(message);
+            }
         }
         AssetLibrariesAction::CreateLocalLibraryRequested { name } => {
             libraries.notice = None;
@@ -428,7 +580,7 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 ));
                 return effects;
             }
-            install_local_snapshot(libraries, binding, snapshot);
+            install_snapshot(libraries, binding, BindingScope::Local, snapshot);
         }
         AssetLibrariesAction::Failed { message } => {
             libraries.notice = Some(message);
@@ -449,25 +601,19 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 return effects;
             }
             let binding = libraries.libraries[index].binding.clone();
-            match &binding.source {
-                LibrarySource::Local { .. } => {
-                    libraries.next_generation += 1;
-                    let generation = libraries.next_generation;
-                    libraries.libraries[index].generation = generation;
-                    libraries.libraries[index].scanning = true;
-                    libraries.libraries[index].error = None;
-                    effects.push(Effect::AssetLibraries(AssetLibrariesEffect::Scan {
-                        root,
-                        binding,
-                        generation,
-                    }));
-                }
-                LibrarySource::Git { .. } => {
-                    libraries.libraries[index].scanning = false;
-                    libraries.libraries[index].error =
-                        Some(String::from("Git library sources are not enabled yet (M5)"));
-                }
-            }
+            // Refresh is explicit for both sources: a local library rescans its
+            // content and checks the index; a Git library fetches the manifest
+            // and index at the current commit. Search never reaches the host.
+            libraries.next_generation += 1;
+            let generation = libraries.next_generation;
+            libraries.libraries[index].generation = generation;
+            libraries.libraries[index].scanning = true;
+            libraries.libraries[index].error = None;
+            effects.push(Effect::AssetLibraries(AssetLibrariesEffect::Scan {
+                root,
+                binding,
+                generation,
+            }));
         }
         AssetLibrariesAction::RepairIndexRequested { library } => {
             libraries.notice = None;
@@ -551,6 +697,15 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 }
                 Err(LibraryScanFailure::Unavailable(message)) => {
                     // Keep the last successful snapshot: shown as "not updated".
+                    row.error = Some(message);
+                }
+                Err(LibraryScanFailure::UnavailableWithSnapshot { message, snapshot }) => {
+                    // Offline Git fetches can fall back to the last successful
+                    // snapshot persisted on disk (for example after a restart).
+                    // Only a snapshot for this same LibraryId may be shown.
+                    if snapshot.manifest.id == row.binding.id {
+                        row.snapshot = Some(*snapshot);
+                    }
                     row.error = Some(message);
                 }
             }
@@ -1618,34 +1773,286 @@ mod tests {
         assert!(!state.asset_libraries.libraries[0].scanning);
     }
 
-    #[test]
-    fn a_git_binding_is_visible_but_reports_that_its_source_is_not_enabled() {
-        let mut state = state("/project");
-        let id = LibraryId::new();
-        let binding = LibraryBinding {
+    fn git_binding(id: LibraryId) -> LibraryBinding {
+        LibraryBinding {
             id,
             source: LibrarySource::Git {
                 url: "https://example.com/kit.git".into(),
-                reference: None,
+                reference: Some("main".into()),
             },
-        };
+        }
+    }
+
+    #[test]
+    fn a_loaded_git_binding_starts_a_fetch_and_installs_its_remote_snapshot() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        let binding = git_binding(id);
         let effects = reduce(
             &mut state,
             AssetLibrariesAction::Loaded {
-                bindings: vec![(BindingScope::Shared, binding)],
+                bindings: vec![(BindingScope::Shared, binding.clone())],
                 problems: vec![],
             },
         );
-        assert!(
-            effects.is_empty(),
-            "no local scan is requested for Git in M1"
-        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::Scan {
+            binding: scanned,
+            generation,
+            ..
+        }) = &effects[0]
+        else {
+            panic!("a Git binding asks the host for its metadata: {effects:?}");
+        };
+        assert_eq!(scanned, &binding);
         assert!(state.asset_libraries.libraries[0].snapshot.is_none());
+        assert!(state.asset_libraries.libraries[0].scanning);
+        let generation = *generation;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot_with_material(id)),
+            },
+        );
+        let row = &state.asset_libraries.libraries[0];
+        assert_eq!(row.scope, BindingScope::Shared);
+        assert!(row.snapshot.is_some());
+        assert!(!row.scanning);
+        assert!(row.error.is_none());
+    }
+
+    #[test]
+    fn adding_a_git_repository_requests_the_host_and_installs_a_shared_binding() {
+        let mut state = state("/project");
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::AddGitRepositoryRequested {
+                url: "https://github.com/WhitePetal/Kairos-Harbor-Kit.git".into(),
+                reference: Some("main".into()),
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::AddGitRepository {
+            request,
+            root,
+            url,
+            reference,
+        }) = &effects[0]
+        else {
+            panic!("expected a host Add Git effect: {effects:?}");
+        };
+        assert_eq!(root, &PathBuf::from("/project"));
+        assert_eq!(url, "https://github.com/WhitePetal/Kairos-Harbor-Kit.git");
+        assert_eq!(reference.as_deref(), Some("main"));
+        let request = *request;
+        assert_eq!(state.asset_libraries.pending_git_adds.len(), 1);
+        assert_eq!(state.asset_libraries.pending_git_adds[0].request, request);
+        assert_eq!(
+            state.asset_libraries.pending_git_adds[0].url,
+            "https://github.com/WhitePetal/Kairos-Harbor-Kit.git"
+        );
+
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddGitCompleted {
+                request,
+                binding: git_binding(id),
+                snapshot: snapshot(id, "Harbor Kit"),
+            },
+        );
+        assert!(state.asset_libraries.pending_git_adds.is_empty());
+        let row = &state.asset_libraries.libraries[0];
+        assert_eq!(row.scope, BindingScope::Shared);
+        assert_eq!(row.display_name(), "Harbor Kit");
+        assert!(!row.scanning);
+    }
+
+    #[test]
+    fn an_add_git_failure_removes_only_its_own_pending_row_and_reports_why() {
+        let mut state = state("/project");
+        let first = reduce(
+            &mut state,
+            AssetLibrariesAction::AddGitRepositoryRequested {
+                url: "https://example.com/first.git".into(),
+                reference: Some("main".into()),
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::AddGitRepository { request, .. }) =
+            &first[0]
+        else {
+            panic!("expected the first Add Git effect");
+        };
+        let first_request = *request;
+        let second = reduce(
+            &mut state,
+            AssetLibrariesAction::AddGitRepositoryRequested {
+                url: "https://example.com/second.git".into(),
+                reference: Some("dev".into()),
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::AddGitRepository { request, .. }) =
+            &second[0]
+        else {
+            panic!("expected the second Add Git effect");
+        };
+        let second_request = *request;
+        assert_ne!(first_request, second_request);
+        assert_eq!(state.asset_libraries.pending_git_adds.len(), 2);
+
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddGitFailed {
+                request: first_request,
+                message: "first remote is unreachable".into(),
+            },
+        );
+        assert_eq!(state.asset_libraries.pending_git_adds.len(), 1);
+        assert_eq!(
+            state.asset_libraries.pending_git_adds[0].request,
+            second_request
+        );
+        assert_eq!(
+            state.asset_libraries.notice.as_deref(),
+            Some("first remote is unreachable")
+        );
+        assert!(state.asset_libraries.libraries.is_empty());
+    }
+
+    #[test]
+    fn a_branch_probe_moves_from_loading_to_branches_and_ignores_a_stale_url() {
+        let mut state = state("/project");
+        let first_url = String::from("https://example.com/first.git");
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::ListGitBranchesRequested {
+                url: first_url.clone(),
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::FetchGitBranches { url }) = &effects[0]
+        else {
+            panic!("expected a branch lookup effect: {effects:?}");
+        };
+        assert_eq!(url, &first_url);
+        let probe = state.asset_libraries.git_branches.as_ref().unwrap();
+        assert!(probe.loading);
+        assert_eq!(probe.url, first_url);
+
+        reduce(
+            &mut state,
+            AssetLibrariesAction::GitBranchesLoaded {
+                url: first_url.clone(),
+                branches: vec!["dev".into(), "main".into()],
+                default_branch: Some("main".into()),
+            },
+        );
+        let probe = state.asset_libraries.git_branches.as_ref().unwrap();
+        assert!(!probe.loading);
+        assert_eq!(probe.branches, vec!["dev", "main"]);
+        assert_eq!(probe.default_branch.as_deref(), Some("main"));
+        assert!(probe.error.is_none());
+
+        let second_url = String::from("https://example.com/second.git");
+        reduce(
+            &mut state,
+            AssetLibrariesAction::ListGitBranchesRequested {
+                url: second_url.clone(),
+            },
+        );
+        reduce(
+            &mut state,
+            AssetLibrariesAction::GitBranchesLoaded {
+                url: first_url,
+                branches: vec!["stale".into()],
+                default_branch: None,
+            },
+        );
+        let probe = state.asset_libraries.git_branches.as_ref().unwrap();
+        assert_eq!(probe.url, second_url);
+        assert!(probe.loading, "a response for the previous URL is ignored");
+        assert!(probe.branches.is_empty());
+
+        reduce(
+            &mut state,
+            AssetLibrariesAction::GitBranchesFailed {
+                url: second_url.clone(),
+                message: "permission denied".into(),
+            },
+        );
+        let probe = state.asset_libraries.git_branches.as_ref().unwrap();
+        assert!(!probe.loading);
+        assert_eq!(probe.error.as_deref(), Some("permission denied"));
+    }
+
+    #[test]
+    fn refreshing_a_git_binding_fetches_a_new_snapshot_and_keeps_it_when_unavailable() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddGitCompleted {
+                request: 1,
+                binding: git_binding(id),
+                snapshot: snapshot(id, "Harbor Kit"),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RefreshRequested { library: id },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::Scan {
+            binding,
+            generation,
+            ..
+        }) = &effects[0]
+        else {
+            panic!("Git Refresh must fetch through the host: {effects:?}");
+        };
+        assert!(matches!(binding.source, LibrarySource::Git { .. }));
+        let cached = snapshot_with_material(id);
+        let message = String::from("offline");
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation: *generation,
+                result: Err(LibraryScanFailure::UnavailableWithSnapshot {
+                    message: message.clone(),
+                    snapshot: Box::new(cached.clone()),
+                }),
+            },
+        );
+        let row = &state.asset_libraries.libraries[0];
+        assert_eq!(row.error.as_deref(), Some(message.as_str()));
+        assert_eq!(row.snapshot.as_ref(), Some(&cached));
+        assert!(!row.scanning);
+    }
+
+    #[test]
+    fn a_git_library_cannot_rebuild_its_checked_in_index() {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddGitCompleted {
+                request: 1,
+                binding: git_binding(id),
+                snapshot: snapshot(id, "Harbor Kit"),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RepairIndexRequested { library: id },
+        );
+        assert!(effects.is_empty());
         assert!(
-            state.asset_libraries.libraries[0]
-                .error
+            state
+                .asset_libraries
+                .notice
                 .as_deref()
-                .is_some_and(|message| message.contains("M5"))
+                .is_some_and(|message| message.contains("only local Asset Libraries")),
+            "{:?}",
+            state.asset_libraries.notice
         );
     }
 

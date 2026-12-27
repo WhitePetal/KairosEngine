@@ -114,20 +114,48 @@ pub(crate) fn add_local_binding(
     project_root: &Path,
     binding: LibraryBinding,
 ) -> Result<(), String> {
-    let loaded = load_binding_files(project_root);
-    if loaded
-        .bindings
-        .iter()
-        .any(|(_, existing)| existing.id == binding.id)
-    {
-        return Err(format!(
-            "LibraryId {} is already bound; remove that binding before adding it again",
-            binding.id
-        ));
+    add_binding(project_root, BindingScope::Local, binding)
+}
+
+/// Adds a Git binding to the shared, committed file. Git sources are shared by
+/// default so every checkout of the project sees the same repository URL and
+/// reference; the cache and any credentials stay outside the declaration.
+pub(crate) fn add_shared_binding(
+    project_root: &Path,
+    binding: LibraryBinding,
+) -> Result<(), String> {
+    add_binding(project_root, BindingScope::Shared, binding)
+}
+
+fn add_binding(
+    project_root: &Path,
+    scope: BindingScope,
+    binding: LibraryBinding,
+) -> Result<(), String> {
+    // Check both raw files, not only merged valid bindings: an id already
+    // declared in both files is a conflict, and adding a third copy must not
+    // quietly turn it into a "successful" add.
+    for checked_scope in [BindingScope::Shared, BindingScope::Local] {
+        // An unreadable *other* file is already reported at boot and must not
+        // block writing this file; the target file's own error is still
+        // returned by the read below.
+        let Ok(existing) = read_bindings_for_write(project_root, checked_scope) else {
+            continue;
+        };
+        if existing
+            .libraries
+            .iter()
+            .any(|existing| existing.id == binding.id)
+        {
+            return Err(format!(
+                "LibraryId {} is already bound; remove that binding before adding it again",
+                binding.id
+            ));
+        }
     }
-    let mut local = read_bindings_for_write(project_root, BindingScope::Local)?;
-    local.upsert(binding);
-    write_bindings(project_root, BindingScope::Local, &local)
+    let mut file = read_bindings_for_write(project_root, scope)?;
+    file.upsert(binding);
+    write_bindings(project_root, scope, &file)
 }
 
 /// Removes one declaration from the given file. Returns whether it was there.
@@ -188,6 +216,26 @@ mod tests {
         let error = add_local_binding(dir.path(), LibraryBinding::local(id, "/tmp/x")).unwrap_err();
         assert!(error.contains("already bound"), "{error}");
         assert!(!dir.path().join(LOCAL_BINDINGS_FILE).exists());
+    }
+
+    #[test]
+    fn shared_git_binding_round_trips_in_the_project_file_and_refuses_duplicates() {
+        let dir = root();
+        let id = LibraryId::new();
+        let binding = LibraryBinding {
+            id,
+            source: kairos_editor_asset_library::LibrarySource::Git {
+                url: "https://github.com/WhitePetal/Kairos-Harbor-Kit.git".into(),
+                reference: Some("main".into()),
+            },
+        };
+        add_shared_binding(dir.path(), binding.clone()).unwrap();
+        assert!(dir.path().join(SHARED_BINDINGS_FILE).is_file());
+        assert!(!dir.path().join(LOCAL_BINDINGS_FILE).exists());
+        let loaded = load_binding_files(dir.path());
+        assert_eq!(loaded.bindings, vec![(BindingScope::Shared, binding)]);
+        let error = add_local_binding(dir.path(), LibraryBinding::local(id, "/tmp/x")).unwrap_err();
+        assert!(error.contains("already bound"), "{error}");
     }
 
     #[test]

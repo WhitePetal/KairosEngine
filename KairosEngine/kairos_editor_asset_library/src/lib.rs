@@ -29,11 +29,12 @@ pub mod decisions;
 pub mod digest;
 pub mod index;
 pub mod manifest;
+pub mod remote;
 
 pub use binding::{
     BINDINGS_VERSION, BindingConflict, BindingScope, BindingsError, BindingsFile,
     LOCAL_BINDINGS_FILE, LibraryBinding, LibrarySource, MergedBindings, SHARED_BINDINGS_FILE,
-    merge_bindings,
+    merge_bindings, validate_git_reference, validate_git_url,
 };
 pub use contracts::{AssetTypeContract, AssetTypeRegistry, ContractError, DependencySpec};
 pub use decisions::{
@@ -49,3 +50,4 @@ pub use manifest::{
     LibraryManifest, ManifestError,
 };
 pub use manifest::{LibraryPath, LibraryPathError};
+pub use remote::snapshot_from_index;

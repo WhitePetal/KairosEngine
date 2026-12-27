@@ -120,6 +120,53 @@ eye 之间，两侧有紧贴按钮背景的工具栏分割线，和 hidden-files
 为 `N results · M in libraries`。当前 M2 只做到结果展示与单击选中；导入对话框与
 Import/Reveal/Copy Path 等库结果动作仍留在 M3。
 
+## 2026-12-27 补充：Git 远程库只读来源（M5 第一段）
+
+Git 绑定默认写入项目共享的 `kairos.libraries.toml`（`+ ▸ Add Git Repository…`，可填
+可选 branch/tag/commit）；本机绑定文件不承载默认的 Git 添加。凭据仍由 Git 自己的
+SSH/credential helper 管理，拒绝把 HTTP(S) authority 中的凭据写进绑定文件。Add 先在
+`Library/asset_libraries/git/` 下的暂存缓存里完成抓取与校验，确认 LibraryId 未绑定且
+清单可信后才写绑定并移动缓存；失败或重复添加不留下半个绑定，也不覆盖已有库的缓存。
+
+宿主用 Git CLI 建立裸的 blobless 缓存仓库，fetch 只拿 commit/tree，再用 `git show`
+惰性取 `kairos.library.toml` 与 `kairos.library.index` 两个 blob；绑定/Refresh 不
+checkout、不下载任何资产字节。`LibraryRevision` 是解析后的 commit id，默认分支、
+branch、tag、commit 都可用；只在显式 Refresh 时 fetch，搜索/浏览只读内存快照。远端索引
+由 `kairos_editor_asset_library::snapshot_from_index` 重新校验：不直接相信索引的
+`importable`，重新检查类型契约、EntryDigest 存在性、文件/`.meta` 表、重复 GUID、依赖
+闭包与 source family，并输出诊断；无效或不存在的索引作为刷新失败，不产生半可信快照。
+
+Git 缓存（裸仓库与 `snapshot.ron`）和按摘要寻址的 blob 缓存都在
+`Library/asset_libraries/` 下，已加入 `.gitignore`。Refresh 失败时保留上次成功快照并
+标「未更新」；离线重启后也能从持久化的元数据快照恢复。若清单的 LibraryId 改变，则按
+既有规则丢弃旧快照并清除该库缓存。Remove 删除绑定及该库的 Git 元数据缓存，不删除共享的
+内容寻址 blob。按需取单个 blob 并核对 `LibraryFile.digest` 的实现已就绪，但 M3 Import
+尚未接入调用；Git 发布/推送与 M4 Update/Publish 也仍未实现，所以这里只把 Git 只读
+来源视为 M5 的第一段落地，不宣称完整 M5 完成。示例远库为
+[WhitePetal/Kairos-Harbor-Kit](https://github.com/WhitePetal/Kairos-Harbor-Kit)。
+
+Add Git 的交互拆成两步：先输入 URL/SSH，再由后台 `git ls-remote --symref`
+列出分支（默认分支置顶并标记），用户选定分支后才发起真正的绑定抓取；分支探测失败在
+表单内联显示并可重试。确认 Add 时 reducer 立即生成带 token 的 `PendingLibraryAdd`
+占位行并在 `Libraries` 列表中绘制动态进度条；成功时用同 token 的完成动作替换为共享
+绑定，失败时 `AddGitFailed` 精确移除该占位并进入统一错误弹窗。占位行不是绑定，不参与
+搜索、Refresh、编辑或 `−` 移除。为支持这两个示例共存，远程 Harbor Kit 的清单使用独立
+`LibraryId`（`927a771d-16a1-4d7b-a1e7-6094bfe0bf04`），不再与本地 Harbor Kit 冲突。
+
+2026-12-28 补充：Git 绑定在有快照时也挂载内嵌 Library Browser，但运行在只读模式。
+浏览器的合成模型仍只由 `LibrarySnapshot` 投影，Git 源使用空的合成根、禁用本地缩略图；
+目录树、网格、搜索、选择、隐藏文件眼睛与 Copy Path 保留。工具栏不绘制 Create 并以
+`Read-only` / `read-only` 标注，右键菜单经 `BrowserMenuCapabilities` 只保留文件夹 Open
+与 Copy Path，Create / Rename / Delete / Tag / Reveal / Open With / 文件 Open 均不提供。
+读写入口（工具栏、右键、F2/Delete/Enter、双击文件、拖拽移动与拖出）在只读模式下
+不会发出写或打开动作，而用状态栏解释只读或内容未缓存。Git 的远端字节仍未接入浏览器
+读取，按需 blob 取回只作为 M3 Import 的原语存在。
+
+2026-12-28 补充：库刷新（`scanning`，本地与 Git 相同）在列表行和选中详情绘制与
+pending Git add 共用实现的不定进度条。Library Browser 的文件 tooltip 与 ProjectPanel
+跨库搜索结果 tooltip 增加 `Library: <名称>` 段（Tags 保留在其后）；项目自身文件与
+文件夹不显示 Library 段，导入资产的来源账本仍未接入 UI。
+
 ## 考虑过的替代
 
 - **把库挂成 named `AssetSource` 并直接引用**：运行时、导出、cook 都会依赖库路径，
@@ -148,9 +195,9 @@ Import/Reveal/Copy Path 等库结果动作仍留在 M3。
   可选），缺失时回退引擎图标。绑定文件问题、操作失败和扫描/索引错误都通过模态错误弹窗
   报告，确认后在错误仍存在期间不再重复弹出。绑定与扫描在 boot 进入 inbox；扫描完成按
   generation 合并。
-- M0 契约、M1 本地库/绑定、本地库内嵌浏览器、文件 Tag 与 M2 ProjectPanel 跨库搜索
-  已落地；Import（M3）、Update/Publish 本地库（M4）、Git 来源（M5）仍未实现。对已有
-  目录的 `Initialize as Library…` 仍留到后续；当前能读、能核对索引，测试构造索引验证
-  stale。
+- M0 契约、M1 本地库/绑定、本地库内嵌浏览器、文件 Tag、M2 ProjectPanel 跨库搜索与
+  Git 远程库只读来源（M5 第一段：绑定/刷新/离线缓存/按需 blob 原语）已落地；Import
+  （M3）、Update/Publish 本地库（M4）、Git 发布/推送仍未实现。对已有目录的
+  `Initialize as Library…` 仍留到后续；当前能读、能核对索引，测试构造索引验证 stale。
 - ADR 0021/0022 的资产身份、`AssetRef` 与单一 `.meta` 模型保持有效；本决定只加
   编辑器侧的发现/导入来源，不改变运行时资产模型。

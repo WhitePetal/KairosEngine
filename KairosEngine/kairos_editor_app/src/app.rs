@@ -1022,6 +1022,33 @@ fn describe(action: &Action) -> String {
             AssetLibrariesAction::AddLocalCompleted { binding, .. } => {
                 format!("asset library added: {}", binding.id)
             }
+            AssetLibrariesAction::AddGitRepositoryRequested { url, reference } => {
+                format!(
+                    "asset libraries: add Git repository requested: {url}{}",
+                    reference
+                        .as_deref()
+                        .map(|reference| format!(" @ {reference}"))
+                        .unwrap_or_default()
+                )
+            }
+            AssetLibrariesAction::AddGitCompleted { binding, .. } => {
+                format!("asset library added from Git: {}", binding.id)
+            }
+            AssetLibrariesAction::AddGitFailed { message, .. } => {
+                format!("asset libraries Git add failed: {message}")
+            }
+            AssetLibrariesAction::ListGitBranchesRequested { url } => {
+                format!("asset libraries: list Git branches requested: {url}")
+            }
+            AssetLibrariesAction::GitBranchesLoaded { url, branches, .. } => {
+                format!(
+                    "asset libraries: listed {} branch(es) from {url}",
+                    branches.len()
+                )
+            }
+            AssetLibrariesAction::GitBranchesFailed { url, message } => {
+                format!("asset libraries: Git branch lookup failed for {url}: {message}")
+            }
             AssetLibrariesAction::CreateLocalLibraryRequested { name } => {
                 format!("asset libraries: create local library requested: {name}")
             }
