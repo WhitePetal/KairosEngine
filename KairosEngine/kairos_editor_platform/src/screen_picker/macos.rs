@@ -18,8 +18,8 @@ mod overlay;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::screen_picker::PickOutcome;
 use block2::RcBlock;
-use kairos_editor_widgets::color_picker::eyedropper::Outcome;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyClass;
@@ -30,7 +30,7 @@ use winit::window::Window;
 
 use self::capture::{CaptureSession, ContentSlot};
 use self::overlay::Overlay;
-use crate::eyedropper::Sample;
+use crate::screen_picker::Sample;
 
 /// A ScreenCaptureKit call that never calls back must not leave the pick
 /// waiting forever.
@@ -215,7 +215,7 @@ impl ScreenPicker {
             self.mode = Mode::Requesting(slot);
             return Some(Sample {
                 srgb: None,
-                outcome: Outcome::Picking,
+                outcome: PickOutcome::Picking,
             });
         };
 
@@ -237,7 +237,7 @@ impl ScreenPicker {
                     self.mode = Mode::Done;
                     return Some(Sample {
                         srgb: None,
-                        outcome: Outcome::Cancelled,
+                        outcome: PickOutcome::Cancelled,
                     });
                 }
                 return self.poll_system();
@@ -250,7 +250,7 @@ impl ScreenPicker {
             self.mode = Mode::Done;
             return Some(Sample {
                 srgb: None,
-                outcome: Outcome::Cancelled,
+                outcome: PickOutcome::Cancelled,
             });
         };
         let Some(overlay) = Overlay::new(mtm) else {
@@ -259,7 +259,7 @@ impl ScreenPicker {
                 self.mode = Mode::Done;
                 return Some(Sample {
                     srgb: None,
-                    outcome: Outcome::Cancelled,
+                    outcome: PickOutcome::Cancelled,
                 });
             }
             return self.poll_system();
@@ -274,7 +274,7 @@ impl ScreenPicker {
                 self.mode = Mode::Done;
                 return Some(Sample {
                     srgb: None,
-                    outcome: Outcome::Cancelled,
+                    outcome: PickOutcome::Cancelled,
                 });
             }
             return self.poll_system();
@@ -286,7 +286,7 @@ impl ScreenPicker {
         self.mode = Mode::Capture(Box::new(session));
         Some(Sample {
             srgb: None,
-            outcome: Outcome::Picking,
+            outcome: PickOutcome::Picking,
         })
     }
 
@@ -335,24 +335,24 @@ impl ScreenPicker {
             let failed = error.is_some() && !in_flight;
 
             match state.outcome {
-                Some(Outcome::Cancelled) => {
+                Some(PickOutcome::Cancelled) => {
                     terminal = Some(Sample {
                         srgb: if has_color { Some(color) } else { None },
-                        outcome: Outcome::Cancelled,
+                        outcome: PickOutcome::Cancelled,
                     });
                 }
-                Some(Outcome::Committed) => {
+                Some(PickOutcome::Committed) => {
                     let point = commit.unwrap_or(cursor);
                     if has_color && (near(last_capture, point) || failed) {
                         terminal = Some(Sample {
                             srgb: Some(color),
-                            outcome: Outcome::Committed,
+                            outcome: PickOutcome::Committed,
                         });
                     } else if !in_flight {
                         action = Some(point);
                     }
                 }
-                Some(Outcome::Picking) | None => {
+                Some(PickOutcome::Picking) | None => {
                     if !in_flight && !near(last_capture, cursor) {
                         action = Some(cursor);
                     }
@@ -381,7 +381,7 @@ impl ScreenPicker {
                 self.mode = Mode::Done;
                 return Some(Sample {
                     srgb: None,
-                    outcome: Outcome::Cancelled,
+                    outcome: PickOutcome::Cancelled,
                 });
             }
         }
@@ -392,7 +392,7 @@ impl ScreenPicker {
         self.mode = Mode::Capture(session);
         Some(Sample {
             srgb: if has_color { Some(color) } else { None },
-            outcome: Outcome::Picking,
+            outcome: PickOutcome::Picking,
         })
     }
 
@@ -402,18 +402,18 @@ impl ScreenPicker {
         let sample = match result {
             None => Sample {
                 srgb: None,
-                outcome: Outcome::Picking,
+                outcome: PickOutcome::Picking,
             },
             Some(Some(srgb)) => Sample {
                 srgb: Some(srgb),
-                outcome: Outcome::Committed,
+                outcome: PickOutcome::Committed,
             },
             Some(None) => Sample {
                 srgb: None,
-                outcome: Outcome::Cancelled,
+                outcome: PickOutcome::Cancelled,
             },
         };
-        if sample.outcome == Outcome::Picking {
+        if sample.outcome == PickOutcome::Picking {
             // poll() took the mode out; put the live session back.
             self.mode = Mode::System;
         } else {

@@ -14,16 +14,12 @@
 
 mod app;
 mod asset_library;
-mod branding;
 mod consts;
-mod cursor;
 mod effects;
 mod external_launchers;
-mod eyedropper;
 mod game_view;
 mod host;
 mod layout;
-mod native_drag;
 mod paths;
 mod project;
 mod source_sync;
@@ -31,13 +27,16 @@ mod source_sync;
 #[cfg(test)]
 mod source_import_tests;
 
+use std::path::Path;
+
+use kairos_editor_platform::branding;
 use kairos_engine::{
     Engine,
     kairos_settings::EngineSettings,
     runtime::{RuntimeConfig, run},
     time::Time,
 };
-use winit::dpi::LogicalSize;
+use winit::{dpi::LogicalSize, window::Theme};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One process logger for the whole run: stderr plus
@@ -77,8 +76,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         title: format!("{} {}", consts::APP_NAME, consts::VERSION),
         size: LogicalSize::new(1280.0, 820.0),
         maximized: true,
+        theme: Some(Theme::Dark),
         min_size: Some(LogicalSize::new(960.0, 600.0)),
-        icon: branding::load_icon(),
+        icon: branding::load_icon(Path::new(paths::PATH_ENGINE_ICON)),
         texture_compression: settings.texture_compression,
     };
 

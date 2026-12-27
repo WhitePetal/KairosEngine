@@ -49,7 +49,7 @@ use winit::{
     dpi::LogicalSize,
     event::{KeyEvent, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    window::{Icon, Window},
+    window::{Icon, Theme, Window},
 };
 
 use crate::{
@@ -60,6 +60,8 @@ use crate::{
         texture::format::TextureCompressionConfig,
     },
 };
+
+mod platform;
 
 /// An event the loop itself reacts to, sent through an [`EventLoopProxy`] — by
 /// an egui repaint callback, a GPU device-loss callback, or the host.
@@ -140,6 +142,8 @@ pub struct RuntimeConfig {
     pub size: LogicalSize<f32>,
     /// Whether the window opens maximized.
     pub maximized: bool,
+    /// Native window theme; `None` follows the desktop's app theme.
+    pub theme: Option<Theme>,
     /// Minimum inner size, in logical pixels, if the host wants one.
     pub min_size: Option<LogicalSize<f32>>,
     /// Window icon, if the host has one.
@@ -235,7 +239,7 @@ impl<L: Layer> EngineRunner<L> {
         let mut attributes = Window::default_attributes()
             .with_title(self.config.title.clone())
             .with_inner_size(self.config.size)
-            .with_maximized(self.config.maximized)
+            .with_theme(self.config.theme)
             .with_decorations(true)
             .with_transparent(false)
             .with_visible(false)
@@ -273,7 +277,15 @@ impl<L: Layer> EngineRunner<L> {
         self.layer
             .window_created(event_loop, &window, max_texture_side);
 
+        // Do not pass `with_maximized` when the window is created hidden:
+        // winit 0.30 applies that state with `ShowWindow(SW_MAXIMIZE)`, which
+        // briefly shows the still-uninitialized hidden window. Show it first,
+        // then maximize before the event loop can paint an intermediate frame.
         window.set_visible(true);
+        if self.config.maximized {
+            window.set_maximized(true);
+        }
+        platform::sync_window_theme(&window);
         window.request_redraw();
 
         Ok(())

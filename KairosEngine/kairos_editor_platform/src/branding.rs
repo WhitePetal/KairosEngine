@@ -1,8 +1,7 @@
 //! The app's desktop branding: the icon the OS shows for the app itself.
 //!
-//! The icon in [`RuntimeConfig`](kairos_engine::runtime::RuntimeConfig) is
-//! winit's *window* icon. Two desktops do not use it for the tile the user
-//! recognizes the app by:
+//! winit's window icon covers only the window itself. Two desktops do not use
+//! it for the tile the user recognizes the app by:
 //!
 //! * macOS ignores per-window icons outright (`set_window_icon` is a no-op).
 //!   The Dock, Cmd-Tab and Force Quit show the *application* icon, which only
@@ -11,13 +10,12 @@
 //!   winit sets through `WindowAttributesExtWindows::with_taskbar_icon`, never
 //!   from the window icon.
 //!
-//! [`brand_app`] closes both gaps from the same packaged asset. It runs once,
-//! from the layer's `window_created` — on the event-loop thread, which is the
-//! main thread AppKit demands.
+//! [`brand_app`] closes both gaps from the packaged asset. It runs on the
+//! event-loop thread, which is the main thread AppKit demands.
+
+use std::path::Path;
 
 use winit::window::{Icon, Window};
-
-use crate::paths::PATH_ENGINE_ICON;
 
 /// Loads the packaged engine icon as a winit window icon.
 ///
@@ -25,21 +23,22 @@ use crate::paths::PATH_ENGINE_ICON;
 /// desktop surfaces winit cannot reach. A missing or malformed asset is logged
 /// and leaves the platform's default in place: an unbranded window is not a
 /// reason to fail the boot.
-pub(crate) fn load_icon() -> Option<Icon> {
-    fn load() -> Result<Icon, Box<dyn std::error::Error>> {
-        let bytes = std::fs::read(PATH_ENGINE_ICON)?;
+pub fn load_icon(path: &Path) -> Option<Icon> {
+    fn load(path: &Path) -> Result<Icon, Box<dyn std::error::Error>> {
+        let bytes = std::fs::read(path)?;
         let image = image::load_from_memory(&bytes)?.into_rgba8();
         let (width, height) = image.dimensions();
 
         Ok(Icon::from_rgba(image.into_raw(), width, height)?)
     }
 
-    match load() {
+    match load(path) {
         Ok(icon) => Some(icon),
         Err(error) => {
             kairos_log::warn!(
                 target: "kairos_editor",
-                "cannot load the app icon {PATH_ENGINE_ICON}: {error}"
+                "cannot load the app icon {}: {error}",
+                path.display()
             );
             None
         }
@@ -52,30 +51,30 @@ pub(crate) fn load_icon() -> Option<Icon> {
 /// macOS: the Dock (and Cmd-Tab, and Force Quit) — the window is not involved,
 /// because AppKit has no per-window icon.
 #[cfg(target_os = "macos")]
-pub(crate) fn brand_app(_window: &Window) {
-    macos::set_dock_icon(PATH_ENGINE_ICON);
+pub fn brand_app(_window: &Window, icon_path: &Path) {
+    macos::set_dock_icon(icon_path);
 }
 
 /// Gives the desktop the app's own icon; see the [module docs](self) for why
 /// the window icon is not enough.
 ///
 /// Windows: the taskbar's big icon. The small one (title bar, window menu) is
-/// already set from `RuntimeConfig::icon` at window creation.
+/// already set from the window's icon at creation.
 #[cfg(target_os = "windows")]
-pub(crate) fn brand_app(window: &Window) {
+pub fn brand_app(window: &Window, icon_path: &Path) {
     use winit::platform::windows::WindowExtWindows;
 
-    window.set_taskbar_icon(load_icon());
+    window.set_taskbar_icon(load_icon(icon_path));
 }
 
 /// Gives the desktop the app's own icon; see the [module docs](self) for why
 /// the window icon is not enough.
 ///
-/// X11 takes the window icon from `RuntimeConfig::icon` and draws the
-/// application tile from it; Wayland has no window or application icon to set.
-/// Either way there is nothing to do here.
+/// X11 takes the window icon and draws the application tile from it; Wayland
+/// has no window or application icon to set. Either way there is nothing to do
+/// here.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub(crate) fn brand_app(_window: &Window) {}
+pub fn brand_app(_window: &Window, _icon_path: &Path) {}
 
 #[cfg(target_os = "macos")]
 mod macos {

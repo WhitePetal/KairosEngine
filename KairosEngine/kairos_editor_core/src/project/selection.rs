@@ -74,6 +74,37 @@ impl ProjectState {
         }
     }
 
+    /// Bring `path` into view in both panes without changing the selection.
+    ///
+    /// Every ancestor folder is expanded so the tree can show the row, and the
+    /// content pane shows `path`'s containing folder — the parent for both files
+    /// and folders, so a selected folder stays visible as the selected cell in
+    /// its containing folder instead of being opened. When `path` is selected,
+    /// the anchor follows it so later range gestures continue from the revealed
+    /// entry. A path not in the tree is ignored.
+    pub fn locate(&mut self, path: &RelPath) {
+        let Some(path) = self.tree.get(path).map(|node| node.path.clone()) else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let mut cursor = Some(parent.clone());
+        while let Some(ancestor) = cursor {
+            if ancestor.is_root() {
+                break;
+            }
+            if self.tree.get(&ancestor).is_some_and(Node::is_folder) {
+                self.view.expanded.insert(ancestor.clone());
+            }
+            cursor = ancestor.parent();
+        }
+        self.view.active = Some(parent);
+        if self.view.selection.contains(&path) {
+            self.view.anchor = Some(path);
+        }
+    }
+
     /// The shared selection rules; `move_active` is what separates a tree
     /// click (which makes the content pane follow the pick) from a content-pane
     /// click (which leaves it where it is).

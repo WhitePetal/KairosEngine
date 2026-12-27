@@ -378,7 +378,7 @@ impl ProjectService {
             }
             ProjectEffect::Reveal { root, path } => {
                 let absolute = root.join(path.as_str());
-                match reveal_in_file_manager(&absolute) {
+                match kairos_editor_platform::shell::reveal_in_file_manager(&absolute) {
                     Ok(()) => Vec::new(),
                     Err(error) => vec![Action::Project(ProjectAction::Failed {
                         message: format!("cannot reveal {}: {error}", absolute.display()),
@@ -566,41 +566,6 @@ fn completion(result: scanner::ScanResult) -> Action {
         errors: result.errors,
     })
 }
-/// Hand one path to the OS file manager with the file selected where the
-/// platform supports it.
-///
-/// Spawned and forgotten: the editor cannot wait for a file manager, and a
-/// failure means the OS refused to start one at all, which the panel reports.
-#[cfg(target_os = "windows")]
-fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
-    // `explorer /select,<path>` is the documented way to open the containing
-    // folder with the file highlighted; the path is quoted because the single
-    // argument is parsed again by the shell.
-    std::process::Command::new("explorer")
-        .arg(format!("/select,\"{}\"", path.display()))
-        .spawn()
-        .map(drop)
-}
-
-#[cfg(target_os = "macos")]
-fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
-    std::process::Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .spawn()
-        .map(drop)
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
-    // No widespread "reveal this file" verb: open the containing directory.
-    let directory = path.parent().unwrap_or(path);
-    std::process::Command::new("xdg-open")
-        .arg(directory)
-        .spawn()
-        .map(drop)
-}
-
 #[cfg(test)]
 mod tag_service_tests {
     use super::*;

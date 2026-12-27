@@ -1,6 +1,6 @@
 use kairos_editor::{consts, dialog, host};
 use kairos_engine::{Engine, kairos_settings::EngineSettings, runtime::RuntimeConfig};
-use winit::dpi::LogicalSize;
+use winit::{dpi::LogicalSize, window::Theme};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -26,6 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         title: format!("{} {}", consts::APP_NAME, consts::VERSION),
         size: LogicalSize::new(800.0, 600.0),
         maximized: true,
+        theme: Some(Theme::Dark),
         min_size: None,
         icon: host::load_icon(),
         texture_compression: settings.texture_compression,

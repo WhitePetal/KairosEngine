@@ -3071,9 +3071,6 @@ name = "kairos_editor_app"
 version = "0.2.0"
 dependencies = [
  "blake3",
- "block2 0.6.2",
- "dispatch2",
- "drag",
  "egui",
  "egui-wgpu",
  "egui-winit",
@@ -3085,19 +3082,12 @@ dependencies = [
  "kairos_editor_core",
  "kairos_editor_docking",
  "kairos_editor_paths",
+ "kairos_editor_platform",
  "kairos_editor_widgets",
  "kairos_engine",
  "kairos_log",
  "kairos_profile",
  "notify-debouncer-full",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
- "objc2-screen-capture-kit",
- "open",
- "raw-window-handle",
  "rfd",
  "ron",
  "serde",
@@ -3109,9 +3099,7 @@ dependencies = [
  "toml",
  "trash",
  "ureq",
- "windows-sys 0.61.2",
  "winit",
- "x11rb",
 ]
 
 [[package]]
@@ -3183,6 +3171,30 @@ name = "kairos_editor_paths"
 version = "0.2.0"
 
 [[package]]
+name = "kairos_editor_platform"
+version = "0.2.0"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "drag",
+ "egui",
+ "image",
+ "kairos_log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-screen-capture-kit",
+ "open",
+ "raw-window-handle",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "winit",
+ "x11rb",
+]
+
+[[package]]
 name = "kairos_editor_widgets"
 version = "0.2.0"
 dependencies = [
@@ -3225,6 +3237,7 @@ dependencies = [
  "tempfile",
  "toml",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

@@ -57,6 +57,15 @@ kairos_tasks = { path = "../kairos_tasks" }
 kairos_time = { path = "../kairos_time" }
 kairos_transform = { path = "../kairos_transform" }
 
+[target.'cfg(windows)'.dependencies]
+# `runtime/platform.rs` re-applies the effective window theme after the window
+# is shown and refreshes the non-client frame, which DWM can otherwise keep
+# painted from the hidden creation state.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [[bench]]
 name = "texture_encode_decode"
 harness = false

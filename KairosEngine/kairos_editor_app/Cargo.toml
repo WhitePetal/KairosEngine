@@ -31,6 +31,9 @@ kairos_profile = { path = "../kairos_profile" }
 # Profiler panel borrows the engine's recorder instead of creating a second one.
 kairos_engine = { path = "../kairos_engine" }
 kairos_editor_core = { path = "../kairos_editor_core" }
+# Desktop OS integrations (branding, drag-out, screen sampling, external
+# applications, file manager reveal).
+kairos_editor_platform = { path = "../kairos_editor_platform" }
 # Asset Libraries: editor-only domain types, digests and pure rules. The host
 # code in `src/asset_library` reads the file system and runs the scan.
 kairos_editor_asset_library = { path = "../kairos_editor_asset_library" }
@@ -44,13 +47,6 @@ image = "0.25.10"
 # debounce window as the asset source's watcher (ADR 0006 deviations 7/8). The
 # crate is already in the workspace lockfile through `kairos_editor`.
 notify-debouncer-full = { version = "0.7.0", default-features = false }
-# Opening a project file with its OS default program (src/project.rs and
-# src/external_launchers/launch.rs): `that_detached` asks
-# ShellExecute/xdg-open/open(1) and returns at once, so a slow editor cannot
-# stall the host phase. 5.4.5 adds the immediate-failure observation the
-# launcher fallback needs; `shellexecute-on-windows` is the ShellExecuteEx path
-# (the crate's default Windows path is a PowerShell script).
-open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 # The External Launchers panel's `Choose program...` (src/external_launchers/browse.rs):
 # the native file picker. macOS/Windows are NSOpenPanel/IFileDialog; Linux's
 # default `xdg-portal` backend needs no GTK development libraries and no
@@ -93,114 +89,3 @@ ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 # The same installer client, using SChannel so the Windows target needs no C
 # compiler solely for a bundled TLS stack.
 ureq = { version = "3.4.2", default-features = false, features = ["native-tls"] }
-# The Project panel's drag-out (src/native_drag.rs): starts an OS file drag
-# session so another application (Blender, Finder, ...) can accept the drop.
-# Windows is DoDragDrop through the crate. macOS uses its own
-# NSDraggingSession path in `native_drag` (the crate's backend sets the drag
-# image in window coordinates, which AppKit reads in the flipped content
-# view's coordinates, so the icon starts at a mirrored point).
-drag = "2.2.0"
-# The eyedropper's screen sampler (src/eyedropper/win32.rs): the OS pointer,
-# a 15x15 BitBlt of the desktop, and the GDI loupe overlay. The widget layer
-# stays pure egui; only this host crate touches the platform.
-windows-sys = { version = "0.61.2", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Storage_FileSystem",
-    "Win32_System_LibraryLoader",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# macOS shows the *application* icon in the Dock, and winit's window icon is a
-# no-op there, so the app sets it through AppKit itself (src/branding.rs).
-objc2 = "0.6.4"
-# The raw NSView behind the winit window: the Project panel's macOS drag-out
-# (src/native_drag.rs) starts its NSDraggingSession on the content view.
-raw-window-handle = "0.6.2"
-# `NSResponder` is not used by name: it is `NSApplication`'s superclass, and
-# objc2-app-kit only exports the subclass when both features are on. The legacy
-# host compiles today only because native-dialog happens to enable it.
-#
-# The eyedropper (src/eyedropper/macos.rs) draws its own loupe with AppKit
-# and reads pixels through ScreenCaptureKit. The system colour sampler is the
-# fallback when Screen Recording permission is missing. `block2` carries both
-# the sampler's selection handler and the asynchronous capture callbacks.
-objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "NSApplication",
-    "NSResponder",
-    "NSView",
-    "NSWindow",
-    "NSEvent",
-    "NSScreen",
-    "NSCursor",
-    "NSImage",
-    "NSImageRep",
-    "NSBitmapImageRep",
-    "NSDragging",
-    "NSDraggingItem",
-    "NSDraggingSession",
-    "NSPasteboard",
-    "NSWorkspace",
-    "NSRunningApplication",
-    "NSColor",
-    "NSColorSampler",
-    "NSColorSpace",
-    "NSFont",
-    "NSFontDescriptor",
-    "NSBezierPath",
-    "NSGraphics",
-    "NSGraphicsContext",
-    "NSTrackingArea",
-    "NSAttributedString",
-    "NSStringDrawing",
-    "block2",
-    "objc2-core-foundation",
-] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "NSString",
-    "NSArray",
-    "NSURL",
-    "NSDictionary",
-    "NSAttributedString",
-    "NSData",
-    "NSError",
-    "NSGeometry",
-] }
-objc2-core-foundation = "0.3.2"
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "CGImage",
-    "CGContext",
-    "CGBitmapContext",
-    "CGColorSpace",
-    "CGDirectDisplay",
-    "CGWindow",
-] }
-objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "SCShareableContent",
-    "SCScreenshotManager",
-    "SCStream",
-    "block2",
-    "objc2-core-foundation",
-    "objc2-core-graphics",
-] }
-block2 = "0.6.2"
-# The macOS file-family launch path (src/external_launchers/launch.rs) must
-# issue the cooperative activation hand-off on the main thread. The app's
-# completion handler runs on a concurrent queue; `run_on_main` hops back.
-dispatch2 = "0.3.1"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# The eyedropper's X11 sampler (src/eyedropper/linux.rs): QueryPointer and
-# GetImage on a private connection, plus the loupe's override-redirect window.
-# x11rb's RustConnection speaks the protocol directly, so this adds no system
-# library beyond what winit already needs; Wayland is reported unavailable by
-# the same backend.
-x11rb = { version = "0.13.2", features = ["image"] }

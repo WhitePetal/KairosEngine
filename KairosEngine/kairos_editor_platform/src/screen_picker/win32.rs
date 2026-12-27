@@ -23,7 +23,7 @@ use std::ptr::{null, null_mut};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use kairos_editor_widgets::color_picker::eyedropper::Outcome;
+use crate::screen_picker::PickOutcome;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CLEARTYPE_QUALITY,
@@ -51,7 +51,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use crate::eyedropper::Sample;
+use crate::screen_picker::Sample;
 
 /// The loupe samples a 15x15 block around the pointer.
 const GRID: i32 = 15;
@@ -192,26 +192,26 @@ impl ScreenPicker {
         overlay.draw(srgb);
 
         let keys = Buttons::read();
-        let mut outcome = Outcome::Picking;
+        let mut outcome = PickOutcome::Picking;
         if self.mask.is_some() {
             // A discarded event never reaches `GetAsyncKeyState`, so the
             // masked press is read from the hook's record instead.
             let events = MASK_EVENTS.swap(0, Ordering::SeqCst);
             if events & CONFIRM != 0 {
-                outcome = Outcome::Committed;
+                outcome = PickOutcome::Committed;
             } else if events & CANCEL != 0 {
-                outcome = Outcome::Cancelled;
+                outcome = PickOutcome::Cancelled;
             }
         } else if !self.primed {
             self.primed = true;
         } else if keys.left && !self.previous.left {
-            outcome = Outcome::Committed;
+            outcome = PickOutcome::Committed;
         } else if keys.right && !self.previous.right {
-            outcome = Outcome::Cancelled;
+            outcome = PickOutcome::Cancelled;
         }
         // The keyboard is not masked, so Esc still works in both modes.
-        if outcome == Outcome::Picking && keys.escape && !self.previous.escape {
-            outcome = Outcome::Cancelled;
+        if outcome == PickOutcome::Picking && keys.escape && !self.previous.escape {
+            outcome = PickOutcome::Cancelled;
         }
         self.previous = keys;
 

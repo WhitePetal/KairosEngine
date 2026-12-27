@@ -1,11 +1,10 @@
-//! The Project panel's drag-out: hand dragged project entries to the OS.
+//! Hand dragged files to another application through a native drag session.
 //!
 //! egui only knows a drag inside this window — when the pointer leaves, its
 //! `hover_pos` goes away and the gesture can end no further than the window
 //! edge. To drop a `.glb` on Blender (or a file on Finder, ...) the host has to
-//! start a native drag session instead. [`start`] is that call: the panel asks
-//! for it through [`ProjectEffect::DragOut`], the app's effect executor runs it
-//! on the event-loop thread.
+//! start a native drag session instead. [`start`] is that call; it runs on the
+//! event-loop thread.
 //!
 //! Windows uses the [`drag`] crate (`DoDragDrop`). macOS has its own
 //! `NSDraggingSession` code below instead of the crate's macOS backend: the
@@ -26,61 +25,46 @@
 //! [`start`] is a stub there: the gesture still ends in-window, with the
 //! failure the executor shows.
 //!
-//! [`ProjectEffect::DragOut`]: kairos_editor_core::ProjectEffect::DragOut
-
 use std::path::{Path, PathBuf};
 
 use winit::window::Window;
 
-/// The image that follows the cursor during the drag.
-///
-/// The Project panel passes the icon file its row draws for the dragged entry
-/// (a type icon, or the folder icon); the file is a ready-made 64 px image, so
-/// the backend can load it as-is. The app icon is the fallback for a payload
-/// without one — multiples and unknown types already arrive with the panel's
-/// generic file icon, so this covers a missing style asset rather than a
-/// missing type.
+/// The image that follows the cursor when the payload has no preview icon:
+/// the caller's fallback icon scaled to 64 px.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn fallback_preview_png() -> Option<Vec<u8>> {
-    use std::sync::OnceLock;
-
-    // One decode per process: a drag starts many times, the icon never changes.
-    static PREVIEW: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    PREVIEW
-        .get_or_init(|| {
-            let icon = image::open(crate::paths::PATH_ENGINE_ICON).ok()?;
-            let icon = icon.resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
-            let mut png = std::io::Cursor::new(Vec::new());
-            icon.write_to(&mut png, image::ImageFormat::Png).ok()?;
-            Some(png.into_inner())
-        })
-        .clone()
+fn fallback_preview_png(icon_path: &Path) -> Option<Vec<u8>> {
+    let icon = image::open(icon_path).ok()?;
+    let icon = icon.resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
+    let mut png = std::io::Cursor::new(Vec::new());
+    icon.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
 }
 
 /// Start an OS drag with `files` (absolute project paths), using `window` as
 /// the drag source. `preview_icon` is the icon the panel drew for the payload:
 /// the image that follows the cursor. Without one (or when the file cannot be
-/// read) the app icon stands in. `Ok(())` means the session ran to its end; a
-/// drop target and a cancelled drag are both that. `Err` is a session that
+/// read) `fallback_icon` stands in. `Ok(())` means the session ran to its end;
+/// a drop target and a cancelled drag are both that. `Err` is a session that
 /// could not start.
-pub(crate) fn start(
+pub fn start(
     window: &Window,
     files: &[PathBuf],
     preview_icon: Option<&Path>,
+    fallback_icon: &Path,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        macos::start(window, files, preview_icon)
+        macos::start(window, files, preview_icon, fallback_icon)
     }
 
     #[cfg(target_os = "windows")]
     {
-        windows::start(window, files, preview_icon)
+        windows::start(window, files, preview_icon, fallback_icon)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (window, files, preview_icon);
+        let _ = (window, files, preview_icon, fallback_icon);
         Err(String::from(
             "dragging files out of the editor is not supported on this platform yet",
         ))
@@ -100,11 +84,12 @@ mod windows {
         window: &Window,
         files: &[PathBuf],
         preview_icon: Option<&Path>,
+        fallback_icon: &Path,
     ) -> Result<(), String> {
-        let preview = preview_image(preview_icon).ok_or_else(|| {
+        let preview = preview_image(preview_icon, fallback_icon).ok_or_else(|| {
             format!(
                 "the drag preview image {} could not be read",
-                crate::paths::PATH_ENGINE_ICON
+                fallback_icon.display()
             )
         })?;
         let entries = files.len();
@@ -129,11 +114,11 @@ mod windows {
         .map_err(|error| error.to_string())
     }
 
-    fn preview_image(icon: Option<&Path>) -> Option<drag::Image> {
+    fn preview_image(icon: Option<&Path>, fallback_icon: &Path) -> Option<drag::Image> {
         if let Some(icon) = icon.filter(|path| path.is_file()) {
             return Some(drag::Image::File(icon.to_path_buf()));
         }
-        fallback_preview_png().map(drag::Image::Raw)
+        fallback_preview_png(fallback_icon).map(drag::Image::Raw)
     }
 }
 
@@ -215,7 +200,7 @@ mod macos {
 
     /// The `NSDraggingImage` for the payload: the entry's icon file when it can
     /// be read, otherwise the app icon scaled to the same 64 px preview.
-    fn preview_image(icon: Option<&Path>) -> Option<Retained<NSImage>> {
+    fn preview_image(icon: Option<&Path>, fallback_icon: &Path) -> Option<Retained<NSImage>> {
         if let Some(path) = icon.filter(|path| path.is_file()) {
             let image = NSImage::initByReferencingFile(
                 NSImage::alloc(),
@@ -225,7 +210,7 @@ mod macos {
                 return image;
             }
         }
-        let data = NSData::from_vec(fallback_preview_png()?);
+        let data = NSData::from_vec(fallback_preview_png(fallback_icon)?);
         NSImage::initWithData(NSImage::alloc(), &data)
     }
 
@@ -254,6 +239,7 @@ mod macos {
         window: &Window,
         files: &[PathBuf],
         preview_icon: Option<&Path>,
+        fallback_icon: &Path,
     ) -> Result<(), String> {
         let Some(mtm) = MainThreadMarker::new() else {
             return Err(String::from(
@@ -271,10 +257,10 @@ mod macos {
             return Err(String::from("the NSWindow has no content view"));
         };
 
-        let image = preview_image(preview_icon).ok_or_else(|| {
+        let image = preview_image(preview_icon, fallback_icon).ok_or_else(|| {
             format!(
                 "the drag preview image {} could not be read",
-                crate::paths::PATH_ENGINE_ICON
+                fallback_icon.display()
             )
         })?;
 

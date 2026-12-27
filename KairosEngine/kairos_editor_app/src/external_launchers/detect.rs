@@ -26,6 +26,7 @@
 //! directory instead of the developer's machine.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -34,130 +35,9 @@ use kairos_editor_core::{
     MissingPrograms,
 };
 
-/// Where a bare command name is looked up: the `PATH` directories plus, on
-/// Windows, the `PATHEXT` suffixes. Captured once per detection pass so every
-/// candidate searches the same list.
-pub(crate) struct SearchPaths {
-    dirs: Vec<PathBuf>,
-    /// Windows `PATHEXT` entries including the leading dot (`".exe"`); empty on
-    /// other platforms, where executability is a permission bit.
-    extensions: Vec<String>,
-}
-
-impl SearchPaths {
-    pub(crate) fn from_env() -> Self {
-        let dirs = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect())
-            .unwrap_or_default();
-        Self {
-            dirs,
-            extensions: windows_extensions(),
-        }
-    }
-
-    /// A search path of explicit directories, for tests. The executable-path
-    /// tests build the fixture on a Unix filesystem (a chmod'd file); the
-    /// Windows detector is covered by the platform table and `cargo check`.
-    #[cfg(all(test, unix))]
-    pub(crate) fn from_dirs(dirs: Vec<PathBuf>) -> Self {
-        Self {
-            dirs,
-            extensions: Vec::new(),
-        }
-    }
-
-    /// Resolve one command name the way the OS would: an explicit path is
-    /// checked as-is; a bare name is joined to each search directory (trying the
-    /// platform's executable suffixes on Windows) and the first executable hit
-    /// wins.
-    pub(crate) fn resolve_command(&self, name: &str) -> Option<PathBuf> {
-        let path = Path::new(name);
-        if path.is_absolute() || path.components().count() > 1 {
-            return is_program_path(path).then(|| path.to_path_buf());
-        }
-        for dir in &self.dirs {
-            let plain = dir.join(name);
-            if is_program_path(&plain) {
-                return Some(plain);
-            }
-            for extension in &self.extensions {
-                let suffixed = dir.join(format!("{name}{extension}"));
-                if is_program_path(&suffixed) {
-                    return Some(suffixed);
-                }
-            }
-        }
-        None
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn windows_extensions() -> Vec<String> {
-    let pathext = std::env::var_os("PATHEXT")
-        .unwrap_or_else(|| std::ffi::OsString::from(".COM;.EXE;.BAT;.CMD"));
-    pathext
-        .to_string_lossy()
-        .split(';')
-        .filter(|extension| !extension.is_empty())
-        .map(|extension| extension.to_ascii_lowercase())
-        .collect()
-}
-
-#[cfg(not(target_os = "windows"))]
-fn windows_extensions() -> Vec<String> {
-    Vec::new()
-}
-
-/// Whether `path` names something the host can start: an executable file, or a
-/// macOS `.app` bundle (a directory).
-pub(crate) fn is_program_path(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    if metadata.is_dir() {
-        return is_directory_program(path);
-    }
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(target_os = "windows")]
-    {
-        path.extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|extension| {
-                matches!(
-                    extension.to_ascii_lowercase().as_str(),
-                    "exe" | "cmd" | "bat" | "com"
-                )
-            })
-    }
-}
-
-/// A macOS application bundle: a directory whose name ends in `.app`. Launching
-/// one goes through `open -a`, not `execve`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn is_app_bundle(path: &Path) -> bool {
-    path.is_dir()
-        && path
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
-}
-
 #[cfg(target_os = "macos")]
-fn is_directory_program(path: &Path) -> bool {
-    is_app_bundle(path)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn is_directory_program(_path: &Path) -> bool {
-    false
-}
+use kairos_editor_platform::external_apps::is_app_bundle;
+pub(crate) use kairos_editor_platform::external_apps::{SearchPaths, is_program_path};
 
 /// One place a candidate application may live.
 #[derive(Clone, Debug)]

@@ -120,6 +120,11 @@ ProjectPanel 顶部不再出现这四个文字按钮。`ProjectAction::CollapseA
   与 `Select` 同样的 Replace / Toggle 规则，但**从不改 `active`**；Shift 区间由面板在
   自己的可见顺序上展开成路径列表后以 Replace 发送（内容视图的顺序面板才知道）。
   `Select` 保持原语义（树单击仍更新 `active`）。
+- **退出搜索定位**：搜索中选中结果后取消搜索（`Esc` 失去焦点时由面板清空、搜索框聚焦时
+  `Esc`、点 `×` 或把查询删空）时，若仍有选中结果，面板发出 `ProjectAction::Locate`：
+  展开其折叠的祖先目录、把 `active` 切到其所在目录（文件与文件夹都以父目录为所在目录，
+  使选中项本身在 Content 里保持选中可见），保留整组选择并把 anchor 跟到定位项；随后
+  Tree 和 Content 都滚动到该行/格子。没有选中结果则只恢复原来目录视图。
 
 ### 2.2 Content 网格 / 列表与缩放
 
@@ -322,7 +327,7 @@ Content 时树仍报告落点并自滚动）。自滚动只作用于指针 x 落
 |---|---|---|
 | core | `project/search.rs`（新） | `SearchScope`、`SearchQuery`、`search()` 与表驱动测试 |
 | core | `project/view.rs` | `content_icon_size` + 常量 |
-| core | `project.rs` / `reduce/project.rs` | 导出 search；`SetContentIconSize`、`SelectContent` |
+| core | `project.rs` / `reduce/project.rs` / `project/selection.rs` | 导出 search；`SetContentIconSize`、`SelectContent`、`Locate` |
 | core tests | `tests/project_search.rs`（新） | 语法、范围、隐藏、顺序；`SelectContent`/缩放 reducer |
 | widgets | `search.rs` / `slider.rs` / `content_grid.rs`（新） | 三个新 widget + 各自 headless 测试 |
 | component | `panels/project/style.rs` + `Preferences/Styles/ProjectStyle.ron` | 搜索框、滑条、网格、scope tab 的 token |

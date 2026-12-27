@@ -793,6 +793,7 @@ fn describe(action: &Action) -> String {
                 (_, 1) => format!("project content select: {}", paths[0]),
                 (_, count) => format!("project content select: {count} paths"),
             },
+            ProjectAction::Locate { path } => format!("project locate: {path}"),
             ProjectAction::ToggleFolder { path } => format!("project toggle folder: {path}"),
             ProjectAction::Navigate { path } => format!("project navigate: {path}"),
             ProjectAction::OpenRequested { path } => format!("project open: {path}"),

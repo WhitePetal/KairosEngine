@@ -1,4 +1,4 @@
-//! Host-side screen sampling for the color picker's eyedropper.
+//! Desktop screen sampling for the color picker's eyedropper.
 //!
 //! The widget layer owns the *pick* — which field, the live value, what to
 //! restore on cancel — and this module owns the *pointer*: while a pick runs it
@@ -24,7 +24,17 @@
 //! Other platforms report [ScreenPicker::available_for] as false, and the
 //! widget keeps the "not available" tooltip it has always had.
 
-use kairos_editor_widgets::color_picker::eyedropper::Outcome;
+/// How one host sample ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickOutcome {
+    /// The pointer is over a color; the pick continues.
+    #[default]
+    Picking,
+    /// The user confirmed: the sampled color is final.
+    Committed,
+    /// The user cancelled; the value from before the pick comes back.
+    Cancelled,
+}
 
 /// One frame of sampling, in the host's terms.
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +47,7 @@ pub struct Sample {
     /// colour.
     pub srgb: Option<[u8; 4]>,
     /// Whether this sample is a live preview or the end of the pick.
-    pub outcome: Outcome,
+    pub outcome: PickOutcome,
 }
 
 #[cfg(windows)]

@@ -28,7 +28,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -36,6 +35,7 @@ use std::time::{Duration, Instant};
 use kairos_editor_core::external_launchers::{
     ExternalLaunchersAction, InstallPhase, InstallRelease, InstallableApp,
 };
+use kairos_editor_platform::external_apps::{MountedImage, copy_application, verify_application};
 use sha2::{Digest, Sha256};
 
 const USER_AGENT: &str = concat!("KairosEditor/", env!("CARGO_PKG_VERSION"));
@@ -499,11 +499,11 @@ fn install(
 
     let mounted = MountedImage::attach(&disk_image, scratch.path())?;
     let source = find_expected_app(mounted.path(), app)?;
-    verify_code_signature(&source)?;
+    verify_application(&source)?;
     check_cancelled(cancel)?;
 
     send_stage(sender, app_id, generation, InstallPhase::Installing)?;
-    copy_bundle(&source, &destination)?;
+    copy_application(&source, &destination)?;
     drop(mounted);
 
     if !destination.is_dir() {
@@ -665,66 +665,6 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
         .collect())
 }
 
-/// A read-only disk image mounted at a scratch subdirectory. Dropping it
-/// detaches even when a later validation step returns early.
-struct MountedImage {
-    mount_point: PathBuf,
-    attached: bool,
-}
-
-impl MountedImage {
-    fn attach(image: &Path, scratch: &Path) -> Result<Self, String> {
-        let mount_point = scratch.join("mount");
-        fs::create_dir(&mount_point)
-            .map_err(|error| format!("cannot create {}: {error}", mount_point.display()))?;
-        let output = Command::new("/usr/bin/hdiutil")
-            .arg("attach")
-            .arg("-nobrowse")
-            .arg("-readonly")
-            .arg("-noautoopen")
-            .arg("-mountpoint")
-            .arg(&mount_point)
-            .arg(image)
-            .output()
-            .map_err(|error| format!("cannot mount the downloaded image: {error}"))?;
-        if !output.status.success() {
-            let _ = fs::remove_dir(&mount_point);
-            return Err(format!(
-                "cannot mount the downloaded image: {}",
-                short_command_error(&output)
-            ));
-        }
-        Ok(Self {
-            mount_point,
-            attached: true,
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.mount_point
-    }
-}
-
-impl Drop for MountedImage {
-    fn drop(&mut self) {
-        if self.attached {
-            let result = Command::new("/usr/bin/hdiutil")
-                .arg("detach")
-                .arg("-quiet")
-                .arg(&self.mount_point)
-                .status();
-            if let Err(error) = result {
-                kairos_log::warn!(
-                    target: "kairos_editor",
-                    "external installers: could not unmount {}: {error}",
-                    self.mount_point.display()
-                );
-            }
-            self.attached = false;
-        }
-    }
-}
-
 fn find_expected_app(mount_point: &Path, app: &InstallableApp) -> Result<PathBuf, String> {
     let expected = mount_point.join(app.bundle_name);
     if expected.is_dir() {
@@ -748,69 +688,6 @@ fn find_expected_app(mount_point: &Path, app: &InstallableApp) -> Result<PathBuf
             found.join(", ")
         }
     ))
-}
-
-fn verify_code_signature(app: &Path) -> Result<(), String> {
-    let output = Command::new("/usr/bin/codesign")
-        .arg("--verify")
-        .arg("--deep")
-        .arg("--strict")
-        .arg("--verbose=2")
-        .arg(app)
-        .output()
-        .map_err(|error| format!("cannot run the code-signature check: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "the downloaded application failed code-signature verification: {}",
-            short_command_error(&output)
-        ));
-    }
-
-    // A valid signature alone does not prove Apple has accepted the build for
-    // Gatekeeper (notarization). `spctl` is the OS's own assessment of that.
-    let output = Command::new("/usr/sbin/spctl")
-        .arg("--assess")
-        .arg("--type")
-        .arg("execute")
-        .arg("--verbose=2")
-        .arg(app)
-        .output()
-        .map_err(|error| format!("cannot run the Gatekeeper assessment: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "the downloaded application failed the Gatekeeper assessment: {}",
-            short_command_error(&output)
-        ));
-    }
-    Ok(())
-}
-
-fn copy_bundle(source: &Path, destination: &Path) -> Result<(), String> {
-    let output = Command::new("/usr/bin/ditto")
-        .arg(source)
-        .arg(destination)
-        .output()
-        .map_err(|error| format!("cannot run the application copy: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let _ = fs::remove_dir_all(destination);
-        Err(format!(
-            "cannot copy the application to {}: {}",
-            destination.display(),
-            short_command_error(&output)
-        ))
-    }
-}
-
-fn short_command_error(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let message = stderr.trim();
-    if message.is_empty() {
-        format!("command exited with {}", output.status)
-    } else {
-        message.chars().take(1200).collect()
-    }
 }
 
 #[cfg(test)]

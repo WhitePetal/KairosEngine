@@ -31,7 +31,7 @@ use objc2_screen_capture_kit::{
     SCStreamConfiguration, SCWindow,
 };
 
-use crate::eyedropper::loupe::{GRID, HALF};
+use crate::screen_picker::loupe::{GRID, HALF};
 
 /// The pixels and colour of one completed capture.
 #[derive(Clone)]

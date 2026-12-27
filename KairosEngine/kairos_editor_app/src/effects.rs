@@ -176,7 +176,12 @@ impl<'a> EffectExecutor<'a> {
         };
 
         let files: Vec<PathBuf> = paths.iter().map(|path| root.join(path.as_str())).collect();
-        match crate::native_drag::start(window, &files, preview_icon.as_deref()) {
+        match kairos_editor_platform::drag_out::start(
+            window,
+            &files,
+            preview_icon.as_deref(),
+            Path::new(crate::paths::PATH_ENGINE_ICON),
+        ) {
             Ok(()) => Vec::new(),
             Err(error) => {
                 kairos_log::warn!(

@@ -13,7 +13,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use kairos_editor_widgets::color_picker::eyedropper::Outcome;
+use crate::screen_picker::PickOutcome;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -28,7 +28,7 @@ use objc2_core_graphics::CGContext;
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSString};
 
 use super::capture::CaptureResult;
-use crate::eyedropper::loupe::{GRID, HALF, Loupe};
+use crate::screen_picker::loupe::{GRID, HALF, Loupe};
 
 /// Everything the views and the capture pipeline share.
 ///
@@ -39,7 +39,7 @@ pub(super) struct OverlayState {
     /// Pointer in global top-left points.
     pub(super) cursor: (f64, f64),
     /// Set by a view when the user commits or cancels.
-    pub(super) outcome: Option<Outcome>,
+    pub(super) outcome: Option<PickOutcome>,
     /// The point of a confirming click, while its capture is pending.
     pub(super) commit: Option<(f64, f64)>,
     /// The latest 15x15 RGBA block, row 0 = top.
@@ -470,7 +470,7 @@ define_class!(
             }
             state.cursor = point;
             state.commit = Some(point);
-            state.outcome = Some(Outcome::Committed);
+            state.outcome = Some(PickOutcome::Committed);
             drop(state);
             self.setNeedsDisplay(true);
         }
@@ -513,7 +513,7 @@ impl OverlayView {
             return;
         };
         if state.outcome.is_none() {
-            state.outcome = Some(Outcome::Cancelled);
+            state.outcome = Some(PickOutcome::Cancelled);
         }
         drop(state);
         self.setNeedsDisplay(true);

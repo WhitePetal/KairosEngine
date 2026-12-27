@@ -1857,6 +1857,94 @@ fn select_content_multi_replace_keeps_a_still_selected_anchor() {
     assert_eq!(state.project.view.active, Some(rel("res")));
 }
 
+/// Locating a selected search result expands its ancestors and shows its
+/// containing folder in the content pane without changing the selection:
+/// a folder is shown as a cell in its parent, and a file's parent is the
+/// folder that holds it. The anchor follows the located entry.
+#[test]
+fn locate_shows_the_containing_folder_and_keeps_the_selection() {
+    let mut state = scanned_state();
+    state.project.view.active = Some(rel("Library"));
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/models")],
+            mode: SelectMode::Replace,
+        },
+    );
+
+    let effects = view_action(
+        &mut state,
+        ProjectAction::Locate {
+            path: rel("res/models"),
+        },
+    );
+
+    assert!(effects.is_empty());
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/models")].into_iter().collect(),
+        "locating keeps the selection"
+    );
+    assert_eq!(state.project.view.anchor, Some(rel("res/models")));
+    assert_eq!(
+        state.project.view.active,
+        Some(rel("res")),
+        "the selected folder is shown in its containing folder"
+    );
+    assert!(state.project.view.expanded.contains(&rel("res")));
+    assert!(
+        !state.project.view.expanded.contains(&rel("res/models")),
+        "locating a folder does not open it"
+    );
+
+    // A file is framed in its parent folder, with every ancestor expanded.
+    state.project.view.expanded.clear();
+    state.project.view.active = Some(rel("Library"));
+    view_action(
+        &mut state,
+        ProjectAction::SelectContent {
+            paths: vec![rel("res/models/a.png")],
+            mode: SelectMode::Replace,
+        },
+    );
+    view_action(
+        &mut state,
+        ProjectAction::Locate {
+            path: rel("res/models/a.png"),
+        },
+    );
+    assert_eq!(
+        state.project.view.selection,
+        [rel("res/models/a.png")].into_iter().collect()
+    );
+    assert_eq!(state.project.view.active, Some(rel("res/models")));
+    assert!(state.project.view.expanded.contains(&rel("res")));
+    assert!(state.project.view.expanded.contains(&rel("res/models")));
+
+    // A multi-selection survives: only the anchor moves to the located path.
+    state.project.view.selection.insert(rel("res/a.png"));
+    view_action(
+        &mut state,
+        ProjectAction::Locate {
+            path: rel("res/a.png"),
+        },
+    );
+    assert_eq!(state.project.view.selection.len(), 2);
+    assert_eq!(state.project.view.anchor, Some(rel("res/a.png")));
+    assert_eq!(state.project.view.active, Some(rel("res")));
+
+    // A stale path changes nothing.
+    let before = state.project.view.clone();
+    view_action(
+        &mut state,
+        ProjectAction::Locate {
+            path: rel("res/gone.png"),
+        },
+    );
+    assert_eq!(state.project.view, before);
+}
+
 /// The selection and anchor a content gesture wrote are ordinary view state:
 /// a rescan keeps the surviving path and prunes the one that vanished.
 #[test]

@@ -10,8 +10,10 @@
 //! is being retired shape this one.
 
 use std::error::Error;
+use std::path::Path;
 
 use egui::ViewportId;
+use kairos_editor_platform::screen_picker::{PickOutcome, ScreenPicker};
 use kairos_editor_widgets::color_picker::eyedropper::{self, Outcome, Update};
 use kairos_engine::{
     Engine,
@@ -30,8 +32,7 @@ use winit::{
     window::Window,
 };
 
-use crate::eyedropper::ScreenPicker;
-use crate::{app::EditorApp, branding};
+use crate::app::EditorApp;
 
 /// The app's layer: egui state plus the panel pass.
 pub struct EditorLayer {
@@ -182,16 +183,17 @@ impl EditorLayer {
         let Some(sample) = self.eyedropper.poll() else {
             return false;
         };
+        let outcome = widget_outcome(sample.outcome);
         eyedropper::publish(
             &self.egui_ctx,
             Update {
                 id: session.id,
                 field: session.field,
                 srgb: sample.srgb,
-                outcome: sample.outcome,
+                outcome,
             },
         );
-        if sample.outcome == Outcome::Picking {
+        if outcome == Outcome::Picking {
             return false;
         }
         let hex = sample.srgb.map_or_else(
@@ -216,7 +218,7 @@ impl EditorLayer {
             self.release.disarm();
         }
         self.finished = Some(session.id);
-        sample.outcome == Outcome::Committed
+        outcome == Outcome::Committed
     }
 
     /// Builds the egui frame's graphics command: one render pass that loads the
@@ -301,7 +303,10 @@ impl Layer for EditorLayer {
         // The window exists, so the desktop can be given the app's own icon: the
         // window icon from `RuntimeConfig` does not reach the Dock or the
         // taskbar.
-        branding::brand_app(window);
+        kairos_editor_platform::branding::brand_app(
+            window,
+            Path::new(crate::paths::PATH_ENGINE_ICON),
+        );
     }
 
     fn window_event(&mut self, window: &Window, event: &WindowEvent) -> EventOutcome {
@@ -409,7 +414,7 @@ impl Layer for EditorLayer {
         let pointer_inside = self
             .egui_ctx
             .input(|input| input.pointer.hover_pos().is_some());
-        crate::cursor::apply(pointer_inside, cursor_icon);
+        kairos_editor_platform::cursor::apply(pointer_inside, cursor_icon);
 
         let mut output = FrameOutput::default();
 
@@ -475,6 +480,15 @@ impl Layer for EditorLayer {
         ));
 
         output
+    }
+}
+
+/// Maps the platform picker's outcome onto the widget protocol's outcome.
+fn widget_outcome(outcome: PickOutcome) -> Outcome {
+    match outcome {
+        PickOutcome::Picking => Outcome::Picking,
+        PickOutcome::Committed => Outcome::Committed,
+        PickOutcome::Cancelled => Outcome::Cancelled,
     }
 }
 

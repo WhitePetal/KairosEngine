@@ -13,7 +13,7 @@
 //! same way: its root window does not contain Wayland clients' pixels. The
 //! widget keeps its "not available" tooltip on those sessions.
 
-use kairos_editor_widgets::color_picker::eyedropper::Outcome;
+use crate::screen_picker::PickOutcome;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 use x11rb::connection::Connection;
@@ -26,7 +26,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
-use crate::eyedropper::Sample;
+use crate::screen_picker::Sample;
 
 use super::loupe::{GRID, HALF, Loupe};
 
@@ -147,7 +147,7 @@ impl ScreenPicker {
             return None;
         }
         let sample = self.picker.as_mut()?.poll()?;
-        if sample.outcome != Outcome::Picking {
+        if sample.outcome != PickOutcome::Picking {
             self.finishing = true;
         }
         Some(sample)
@@ -363,16 +363,16 @@ impl Picker {
         Some(Sample { srgb, outcome })
     }
 
-    fn outcome(&mut self, left: bool, right: bool, any: bool) -> Outcome {
-        let mut outcome = Outcome::Picking;
+    fn outcome(&mut self, left: bool, right: bool, any: bool) -> PickOutcome {
+        let mut outcome = PickOutcome::Picking;
 
         // A press can be shorter than one frame, so read it from the grab's
         // queue as well as from the button state.
         loop {
             match self.conn.poll_for_event() {
                 Ok(Some(Event::ButtonPress(event))) => match event.detail {
-                    1 => outcome = Outcome::Committed,
-                    3 => outcome = Outcome::Cancelled,
+                    1 => outcome = PickOutcome::Committed,
+                    3 => outcome = PickOutcome::Cancelled,
                     _ => {}
                 },
                 Ok(Some(_)) => {}
@@ -386,15 +386,15 @@ impl Picker {
                 self.armed = true;
             }
         } else if left && !self.previous_left {
-            outcome = Outcome::Committed;
+            outcome = PickOutcome::Committed;
         } else if right && !self.previous_right {
-            outcome = Outcome::Cancelled;
+            outcome = PickOutcome::Cancelled;
         }
 
         // The keyboard is not grabbed, so Esc works wherever focus is.
         let escape = self.escape_down();
         if escape && !self.previous_escape {
-            outcome = Outcome::Cancelled;
+            outcome = PickOutcome::Cancelled;
         }
 
         self.previous_left = left;

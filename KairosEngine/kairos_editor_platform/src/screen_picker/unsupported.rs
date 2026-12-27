@@ -2,7 +2,7 @@
 
 use winit::window::Window;
 
-use crate::eyedropper::Sample;
+use crate::screen_picker::Sample;
 
 /// A picker that cannot sample: the editor still compiles and the widget keeps
 /// its "not available" tooltip.

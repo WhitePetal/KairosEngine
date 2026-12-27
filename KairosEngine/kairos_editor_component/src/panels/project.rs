@@ -225,6 +225,10 @@ pub(crate) struct ProjectPanel {
     content: ContentState,
     /// The content item to reveal on this pass (keyboard move / reopen).
     content_scroll_to: Option<RelPath>,
+    /// A path to scroll to on the next pass, queued after leaving a search so
+    /// both panes wait for the `Locate` action to move `active` and expand the
+    /// ancestor rows before consuming the scroll targets.
+    pending_reveal: Option<RelPath>,
     /// The content grid owned keyboard focus last pass.
     content_focused: bool,
     /// Column count the grid laid out last pass (arrow keys move by rows).
@@ -253,6 +257,7 @@ impl Default for ProjectPanel {
             tag_menu: tag_menu::TagMenuState::default(),
             content: ContentState::new(),
             content_scroll_to: None,
+            pending_reveal: None,
             content_focused: false,
             content_columns: 1,
             zoom_drag: None,
@@ -322,6 +327,7 @@ impl Panel for ProjectPanel {
             tag_menu,
             content: content_cache,
             content_scroll_to,
+            pending_reveal,
             content_focused,
             content_columns,
             zoom_drag,
@@ -383,6 +389,11 @@ impl Panel for ProjectPanel {
             out,
         );
         search.sync();
+        // The SearchField edits its text in place: Escape, the clear button and
+        // typing the query empty all end the search here. Remember the
+        // transition before the toolbar command below can clear the search for
+        // a create/navigation of its own (which already chooses its target).
+        let mut search_ended_in_field = search_was_active && !search.is_active();
         if ctrl_f {
             // Unity's find box enters with its whole query selected: typing
             // after Ctrl/Cmd+F replaces the previous query instead of appending.
@@ -417,9 +428,18 @@ impl Panel for ProjectPanel {
         if esc_pressed && !modal_owner && !drag_cancelled && search_was_active && !field_has_focus {
             search.clear();
             search.sync();
+            search_ended_in_field = true;
         }
         let escape_handled =
             esc_pressed && !modal_owner && (field_has_focus || search_was_active || drag_cancelled);
+
+        // Search results are picked with SelectContent, which deliberately
+        // leaves `active` alone while the filter is up. Once the search ends,
+        // follow the selected result again so both panes locate it (see the
+        // helper for the exact gesture).
+        let locate_selection = search_ended_in_field
+            .then(|| locate_selection_after_search(project, out))
+            .flatten();
 
         let body = Rect::from_min_max(pos2(ui.max_rect().left(), bar.bottom()), ui.max_rect().max);
         let layout = BrowserLayout::new(body, style, split.unwrap_or(project.view.tree_split));
@@ -544,6 +564,22 @@ impl Panel for ProjectPanel {
             );
         }
 
+        // A search that just ended has queued a Locate action: wait for the
+        // next pass, when the ancestor rows are expanded and `active` has moved
+        // to the containing folder, before scrolling both panes to the entry.
+        if let Some(path) = pending_reveal.take() {
+            if scroll_to.is_none() {
+                *scroll_to = Some(path.clone());
+            }
+            if content_scroll_to.is_none()
+                && content_items
+                    .iter()
+                    .any(|id| project.tree.node(*id).is_some_and(|node| node.path == path))
+            {
+                *content_scroll_to = Some(path);
+            }
+        }
+
         // Reopening the tab rebuilds this panel but core still holds the
         // selection, so the first pass brings that row / cell back into view. A
         // keyboard move on the same pass wins, because it already set the target.
@@ -573,6 +609,11 @@ impl Panel for ProjectPanel {
                     })
                     .cloned();
             }
+        }
+        // The Locate action is applied between passes, so its reveal waits for
+        // the next pass as well.
+        if let Some(path) = locate_selection {
+            *pending_reveal = Some(path);
         }
         let scroll_to_id = scroll_to.take().and_then(|path| project.tree.find(&path));
         let content_scroll_id = content_scroll_to
@@ -867,6 +908,38 @@ fn toolbar(
     }
 
     row
+}
+
+/// Bring the selected item back into view after the search that found it ends.
+///
+/// Search results are clicked with `SelectContent`, which deliberately leaves
+/// `active` alone while the filter is up. Leaving the search has to follow the
+/// selection again: `Locate` expands the ancestors and shows the selected
+/// entry's containing folder, keeping the selection intact. The caller queues
+/// the reveal scroll targets for the next pass, after the reducer has applied
+/// the action.
+fn locate_selection_after_search(project: &ProjectState, out: &mut UiOut) -> Option<RelPath> {
+    // The anchor is the row the user last picked; when it is gone or no longer
+    // selected, the first surviving selected path is the best target.
+    let target = project
+        .view
+        .anchor
+        .as_ref()
+        .filter(|path| project.view.selection.contains(*path) && project.tree.find(path).is_some())
+        .cloned()
+        .or_else(|| {
+            project
+                .view
+                .selection
+                .iter()
+                .find(|path| project.tree.find(path).is_some())
+                .cloned()
+        });
+    let path = target?;
+    out.push(Action::Project(ProjectAction::Locate {
+        path: path.clone(),
+    }));
+    Some(path)
 }
 
 /// Row interactions: the triangle toggles, a click selects, a double click opens.
@@ -2877,6 +2950,19 @@ mod tests {
         toolbar_search_rect(row, &style)
             .expect("the harness canvas leaves room for the search field")
             .center()
+    }
+
+    /// The centre of the search field's trailing clear strip.
+    fn toolbar_search_clear_center() -> Pos2 {
+        let style = ProjectStyle::dark();
+        let row = Rect::from_min_size(Pos2::ZERO, vec2(CANVAS.x, style.toolbar_height));
+        let rect = toolbar_search_rect(row, &style)
+            .expect("the harness canvas leaves room for the search field");
+        let field = style.search_field();
+        pos2(
+            rect.right() - field.padding_right.max(0.0) * 0.5,
+            rect.center().y,
+        )
     }
 
     /// The chevron hit box of the first row: left pad 4 plus the 13 px box.
@@ -6996,6 +7082,170 @@ mod tests {
             "the selection is cleared after the second Esc"
         );
     }
+
+    #[test]
+    fn leaving_search_locates_the_selected_file_in_tree_and_content() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res"));
+        let _ = harness.type_search("red");
+        let actions = harness.click_content_text("red");
+        harness.apply(&actions);
+        assert_eq!(
+            harness.state.project.view.active,
+            Some(rel("res")),
+            "the search still owns the content pane while it is active"
+        );
+
+        let actions = harness.key_with(egui::Key::Escape, Modifiers::NONE);
+        assert!(
+            !harness.panel.search.is_active(),
+            "Esc while the grid has focus clears the search"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Project(ProjectAction::Locate { path })
+                    if path == &rel("res/materials/red.mat")
+            )),
+            "the selected hit is located in its containing folder: {actions:?}"
+        );
+        harness.apply(&actions);
+
+        let view = &harness.state.project.view;
+        assert_eq!(
+            view.active,
+            Some(rel("res/materials")),
+            "the content pane follows the selected file's folder"
+        );
+        assert!(view.expanded.contains(&rel("res")));
+        assert!(view.expanded.contains(&rel("res/materials")));
+        assert_eq!(view.anchor, Some(rel("res/materials/red.mat")));
+        assert_eq!(
+            view.selection.iter().cloned().collect::<Vec<_>>(),
+            vec![rel("res/materials/red.mat")],
+            "the first Esc drops the search without dropping the selection"
+        );
+
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "project/res/materials/red.mat"),
+            "the status bar keeps showing the selected file: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "blue"),
+            "the content pane shows the selected file's folder: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_clear_button_locates_the_selected_folder_in_tree_and_content() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.state.project.view.active = Some(rel("res/empty"));
+        let _ = harness.type_search("materials");
+        let actions = harness.click_content_text("materials");
+        harness.apply(&actions);
+        assert_eq!(
+            harness.state.project.view.active,
+            Some(rel("res/empty")),
+            "selecting the folder hit does not move active while searching"
+        );
+
+        let actions = harness.click(toolbar_search_clear_center());
+        assert!(
+            !harness.panel.search.is_active(),
+            "the clear button empties the search field"
+        );
+        harness.apply(&actions);
+
+        let view = &harness.state.project.view;
+        assert_eq!(
+            view.active,
+            Some(rel("res")),
+            "a selected folder result shows its containing folder"
+        );
+        assert!(
+            view.expanded.contains(&rel("res")),
+            "the tree expands to reveal the selected folder"
+        );
+        assert!(
+            !view.expanded.contains(&rel("res/materials")),
+            "the selected folder itself is not expanded just to show it"
+        );
+        assert!(view.selection.contains(&rel("res/materials")));
+        assert!(
+            harness.content_text_rect("materials").is_some(),
+            "the selected folder stays the visible selected tile in its containing folder"
+        );
+
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "materials"),
+            "the tree row is visible: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "project/res/materials"),
+            "the status bar shows the selected folder: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn leaving_search_scrolls_both_panes_to_the_selected_result() {
+        let mut state = EditorState::default();
+        state.project = ProjectState::at("D:/project");
+        let mut entries = vec![
+            entry("res", NodeKind::Folder),
+            entry("res/deep", NodeKind::Folder),
+            entry("res/deep/targetdir", NodeKind::Folder),
+            entry("res/deep/targetdir/zzz_target.png", NodeKind::File),
+        ];
+        for index in 0..90 {
+            entries.push(entry(
+                &format!("res/deep/targetdir/item_{index:02}.png"),
+                NodeKind::File,
+            ));
+        }
+        state.project.tree.assemble(&entries, &[], false);
+        let mut harness = ProjectHarness::from_state(state);
+        harness.state.project.view.active = Some(rel("res"));
+
+        let _ = harness.type_search("zzz_target");
+        let actions = harness.click_content_text("zzz_target");
+        harness.apply(&actions);
+        let actions = harness.key_with(egui::Key::Escape, Modifiers::NONE);
+        harness.apply(&actions);
+        assert_eq!(
+            harness.state.project.view.active,
+            Some(rel("res/deep/targetdir"))
+        );
+
+        // The reveal is queued for the pass after the actions land; let egui's
+        // smooth scroll animation finish before checking what is on screen.
+        let _ = harness.frame_output(Vec::new());
+        harness.time += 5.0;
+        let _ = harness.frame_output(Vec::new());
+        let output = harness.frame_output(Vec::new());
+        let boundary = 0.28 * CANVAS.x;
+        let painted: Vec<Rect> = text_rects(&output)
+            .into_iter()
+            .filter(|(text, _)| text == "zzz_target")
+            .map(|(_, rect)| rect)
+            .collect();
+        assert!(
+            painted
+                .iter()
+                .any(|rect| rect.center().x < boundary && rect.bottom() < CANVAS.y),
+            "the tree scrolled the selected row into view: {painted:?}"
+        );
+        assert!(
+            painted
+                .iter()
+                .any(|rect| rect.center().x > boundary && rect.bottom() < CANVAS.y),
+            "the content grid scrolled the selected cell into view: {painted:?}"
+        );
+    }
+
     /// Regression for the egui focus-lock timing bug: the first arrow after a
     /// cell click must stay in the grid (moving the selection by a row), not
     /// walk focus to the toolbar or the status-bar zoom slider.

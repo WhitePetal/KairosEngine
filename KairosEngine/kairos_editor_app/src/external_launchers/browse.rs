@@ -22,8 +22,9 @@
 use std::path::{Path, PathBuf};
 
 use kairos_editor_core::LauncherProgram;
-
-use super::detect::is_program_path;
+#[cfg(target_os = "macos")]
+use kairos_editor_platform::external_apps::is_app_bundle;
+use kairos_editor_platform::external_apps::is_program_path;
 
 /// Ask for one program. `Ok(None)` = the user cancelled; `Err` = the picked
 /// path cannot be started, with the message the panel shows.
@@ -59,7 +60,7 @@ pub(crate) fn program_from_path(path: PathBuf) -> Result<LauncherProgram, String
 #[cfg(target_os = "macos")]
 fn validate(path: &Path) -> Result<(), String> {
     if path.is_dir() {
-        return if super::detect::is_app_bundle(path) {
+        return if is_app_bundle(path) {
             Ok(())
         } else {
             Err(format!(

@@ -109,6 +109,10 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             state.project.select_content(&paths, mode);
             Vec::new()
         }
+        ProjectAction::Locate { path } => {
+            state.project.locate(&path);
+            Vec::new()
+        }
         ProjectAction::ToggleFolder { path } => {
             state.project.toggle_folder(&path);
             Vec::new()

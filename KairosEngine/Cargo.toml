@@ -17,6 +17,7 @@ members = [
     "kairos_editor_asset_library",
     "kairos_editor_docking",
     "kairos_editor_paths",
+    "kairos_editor_platform",
     "kairos_engine",
     "kairos_file_family",
     "kairos_file_family/macros",

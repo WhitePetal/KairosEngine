@@ -255,6 +255,16 @@ pub enum ProjectAction {
         paths: Vec<RelPath>,
         mode: SelectMode,
     },
+    /// Bring an existing path into view without changing the selection.
+    ///
+    /// This is the "frame selected" gesture the Project panel uses when a
+    /// search ends with a result still selected: expand every ancestor folder
+    /// and make the content pane show the path's containing folder (the
+    /// parent for both files and folders), so the entry itself is visible and
+    /// highlighted in both panes. When `path` is still selected, the anchor
+    /// follows it; other selected paths are left alone. A path the tree does
+    /// not have is ignored.
+    Locate { path: RelPath },
     /// Expand or collapse one folder: the triangle's half of the tree's
     /// two-hit-area rule (N1). Files are not expandable, and a path that is not
     /// in the tree is ignored.
