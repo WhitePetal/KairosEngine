@@ -42,7 +42,10 @@
 //! other manager uses this exact row yet.
 
 mod browser;
+pub mod import_dialog;
+pub mod publish_dialog;
 mod style;
+pub mod update_dialog;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -96,6 +99,11 @@ fn refresh_button_id(library: LibraryId) -> Id {
 /// Stable id of one library's index-repair button.
 fn repair_index_button_id(library: LibraryId) -> Id {
     Id::unique(("kairos.asset-libraries.repair-index", library))
+}
+
+/// Stable id of one library's Check for Updates button.
+fn check_updates_button_id(library: LibraryId) -> Id {
+    Id::unique(("kairos.asset-libraries.check-updates", library))
 }
 
 /// Stable id of the name field in the Create Local Library dialog.
@@ -172,6 +180,7 @@ struct Commands {
     add_git: bool,
     create_local: bool,
     refresh: Option<LibraryId>,
+    check_updates: Option<LibraryId>,
     repair_index: Option<LibraryId>,
     remove: Option<LibraryId>,
 }
@@ -503,6 +512,11 @@ impl AssetLibrariesPanel {
         if let Some(library) = commands.refresh {
             out.push(Action::AssetLibraries(
                 AssetLibrariesAction::RefreshRequested { library },
+            ));
+        }
+        if let Some(library) = commands.check_updates {
+            out.push(Action::AssetLibraries(
+                AssetLibrariesAction::CheckForUpdatesRequested { library },
             ));
         }
         if let Some(library) = commands.repair_index {
@@ -1708,6 +1722,18 @@ fn detail_section(
             );
             if refresh.clicked() {
                 commands.refresh = Some(row.binding.id);
+            }
+            if matches!(row.binding.source, LibrarySource::Local { .. }) && row.snapshot.is_some() {
+                let updates = ui.add(
+                    Button::new("Check for Updates…", &style.button_style())
+                        .id(check_updates_button_id(row.binding.id))
+                        .enabled(!row.scanning)
+                        .height(style.button_height)
+                        .align(ButtonAlign::Center),
+                );
+                if updates.clicked() {
+                    commands.check_updates = Some(row.binding.id);
+                }
             }
             if row
                 .snapshot

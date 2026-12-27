@@ -35,6 +35,10 @@ pub(crate) enum BrowserMenuCommand {
     Import {
         paths: Vec<RelPath>,
     },
+    /// Publish the selected project assets back into a local Asset Library.
+    Publish {
+        paths: Vec<RelPath>,
+    },
     /// One chosen application for one file, this time only.
     OpenWith {
         path: RelPath,
@@ -98,6 +102,8 @@ pub(crate) struct BrowserMenuCapabilities {
     pub(crate) opens_content: bool,
     /// Library entries offer `Import to Project…`.
     pub(crate) imports: bool,
+    /// Project selections offer `Publish to Asset Library…`.
+    pub(crate) publishes: bool,
 }
 
 impl BrowserMenuCapabilities {
@@ -106,18 +112,21 @@ impl BrowserMenuCapabilities {
         edits: true,
         opens_content: true,
         imports: false,
+        publishes: true,
     };
     /// A local library browser: editable library files plus import.
     pub(crate) const LIBRARY_EDITABLE: Self = Self {
         edits: true,
         opens_content: true,
         imports: true,
+        publishes: false,
     };
     /// A remote Git library: navigation and Copy Path only.
     pub(crate) const REMOTE_READ_ONLY: Self = Self {
         edits: false,
         opens_content: false,
         imports: true,
+        publishes: false,
     };
 }
 
@@ -222,6 +231,14 @@ pub(crate) fn items(
     {
         command = Some(BrowserMenuCommand::Import {
             paths: vec![file.clone()],
+        });
+    }
+    if capabilities.publishes
+        && !targets.open_targets.is_empty()
+        && menu::menu_item(ui, "Publish to Asset Library…").clicked()
+    {
+        command = Some(BrowserMenuCommand::Publish {
+            paths: targets.open_targets.clone(),
         });
     }
     if capabilities.opens_content

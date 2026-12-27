@@ -19,12 +19,12 @@
 //! operation is refused before it can spawn a second worker on the same content
 //! root and `kairos.library.index`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use kairos_editor_asset_library::{
     AssetGuid, BindingScope, DependencySpec, ImportDestination, ImportPlan, LibraryBinding,
-    LibraryId, LibrarySnapshot, LibrarySource,
+    LibraryId, LibrarySnapshot, LibrarySource, PublishPlan, UpdateChoice, UpdatePlan,
 };
 
 use crate::external_launchers::{
@@ -72,6 +72,14 @@ pub struct AssetLibrariesState {
     /// wrote, so the Project panel can show the source alongside the asset and
     /// replace its duplicate Library search hit with that one project item.
     pub imported_assets: Vec<ImportedAssetLocation>,
+    /// The open Check for Updates dialog, if any.
+    pub update_dialog: Option<UpdateDialog>,
+    /// Monotonic token for update plan/execution requests.
+    pub next_update_request: u64,
+    /// The open Publish to Asset Library dialog, if any.
+    pub publish_dialog: Option<PublishDialog>,
+    /// Monotonic token for publish plan/execution requests.
+    pub next_publish_request: u64,
 }
 
 impl AssetLibrariesState {
@@ -237,6 +245,123 @@ pub enum ImportFailure {
     /// reviewed. The dialog shows the freshly recomputed plan for confirmation.
     PlanChanged(Box<ImportPlan>),
     /// The host could not fetch, verify, stage or write the import.
+    Failed(String),
+}
+
+/// One open Check for Updates dialog.
+#[derive(Debug)]
+pub struct UpdateDialog {
+    /// Token pairing this dialog's plan and execution host work.
+    pub request: u64,
+    /// The library whose imported project assets are being checked.
+    pub library: LibraryId,
+    /// A plan request or execution is in flight.
+    pub loading: bool,
+    /// An update execution is in flight.
+    pub in_flight: bool,
+    /// The last successfully read update plan.
+    pub plan: Option<UpdatePlan>,
+    /// Explicit choices for conflict entries and vanished library entries.
+    pub choices: BTreeMap<AssetGuid, UpdateChoice>,
+    /// Inline validation / host error shown in the dialog.
+    pub error: Option<String>,
+}
+
+/// One open Publish to Asset Library dialog.
+#[derive(Debug)]
+pub struct PublishDialog {
+    /// Token pairing this dialog's plan and execution host work.
+    pub request: u64,
+    /// Project-relative paths selected in the Project panel (files or folders).
+    pub paths: Vec<RelPath>,
+    /// The chosen local target library.
+    pub library: Option<LibraryId>,
+    /// Target directory below the library content root.
+    pub destination: String,
+    /// A plan request or execution is in flight.
+    pub loading: bool,
+    /// A publish execution is in flight.
+    pub in_flight: bool,
+    /// The last successfully read publish plan.
+    pub plan: Option<PublishPlan>,
+    /// Inline validation / host error shown in the dialog.
+    pub error: Option<String>,
+}
+
+/// What a successful update did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateOutcome {
+    /// The library that was checked.
+    pub library: LibraryId,
+    /// The library display name at execution time.
+    pub library_name: String,
+    /// The snapshot revision the update was applied against.
+    pub revision: String,
+    /// Entries whose project file/definition was replaced from the library.
+    pub taken: usize,
+    /// Entries whose local bytes stayed and whose `.meta` base advanced.
+    pub advanced: usize,
+    /// Project paths of local copies saved before taking the library version.
+    pub saved_copies: Vec<String>,
+    /// Entries whose Library provenance was cleared.
+    pub cleared_origins: usize,
+    /// The current imported-asset cache rows for this library.
+    pub locations: Vec<ImportedAssetLocation>,
+    /// Whether project files or `.meta` records changed and need a rescan.
+    pub project_changed: bool,
+}
+
+/// Why an update did not complete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateFailure {
+    /// The project or library changed after the plan was reviewed. The dialog
+    /// shows the fresh plan (and installs the fresh snapshot).
+    PlanChanged {
+        /// The freshly computed plan.
+        plan: Box<UpdatePlan>,
+        /// The fresh library snapshot the plan was built from.
+        snapshot: Box<LibrarySnapshot>,
+    },
+    /// The host could not copy, rewrite or roll back an update.
+    Failed(String),
+}
+
+/// What a successful publish did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishOutcome {
+    /// The target library.
+    pub library: LibraryId,
+    /// The target library display name.
+    pub library_name: String,
+    /// The new library revision.
+    pub revision: String,
+    /// New entries added to the library.
+    pub added: usize,
+    /// Existing entries updated in the library.
+    pub updated: usize,
+    /// Entries already identical in the library.
+    pub unchanged: usize,
+    /// Files written into the library.
+    pub files_written: usize,
+    /// The freshly scanned snapshot with a regenerated index.
+    pub snapshot: Box<LibrarySnapshot>,
+    /// The current imported-asset cache rows for the target library.
+    pub locations: Vec<ImportedAssetLocation>,
+    /// Whether project `.meta` records changed and need a rescan.
+    pub project_changed: bool,
+}
+
+/// Why a publish did not complete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishFailure {
+    /// The project or target library changed after the plan was reviewed.
+    PlanChanged {
+        /// The freshly computed plan.
+        plan: Box<PublishPlan>,
+        /// The fresh library snapshot the plan was checked against.
+        snapshot: Box<LibrarySnapshot>,
+    },
+    /// The host could not write, index or roll back the publish.
     Failed(String),
 }
 
@@ -467,6 +592,50 @@ pub enum AssetLibrariesAction {
         request: u64,
         result: Result<ImportOutcome, ImportFailure>,
     },
+    /// The user asked to check one library for updates to its imported assets.
+    CheckForUpdatesRequested { library: LibraryId },
+    /// The host built the three-way update plan.
+    UpdatePlanLoaded {
+        request: u64,
+        result: Result<UpdatePlan, String>,
+    },
+    /// The user chose how to resolve one conflict entry (or cleared the
+    /// choice with `None`).
+    UpdateChoiceChanged {
+        entry: AssetGuid,
+        choice: Option<UpdateChoice>,
+    },
+    /// Apply the reviewed update plan with the current choices.
+    UpdateApplyRequested,
+    /// Close the update dialog (refused while execution is in flight).
+    UpdateCancelRequested,
+    /// The host finished applying an update.
+    UpdateCompleted {
+        request: u64,
+        result: Result<UpdateOutcome, UpdateFailure>,
+    },
+    /// The user asked to publish project assets from the Project panel.
+    PublishDialogRequested { paths: Vec<RelPath> },
+    /// The chosen target library changed.
+    PublishTargetChanged { library: LibraryId },
+    /// The target folder draft changed (the plan must be reviewed again).
+    PublishDestinationChanged { destination: String },
+    /// Rebuild the publish preview for the current library/destination.
+    PublishPreviewRequested,
+    /// Confirm the reviewed publish plan and execute it.
+    PublishConfirmRequested,
+    /// Close the publish dialog (refused while execution is in flight).
+    PublishCancelRequested,
+    /// The host answered a publish plan request.
+    PublishPlanLoaded {
+        request: u64,
+        result: Result<PublishPlan, String>,
+    },
+    /// The host finished publishing.
+    PublishCompleted {
+        request: u64,
+        result: Result<PublishOutcome, PublishFailure>,
+    },
 }
 
 /// Host work for the Asset Libraries slice.
@@ -570,6 +739,41 @@ pub enum AssetLibrariesEffect {
         root: PathBuf,
         default_directory: String,
     },
+    /// Read project facts and compute the pure update plan from the snapshot.
+    PlanUpdate {
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+    },
+    /// Recompute the update plan, verify it matches, then apply the explicit
+    /// choices and advance `.meta` baselines.
+    ExecuteUpdate {
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        plan: UpdatePlan,
+        choices: Vec<(AssetGuid, UpdateChoice)>,
+    },
+    /// Read project facts and compute the pure publish plan.
+    PlanPublish {
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        paths: Vec<RelPath>,
+        destination: ImportDestination,
+    },
+    /// Recompute the publish plan, verify it matches, write the library copy,
+    /// regenerate its index and advance the project provenance.
+    ExecutePublish {
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        plan: PublishPlan,
+    },
 }
 
 /// Install a newly added binding's snapshot into the live state.
@@ -608,6 +812,23 @@ fn install_snapshot(
     }
 }
 
+/// Whether `library` has a publish/update host worker that must not observe a
+/// concurrent library scan or file operation rewriting the same root/index.
+fn publish_in_flight(libraries: &AssetLibrariesState, library: LibraryId) -> bool {
+    libraries
+        .publish_dialog
+        .as_ref()
+        .is_some_and(|dialog| dialog.in_flight && dialog.library == Some(library))
+}
+
+/// Whether any update execution currently reads this library.
+fn update_in_flight(libraries: &AssetLibrariesState, library: LibraryId) -> bool {
+    libraries
+        .update_dialog
+        .as_ref()
+        .is_some_and(|dialog| dialog.in_flight && dialog.library == library)
+}
+
 /// Applies one Asset Libraries action to the state tree and returns host work.
 pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> Vec<Effect> {
     let mut effects = Vec::new();
@@ -621,6 +842,8 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             libraries.pending_git_adds.clear();
             libraries.git_branches = None;
             libraries.import_dialog = None;
+            libraries.update_dialog = None;
+            libraries.publish_dialog = None;
             libraries.problems = problems;
             libraries.notice = None;
             for (scope, binding) in bindings {
@@ -769,7 +992,10 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             else {
                 return effects;
             };
-            if libraries.libraries[index].scanning {
+            if libraries.libraries[index].scanning
+                || publish_in_flight(libraries, library)
+                || update_in_flight(libraries, library)
+            {
                 libraries.notice = Some(String::from(
                     "this Asset Library is already scanning; wait for that scan to finish",
                 ));
@@ -799,7 +1025,10 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             else {
                 return effects;
             };
-            if libraries.libraries[index].scanning {
+            if libraries.libraries[index].scanning
+                || publish_in_flight(libraries, library)
+                || update_in_flight(libraries, library)
+            {
                 libraries.notice = Some(String::from(
                     "this Asset Library is already scanning; wait for that scan to finish",
                 ));
@@ -908,7 +1137,10 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             else {
                 return effects;
             };
-            if libraries.libraries[index].scanning {
+            if libraries.libraries[index].scanning
+                || publish_in_flight(libraries, library)
+                || update_in_flight(libraries, library)
+            {
                 libraries.notice = Some(String::from(
                     "this Asset Library is already scanning; wait for that scan to finish",
                 ));
@@ -933,6 +1165,20 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 .is_some_and(|dialog| dialog.library == library)
             {
                 libraries.import_dialog = None;
+            }
+            if libraries
+                .update_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.library == library)
+            {
+                libraries.update_dialog = None;
+            }
+            if libraries
+                .publish_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.library == Some(library))
+            {
+                libraries.publish_dialog = None;
             }
         }
         AssetLibrariesAction::CreateEntryRequested {
@@ -1521,6 +1767,743 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 }
             }
         }
+        AssetLibrariesAction::CheckForUpdatesRequested { library } => {
+            libraries.notice = None;
+            let Some(index) = libraries
+                .libraries
+                .iter()
+                .position(|state| state.binding.id == library)
+            else {
+                libraries.notice = Some(format!("Asset Library {library} is no longer bound"));
+                return effects;
+            };
+            let busy = libraries.libraries[index].scanning
+                || publish_in_flight(libraries, library)
+                || update_in_flight(libraries, library);
+            if busy {
+                libraries.notice = Some(String::from(
+                    "this Asset Library is busy with a scan, publish or update; wait for it to finish",
+                ));
+                return effects;
+            }
+            if !matches!(
+                libraries.libraries[index].binding.source,
+                LibrarySource::Local { .. }
+            ) {
+                libraries.notice = Some(String::from(
+                    "Check for Updates is only available for local Asset Libraries in M4",
+                ));
+                return effects;
+            }
+            let Some(snapshot) = libraries.libraries[index].snapshot.clone() else {
+                libraries.notice = Some(String::from(
+                    "this Asset Library has no snapshot to check against; refresh it first",
+                ));
+                return effects;
+            };
+            let binding = libraries.libraries[index].binding.clone();
+            libraries.next_update_request += 1;
+            let request = libraries.next_update_request;
+            libraries.update_dialog = Some(UpdateDialog {
+                request,
+                library,
+                loading: true,
+                in_flight: false,
+                plan: None,
+                choices: BTreeMap::new(),
+                error: None,
+            });
+            effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanUpdate {
+                request,
+                root,
+                binding,
+                snapshot,
+            }));
+        }
+        AssetLibrariesAction::UpdatePlanLoaded { request, result } => {
+            let Some(dialog) = libraries.update_dialog.as_mut() else {
+                return effects;
+            };
+            if dialog.request != request || dialog.in_flight {
+                return effects;
+            }
+            dialog.loading = false;
+            match result {
+                Ok(plan) => {
+                    dialog.choices.retain(|guid, _| {
+                        plan.entries.iter().any(|entry| {
+                            entry.guid == *guid
+                                && matches!(
+                                    entry.verdict,
+                                    kairos_editor_asset_library::UpdateVerdict::Conflict
+                                        | kairos_editor_asset_library::UpdateVerdict::LibraryMissing
+                                )
+                        })
+                    });
+                    dialog.plan = Some(plan);
+                    dialog.error = None;
+                }
+                Err(message) => {
+                    dialog.plan = None;
+                    dialog.error = Some(message);
+                }
+            }
+        }
+        AssetLibrariesAction::UpdateChoiceChanged { entry, choice } => {
+            let Some(dialog) = libraries.update_dialog.as_mut() else {
+                return effects;
+            };
+            if dialog.in_flight || dialog.loading {
+                return effects;
+            }
+            let Some(plan) = dialog.plan.as_ref() else {
+                return effects;
+            };
+            let Some(entry_plan) = plan.entries.iter().find(|item| item.guid == entry) else {
+                return effects;
+            };
+            let allowed = match choice {
+                None => true,
+                Some(UpdateChoice::ClearOrigin) => matches!(
+                    entry_plan.verdict,
+                    kairos_editor_asset_library::UpdateVerdict::LibraryMissing
+                ),
+                Some(_) => matches!(
+                    entry_plan.verdict,
+                    kairos_editor_asset_library::UpdateVerdict::Conflict
+                ),
+            };
+            if !allowed {
+                return effects;
+            }
+            match choice {
+                Some(choice) => {
+                    dialog.choices.insert(entry, choice);
+                }
+                None => {
+                    dialog.choices.remove(&entry);
+                }
+            }
+            dialog.error = None;
+        }
+        AssetLibrariesAction::UpdateApplyRequested => {
+            libraries.notice = None;
+            let Some(dialog) = libraries.update_dialog.as_ref() else {
+                return effects;
+            };
+            if dialog.in_flight || dialog.loading {
+                return effects;
+            }
+            let Some(plan) = dialog.plan.clone() else {
+                if let Some(dialog) = libraries.update_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "there is no reviewed update plan to apply; check for updates again",
+                    ));
+                }
+                return effects;
+            };
+            let choices = dialog.choices.clone();
+            let library = dialog.library;
+            if !plan.can_apply(&choices) {
+                if let Some(dialog) = libraries.update_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "choose how to resolve each conflict or wait for an update to apply",
+                    ));
+                }
+                return effects;
+            }
+            let Some(index) = libraries
+                .libraries
+                .iter()
+                .position(|state| state.binding.id == library)
+            else {
+                libraries.notice = Some(format!("Asset Library {library} is no longer bound"));
+                return effects;
+            };
+            if libraries.libraries[index].scanning
+                || publish_in_flight(libraries, library)
+                || update_in_flight(libraries, library)
+            {
+                libraries.notice = Some(String::from(
+                    "this Asset Library is busy with a scan or publish; wait for it to finish",
+                ));
+                return effects;
+            }
+            if !matches!(
+                libraries.libraries[index].binding.source,
+                LibrarySource::Local { .. }
+            ) {
+                libraries.notice = Some(String::from(
+                    "Update is only available for local Asset Libraries in M4",
+                ));
+                return effects;
+            }
+            let Some(snapshot) = libraries.libraries[index].snapshot.clone() else {
+                libraries.notice = Some(String::from(
+                    "this Asset Library has no snapshot to update from; refresh it first",
+                ));
+                return effects;
+            };
+            let binding = libraries.libraries[index].binding.clone();
+            if snapshot.revision != plan.revision {
+                libraries.next_update_request += 1;
+                let request = libraries.next_update_request;
+                if let Some(dialog) = libraries.update_dialog.as_mut() {
+                    dialog.request = request;
+                    dialog.loading = true;
+                    dialog.error = Some(String::from(
+                        "the library snapshot changed; checking for updates again",
+                    ));
+                }
+                effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanUpdate {
+                    request,
+                    root,
+                    binding,
+                    snapshot,
+                }));
+                return effects;
+            }
+            libraries.next_update_request += 1;
+            let request = libraries.next_update_request;
+            if let Some(dialog) = libraries.update_dialog.as_mut() {
+                dialog.request = request;
+                dialog.in_flight = true;
+                dialog.loading = true;
+                dialog.error = None;
+            }
+            effects.push(Effect::AssetLibraries(
+                AssetLibrariesEffect::ExecuteUpdate {
+                    request,
+                    root,
+                    binding,
+                    snapshot,
+                    plan,
+                    choices: choices.into_iter().collect(),
+                },
+            ));
+        }
+        AssetLibrariesAction::UpdateCancelRequested => {
+            if libraries
+                .update_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.in_flight)
+            {
+                libraries.notice = Some(String::from(
+                    "the update is being applied; wait for it to finish",
+                ));
+            } else {
+                libraries.update_dialog = None;
+            }
+        }
+        AssetLibrariesAction::UpdateCompleted { request, result } => {
+            let matches = libraries
+                .update_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.request == request && dialog.in_flight);
+            if !matches {
+                return effects;
+            }
+            if let Some(dialog) = libraries.update_dialog.as_mut() {
+                dialog.in_flight = false;
+                dialog.loading = false;
+            }
+            match result {
+                Ok(outcome) => {
+                    libraries
+                        .imported_assets
+                        .retain(|location| location.library != outcome.library);
+                    libraries.imported_assets.extend(outcome.locations);
+                    libraries
+                        .imported_assets
+                        .sort_by_key(|location| (location.library, location.entry));
+                    libraries
+                        .imported_assets
+                        .dedup_by_key(|location| (location.library, location.entry));
+                    libraries.update_dialog = None;
+                    let mut summary = format!(
+                        "Updated from {}: {} took the library version, {} kept local (base advanced), {} origin(s) cleared",
+                        outcome.library_name,
+                        outcome.taken,
+                        outcome.advanced,
+                        outcome.cleared_origins
+                    );
+                    if !outcome.saved_copies.is_empty() {
+                        summary.push_str(&format!(
+                            "; saved local copy: {}",
+                            outcome.saved_copies.join(", ")
+                        ));
+                    }
+                    libraries.notice = Some(summary);
+                }
+                Err(UpdateFailure::PlanChanged { plan, snapshot }) => {
+                    if let Some(row) = libraries
+                        .libraries
+                        .iter_mut()
+                        .find(|row| row.binding.id == snapshot.manifest.id)
+                    {
+                        row.snapshot = Some(*snapshot);
+                        row.error = None;
+                    }
+                    let plan = *plan;
+                    if let Some(dialog) = libraries.update_dialog.as_mut() {
+                        dialog.plan = Some(plan.clone());
+                        dialog.choices.retain(|guid, _| {
+                            plan.entries.iter().any(|entry| {
+                                entry.guid == *guid
+                                    && matches!(
+                                        entry.verdict,
+                                        kairos_editor_asset_library::UpdateVerdict::Conflict
+                                            | kairos_editor_asset_library::UpdateVerdict::LibraryMissing
+                                    )
+                            })
+                        });
+                        dialog.error = Some(String::from(
+                            "the project or library changed since this update was reviewed; review the fresh plan and apply again",
+                        ));
+                    }
+                }
+                Err(UpdateFailure::Failed(message)) => {
+                    if let Some(dialog) = libraries.update_dialog.as_mut() {
+                        dialog.error = Some(message);
+                    }
+                }
+            }
+        }
+        AssetLibrariesAction::PublishDialogRequested { paths } => {
+            libraries.notice = None;
+            if paths.is_empty() {
+                libraries.notice =
+                    Some(String::from("select at least one project asset to publish"));
+                return effects;
+            }
+            let Some(index) = libraries.libraries.iter().position(|state| {
+                matches!(state.binding.source, LibrarySource::Local { .. })
+                    && state.snapshot.is_some()
+                    && !state.scanning
+                    && !publish_in_flight(libraries, state.binding.id)
+                    && !update_in_flight(libraries, state.binding.id)
+            }) else {
+                libraries.notice = Some(String::from(
+                    "bind a local Asset Library with a ready snapshot before publishing",
+                ));
+                return effects;
+            };
+            let library = libraries.libraries[index].binding.id;
+            let binding = libraries.libraries[index].binding.clone();
+            let snapshot = libraries.libraries[index]
+                .snapshot
+                .clone()
+                .expect("the snapshot was checked above");
+            let destination = ImportDestination::parse("").expect("the library root is valid");
+            libraries.next_publish_request += 1;
+            let request = libraries.next_publish_request;
+            libraries.publish_dialog = Some(PublishDialog {
+                request,
+                paths: paths.clone(),
+                library: Some(library),
+                destination: String::new(),
+                loading: true,
+                in_flight: false,
+                plan: None,
+                error: None,
+            });
+            effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanPublish {
+                request,
+                root,
+                binding,
+                snapshot,
+                paths,
+                destination,
+            }));
+        }
+        AssetLibrariesAction::PublishTargetChanged { library } => {
+            libraries.notice = None;
+            let Some(dialog) = libraries.publish_dialog.as_ref() else {
+                return effects;
+            };
+            if dialog.in_flight || dialog.loading {
+                return effects;
+            }
+            let destination = match ImportDestination::parse(&dialog.destination) {
+                Ok(destination) => destination,
+                Err(message) => {
+                    if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                        dialog.error = Some(message);
+                    }
+                    return effects;
+                }
+            };
+            let paths = dialog.paths.clone();
+            let Some(index) = libraries
+                .libraries
+                .iter()
+                .position(|state| state.binding.id == library)
+            else {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(format!("Asset Library {library} is no longer bound"));
+                }
+                return effects;
+            };
+            let row = &libraries.libraries[index];
+            if !matches!(row.binding.source, LibrarySource::Local { .. }) {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "Publish is only available for local Asset Libraries in M4",
+                    ));
+                }
+                return effects;
+            }
+            let Some(snapshot) = row.snapshot.clone() else {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "this Asset Library has no snapshot to publish into; refresh it first",
+                    ));
+                }
+                return effects;
+            };
+            if row.scanning
+                || publish_in_flight(libraries, library)
+                || update_in_flight(libraries, library)
+            {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "this Asset Library is busy; wait for its scan or publish to finish",
+                    ));
+                }
+                return effects;
+            }
+            let binding = row.binding.clone();
+            libraries.next_publish_request += 1;
+            let request = libraries.next_publish_request;
+            if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                dialog.request = request;
+                dialog.library = Some(library);
+                dialog.destination = destination.as_str().to_owned();
+                dialog.loading = true;
+                dialog.plan = None;
+                dialog.error = None;
+            }
+            effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanPublish {
+                request,
+                root,
+                binding,
+                snapshot,
+                paths,
+                destination,
+            }));
+        }
+        AssetLibrariesAction::PublishDestinationChanged { destination } => {
+            if let Some(dialog) = libraries.publish_dialog.as_mut()
+                && !dialog.in_flight
+            {
+                dialog.destination = destination;
+                dialog.plan = None;
+                dialog.error = None;
+            }
+        }
+        AssetLibrariesAction::PublishPreviewRequested => {
+            libraries.notice = None;
+            let Some(dialog) = libraries.publish_dialog.as_ref() else {
+                return effects;
+            };
+            if dialog.in_flight || dialog.loading {
+                return effects;
+            }
+            let destination = match ImportDestination::parse(&dialog.destination) {
+                Ok(destination) => destination,
+                Err(message) => {
+                    if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                        dialog.error = Some(message);
+                        dialog.plan = None;
+                    }
+                    return effects;
+                }
+            };
+            let Some(library) = dialog.library else {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from("choose a target library first"));
+                }
+                return effects;
+            };
+            let paths = dialog.paths.clone();
+            let Some(index) = libraries
+                .libraries
+                .iter()
+                .position(|state| state.binding.id == library)
+            else {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(format!("Asset Library {library} is no longer bound"));
+                }
+                return effects;
+            };
+            let row = &libraries.libraries[index];
+            if row.scanning
+                || publish_in_flight(libraries, library)
+                || update_in_flight(libraries, library)
+            {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "this Asset Library is busy; wait for its scan or publish to finish",
+                    ));
+                }
+                return effects;
+            }
+            let Some(snapshot) = row.snapshot.clone() else {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "this Asset Library has no snapshot to publish into; refresh it first",
+                    ));
+                }
+                return effects;
+            };
+            if !matches!(row.binding.source, LibrarySource::Local { .. }) {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "Publish is only available for local Asset Libraries in M4",
+                    ));
+                }
+                return effects;
+            }
+            let binding = row.binding.clone();
+            libraries.next_publish_request += 1;
+            let request = libraries.next_publish_request;
+            if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                dialog.request = request;
+                dialog.destination = destination.as_str().to_owned();
+                dialog.loading = true;
+                dialog.plan = None;
+                dialog.error = None;
+            }
+            effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanPublish {
+                request,
+                root,
+                binding,
+                snapshot,
+                paths,
+                destination,
+            }));
+        }
+        AssetLibrariesAction::PublishPlanLoaded { request, result } => {
+            let Some(dialog) = libraries.publish_dialog.as_mut() else {
+                return effects;
+            };
+            if dialog.request != request || dialog.in_flight {
+                return effects;
+            }
+            dialog.loading = false;
+            match result {
+                Ok(plan) => {
+                    dialog.plan = Some(plan);
+                    dialog.error = None;
+                }
+                Err(message) => {
+                    dialog.plan = None;
+                    dialog.error = Some(message);
+                }
+            }
+        }
+        AssetLibrariesAction::PublishConfirmRequested => {
+            libraries.notice = None;
+            let Some(dialog) = libraries.publish_dialog.as_ref() else {
+                return effects;
+            };
+            if dialog.in_flight || dialog.loading {
+                return effects;
+            }
+            let Some(plan) = dialog.plan.clone() else {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "there is no reviewed publish plan; press Preview before publishing",
+                    ));
+                }
+                return effects;
+            };
+            let Some(library) = dialog.library else {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from("choose a target library first"));
+                }
+                return effects;
+            };
+            let destination = match ImportDestination::parse(&dialog.destination) {
+                Ok(destination) => destination,
+                Err(message) => {
+                    if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                        dialog.error = Some(message);
+                    }
+                    return effects;
+                }
+            };
+            if plan.library != library || plan.destination != destination {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "review the publish plan for the current library and folder before publishing",
+                    ));
+                }
+                return effects;
+            }
+            if !plan.can_publish() {
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.error = Some(String::from(
+                        "the publish plan has blockers or nothing to publish",
+                    ));
+                }
+                return effects;
+            }
+            let Some(index) = libraries
+                .libraries
+                .iter()
+                .position(|state| state.binding.id == library)
+            else {
+                libraries.notice = Some(format!("Asset Library {library} is no longer bound"));
+                return effects;
+            };
+            if libraries.libraries[index].scanning
+                || publish_in_flight(libraries, library)
+                || update_in_flight(libraries, library)
+            {
+                libraries.notice = Some(String::from(
+                    "this Asset Library is busy with a scan or publish; wait for it to finish",
+                ));
+                return effects;
+            }
+            if !matches!(
+                libraries.libraries[index].binding.source,
+                LibrarySource::Local { .. }
+            ) {
+                libraries.notice = Some(String::from(
+                    "Publish is only available for local Asset Libraries in M4",
+                ));
+                return effects;
+            }
+            let Some(snapshot) = libraries.libraries[index].snapshot.clone() else {
+                libraries.notice = Some(String::from(
+                    "this Asset Library has no snapshot to publish into; refresh it first",
+                ));
+                return effects;
+            };
+            let binding = libraries.libraries[index].binding.clone();
+            if snapshot.revision != plan.revision {
+                let paths = libraries.publish_dialog.as_ref().unwrap().paths.clone();
+                libraries.next_publish_request += 1;
+                let request = libraries.next_publish_request;
+                if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                    dialog.request = request;
+                    dialog.loading = true;
+                    dialog.plan = None;
+                    dialog.error = Some(String::from(
+                        "the target library changed; reviewing the fresh publish plan",
+                    ));
+                }
+                effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanPublish {
+                    request,
+                    root,
+                    binding,
+                    snapshot,
+                    paths,
+                    destination,
+                }));
+                return effects;
+            }
+            libraries.next_publish_request += 1;
+            let request = libraries.next_publish_request;
+            if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                dialog.request = request;
+                dialog.in_flight = true;
+                dialog.loading = true;
+                dialog.error = None;
+            }
+            effects.push(Effect::AssetLibraries(
+                AssetLibrariesEffect::ExecutePublish {
+                    request,
+                    root,
+                    binding,
+                    snapshot,
+                    plan,
+                },
+            ));
+        }
+        AssetLibrariesAction::PublishCancelRequested => {
+            if libraries
+                .publish_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.in_flight)
+            {
+                libraries.notice = Some(String::from(
+                    "the publish is writing the library; wait for it to finish",
+                ));
+            } else {
+                libraries.publish_dialog = None;
+            }
+        }
+        AssetLibrariesAction::PublishCompleted { request, result } => {
+            let matches = libraries
+                .publish_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.request == request && dialog.in_flight);
+            if !matches {
+                return effects;
+            }
+            if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                dialog.in_flight = false;
+                dialog.loading = false;
+            }
+            match result {
+                Ok(outcome) => {
+                    if let Some(row) = libraries
+                        .libraries
+                        .iter_mut()
+                        .find(|row| row.binding.id == outcome.library)
+                        && outcome.snapshot.manifest.id == row.binding.id
+                    {
+                        row.snapshot = Some(*outcome.snapshot);
+                        row.error = None;
+                    }
+                    libraries
+                        .imported_assets
+                        .retain(|location| location.library != outcome.library);
+                    libraries.imported_assets.extend(outcome.locations);
+                    libraries
+                        .imported_assets
+                        .sort_by_key(|location| (location.library, location.entry));
+                    libraries
+                        .imported_assets
+                        .dedup_by_key(|location| (location.library, location.entry));
+                    libraries.publish_dialog = None;
+                    libraries.notice = Some(format!(
+                        "Published to {}: {} new, {} updated, {} unchanged ({} file(s))",
+                        outcome.library_name,
+                        outcome.added,
+                        outcome.updated,
+                        outcome.unchanged,
+                        outcome.files_written
+                    ));
+                }
+                Err(PublishFailure::PlanChanged { plan, snapshot }) => {
+                    if let Some(row) = libraries
+                        .libraries
+                        .iter_mut()
+                        .find(|row| row.binding.id == snapshot.manifest.id)
+                    {
+                        row.snapshot = Some(*snapshot);
+                        row.error = None;
+                    }
+                    let plan = *plan;
+                    if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                        dialog.library = Some(plan.library);
+                        dialog.destination = plan.destination.as_str().to_owned();
+                        dialog.plan = Some(plan);
+                        dialog.error = Some(String::from(
+                            "the project or target library changed since this publish was reviewed; review the fresh plan and publish again",
+                        ));
+                    }
+                }
+                Err(PublishFailure::Failed(message)) => {
+                    if let Some(dialog) = libraries.publish_dialog.as_mut() {
+                        dialog.error = Some(message);
+                    }
+                }
+            }
+        }
         AssetLibrariesAction::ImportLocationsLoaded { imports } => {
             libraries.imported_assets = imports;
             libraries
@@ -1697,7 +2680,10 @@ fn move_entries_requested(
         libraries.notice = Some(format!("Asset Library {library} is no longer bound"));
         return Vec::new();
     };
-    if libraries.libraries[index].scanning {
+    if libraries.libraries[index].scanning
+        || publish_in_flight(libraries, library)
+        || update_in_flight(libraries, library)
+    {
         libraries.notice = Some(String::from(
             "this Asset Library is already scanning; wait for that scan to finish",
         ));
@@ -1931,7 +2917,10 @@ fn request_file_operation(
     // generation would keep the state result, but the file system and index
     // writes would already have raced. The caller sees a normal notice and can
     // retry once the current scan lands.
-    if libraries.libraries[index].scanning {
+    if libraries.libraries[index].scanning
+        || publish_in_flight(libraries, library)
+        || update_in_flight(libraries, library)
+    {
         libraries.notice = Some(String::from(
             "this Asset Library is already scanning; wait for that scan to finish",
         ));
@@ -3897,6 +4886,296 @@ mod tests {
             (dialog.progress_done, dialog.progress_total),
             (2, 5),
             "a stale progress report is ignored"
+        );
+    }
+
+    fn fresh_snapshot(mut snapshot: LibrarySnapshot) -> LibrarySnapshot {
+        snapshot
+            .diagnostics
+            .retain(|diagnostic| !matches!(diagnostic.kind, DiagnosticKind::IndexStale));
+        snapshot.index_state = IndexState::Fresh;
+        snapshot
+    }
+
+    #[test]
+    fn update_dialog_records_a_conflict_choice_then_executes_it() {
+        use kairos_editor_asset_library::{
+            ContentDigest, EntryDigest, LibraryOrigin, LibraryPath, UpdateEntryPlan, UpdatePlan,
+            UpdateVerdict,
+        };
+        use kairos_engine::asset::project::AssetTypeId;
+
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: fresh_snapshot(snapshot_with_material(id)),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::CheckForUpdatesRequested { library: id },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::PlanUpdate { request, .. }) = &effects[0]
+        else {
+            panic!("expected an update plan effect: {effects:?}");
+        };
+        let request = *request;
+        let guid = AssetGuid::new();
+        let digest = EntryDigest::v1(
+            &AssetTypeId::new("material"),
+            ContentDigest::Bytes([1; 32]),
+            b"definition",
+        );
+        let entry = UpdateEntryPlan {
+            guid,
+            asset_type: AssetTypeId::new("material"),
+            path: LibraryPath::parse("res/env/materials/brick.mat").unwrap(),
+            library_path: Some(LibraryPath::parse("materials/brick.mat").unwrap()),
+            local: Some(digest),
+            current: Some(digest),
+            base: digest,
+            revision: LibraryRevision::new("rev"),
+            origin: LibraryOrigin {
+                asset: guid,
+                library: id,
+                source: guid,
+                base: digest,
+                revision: LibraryRevision::new("rev"),
+                source_base: None,
+            },
+            verdict: UpdateVerdict::Conflict,
+            structure_changed: false,
+            library_entry_usable: true,
+            files: Vec::new(),
+        };
+        let plan = UpdatePlan {
+            library: id,
+            library_name: String::from("Harbor Kit"),
+            revision: LibraryRevision::new("rev"),
+            entries: vec![entry],
+            blockers: Vec::new(),
+        };
+        reduce(
+            &mut state,
+            AssetLibrariesAction::UpdatePlanLoaded {
+                request,
+                result: Ok(plan),
+            },
+        );
+        let dialog = state.asset_libraries.update_dialog.as_ref().unwrap();
+        assert!(dialog.plan.is_some());
+        let effects = reduce(&mut state, AssetLibrariesAction::UpdateApplyRequested);
+        assert!(effects.is_empty(), "a conflict needs an explicit choice");
+        assert!(
+            state
+                .asset_libraries
+                .update_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .is_some()
+        );
+
+        reduce(
+            &mut state,
+            AssetLibrariesAction::UpdateChoiceChanged {
+                entry: guid,
+                choice: Some(UpdateChoice::KeepLocal),
+            },
+        );
+        let effects = reduce(&mut state, AssetLibrariesAction::UpdateApplyRequested);
+        let Effect::AssetLibraries(AssetLibrariesEffect::ExecuteUpdate {
+            request, choices, ..
+        }) = &effects[0]
+        else {
+            panic!("expected an update execution: {effects:?}");
+        };
+        assert_eq!(choices, &vec![(guid, UpdateChoice::KeepLocal)]);
+        let request = *request;
+        assert!(
+            state
+                .asset_libraries
+                .update_dialog
+                .as_ref()
+                .unwrap()
+                .in_flight
+        );
+        reduce(
+            &mut state,
+            AssetLibrariesAction::UpdateCompleted {
+                request,
+                result: Ok(UpdateOutcome {
+                    library: id,
+                    library_name: String::from("Harbor Kit"),
+                    revision: String::from("rev"),
+                    taken: 0,
+                    advanced: 1,
+                    saved_copies: Vec::new(),
+                    cleared_origins: 0,
+                    locations: vec![ImportedAssetLocation {
+                        library: id,
+                        library_name: String::from("Harbor Kit"),
+                        entry: guid,
+                        path: String::from("res/env/materials/brick.mat"),
+                    }],
+                    project_changed: true,
+                }),
+            },
+        );
+        assert!(state.asset_libraries.update_dialog.is_none());
+        assert!(
+            state
+                .asset_libraries
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Updated from")
+        );
+        assert_eq!(state.asset_libraries.imported_assets.len(), 1);
+    }
+
+    #[test]
+    fn publish_dialog_previews_confirms_and_installs_the_fresh_snapshot() {
+        use kairos_editor_asset_library::{
+            ContentDigest, EntryDigest, ImportFileRole, ImportRole, LibraryPath,
+            PublishDisposition, PublishEntryPlan, PublishFilePlan, PublishPlan,
+        };
+        use kairos_engine::asset::project::AssetTypeId;
+
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(id),
+                snapshot: fresh_snapshot(snapshot_with_material(id)),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::PublishDialogRequested {
+                paths: vec![RelPath::parse("res/env/materials/brick.mat").unwrap()],
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::PlanPublish {
+            request,
+            destination,
+            ..
+        }) = &effects[0]
+        else {
+            panic!("expected a publish plan effect: {effects:?}");
+        };
+        let request = *request;
+        assert_eq!(destination.as_str(), "");
+        let guid = AssetGuid::new();
+        let digest = EntryDigest::v1(
+            &AssetTypeId::new("material"),
+            ContentDigest::Bytes([2; 32]),
+            b"definition",
+        );
+        let plan = PublishPlan {
+            library: id,
+            library_name: String::from("Harbor Kit"),
+            revision: LibraryRevision::new("rev"),
+            destination: ImportDestination::parse("").unwrap(),
+            selection: vec![guid],
+            source_base: String::from("res/env/materials"),
+            entries: vec![PublishEntryPlan {
+                guid,
+                asset_type: AssetTypeId::new("material"),
+                project_path: LibraryPath::parse("res/env/materials/brick.mat").unwrap(),
+                target_path: LibraryPath::parse("materials/brick.mat").unwrap(),
+                digest,
+                role: ImportRole::Requested,
+                disposition: PublishDisposition::New,
+                source_family: None,
+            }],
+            files: vec![PublishFilePlan {
+                project_path: LibraryPath::parse("res/env/materials/brick.mat").unwrap(),
+                target: LibraryPath::parse("materials/brick.mat").unwrap(),
+                role: ImportFileRole::Asset,
+                entry: Some(guid),
+                family: None,
+            }],
+            blockers: Vec::new(),
+        };
+        reduce(
+            &mut state,
+            AssetLibrariesAction::PublishPlanLoaded {
+                request,
+                result: Ok(plan),
+            },
+        );
+        assert!(
+            state
+                .asset_libraries
+                .publish_dialog
+                .as_ref()
+                .unwrap()
+                .plan
+                .is_some()
+        );
+        let effects = reduce(&mut state, AssetLibrariesAction::PublishConfirmRequested);
+        let Effect::AssetLibraries(AssetLibrariesEffect::ExecutePublish { request, .. }) =
+            &effects[0]
+        else {
+            panic!("expected a publish execution: {effects:?}");
+        };
+        let request = *request;
+        let _ = reduce(&mut state, AssetLibrariesAction::PublishCancelRequested);
+        assert!(
+            state.asset_libraries.publish_dialog.is_some(),
+            "an in-flight publish cannot be cancelled"
+        );
+        let mut updated = fresh_snapshot(snapshot_with_material(id));
+        updated.revision = LibraryRevision::new("rev-2");
+        reduce(
+            &mut state,
+            AssetLibrariesAction::PublishCompleted {
+                request,
+                result: Ok(PublishOutcome {
+                    library: id,
+                    library_name: String::from("Harbor Kit"),
+                    revision: String::from("rev-2"),
+                    added: 1,
+                    updated: 0,
+                    unchanged: 0,
+                    files_written: 1,
+                    snapshot: Box::new(updated),
+                    locations: vec![ImportedAssetLocation {
+                        library: id,
+                        library_name: String::from("Harbor Kit"),
+                        entry: guid,
+                        path: String::from("res/env/materials/brick.mat"),
+                    }],
+                    project_changed: true,
+                }),
+            },
+        );
+        assert!(state.asset_libraries.publish_dialog.is_none());
+        assert_eq!(
+            state
+                .asset_libraries
+                .library(id)
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .revision
+                .as_str(),
+            "rev-2"
+        );
+        assert_eq!(state.asset_libraries.imported_assets.len(), 1);
+        assert!(
+            state
+                .asset_libraries
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Published to Harbor Kit")
         );
     }
 }

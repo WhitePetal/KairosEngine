@@ -578,8 +578,17 @@ impl EditorApp {
                 .and_then(|location| RelPath::parse(&location.path).ok()),
             _ => None,
         });
+        let records_changed = batch.iter().any(|action| {
+            matches!(
+                action,
+                Action::AssetLibraries(
+                    AssetLibrariesAction::UpdateCompleted { result: Ok(_), .. }
+                        | AssetLibrariesAction::PublishCompleted { result: Ok(_), .. }
+                )
+            )
+        });
         self.apply_actions(batch);
-        if imported {
+        if imported || records_changed {
             // The project watcher may also report these files, but the import
             // completion explicitly asks for a rescan so the new rows and the
             // refreshed asset catalog appear without waiting for the debounce.
@@ -1195,6 +1204,68 @@ fn describe(action: &Action) -> String {
                 ),
                 Err(_) => format!("asset library import {request} failed"),
             },
+            AssetLibrariesAction::CheckForUpdatesRequested { library } => {
+                format!("asset library check for updates: {library}")
+            }
+            AssetLibrariesAction::UpdatePlanLoaded { request, result } => match result {
+                Ok(plan) => format!(
+                    "asset library update plan {request}: {} entries, {} blockers",
+                    plan.entries.len(),
+                    plan.blockers.len()
+                ),
+                Err(message) => format!("asset library update plan {request} failed: {message}"),
+            },
+            AssetLibrariesAction::UpdateChoiceChanged { entry, choice } => {
+                format!("asset library update choice: {entry} -> {choice:?}")
+            }
+            AssetLibrariesAction::UpdateApplyRequested => {
+                "asset library update apply requested".to_owned()
+            }
+            AssetLibrariesAction::UpdateCancelRequested => {
+                "asset library update dialog cancelled".to_owned()
+            }
+            AssetLibrariesAction::UpdateCompleted { request, result } => match result {
+                Ok(outcome) => format!(
+                    "asset library update {request} completed: {} taken, {} advanced, {} cleared",
+                    outcome.taken, outcome.advanced, outcome.cleared_origins
+                ),
+                Err(_) => format!("asset library update {request} failed"),
+            },
+            AssetLibrariesAction::PublishDialogRequested { paths } => format!(
+                "asset library publish dialog: {} selected path(s)",
+                paths.len()
+            ),
+            AssetLibrariesAction::PublishTargetChanged { library } => {
+                format!("asset library publish target: {library}")
+            }
+            AssetLibrariesAction::PublishDestinationChanged { destination } => {
+                format!("asset library publish destination: {destination:?}")
+            }
+            AssetLibrariesAction::PublishPreviewRequested => {
+                "asset library publish preview requested".to_owned()
+            }
+            AssetLibrariesAction::PublishConfirmRequested => {
+                "asset library publish confirmed".to_owned()
+            }
+            AssetLibrariesAction::PublishCancelRequested => {
+                "asset library publish dialog cancelled".to_owned()
+            }
+            AssetLibrariesAction::PublishPlanLoaded { request, result } => match result {
+                Ok(plan) => format!(
+                    "asset library publish plan {request}: {} entries, {} files, {} blockers",
+                    plan.entries.len(),
+                    plan.files.len(),
+                    plan.blockers.len()
+                ),
+                Err(message) => format!("asset library publish plan {request} failed: {message}"),
+            },
+            AssetLibrariesAction::PublishCompleted { request, result } => match result {
+                Ok(outcome) => format!(
+                    "asset library publish {request} completed: {} added, {} updated",
+                    outcome.added, outcome.updated
+                ),
+                Err(_) => format!("asset library publish {request} failed"),
+            },
         },
         Action::SourceSync(action) => match action {
             SourceSyncAction::CheckRequested => "source sync check".to_owned(),
@@ -1221,6 +1292,8 @@ fn may_change_project_records(action: &Action) -> bool {
         Action::Project(ProjectAction::FsCompleted { result: Ok(_), .. })
             | Action::Project(ProjectAction::Scanned { .. })
             | Action::AssetLibraries(AssetLibrariesAction::ImportCompleted { result: Ok(_), .. })
+            | Action::AssetLibraries(AssetLibrariesAction::UpdateCompleted { result: Ok(_), .. })
+            | Action::AssetLibraries(AssetLibrariesAction::PublishCompleted { result: Ok(_), .. })
             | Action::SourceSync(
                 SourceSyncAction::ReimportRequested
                     | SourceSyncAction::ExportRequested
@@ -1245,6 +1318,7 @@ fn is_quiet(action: &Action) -> bool {
         Action::Style(StyleAction::Replace { .. })
             | Action::SharedStyle(SharedStyleAction::Replace { .. })
             | Action::AssetLibraries(AssetLibrariesAction::ImportProgress { .. })
+            | Action::AssetLibraries(AssetLibrariesAction::PublishDestinationChanged { .. })
             // The arguments field emits one edit action per keystroke; the write
             // it schedules is debounced, and typing noise carries no information
             // the resulting settings line does not.
@@ -1352,7 +1426,19 @@ impl EditorApp {
                 kairos_editor_component::source_sync::show(ui, &frame, &mut out);
                 // The import dialog is shared by the Project panel and the
                 // Asset Libraries Browser, so it is drawn once above the dock.
-                kairos_editor_component::import_dialog::show(ui, &frame, &mut out);
+                kairos_editor_component::panels::asset_libraries::import_dialog::show(
+                    ui, &frame, &mut out,
+                );
+                // Check for Updates is opened from the Asset Libraries panel;
+                // Publish is opened from the Project panel. Both are shared
+                // app-level dialogs and must draw even when either panel is
+                // hidden, so they sit above the dock beside Import.
+                kairos_editor_component::panels::asset_libraries::update_dialog::show(
+                    ui, &frame, &mut out,
+                );
+                kairos_editor_component::panels::asset_libraries::publish_dialog::show(
+                    ui, &frame, &mut out,
+                );
             }
 
             if !ui.ctx().will_discard() {

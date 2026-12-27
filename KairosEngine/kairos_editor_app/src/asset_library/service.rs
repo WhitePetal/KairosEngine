@@ -12,22 +12,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use std::collections::BTreeMap;
+
 use kairos_editor_asset_library::{
     AssetTypeRegistry, DiagnosticKind, IndexState, LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE,
     LibraryBinding, LibraryId, LibraryManifest, LibraryPath, LibrarySnapshot, LibrarySource,
-    validate_git_reference, validate_git_url,
+    PublishPlan, UpdateChoice, UpdatePlan, validate_git_reference, validate_git_url,
 };
 use kairos_editor_core::project::FsOpKind;
 use kairos_editor_core::{
     Action, AssetLibrariesAction, AssetLibrariesEffect, ImportFailure, LibraryFileOperation,
-    LibraryScanFailure, ProjectAction,
+    LibraryScanFailure, ProjectAction, PublishFailure, UpdateFailure,
 };
 
 use super::bindings;
 use super::contracts::builtin_contracts;
 use super::git::{self, GitCli, GitSnapshotError};
 use super::imports;
+use super::publish;
 use super::scan;
+use super::update;
 
 /// File name of the icon copied into every newly created local library. The
 /// icon is library-owned content, so moving or copying the library carries its
@@ -72,6 +76,10 @@ enum JobKind {
     FileOperation { library: LibraryId, generation: u64 },
     PlanImport { request: u64 },
     ExecuteImport { request: u64 },
+    PlanUpdate { request: u64 },
+    ExecuteUpdate { request: u64 },
+    PlanPublish { request: u64 },
+    ExecutePublish { request: u64 },
 }
 
 impl JobKind {
@@ -129,6 +137,30 @@ impl JobKind {
                 request: *request,
                 result: Err(ImportFailure::Failed(String::from(
                     "the import worker stopped without a result; review the plan and try again",
+                ))),
+            },
+            Self::PlanUpdate { request } => AssetLibrariesAction::UpdatePlanLoaded {
+                request: *request,
+                result: Err(String::from(
+                    "the update planning worker stopped without a result; try again",
+                )),
+            },
+            Self::ExecuteUpdate { request } => AssetLibrariesAction::UpdateCompleted {
+                request: *request,
+                result: Err(UpdateFailure::Failed(String::from(
+                    "the update worker stopped without a result; review the plan and try again",
+                ))),
+            },
+            Self::PlanPublish { request } => AssetLibrariesAction::PublishPlanLoaded {
+                request: *request,
+                result: Err(String::from(
+                    "the publish planning worker stopped without a result; try again",
+                )),
+            },
+            Self::ExecutePublish { request } => AssetLibrariesAction::PublishCompleted {
+                request: *request,
+                result: Err(PublishFailure::Failed(String::from(
+                    "the publish worker stopped without a result; review the plan and try again",
                 ))),
             },
         }
@@ -320,6 +352,47 @@ impl AssetLibrariesService {
                 plan,
             } => {
                 self.spawn_execute_import(request, root, binding, snapshot, plan);
+                Vec::new()
+            }
+            AssetLibrariesEffect::PlanUpdate {
+                request,
+                root,
+                binding,
+                snapshot,
+            } => {
+                self.spawn_plan_update(request, root, binding, snapshot);
+                Vec::new()
+            }
+            AssetLibrariesEffect::ExecuteUpdate {
+                request,
+                root,
+                binding,
+                snapshot,
+                plan,
+                choices,
+            } => {
+                self.spawn_execute_update(request, root, binding, snapshot, plan, choices);
+                Vec::new()
+            }
+            AssetLibrariesEffect::PlanPublish {
+                request,
+                root,
+                binding,
+                snapshot,
+                paths,
+                destination,
+            } => {
+                self.spawn_plan_publish(request, root, binding, snapshot, paths, destination);
+                Vec::new()
+            }
+            AssetLibrariesEffect::ExecutePublish {
+                request,
+                root,
+                binding,
+                snapshot,
+                plan,
+            } => {
+                self.spawn_execute_publish(request, root, binding, snapshot, plan);
                 Vec::new()
             }
             AssetLibrariesEffect::ChooseImportDestination {
@@ -726,6 +799,163 @@ impl AssetLibrariesService {
                 self.jobs.push(Job {
                     result: receiver,
                     kind: JobKind::ExecuteImport { request },
+                });
+            }
+        }
+    }
+
+    fn spawn_plan_update(
+        &mut self,
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+    ) {
+        let contracts = self.contracts.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-update-plan"))
+            .spawn(move || {
+                let result =
+                    update::plan_update_for_project(&root, &binding, &snapshot, &contracts);
+                let _ = sender.send(AssetLibrariesAction::UpdatePlanLoaded { request, result });
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::PlanUpdate { request },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::UpdatePlanLoaded {
+                    request,
+                    result: Err(format!("cannot start the update planning worker: {error}")),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::PlanUpdate { request },
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_execute_update(
+        &mut self,
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        plan: UpdatePlan,
+        choices: Vec<(kairos_editor_asset_library::AssetGuid, UpdateChoice)>,
+    ) {
+        let contracts = self.contracts.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-update-execute"))
+            .spawn(move || {
+                let choices: BTreeMap<_, _> = choices.into_iter().collect();
+                let result =
+                    update::execute_update(&root, &binding, &snapshot, &plan, &choices, &contracts);
+                let _ = sender.send(AssetLibrariesAction::UpdateCompleted { request, result });
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::ExecuteUpdate { request },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::UpdateCompleted {
+                    request,
+                    result: Err(UpdateFailure::Failed(format!(
+                        "cannot start the update worker: {error}"
+                    ))),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::ExecuteUpdate { request },
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_plan_publish(
+        &mut self,
+        request: u64,
+        root: PathBuf,
+        _binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        paths: Vec<kairos_editor_core::project::RelPath>,
+        destination: kairos_editor_asset_library::ImportDestination,
+    ) {
+        let contracts = self.contracts.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-publish-plan"))
+            .spawn(move || {
+                let result = publish::plan_publish_for_paths(
+                    &root,
+                    &snapshot,
+                    &paths,
+                    &destination,
+                    &contracts,
+                );
+                let _ = sender.send(AssetLibrariesAction::PublishPlanLoaded { request, result });
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::PlanPublish { request },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::PublishPlanLoaded {
+                    request,
+                    result: Err(format!("cannot start the publish planning worker: {error}")),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::PlanPublish { request },
+                });
+            }
+        }
+    }
+
+    fn spawn_execute_publish(
+        &mut self,
+        request: u64,
+        root: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+        plan: PublishPlan,
+    ) {
+        let contracts = self.contracts.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("asset-library-publish-execute"))
+            .spawn(move || {
+                let result =
+                    publish::execute_publish(&root, &binding, &snapshot, &plan, &contracts);
+                let _ = sender.send(AssetLibrariesAction::PublishCompleted { request, result });
+            });
+        match spawned {
+            Ok(_) => self.jobs.push(Job {
+                result: receiver,
+                kind: JobKind::ExecutePublish { request },
+            }),
+            Err(error) => {
+                let (sender, receiver) = mpsc::channel();
+                let _ = sender.send(AssetLibrariesAction::PublishCompleted {
+                    request,
+                    result: Err(PublishFailure::Failed(format!(
+                        "cannot start the publish worker: {error}"
+                    ))),
+                });
+                self.jobs.push(Job {
+                    result: receiver,
+                    kind: JobKind::ExecutePublish { request },
                 });
             }
         }

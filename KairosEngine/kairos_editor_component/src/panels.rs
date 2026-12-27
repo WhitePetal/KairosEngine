@@ -26,7 +26,10 @@
 //! `docs/plan/editor-ui-architecture/panel-viewport-design.md` §6.2 P1).
 
 mod about;
-mod asset_libraries;
+// Public because the Check for Updates and Publish dialogs are app-level UI:
+// the app calls `panels::asset_libraries::update_dialog::show` and
+// `panels::asset_libraries::publish_dialog::show` from its own pass.
+pub mod asset_libraries;
 mod console;
 // Public because the Ask chooser is app-level UI: the app calls
 // `panels::external_launchers::ask::show` from its own pass (the rest of the

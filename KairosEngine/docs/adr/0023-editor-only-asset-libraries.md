@@ -79,8 +79,9 @@ Status: accepted
    才写入本机绑定文件（失败不留半个绑定）；每次 Refresh 重读清单并校验 `LibraryId`
    未变。临时读不到/解析失败时保留上次成功快照并标「未更新」；只有 `LibraryId`
    不一致才丢掉旧快照，避免它冒充另一个库。`.meta` 的 loader/processor 语义不变；
-   M3 已落地普通 Import、自动重名编号、导入进度条及 `.meta` 的 Library provenance，
-   Update/Publish 仍位于后续 M4。
+   M3 已落地普通 Import、自动重名编号、导入进度条及 `.meta` 的 Library provenance；
+   M4 的本地库 Update/Publish 也已落地，Git 发布/推送与显式 Re-import/Attach
+   仍在后续。
 
 ## 2026-12-25 补充：本地库内嵌浏览器
 
@@ -142,7 +143,7 @@ Git 缓存（裸仓库与 `snapshot.ron`）和按摘要寻址的 blob 缓存都�
 标「未更新」；离线重启后也能从持久化的元数据快照恢复。若清单的 LibraryId 改变，则按
 既有规则丢弃旧快照并清除该库缓存。Remove 删除绑定及该库的 Git 元数据缓存，不删除共享的
 内容寻址 blob。按需取单个 blob 并核对 `LibraryFile.digest` 的实现已由 M3 Import 接入；
-Git 发布/推送与 M4 Update/Publish 仍未实现，所以这里只把 Git 只读来源视为 M5 的第一段
+M4 的 Update/Publish 只针对本地库；Git 发布/推送仍未实现，所以这里只把 Git 只读来源视为 M5 的第一段
 落地，不宣称完整 M5 完成。示例远库为
 [WhitePetal/Kairos-Harbor-Kit](https://github.com/WhitePetal/Kairos-Harbor-Kit)。
 
@@ -202,8 +203,33 @@ staging 时写入。跨库搜索结果不再出现重复的 Library 命中，
 保留项目文件自身，并用其 `.meta` 来源显示 Library badge、
 tooltip 和状态栏来源；双击打开项目文件。导入完成后的焦点重扫选中并定位该文件。
 
-仍然未实现的是 M4 的 Update/Publish、显式 Attach/Re-import/替换流程、Git 发布/推送及
+仍然未实现的是显式 Attach/Re-import/替换流程、Git 发布/推送及
 Inspector 中的来源/更新状态展示。
+
+## 2026-12-28 补充：M4 Update / Publish（本地库）
+
+- 纯域新增 `plan_update`：从项目 `.meta` 的 Library origin（base/revision/source_base）
+  与库快照按 GUID 做三方比较；先比类型、契约依赖边与已导入 source family 的结构，
+  结构变化、摘要版本不可比或库条目不可用都输出 `NeedsReimport` / 独立结论，原地
+  Update 不会猜新路径、改 loader 或改 GUID。冲突必须由用户选择 **Take Library /
+  Keep Local / Save Local Copy + Take Library**；库中消失的 GUID 可 **Clear Origin**
+  保留项目文件；本地缺失与仅本地改动不被自动覆盖。
+- 本地库详情标题提供 **Check for Updates…**（Project 面板的逐资产入口尚未接入）。
+  宿主执行前重新扫描库并重算计划；项目或库在审阅后变化会返回新计划。快进与
+  Take Library 在资产**当前项目路径**替换资产值和 `.meta` 定义并推进 base；
+  Keep Local / Converged 只推进 base；Save Local Copy 先写新 GUID、无 provenance、
+  不改现有 `AssetRef` 的本地副本。所有写入走回滚日志，失败不留混合状态。
+- 纯域新增 `plan_publish`：Project 面板右键 **Publish to Asset Library…** 收集硬依赖
+  闭包与 source family 块，按公共源目录映射到所选本地库 content root；目标库无该
+  GUID 则新增，同 GUID 同类型不同摘要/source family 则更新库中**已有**路径，同摘要
+  no-op，同 GUID 换类型或目标路径被占则阻塞。发布对话框显示闭包、路径映射与
+  New/Update/Unchanged，目标库与 content-root 下目录可改，Preview 后才能 Publish。
+- 宿主重新扫描目标库并核对计划，写入库的 `.meta` 剥除 `project.library` provenance；
+  成功后重新生成 `kairos.library.index`、得到 Fresh 快照并把项目 `.meta` 的 base /
+  revision 推进到这次发布。库文件、索引与项目 `.meta` 在同一回滚日志内；项目在
+  发布期间再次变化会回滚并返回新计划。
+- 本轮仍不含：显式 Re-import/Attach/替换确认入口（结构变化仅识别并阻塞）、Git
+  发布/推送与分支可写判定、管理器的 Publish to… 入口、Inspector 的来源/更新状态。
 
 ## 考虑过的替代
 
@@ -236,8 +262,9 @@ Inspector 中的来源/更新状态展示。
   报告，确认后在错误仍存在期间不再重复弹出。绑定与扫描在 boot 进入 inbox；扫描完成按
   generation 合并。
 - M0 契约、M1 本地库/绑定、本地库内嵌浏览器、文件 Tag、M2 ProjectPanel 跨库搜索、
-  M3 Import（本地与 Git 来源）与 Git 远程库只读来源（M5 第一段：绑定/刷新/离线缓存/
-  按需取 blob）已落地；Update/Publish 本地库（M4）、Git 发布/推送仍未实现。对已有目录的
+  M3 Import（本地与 Git 来源）、M4 本地库 Update/Publish 与 Git 远程库只读来源（M5
+  第一段：绑定/刷新/离线缓存/按需取 blob）已落地；Git 发布/推送、显式
+  Re-import/Attach 仍未实现。对已有目录的
   `Initialize as Library…` 仍留到后续；当前能读、能核对索引，测试构造索引验证 stale。
 - ADR 0021/0022 的资产身份、`AssetRef` 与单一 `.meta` 模型保持有效；本决定加的是
   编辑器侧的发现/导入来源，运行时资产模型只多了一个不参与加载的身份旁注字段。

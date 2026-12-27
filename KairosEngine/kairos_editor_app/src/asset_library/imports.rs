@@ -110,7 +110,7 @@ pub(crate) fn plan_import_for_project(
 /// Converts the provenance stored in an asset's `.meta` into the plan's origin
 /// value. Missing or malformed provenance is treated as "no origin" rather than
 /// silently attaching a Library to the asset.
-fn library_origin(asset: &ProjectAsset) -> Option<LibraryOrigin> {
+pub(crate) fn library_origin(asset: &ProjectAsset) -> Option<LibraryOrigin> {
     let provenance = asset.library.as_ref()?;
     let library = provenance.library.parse::<LibraryId>().ok()?;
     let base = provenance.base.parse::<EntryDigest>().ok()?;
@@ -131,7 +131,7 @@ fn library_origin(asset: &ProjectAsset) -> Option<LibraryOrigin> {
     })
 }
 
-fn library_provenance(plan: &ImportPlan, origin: &LibraryOrigin) -> LibraryProvenance {
+pub(crate) fn library_provenance(plan: &ImportPlan, origin: &LibraryOrigin) -> LibraryProvenance {
     LibraryProvenance {
         library: origin.library.to_string(),
         library_name: plan.library_name.clone(),
@@ -263,7 +263,7 @@ pub(crate) fn execute_import_reporting(
 
 /// Local EntryDigest of one project asset, using the same contract and framing
 /// the library scanner uses.
-fn local_entry_digest(
+pub(crate) fn local_entry_digest(
     root: &Path,
     asset: &ProjectAsset,
     contracts: &AssetTypeRegistry,
@@ -297,7 +297,7 @@ fn local_entry_digest(
     Ok(EntryDigest::v1(&asset.asset_type, content, &definition))
 }
 
-fn content_digest(
+pub(crate) fn content_digest(
     contract: &dyn AssetTypeContract,
     value_bytes: &[u8],
 ) -> Result<ContentDigest, String> {
@@ -310,7 +310,7 @@ fn content_digest(
     }
 }
 
-fn project_relative_path(root: &Path, path: &Path) -> Result<LibraryPath, String> {
+pub(crate) fn project_relative_path(root: &Path, path: &Path) -> Result<LibraryPath, String> {
     let relative = if path.is_absolute() {
         path.strip_prefix(root).map_err(|_| {
             format!(
@@ -344,7 +344,9 @@ fn project_relative_path(root: &Path, path: &Path) -> Result<LibraryPath, String
     LibraryPath::parse(&text).map_err(|error| format!("{}: {error}", relative.display()))
 }
 
-fn collect_project_paths(root: &Path) -> Result<(Vec<LibraryPath>, Vec<LibraryPath>), String> {
+pub(crate) fn collect_project_paths(
+    root: &Path,
+) -> Result<(Vec<LibraryPath>, Vec<LibraryPath>), String> {
     let mut paths = Vec::new();
     let mut files = Vec::new();
     let mut pending = vec![PathBuf::new()];
@@ -437,7 +439,7 @@ fn stage_files(
     Ok(staged)
 }
 
-fn fetch_content(
+pub(crate) fn fetch_content(
     root: &Path,
     binding: &LibraryBinding,
     snapshot: &LibrarySnapshot,
@@ -675,7 +677,7 @@ fn unique_suffix(prefix: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::asset_library::contracts::builtin_contracts;
     use crate::asset_library::scan;
@@ -684,24 +686,24 @@ mod tests {
     };
     use kairos_engine::asset::import::AssetGuid;
 
-    struct Fixture {
-        _temp: tempfile::TempDir,
-        project: PathBuf,
-        library: PathBuf,
-        snapshot: LibrarySnapshot,
-        material_guid: AssetGuid,
-        shader_guid: AssetGuid,
-        texture_guid: AssetGuid,
+    pub(crate) struct Fixture {
+        pub(crate) _temp: tempfile::TempDir,
+        pub(crate) project: PathBuf,
+        pub(crate) library: PathBuf,
+        pub(crate) snapshot: LibrarySnapshot,
+        pub(crate) material_guid: AssetGuid,
+        pub(crate) shader_guid: AssetGuid,
+        pub(crate) texture_guid: AssetGuid,
     }
 
-    fn meta(guid: AssetGuid, ty: &str, loader: &str) -> String {
+    pub(crate) fn meta(guid: AssetGuid, ty: &str, loader: &str) -> String {
         format!(
             "(\n    meta_format_version: \"1.0\",\n    project: Some((\n        format_version: 1,\n        asset: Some((\n            guid: \"{guid}\",\n            asset_type: \"{ty}\",\n        )),\n    )),\n    asset: Load(\n        loader: \"{loader}\",\n        settings: (),\n    ),\n)\n"
         )
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let project = temp.path().join("project");
             let library = temp.path().join("library");
@@ -780,7 +782,7 @@ mod tests {
             }
         }
 
-        fn binding(&self) -> LibraryBinding {
+        pub(crate) fn binding(&self) -> LibraryBinding {
             LibraryBinding::local(self.snapshot.manifest.id, &self.library)
         }
     }

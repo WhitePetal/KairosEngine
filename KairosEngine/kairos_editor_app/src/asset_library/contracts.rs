@@ -33,31 +33,38 @@ pub(crate) fn builtin_contracts() -> AssetTypeRegistry {
     registry.register(SimpleContract {
         asset_type: AssetTypeId::new("shader"),
         definition: typed_definition::<ShaderLoader>,
+        loader_kind: typed_loader_kind::<ShaderLoader>,
     });
     registry.register(SimpleContract {
         asset_type: AssetTypeId::new("mesh"),
         definition: typed_definition::<MeshLoader>,
+        loader_kind: typed_loader_kind::<MeshLoader>,
     });
     registry.register(SimpleContract {
         asset_type: AssetTypeId::new("texture"),
         definition: typed_definition::<TextureAssetLoader>,
+        loader_kind: typed_loader_kind::<TextureAssetLoader>,
     });
     registry.register(SimpleContract {
         asset_type: AssetTypeId::new("audio_source"),
         definition: typed_definition::<AudioSourceLoader>,
+        loader_kind: typed_loader_kind::<AudioSourceLoader>,
     });
     registry.register(SimpleContract {
         asset_type: AssetTypeId::new("font"),
         definition: typed_definition::<FontLoader>,
+        loader_kind: typed_loader_kind::<FontLoader>,
     });
     registry.register(FnContract {
         asset_type: AssetTypeId::new("material"),
         definition: typed_definition::<MaterialLoader>,
+        loader_kind: typed_loader_kind::<MaterialLoader>,
         dependencies: material_dependencies,
     });
     registry.register(FnContract {
         asset_type: AssetTypeId::new("audio"),
         definition: typed_definition::<AudioAssetLoader>,
+        loader_kind: typed_loader_kind::<AudioAssetLoader>,
         dependencies: audio_dependencies,
     });
     registry
@@ -78,6 +85,16 @@ fn typed_definition<L: AssetLoader>(meta_bytes: &[u8]) -> Result<Vec<u8>, Contra
     let action = ron::ser::to_string(&meta.asset)
         .map_err(|error| ContractError::new(format!("cannot serialise the definition: {error}")))?;
     Ok(action.into_bytes())
+}
+
+fn typed_loader_kind<L: AssetLoader>(meta_bytes: &[u8]) -> Result<Option<String>, ContractError> {
+    let meta = AssetMeta::<L, ()>::deserialize(meta_bytes).map_err(|error| {
+        ContractError::new(format!(
+            "cannot parse the `.meta` settings as {}: {error}",
+            L::loader_name()
+        ))
+    })?;
+    Ok(meta.asset.loader_name().map(str::to_owned))
 }
 
 fn type_id<T: ProjectAssetType>() -> AssetTypeId {
@@ -125,6 +142,7 @@ fn audio_dependencies(
 struct SimpleContract {
     asset_type: AssetTypeId,
     definition: fn(&[u8]) -> Result<Vec<u8>, ContractError>,
+    loader_kind: fn(&[u8]) -> Result<Option<String>, ContractError>,
 }
 
 impl AssetTypeContract for SimpleContract {
@@ -134,6 +152,10 @@ impl AssetTypeContract for SimpleContract {
 
     fn definition(&self, meta_bytes: &[u8]) -> Result<Vec<u8>, ContractError> {
         (self.definition)(meta_bytes)
+    }
+
+    fn loader_kind(&self, meta_bytes: &[u8]) -> Result<Option<String>, ContractError> {
+        (self.loader_kind)(meta_bytes)
     }
 
     fn dependencies(
@@ -148,6 +170,7 @@ impl AssetTypeContract for SimpleContract {
 struct FnContract {
     asset_type: AssetTypeId,
     definition: fn(&[u8]) -> Result<Vec<u8>, ContractError>,
+    loader_kind: fn(&[u8]) -> Result<Option<String>, ContractError>,
     dependencies: fn(&[u8], &[u8]) -> Result<Vec<DependencySpec>, ContractError>,
 }
 
@@ -158,6 +181,10 @@ impl AssetTypeContract for FnContract {
 
     fn definition(&self, meta_bytes: &[u8]) -> Result<Vec<u8>, ContractError> {
         (self.definition)(meta_bytes)
+    }
+
+    fn loader_kind(&self, meta_bytes: &[u8]) -> Result<Option<String>, ContractError> {
+        (self.loader_kind)(meta_bytes)
     }
 
     fn dependencies(

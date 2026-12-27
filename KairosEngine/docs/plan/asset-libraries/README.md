@@ -35,9 +35,31 @@
 > 和状态栏来源；导入完成重扫后默认选中并定位到该文件。
 > 导入执行期间弹窗显示进度条和已取回/已暂存的文件数。目标路径冲突（不同 GUID 的
 > 同名文件）由导入自动在项目内给文件和对应 `.meta` 加 ` 1`、` 2` 等编号，不改源
-> Library，也不改远程库。GUID 或来源库冲突仍阻塞，留给 M4 的 Attach / 切换来源库。
-> Browser 文件菜单与 ProjectPanel 跨库搜索命中双击/右键都能打开。同 GUID 的更新/重导入、无来源替换、显式 Attach 与 Re-import 仍按矩阵阻塞并
-> 指向 M4，属于普通 Import 的明确边界。
+> Library，也不改远程库。GUID 或来源库冲突仍阻塞，留给后续显式 Attach / 切换来源库。
+> Browser 文件菜单与 ProjectPanel 跨库搜索命中双击/右键都能打开。同 GUID 的更新/重导入、无来源替换、显式 Attach 与 Re-import 仍按矩阵阻塞；
+> 内容更新已由下方 M4 的显式 Check for Updates 处理，普通 Import 不代替它。
+>
+> **Update / Publish（M4 本地库，2026-12-28 已落地）**：纯域新增 `plan_update`
+> 与 `plan_publish`。Update 从项目自身 `.meta` 的 Library origin 读取 base/revision，
+> 读取当前本地 EntryDigest 与契约依赖边，按三方摘要矩阵输出快进、仅本地改动、已收敛、
+> 冲突、库中消失、本地缺失、结构变化（类型/依赖边/已导入 source family 变化，
+> `NeedsReimport`）与摘要版本不可比；`NeedsReimport` 不被原地猜测路径或改写 loader。
+> 本地库详情标题的 **Check for Updates…** 打开更新对话框：冲突必须显式选择
+> **Take Library / Keep Local / Save Local Copy + Take Library**，库中消失的条目可
+> **Clear Origin**；快进按资产当前项目路径替换内容与 `.meta` 定义并推进 base，
+> Keep Local / 已收敛只推进 base。宿主执行前重新扫描库并重算计划，项目或库在审阅后
+> 变化会返回新计划；所有写入带回滚日志，Save Local Copy 生成新 GUID、清 provenance
+> 的本地副本且不改现有 AssetRef。显式 Re-import、Attach 与替换确认仍未接入。
+>
+> Publish 从 Project 面板右键 **Publish to Asset Library…** 进入：收集硬依赖闭包与
+> source family 块，按公共源目录映射到所选本地库的 content root 下；目标库没有该 GUID
+> 则新增，同 GUID 同类型不同摘要（或 source family 变化）更新库中**已有**路径，
+> 同摘要为 no-op，同 GUID 换类型/目标路径被其他条目占用则阻塞。发布对话框显示闭包、
+> 路径映射、New/Update/Unchanged 与目标库/目录选择（Preview 后才可 Publish）。宿主
+> 重新扫描目标库并核对计划，写入库的 `.meta` 会剥除 `project.library` provenance，
+> 成功后重新生成 `kairos.library.index`、得到 Fresh 快照并推进项目 `.meta` 的 base /
+> revision；所有库文件和项目 `.meta` 写入都可回滚。Git 发布/推送、分支/tag 可写判定
+> 仍未接入，Git 库保持只读。
 >
 > **Git 远程库只读来源（M5 第一段，2026-12-27 已落地）**：`Add Git Repository…` 以
 > 项目共享绑定写入 `kairos.libraries.toml`。绑定/Refresh 通过裸的 blobless Git 缓存
@@ -48,8 +70,8 @@
 > `Library/asset_libraries/git/<LibraryId>/`（已忽略），刷新失败或重启离线时回退到上次
 > 成功快照并标「未更新」；同一 `LibraryId` 的清单变化仍按 `IdentityMismatch` 丢弃旧快照。
 > 内容取回按固定 commit 只取所需单个 blob，按索引的文件摘要校验后进入
-> `Library/asset_libraries/blobs/<digest>`，已接入 M3 Import。Git 库只读；M4
-> Update/Publish 与 Git 发布/推送仍未接入，因此本节不把完整 M5 标为完成。
+> `Library/asset_libraries/blobs/<digest>`，已接入 M3 Import。Git 库只读；本地库的
+> M4 Update/Publish 已接入，但 Git 发布/推送仍未接入，因此本节不把完整 M5 标为完成。
 > 2026-12-28 起，快照可用的 Git 库也显示只读 Library Browser：目录树、网格、搜索、
 > 选择、隐藏文件眼睛与 Copy Path 可用；工具栏不画 Create，右键菜单不提供
 > Create/Rename/Delete/Tag/Reveal/Open With 与文件 Open，拖拽移动/拖出以及快捷键
@@ -101,8 +123,9 @@
 > Refresh 在详情里。`Create Local Library…` 输入名称后选一个父目录，自动建
 > `<父目录>/<名称>/`（manifest、空索引、`res` 内容根、`scripts/`、默认的引擎图标
 > `icon.png`）并建立本机绑定；不复制引擎工程。库的 `icon` 可选字段（相对库根）用于
-> 列表和详情的图标，缺失时回退引擎图标。M3 Import（本地与 Git 来源）已落地，M4
-> Update/Publish、Git 发布/推送与对已有目录的 `Initialize as Library…` 尚未实现。
+> 列表和详情的图标，缺失时回退引擎图标。M3 Import（本地与 Git 来源）与 M4
+> Update/Publish（本地库）已落地；Git 发布/推送、显式 Re-import/Attach 与对已有目录的
+> `Initialize as Library…` 尚未实现。
 >
 > **本地示例库**：仓库根的
 > [`asset-libraries/harbor-kit/`](../../../../asset-libraries/harbor-kit/README.md)
@@ -978,7 +1001,8 @@ symlink 父目录），失败回滚本次创建的文件/目录并恢复已改�
 `Import Unity Package` 式流程展示库名、按库内相对路径分层的带复选框文件夹树、source family 开关与
 blocker。Library Browser 文件右键与
 ProjectPanel 跨库搜索命中的双击/右键都发同一个导入请求，后者 Reveal 仅本地库提供。
-普通 Import 不承担 Attach/Re-import/Update/替换确认，仍留给 M4 的显式入口。
+普通 Import 不承担 Attach/Re-import/Update/替换确认；Update 已由 M4 的 Check for
+Updates 显式入口处理，Attach / Re-import / 替换确认仍留待后续显式入口。
 
 2026-12-28 反馈修订：导入窗口第一页不再编辑目标目录，也不再提供 Update Preview；
 折叠的文件夹保留在树中，点击文件夹复选框只取消该文件夹下的入口资产；硬依赖与
@@ -1271,7 +1295,7 @@ hard edge），但必须先有 Code/Module 资产类型与运行时。另：Pref
 | **M1 库格式与本地绑定** | manifest、LibraryId、索引/内容分层（snapshot 无字节）、条目摘要/诊断；本地目录 source；共享/本机绑定文件；管理器的最小列表与 Add/Refresh/Remove | 给现有项目加清单后可绑定；绑定不下载全库/不把资产复制进 catalog；移除绑定不影响项目；坏 `.meta` 有条目级诊断；内容在确认后被改会被摘要校验拦住。 |
 | **M2 库搜索（2026-12-27 已落地）** | 候选字段抽象、库结果类型、`Asset Libraries` 开关、badge/排序/计数、缓存失效 | 开关关时与今天搜索完全一致；开时库命中追加；搜索中不读盘/不联网；刷新快照后不会用旧命中。 |
 | **M3 Import（2026-12-28 已落地）** | 依赖声明图、硬闭包 + 可选 source family、按需取内容并校验摘要、路径映射、碰撞计划、staging 执行、`.meta` provenance 与更新基线写入、自动重名编号、导入进度条、导入预览对话框 | 默认一键导入材质带 shader/texture；带 source 时整组带；导入后删掉库目录仍能加载；移动/改名后仍按同 GUID 加载；同 GUID 碰撞或同 GUID 无来源时文件一个字节不改；不同 GUID 的目标路径冲突自动命名为 `name 1.ext` 且不动源库；导入期间进度条随文件暂存推进。本轮只做普通 Import；Attach/Re-import/Update 与替换确认仍阻塞并归 M4。 |
-| **M4 Update / Publish（本地库）** | 三方摘要矩阵、冲突三选（另存副本不改引用）、结构变化转 re-import、批处理；发布计划/提交、发布后 base 推进 | 本地没改可快进；本地也改必须选；选 Keep Local 后不重复弹同版；新增依赖/换 loader 不被原地 update 猜路径；发布新资产在另一个项目 Refresh 后可见；同 GUID 发布更新而不是新增。 |
+| **M4 Update / Publish（本地库，2026-12-28 已落地）** | 三方摘要矩阵、冲突三选（另存副本不改引用）、结构变化判定为 NeedsReimport、批处理；本地库发布计划/写入/索引重建、发布后 base 推进 | 本地没改可快进；本地也改必须选；选 Keep Local 后 base 已推进、同一库版本不再作为更新出现；结构变化不被原地 update 猜路径或换 loader（显式 Re-import 入口仍留待后续）；发布新资产后在另一个项目 Refresh 可见；同 GUID 发布更新已有库路径而不是新增；库内 `.meta` 不带项目 provenance。 |
 | **M5 Git 来源** | 部分取回索引（不 clone 全库）、按需取 blob、commit revision、显式 Refresh；index 写回；branch 才可写、发布 commit/fetch/push 与保护分支/非快进失败的状态；离线 | 两个项目共享一个 Git 库；索引里能看到全部条目但不下载内容；导入只取闭包；发布后另一端能更新；push 被拒时不 force、不进快照、重试重算；搜索不访问网络。 |
 | 之后（可选） | 远程服务 adapter、独立 Tag 注册表/分类树、索引服务、live Link 另行设计 | 不在本期承诺。 |
 

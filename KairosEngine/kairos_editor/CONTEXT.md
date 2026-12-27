@@ -59,13 +59,13 @@ The versioned update-comparison summary of an entry: BLAKE3 over its `AssetTypeI
 The Library origin and update baseline stored in an imported asset's own `.meta` `project.library`: library id/name, source GUID, last-synced base digest, revision and optional source-family digest. The old `kairos.library-imports.toml` ledger was removed.
 
 **Import**:
-Copy the selected entries and their complete hard dependency closure from a library snapshot into the project, preserving GUID and type and keeping the content-root-relative layout. A snapshot, not a subscription. (M3; not in the current slice.)
+Copy the selected entries and their complete hard dependency closure from a library snapshot into the project, preserving GUID and type and keeping the content-root-relative layout. A snapshot, not a subscription. Import conflicts on different-GUID target paths are numbered locally without changing the Library. (M3, implemented; explicit Attach/Re-import/replace confirmations are not.)
 
 **Update**:
-An explicit three-way comparison (base / local / library current) for an asset with a `LibraryOrigin`. Never automatic, never a field-level merge. (M4; not in the current slice.)
+An explicit three-way comparison (base / local / library current) for an asset with a `LibraryOrigin`. Never automatic, never a field-level merge. Fast-forward, converged and Keep Local advance the `.meta` baseline; conflicts require Take Library, Keep Local or Save Local Copy + Take Library; structural changes are reported as NeedsReimport and never rewritten in place. (M4, local libraries implemented; explicit Re-import entry is not.)
 
 **Publish**:
-  Write the project asset's closure into a library, preserving GUIDs, regenerating the library index and producing a new revision. (M4; not in the current slice.)
+  Write the project asset's closure into a local library, preserving GUIDs, stripping project provenance from library `.meta` files, regenerating the library index and producing a new revision. Existing GUIDs update at their existing library path; successful publish also advances the project `.meta` base/revision. (M4, local libraries implemented; Git publish/push is not.)
 
 ## File Tags
 

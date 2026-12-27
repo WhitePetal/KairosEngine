@@ -52,7 +52,8 @@ pub use action::{Action, AppAction, LayoutAction, SharedStyleAction, StyleAction
 pub use asset_libraries::{
     AssetLibrariesAction, AssetLibrariesEffect, AssetLibrariesState, GitBranchProbe, ImportDialog,
     ImportFailure, ImportOutcome, ImportedAssetLocation, LibraryBindingState, LibraryFileOperation,
-    LibraryScanFailure, PendingLibraryAdd,
+    LibraryScanFailure, PendingLibraryAdd, PublishDialog, PublishFailure, PublishOutcome,
+    UpdateDialog, UpdateFailure, UpdateOutcome,
 };
 pub use effect::{AppEffect, Effect, LayoutEffect, SharedStyleEffect, StyleEffect};
 pub use external_launchers::{

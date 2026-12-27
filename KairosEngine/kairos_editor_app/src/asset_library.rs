@@ -16,7 +16,10 @@ pub(crate) mod contracts;
 pub(crate) mod git;
 pub(crate) mod imports;
 pub(crate) mod provenance;
+pub(crate) mod publish;
 pub(crate) mod scan;
 pub(crate) mod service;
+pub(crate) mod update;
+pub(crate) mod write;
 
 pub(crate) use service::AssetLibrariesService;

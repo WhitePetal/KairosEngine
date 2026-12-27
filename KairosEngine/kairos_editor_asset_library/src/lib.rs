@@ -30,7 +30,9 @@ pub mod digest;
 pub mod import;
 pub mod index;
 pub mod manifest;
+pub mod publish;
 pub mod remote;
+pub mod update;
 
 pub use binding::{
     BINDINGS_VERSION, BindingConflict, BindingScope, BindingsError, BindingsFile,
@@ -58,4 +60,12 @@ pub use manifest::{
     LibraryManifest, ManifestError,
 };
 pub use manifest::{LibraryPath, LibraryPathError};
+pub use publish::{
+    PublishAssetFacts, PublishBlocker, PublishDisposition, PublishEntryPlan, PublishFamilyFacts,
+    PublishFilePlan, PublishPlan, PublishProjectFacts, plan_publish,
+};
 pub use remote::snapshot_from_index;
+pub use update::{
+    UpdateAction, UpdateAssetFacts, UpdateBlocker, UpdateChoice, UpdateEntryPlan, UpdateFilePlan,
+    UpdatePlan, UpdateWorkSummary, advanced_origin, plan_update,
+};

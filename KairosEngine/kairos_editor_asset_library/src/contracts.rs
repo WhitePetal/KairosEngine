@@ -85,6 +85,17 @@ pub trait AssetTypeContract: Send + Sync {
     /// section is these bytes.
     fn definition(&self, meta_bytes: &[u8]) -> Result<Vec<u8>, ContractError>;
 
+    /// The loader/processor action kind named by the `.meta` (for example
+    /// `Load(loader: "...")`), independent of its settings.
+    ///
+    /// Update planning compares this kind separately from the settings-bearing
+    /// definition digest: a changed loader kind is a structural change and is
+    /// never applied as an in-place content update. The default implementation
+    /// cannot tell the kind, so callers treat it as "unchanged/unknown".
+    fn loader_kind(&self, _meta_bytes: &[u8]) -> Result<Option<String>, ContractError> {
+        Ok(None)
+    }
+
     /// Hard edges named by the canonical asset value. `meta_bytes` is supplied
     /// for declarations whose edges depend on sidecar facts too; the v1 asset
     /// edge contract only reads `value_bytes`.

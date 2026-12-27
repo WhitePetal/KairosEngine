@@ -73,11 +73,16 @@ current project's `res/` assets.
   importing, the dialog shows a progress bar for the fetched/staged files;
   name collisions are automatically numbered (`brick 1.mat`, `brick 2.mat`)
   in the project without renaming anything in the Library.
-- **Update (M4):** change `textures/brick.png` (or a texture setting in its
+- **Update (M4, implemented for local libraries):** import `materials/brick.mat`,
+  then use **Check for Updates…** on Harbor Kit. Change `textures/brick.png` (or a texture setting in its
   `.meta`), rebuild the index, Refresh. `textures/brick.png`'s `EntryDigest`
   changes while `materials/brick.mat`'s stays the same (it only references the
   texture by GUID). Changing `materials/brick.mat` content changes the
-  material digest itself.
+  material digest itself. The update dialog offers fast-forward for clean entries
+  and requires **Take Library / Keep Local / Save Local Copy + Take Library** when
+  both sides changed. Local edits can be pushed back with **Publish to Asset
+  Library…** from the Project panel; published library files are stripped of
+  `project.library` provenance and the index is regenerated.
 - **Diagnostics (tolerant scan):** delete or corrupt a referenced file (or its
   `.meta`), point a material's `shader` at a GUID that is not present, add an
   unknown `asset_type`, or copy a `.meta` to introduce a duplicate GUID.
@@ -85,8 +90,10 @@ current project's `res/` assets.
   diagnostic; other entries remain usable. Rebuild the index after the
   exercise.
 - **Publish (M4):** a local library is writable; use it as the destination of
-  a publish plan. Keep a copy of this directory first if you want a pristine
-  baseline.
+  a publish plan from the Project panel's **Publish to Asset Library…** menu.
+  Preview shows the closure and the project→library path mapping; publishing
+  regenerates this directory's index and advances the project's `.meta` base.
+  Keep a copy of this directory first if you want a pristine baseline.
 - **Stale index:** edit any source file without rebuilding the index; the
   snapshot must report `IndexState::Stale`, show `index_stale`, and report
   zero importable entries until the index matches the files again.

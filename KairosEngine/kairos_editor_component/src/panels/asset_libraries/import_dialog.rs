@@ -6,6 +6,8 @@
 //! panel shows the package contents as a folder tree with checkboxes, and only
 //! pressing Import opens the destination folder picker. The UI never reads or
 //! writes the file system; planning and execution are host work.
+//! It belongs to the Asset Libraries feature alongside the manager panel and
+//! its update/publish dialogs, even though the app draws it above the dock.
 
 use std::collections::{BTreeMap, BTreeSet};
 

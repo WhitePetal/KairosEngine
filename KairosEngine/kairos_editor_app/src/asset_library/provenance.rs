@@ -6,6 +6,7 @@
 //! keeping `asset`, `processed_info` and Tags as raw RON. The loader settings
 //! are never re-serialized or dropped.
 
+use kairos_engine::asset::import::AssetGuid;
 use kairos_engine::asset::meta::{AssetMetaMinimal, META_FORMAT_VERSION};
 use kairos_engine::asset::project::{LibraryProvenance, ProjectRecord};
 use ron::value::RawValue;
@@ -70,6 +71,55 @@ pub(crate) fn with_library_provenance(
     project.library = Some(provenance.clone());
     let mut text =
         ron::ser::to_string_pretty(&document, ron::ser::PrettyConfig::default().new_line("\n"))
+            .map_err(|error| format!("cannot serialize `.meta`: {error}"))?;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    AssetMetaMinimal::deserialize(text.as_bytes())
+        .map_err(|error| format!("produced invalid `.meta`: {error}"))?;
+    Ok(text.into_bytes())
+}
+
+/// Returns a `.meta` with its Library provenance removed. A sidecar without a
+/// project record or without provenance is returned byte-for-byte unchanged.
+///
+/// This is what publish copies into a library: provenance belongs to the
+/// project copy, never to the shared library content.
+pub(crate) fn without_library_provenance(meta_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut document: MetaDocument =
+        ron::de::from_bytes(meta_bytes).map_err(|error| format!("invalid `.meta`: {error}"))?;
+    let Some(project) = document.project.as_mut() else {
+        return Ok(meta_bytes.to_vec());
+    };
+    if project.library.take().is_none() {
+        return Ok(meta_bytes.to_vec());
+    }
+    serialize_meta(&document)
+}
+
+/// Rewrites the asset identity of a copied `.meta` to `guid` and clears the
+/// Library provenance. Loader settings, Tags and the rest of the project record
+/// are preserved losslessly (the same raw sections as provenance writing).
+pub(crate) fn local_copy_with_new_guid(
+    meta_bytes: &[u8],
+    guid: AssetGuid,
+) -> Result<Vec<u8>, String> {
+    let mut document: MetaDocument =
+        ron::de::from_bytes(meta_bytes).map_err(|error| format!("invalid `.meta`: {error}"))?;
+    let project = document.project.as_mut().ok_or_else(|| {
+        String::from("the `.meta` has no project record to give the local copy an identity")
+    })?;
+    let asset = project.asset.as_mut().ok_or_else(|| {
+        String::from("the `.meta` is not an asset record; a local copy needs a new asset identity")
+    })?;
+    asset.guid = guid;
+    project.library = None;
+    serialize_meta(&document)
+}
+
+fn serialize_meta(document: &MetaDocument) -> Result<Vec<u8>, String> {
+    let mut text =
+        ron::ser::to_string_pretty(document, ron::ser::PrettyConfig::default().new_line("\n"))
             .map_err(|error| format!("cannot serialize `.meta`: {error}"))?;
     if !text.ends_with('\n') {
         text.push('\n');

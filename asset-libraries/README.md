@@ -37,6 +37,15 @@ The import dialog shows a file-progress bar while the closure is fetched and sta
 colliding project names are automatically numbered (`name 1.ext`, `name 2.ext`) in the
 project without changing the Library source.
 
+Local libraries also support M4 Update / Publish. Use **Check for Updates…** in a
+local library's detail header to compare imported project assets against the library
+(base / local / current); conflicts must be resolved explicitly with **Take Library**,
+**Keep Local**, or **Save Local Copy + Take Library**. In the Project panel,
+**Publish to Asset Library…** publishes the selected project assets and their
+dependency closure into a local library: new GUIDs are added, existing GUIDs update
+their existing library path, library `.meta` files never carry project provenance,
+and `kairos.library.index` is regenerated. Git libraries remain read-only.
+
 The remote twin has its own manifest `LibraryId`
 (`927a771d-16a1-4d7b-a1e7-6094bfe0bf04`), so it can be bound alongside the local
 `harbor-kit/` sample in the same project. Add it from the UI, or write the shared binding:

@@ -1321,6 +1321,10 @@ impl LibraryBrowser {
                     },
                 ));
             }
+            BrowserMenuCommand::Publish { .. } => {
+                // The Library Browser publishes nothing back into a library;
+                // only the Project panel offers Publish to Asset Library….
+            }
             BrowserMenuCommand::OpenWith { path, target } => {
                 out.push(Action::AssetLibraries(
                     AssetLibrariesAction::OpenWithRequested {

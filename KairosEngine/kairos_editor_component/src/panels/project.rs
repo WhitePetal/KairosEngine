@@ -1188,6 +1188,11 @@ fn apply_menu_command(
             // The Project panel's own rows are not library entries; only the
             // Library Browser offers Import to Project… through this menu.
         }
+        MenuCommand::Publish { paths } => {
+            out.push(Action::AssetLibraries(
+                AssetLibrariesAction::PublishDialogRequested { paths },
+            ));
+        }
         MenuCommand::OpenWith { path, target } => {
             out.push(Action::Project(ProjectAction::OpenWithRequested {
                 path,
