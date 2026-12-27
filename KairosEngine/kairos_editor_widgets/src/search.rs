@@ -28,21 +28,19 @@
 //! through egui's normal text-edit interaction.
 //!
 //! The field locks Escape to itself while focused (see [`egui::EventFilter`]).
-//! That is what lets it implement Unity's two-step behaviour: Escape with text
-//! clears the text and *keeps* focus (so the user can type a new query right
-//! away); Escape on an empty field releases focus. If egui's focus layer
-//! consumed Escape first — on the first pass after a click, before the lock
-//! filter has been installed — the field still sees that it owned focus at the
-//! start of the pass and behaves the same way.
+//! Escape clears any text and ends editing in one press, matching Unity's
+//! Project search field. If egui's focus layer consumed Escape first — on the
+//! first pass after a click, before the lock filter has been installed — the
+//! field still sees that it owned focus at the start of the pass and behaves
+//! the same way.
 //!
 //! Enter only reports [`SearchFieldOutput::submitted`]. Search is live, so
 //! Enter neither clears the field nor blurs it: the single-line editor's
 //! default "Enter ends input" is undone by re-requesting focus.
 //!
-//! The clear "×" (shown while the text is non-empty) empties the text and
-//! keeps focus, matching Escape with text. Both paths reset the cursor to the
-//! start, so the next keystroke starts a fresh query instead of landing at a
-//! stale character index.
+//! The clear "×" (shown while the text is non-empty) empties the text and keeps
+//! focus. Both it and Escape reset the cursor to the start, so the next
+//! keystroke starts a fresh query instead of landing at a stale character index.
 //!
 //! # Painting
 //!
@@ -220,14 +218,12 @@ impl<'a> SearchField<'a> {
 
         if escape_pressed && was_focused {
             escaped = true;
-            if text.is_empty() {
-                // Nothing to clear: the second Escape releases the field.
-                ui.memory_mut(|memory| memory.surrender_focus(id));
-            } else {
+            if !text.is_empty() {
                 clear_text(ui, id, text);
                 cleared = true;
-                ui.memory_mut(|memory| memory.request_focus(id));
             }
+            // Unity ends editing on the same Escape that clears the text.
+            ui.memory_mut(|memory| memory.surrender_focus(id));
         } else if enter_pressed && was_focused {
             submitted = true;
             // A single-line TextEdit surrenders focus on Enter. Search is live
@@ -308,8 +304,8 @@ impl<'a> SearchField<'a> {
 ///
 /// The flags describe this pass only. The panel reacts to `changed` (re-parse
 /// and re-run the search), `submitted` (Enter), `escaped` (Escape — the field
-/// already cleared or blurred itself) and `cleared` (the widget emptied the
-/// text, by Escape-with-text or by the "×" button), and reads `focused` to
+/// already cleared or ended editing) and `cleared` (the widget emptied the
+/// text, by Escape or by the "×" button), and reads `focused` to
 /// decide whether the field owns the keyboard.
 #[derive(Clone, Debug)]
 pub struct SearchFieldOutput {
@@ -322,7 +318,7 @@ pub struct SearchFieldOutput {
     pub submitted: bool,
     /// Escape was pressed while the field was focused.
     pub escaped: bool,
-    /// The widget emptied the text this pass (Escape with text, or "×").
+    /// The widget emptied the text this pass (Escape or "×").
     pub cleared: bool,
     /// The field owns keyboard focus at the end of the pass.
     pub focused: bool,
@@ -331,10 +327,9 @@ pub struct SearchFieldOutput {
 /// Escape belongs to the field while it is focused.
 ///
 /// With the default filter egui's focus layer clears the focused widget at the
-/// start of the pass, before the field can tell whether it was Escape-with-text
-/// (clear and stay) or Escape-on-empty (blur). Locking Escape to the field lets
-/// it implement both branches itself. Arrows stay with the text cursor; Tab is
-/// left to egui so the field can be tabbed out of.
+/// start of the pass, before the field can observe the press and clear its own
+/// text. Locking Escape to the field lets it handle both in order. Arrows stay
+/// with the text cursor; Tab is left to egui so the field can be tabbed out of.
 const KEY_FILTER: EventFilter = EventFilter {
     tab: false,
     horizontal_arrows: true,
@@ -823,28 +818,20 @@ mod tests {
         assert!(!out.changed);
     }
 
-    /// Escape with text clears and keeps focus; Escape on an empty field blurs.
+    /// Escape clears the text and ends editing in one press, like Unity's
+    /// Project search field.
     #[test]
-    fn escape_clears_and_keeps_focus_then_blurs_when_empty() {
+    fn escape_clears_text_and_ends_editing() {
         let mut field = Field::new("");
         field.focus_and_type("res");
 
-        let (_, first) = field.frame(key(Key::Escape));
+        let (_, escaped) = field.frame(key(Key::Escape));
         assert_eq!(field.text, "");
-        assert!(first.escaped);
-        assert!(first.cleared, "clearing counts as cleared");
-        assert!(first.changed);
-        assert!(
-            first.focused,
-            "clearing with Escape keeps the field focused"
-        );
-        assert!(!first.submitted);
-
-        let (_, second) = field.frame(key(Key::Escape));
-        assert!(second.escaped);
-        assert!(!second.cleared);
-        assert!(!second.changed);
-        assert!(!second.focused, "Escape on an empty field releases focus");
+        assert!(escaped.escaped);
+        assert!(escaped.cleared, "clearing counts as cleared");
+        assert!(escaped.changed);
+        assert!(!escaped.focused, "Escape ends editing on the same press");
+        assert!(!escaped.submitted);
 
         // Move the pointer off the field: hover alone lifts the outline.
         field.frame(vec![Event::PointerMoved(pos2(290.0, 55.0))]);
@@ -852,6 +839,21 @@ mod tests {
         assert!(!idle.focused);
         assert!(has_fill(&out, field_rect(), BG));
         assert_eq!(border_color(&out, field_rect()), Some(BORDER));
+    }
+
+    /// Escape on an empty focused field only ends editing.
+    #[test]
+    fn escape_on_an_empty_field_ends_editing() {
+        let mut field = Field::new("");
+        field.idle();
+        let (_, focused) = field.click_at(text_area());
+        assert!(focused.focused);
+
+        let (_, escaped) = field.frame(key(Key::Escape));
+        assert!(escaped.escaped);
+        assert!(!escaped.cleared);
+        assert!(!escaped.changed);
+        assert!(!escaped.focused);
     }
 
     /// Escape does nothing when the field does not own the keyboard.
@@ -878,9 +880,9 @@ mod tests {
         let (_, first) = field.frame(key(Key::Escape));
         assert_eq!(field.text, "");
         assert!(first.escaped && first.cleared && first.changed);
-        assert!(first.focused, "focus is restored after the cleared Escape");
+        assert!(!first.focused, "Escape clears and ends editing");
         let (_, idle) = field.idle();
-        assert!(idle.focused);
+        assert!(!idle.focused);
     }
 
     /// Enter reports `submitted`, changes nothing, and keeps the field focused.

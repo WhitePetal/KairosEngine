@@ -16,7 +16,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use egui::{Color32, CornerRadius, Key, Pos2, Stroke, StrokeKind, Ui, UiBuilder, vec2};
+use egui::{Color32, CornerRadius, Pos2, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
 use kairos_editor_asset_library::{
     LibraryId, LibraryPath, LibraryRevision, LibrarySnapshot, LibrarySource,
 };
@@ -24,24 +24,28 @@ use kairos_editor_core::project::search::SearchScope;
 use kairos_editor_core::project::{
     FileName, Node, NodeKind, ProjectState, ProjectTree, ProjectView, RelPath, ScanEntry, TagIndex,
 };
-use kairos_editor_core::{Action, AssetLibrariesAction, LibraryBindingState};
+use kairos_editor_core::{
+    Action, AssetLibrariesAction, ExternalLaunchersState, LibraryBindingState,
+};
 use kairos_editor_widgets::color::ColorExt;
-use kairos_editor_widgets::menu::{self, MenuStyle};
+use kairos_editor_widgets::menu;
 use kairos_editor_widgets::modal::{Modal, ModalButton, ModalChoice, ModalRole};
-use kairos_editor_widgets::search::SearchField;
 use kairos_editor_widgets::tree::{TreeOutput, TreeView};
 
 use crate::frame::{Frame, UiOut};
+use crate::panels::project::browser_drag::{self, DragAdvance, DragMove, MoveBlockedDialog};
+use crate::panels::project::browser_keyboard;
+use crate::panels::project::browser_menu::{self, BrowserMenuCommand, BrowserMenuTargets};
 use crate::panels::project::browser_shell::{self, BrowserLayout};
+use crate::panels::project::browser_zoom::{ZoomControl, ZoomSink, zoom_slider_rect};
 use crate::panels::project::content::{self, ContentOutput, SearchScopeTab};
 use crate::panels::project::rows::{self, Icons, ProjectRows};
-use crate::panels::project::select_all_search_text;
-use crate::panels::project::selection::{SelectGesture, active_directory, selection_targets};
+use crate::panels::project::selection::{SelectGesture, active_directory};
 use crate::panels::project::style::ProjectStyle;
 use crate::panels::project::tag_menu::{self, TagMenuState};
 use crate::panels::project::toolbar;
 use crate::panels::project::{
-    ContentState, DeleteDialog, Pane, PendingCreate, RenameEdit, SearchState,
+    ContentState, DeleteDialog, LocateSink, Pane, PendingCreate, RenameEdit, SearchSession,
 };
 
 use super::style::AssetLibrariesPanelStyle;
@@ -65,10 +69,88 @@ const SEARCH_SCOPES: [SearchScopeTab; 2] = [
 ];
 
 struct BrowserMenu {
-    target: Option<RelPath>,
-    directory: RelPath,
+    path: RelPath,
     pos: Pos2,
     open: bool,
+    pane: Pane,
+    background: bool,
+}
+
+/// Library Browser adapter for the shared search session: locating applies
+/// `ProjectState::locate` directly to the synthetic local model.
+struct ModelLocator<'a>(&'a mut ProjectState);
+
+impl LocateSink for ModelLocator<'_> {
+    fn project(&self) -> &ProjectState {
+        self.0
+    }
+
+    fn locate(&mut self, path: &RelPath) {
+        self.0.locate(path);
+    }
+}
+
+/// Library Browser adapter for the shared zoom slider: commits land directly
+/// on the synthetic local view.
+struct ModelZoomSink<'a>(&'a mut ProjectState);
+
+impl ZoomSink for ModelZoomSink<'_> {
+    fn current_icon_size(&self) -> f32 {
+        self.0.view.content_icon_size
+    }
+
+    fn set_icon_size(&mut self, size: f32) {
+        self.0.view.content_icon_size = size;
+    }
+}
+
+/// Apply one shared keyboard outcome to the Library Browser's local model and
+/// edit dialogs.
+fn apply_key_outcome_browser(
+    model: &mut ProjectState,
+    library: LibraryId,
+    outcome: browser_keyboard::BrowserKeyOutcome,
+    rename: &mut Option<RenameEdit>,
+    delete_confirm: &mut Option<DeleteDialog>,
+    status_error: &mut Option<String>,
+    out: &mut UiOut,
+) {
+    let browser_keyboard::BrowserKeyOutcome {
+        selection,
+        toggle_folder,
+        navigate,
+        open_file,
+        rename: rename_intent,
+        delete,
+    } = outcome;
+    if let Some(selection) = selection {
+        SelectGesture::from_paths(selection.pane, selection.paths, selection.mode).apply(model);
+        *status_error = None;
+    }
+    if let Some(path) = toggle_folder {
+        model.toggle_folder(&path);
+    }
+    if let Some(path) = navigate {
+        model.navigate(&path);
+        *status_error = None;
+    }
+    if let Some(path) = open_file {
+        *status_error = None;
+        out.push(Action::AssetLibraries(
+            AssetLibrariesAction::OpenRequested { library, path },
+        ));
+    }
+    if let Some(intent) = rename_intent
+        && let Some(node) = model.tree.get(&intent.path)
+    {
+        *rename = Some(RenameEdit::for_node(node, intent.pane));
+    }
+    if let Some(paths) = delete {
+        *delete_confirm = Some(DeleteDialog {
+            paths,
+            offset: Vec2::ZERO,
+        });
+    }
 }
 
 /// A renamed row to reveal once the replacement path appears in a fresh
@@ -86,9 +168,18 @@ struct PendingReveal {
     generation: u64,
 }
 
+/// Destinations of a move waiting for the replacement snapshot. Mirrors the
+/// Project panel's core-side selection rewrite and focus reveal: the moved
+/// entries stay selected and the destination folder becomes active.
+#[derive(Clone)]
+struct PendingMove {
+    paths: Vec<RelPath>,
+    target: RelPath,
+    generation: u64,
+}
+
 enum BrowserCommand {
     Create(toolbar::CreateChoice),
-    Delete { paths: Vec<RelPath> },
 }
 
 /// One embedded library browser, kept alive with the Asset Libraries panel.
@@ -101,23 +192,26 @@ pub(crate) struct LibraryBrowser {
     directories: Vec<LibraryPath>,
     rows: ProjectRows,
     content: ContentState,
-    search: SearchState,
+    search: SearchSession,
     tag_menu: TagMenuState,
     menu: Option<BrowserMenu>,
     rename: Option<RenameEdit>,
     pending_create: Option<PendingCreate>,
     pending_reveal: Option<PendingReveal>,
+    pending_move: Option<PendingMove>,
     delete_confirm: Option<DeleteDialog>,
-    scroll_to: Option<RelPath>,
-    content_scroll_to: Option<RelPath>,
+    drag: Option<DragMove>,
+    move_blocked: Option<MoveBlockedDialog>,
+    tree_focused: bool,
+    content_focused: bool,
+    content_columns: usize,
+    zoom: ZoomControl,
     split_drag: Option<f32>,
     status_error: Option<String>,
 }
 
 impl Default for LibraryBrowser {
     fn default() -> Self {
-        let mut search = SearchState::default();
-        search.scope = SearchScope::All;
         Self {
             active: None,
             model: ProjectState::default(),
@@ -125,15 +219,20 @@ impl Default for LibraryBrowser {
             directories: Vec::new(),
             rows: ProjectRows::default(),
             content: ContentState::default(),
-            search,
+            search: SearchSession::new(SearchScope::All),
             tag_menu: TagMenuState::default(),
             menu: None,
             rename: None,
             pending_create: None,
             pending_reveal: None,
+            pending_move: None,
             delete_confirm: None,
-            scroll_to: None,
-            content_scroll_to: None,
+            drag: None,
+            move_blocked: None,
+            tree_focused: false,
+            content_focused: false,
+            content_columns: 1,
+            zoom: ZoomControl::default(),
             split_drag: None,
             status_error: None,
         }
@@ -150,16 +249,20 @@ impl LibraryBrowser {
         self.directories.clear();
         self.rows = ProjectRows::default();
         self.content = ContentState::default();
-        self.search.clear();
+        self.search.reset(SearchScope::All);
         self.tag_menu.reset();
-        self.search.scope = SearchScope::All;
         self.menu = None;
         self.rename = None;
         self.pending_create = None;
         self.pending_reveal = None;
+        self.pending_move = None;
         self.delete_confirm = None;
-        self.scroll_to = None;
-        self.content_scroll_to = None;
+        self.drag = None;
+        self.move_blocked = None;
+        self.tree_focused = false;
+        self.content_focused = false;
+        self.content_columns = 1;
+        self.zoom.reset();
         self.split_drag = None;
         self.status_error = None;
     }
@@ -288,10 +391,9 @@ impl LibraryBrowser {
                     path: pending.path.clone(),
                     buffer: rows::display_name(&name, is_folder).to_owned(),
                     error: None,
-                    pane: Pane::Content,
+                    pane: pending.pane,
                 });
-                self.scroll_to = Some(pending.path.clone());
-                self.content_scroll_to = Some(pending.path.clone());
+                self.search.reveal_now(pending.path.clone());
                 self.pending_create = None;
             } else if !row.scanning && row.generation > pending.generation {
                 self.pending_create = None;
@@ -312,11 +414,40 @@ impl LibraryBrowser {
                     }
                     ancestor = path.parent();
                 }
-                self.scroll_to = Some(pending.path.clone());
-                self.content_scroll_to = Some(pending.path.clone());
+                self.search.reveal_now(pending.path.clone());
                 self.pending_reveal = None;
             } else if !row.scanning && row.generation > pending.generation {
                 self.pending_reveal = None;
+            }
+        }
+
+        if let Some(pending) = self.pending_move.clone() {
+            if !pending.paths.is_empty()
+                && pending
+                    .paths
+                    .iter()
+                    .all(|path| self.model.tree.get(path).is_some())
+            {
+                self.model.view.selection = pending.paths.iter().cloned().collect();
+                self.model.view.anchor = pending.paths.last().cloned();
+                self.model.view.active = if pending.target.is_root() {
+                    None
+                } else {
+                    Some(pending.target.clone())
+                };
+                let mut ancestor = Some(pending.target.clone());
+                while let Some(path) = ancestor {
+                    if !path.is_root() {
+                        self.model.view.expanded.insert(path.clone());
+                    }
+                    ancestor = path.parent();
+                }
+                if let Some(last) = pending.paths.last() {
+                    self.search.reveal_now(last.clone());
+                }
+                self.pending_move = None;
+            } else if !row.scanning && row.generation > pending.generation {
+                self.pending_move = None;
             }
         }
     }
@@ -387,15 +518,16 @@ impl LibraryBrowser {
         // them and break the browser group into separate pieces.
         ui.spacing_mut().item_spacing.y = 0.0;
         let search_id = ui.make_persistent_id("asset-libraries-browser-search");
-        let modal_owner =
-            self.menu.is_some() || self.rename.is_some() || self.delete_confirm.is_some();
-        let ctrl_f = !modal_owner
-            && ui.input(|input| {
-                (input.modifiers.command || input.modifiers.ctrl) && input.key_pressed(Key::F)
-            });
-        if ctrl_f {
-            ui.memory_mut(|memory| memory.request_focus(search_id));
+        let modal_owner = self.menu.is_some()
+            || self.rename.is_some()
+            || self.delete_confirm.is_some()
+            || self.move_blocked.is_some();
+        let esc_pressed = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let drag_cancelled = esc_pressed && self.drag.is_some() && !modal_owner;
+        if drag_cancelled {
+            self.drag = None;
         }
+        self.search.begin_frame(ui, search_id, modal_owner);
 
         // Toolbar.
         let mut command = None;
@@ -403,20 +535,20 @@ impl LibraryBrowser {
         if let Some(command) = command {
             self.apply_command(command, row, out);
         }
-        self.search.sync();
-
-        if ctrl_f {
-            select_all_search_text(ui, search_id, self.search.text.chars().count());
-        }
-
-        let escape = ui.input(|input| input.key_pressed(Key::Escape));
-        if escape
-            && !modal_owner
-            && !self.search.text.trim().is_empty()
-            && !ui.memory(|memory| memory.has_focus(search_id))
-        {
-            self.search.clear();
-            self.search.sync();
+        let search_outcome = {
+            let mut locator = ModelLocator(&mut self.model);
+            self.search
+                .finish_frame(ui, &mut locator, modal_owner, drag_cancelled)
+        };
+        let frame_selected = !modal_owner
+            && !search_outcome.field_focused
+            && ui.input(|input| {
+                input.key_pressed(egui::Key::F)
+                    && !(input.modifiers.command || input.modifiers.ctrl || input.modifiers.alt)
+            });
+        if frame_selected && (self.tree_focused || self.content_focused) {
+            let mut locator = ModelLocator(&mut self.model);
+            let _ = self.search.frame_selection(&mut locator);
         }
 
         let body = ui.available_rect_before_wrap();
@@ -429,6 +561,56 @@ impl LibraryBrowser {
         let boundary = layout.boundary;
         let tree_rect = layout.tree_rect;
         let content_pane = layout.content_pane;
+
+        // The content cache is rebuilt only when its ProjectPanel key changes.
+        // Search dismissal/locate has already updated the local model above, so
+        // the target's containing folder and both reveal targets are current.
+        let (content_items, reset_scroll) = self.content.update(&self.model, &self.search);
+        let content_len = content_items.len();
+        let row_ids = self
+            .rows
+            .update(&self.model.tree, &self.model.view, &self.model.file_types);
+
+        let keyboard_owner =
+            modal_owner || search_outcome.escape_handled || search_outcome.field_focused;
+        if self.tree_focused && !keyboard_owner {
+            let outcome =
+                browser_keyboard::tree_keyboard(ui, &self.model, row_ids, &mut self.search);
+            apply_key_outcome_browser(
+                &mut self.model,
+                row.binding.id,
+                outcome,
+                &mut self.rename,
+                &mut self.delete_confirm,
+                &mut self.status_error,
+                out,
+            );
+        }
+        if self.content_focused && !keyboard_owner {
+            let outcome = browser_keyboard::content_keyboard(
+                ui,
+                &self.model,
+                content_items,
+                self.content_columns.max(1),
+                &mut self.search,
+            );
+            apply_key_outcome_browser(
+                &mut self.model,
+                row.binding.id,
+                outcome,
+                &mut self.rename,
+                &mut self.delete_confirm,
+                &mut self.status_error,
+                out,
+            );
+        }
+
+        let reveal = self.search.take_reveal(&self.model, content_items);
+        let scroll_id = reveal.tree;
+        let reveal_scroll = reveal.content;
+        let icon_size = self
+            .zoom
+            .preview_icon_size(self.model.view.content_icon_size);
 
         // Build the thumbnail resolver and the type icon table once per pass.
         let root_string = self.model.root.to_string_lossy().into_owned();
@@ -454,18 +636,18 @@ impl LibraryBrowser {
             types: &type_icons,
             thumbnails: Some(&thumbnails),
         };
-        let row_ids = self
-            .rows
-            .update(&self.model.tree, &self.model.view, &self.model.file_types);
-        let scroll_id = self
-            .scroll_to
-            .take()
-            .and_then(|path| self.model.tree.find(&path));
-        let reveal_scroll = self
-            .content_scroll_to
-            .take()
-            .and_then(|path| self.model.tree.find(&path));
-
+        let tree_editing = self
+            .rename
+            .as_ref()
+            .filter(|edit| edit.pane == Pane::Tree)
+            .and_then(|edit| self.model.tree.find(&edit.path));
+        let drag_in_flight = self.drag.is_some();
+        let tree_highlight = self
+            .drag
+            .as_ref()
+            .filter(|state| state.target_pane == Some(Pane::Tree))
+            .and_then(|state| state.target.as_ref())
+            .and_then(|path| self.model.tree.find(path));
         let mut tree_output = TreeOutput::default();
         ui.scope_builder(UiBuilder::new().max_rect(tree_rect), |ui| {
             ui.shrink_clip_rect(tree_rect);
@@ -484,11 +666,21 @@ impl LibraryBrowser {
                     )
                     .unwrap_or_else(rows::missing_row)
                 });
+            view = view.drag_active(drag_in_flight);
+            if let Some(id) = tree_highlight {
+                view = view.highlight(id).highlight_region(id);
+            }
             if let Some(id) = scroll_id {
                 view = view.scroll_to(id);
             }
+            if let Some(id) = tree_editing
+                && let Some(edit) = self.rename.as_mut()
+            {
+                view = view.editing(id, &mut edit.buffer);
+            }
             tree_output = view.show(ui);
         });
+        self.tree_focused = tree_output.focused;
 
         // Apply tree pointer actions through the same gestures the Project
         // panel uses: a click selects (Shift extends, Ctrl/Cmd toggles), a
@@ -502,13 +694,21 @@ impl LibraryBrowser {
             self.model.toggle_folder(&path);
         }
         if let Some(id) = tree_output.double_clicked {
-            if let Some(node) = self.model.tree.node(id)
-                && node.is_folder()
-            {
+            if let Some(node) = self.model.tree.node(id) {
                 let path = node.path.clone();
-                self.search.clear();
-                self.model.navigate(&path);
-                self.status_error = None;
+                if node.is_folder() {
+                    self.search.close_for_navigation();
+                    self.model.navigate(&path);
+                    self.status_error = None;
+                } else {
+                    self.status_error = None;
+                    out.push(Action::AssetLibraries(
+                        AssetLibrariesAction::OpenRequested {
+                            library: row.binding.id,
+                            path,
+                        },
+                    ));
+                }
             }
         } else if let Some(id) = tree_output.clicked
             && let Some(node) = self.model.tree.node(id)
@@ -516,34 +716,47 @@ impl LibraryBrowser {
             let modifiers = ui.input(|input| input.modifiers);
             let gesture = SelectGesture::tree_click(&self.model, &node.path, modifiers);
             gesture.apply(&mut self.model);
+            if self.search.is_active() && self.search.scope() != SearchScope::SelectedFolder {
+                self.search.close_for_navigation();
+            }
             self.status_error = None;
         }
         if let Some(id) = tree_output.secondary_clicked
             && let Some(node) = self.model.tree.node(id)
         {
             let target = node.path.clone();
-            let directory = if node.is_folder() {
-                node.path.clone()
-            } else {
-                node.path.parent().unwrap_or_default()
-            };
             if let Some(gesture) = SelectGesture::secondary_click(&self.model, Pane::Tree, &target)
             {
                 gesture.apply(&mut self.model);
+                if self.search.is_active() && self.search.scope() != SearchScope::SelectedFolder {
+                    self.search.close_for_navigation();
+                }
             }
             self.menu = Some(BrowserMenu {
-                directory,
-                target: Some(target),
+                path: target,
                 pos: tree_output.secondary_pos.unwrap_or(area_center(ui)),
                 open: true,
+                pane: Pane::Tree,
+                background: false,
             });
         }
 
         // Content pane: the shared header (breadcrumb normally, the library's
-        // two search scopes while searching), content body and grid. The
-        // content cache is rebuilt only when its ProjectPanel key changes.
-        let (content_items, reset_scroll) = self.content.update(&self.model, &self.search);
-        let content_len = content_items.len();
+        // two search scopes while searching), content body and grid.
+        let content_drag_active = drag_in_flight || tree_output.dragging;
+        let content_highlight = self
+            .drag
+            .as_ref()
+            .filter(|state| state.target_pane == Some(Pane::Content))
+            .and_then(|state| state.target.as_ref())
+            .and_then(|path| {
+                content_items.iter().copied().find(|id| {
+                    self.model
+                        .tree
+                        .node(*id)
+                        .is_some_and(|node| &node.path == path)
+                })
+            });
         let mut content_output = ContentOutput::default();
         ui.scope_builder(UiBuilder::new().max_rect(content_pane), |ui| {
             content_output = content::content(
@@ -556,15 +769,19 @@ impl LibraryBrowser {
                 content_items,
                 &root_string,
                 icons,
-                self.model.view.content_icon_size,
+                icon_size,
                 reveal_scroll,
                 reset_scroll,
                 &mut self.rename,
-                false,
-                None,
+                content_drag_active,
+                content_highlight,
                 false,
             );
         });
+        self.content_focused = content_output.focused;
+        if content_output.columns > 0 {
+            self.content_columns = content_output.columns;
+        }
 
         // A scope tab is view state; a breadcrumb is navigation and ends the
         // search, which leaves the next pass showing that folder's contents.
@@ -572,20 +789,27 @@ impl LibraryBrowser {
             self.search.set_scope(scope);
         }
         if let Some(path) = content_output.breadcrumb_clicked.clone() {
-            self.search.clear();
+            self.search.close_for_navigation();
             self.model.navigate(&path);
             self.status_error = None;
         }
-        self.search.sync();
 
         if let Some(id) = content_output.double_clicked {
-            if let Some(node) = self.model.tree.node(id)
-                && node.is_folder()
-            {
+            if let Some(node) = self.model.tree.node(id) {
                 let path = node.path.clone();
-                self.search.clear();
-                self.model.navigate(&path);
-                self.status_error = None;
+                if node.is_folder() {
+                    self.search.close_for_navigation();
+                    self.model.navigate(&path);
+                    self.status_error = None;
+                } else {
+                    self.status_error = None;
+                    out.push(Action::AssetLibraries(
+                        AssetLibrariesAction::OpenRequested {
+                            library: row.binding.id,
+                            path,
+                        },
+                    ));
+                }
             }
         } else if let Some(id) = content_output.clicked
             && let Some(node) = self.model.tree.node(id)
@@ -603,37 +827,93 @@ impl LibraryBrowser {
             && let Some(node) = self.model.tree.node(id)
         {
             let target = node.path.clone();
-            let directory = if node.is_folder() {
-                node.path.clone()
-            } else {
-                node.path.parent().unwrap_or_default()
-            };
             if let Some(gesture) =
                 SelectGesture::secondary_click(&self.model, Pane::Content, &target)
             {
                 gesture.apply(&mut self.model);
             }
             self.menu = Some(BrowserMenu {
-                directory,
-                target: Some(target),
+                path: target,
                 pos: content_output.secondary_pos.unwrap_or(area_center(ui)),
                 open: true,
+                pane: Pane::Content,
+                background: false,
             });
         }
         if content_output.background_secondary_clicked {
             self.menu = Some(BrowserMenu {
-                directory: active_directory(&self.model),
-                target: None,
+                path: active_directory(&self.model),
                 pos: content_output.secondary_pos.unwrap_or(area_center(ui)),
                 open: true,
+                pane: Pane::Content,
+                background: true,
             });
         }
 
-        // Inline naming after a create (also the only rename entry point in
-        // this slice): Enter/blur commits, Escape cancels.
-        if content_output.edit_cancelled {
+        let advance = browser_drag::advance(
+            ui,
+            &self.model,
+            style,
+            &frame.state.project.root,
+            browser_drag::PaneDrag::from_tree(&tree_output),
+            browser_drag::PaneDrag::from_content(&content_output),
+            &mut self.drag,
+        );
+        match advance {
+            DragAdvance::None => {}
+            DragAdvance::Move { paths, target } => {
+                if row.scanning {
+                    self.status_error =
+                        Some(String::from("wait for the current library scan to finish"));
+                } else {
+                    let moved: Vec<RelPath> = paths
+                        .iter()
+                        .filter_map(|path| target.child(path.name()).ok())
+                        .collect();
+                    if !moved.is_empty() {
+                        self.pending_move = Some(PendingMove {
+                            paths: moved,
+                            target: target.clone(),
+                            generation: row.generation,
+                        });
+                    }
+                    self.status_error = None;
+                    out.push(Action::AssetLibraries(
+                        AssetLibrariesAction::MoveEntriesRequested {
+                            library: row.binding.id,
+                            paths,
+                            target,
+                        },
+                    ));
+                }
+            }
+            DragAdvance::Blocked { path, target } => {
+                self.move_blocked = Some(MoveBlockedDialog {
+                    path,
+                    target,
+                    offset: Vec2::ZERO,
+                });
+            }
+            DragAdvance::DragOut {
+                paths,
+                preview_icon,
+            } => {
+                out.push(Action::AssetLibraries(
+                    AssetLibrariesAction::DragOutRequested {
+                        library: row.binding.id,
+                        paths,
+                        preview_icon,
+                    },
+                ));
+            }
+        }
+
+        // Inline naming in either pane: Enter/blur commits, Escape cancels.
+        let edit_cancelled = tree_output.edit_cancelled || content_output.edit_cancelled;
+        let edit_committed = tree_output.edit_committed || content_output.edit_committed;
+        if edit_cancelled {
             self.rename = None;
-        } else if content_output.edit_committed {
+        } else if edit_committed {
             self.commit_rename(row, out);
         }
 
@@ -673,6 +953,7 @@ impl LibraryBrowser {
             .status_error
             .as_deref()
             .or_else(|| self.rename.as_ref().and_then(|edit| edit.error.as_deref()));
+        let slider_rect = zoom_slider_rect(status_rect, boundary, style);
         browser_shell::status_text(
             ui,
             style,
@@ -681,11 +962,31 @@ impl LibraryBrowser {
             &left,
             &browser_shell::selection_label(&self.model),
             error,
-            status_rect.right() - browser_shell::STATUS_PAD,
+            slider_rect.left() - 8.0,
         );
+        {
+            let mut sink = ModelZoomSink(&mut self.model);
+            self.zoom.show(
+                ui,
+                style,
+                slider_rect,
+                "asset-libraries-browser-zoom-slider",
+                &mut sink,
+            );
+        }
 
-        self.menu(ui, row, out);
+        if let Some(state) = self.drag.as_ref() {
+            browser_drag::drag_ghost(ui, frame, &self.model, style, state);
+        }
+
+        self.menu(ui, row, &frame.state.external_launchers, out);
         self.delete_dialog(ui, frame, out);
+        browser_drag::move_blocked_dialog(
+            ui,
+            frame,
+            "asset-libraries-browser-move-blocked",
+            &mut self.move_blocked,
+        );
     }
 
     fn toolbar(&mut self, ui: &mut Ui, style: &ProjectStyle, command: &mut Option<BrowserCommand>) {
@@ -722,9 +1023,8 @@ impl LibraryBrowser {
 
         if let Some(search_rect) = toolbar::toolbar_search_rect(row, style) {
             let search_id = ui.make_persistent_id("asset-libraries-browser-search");
-            let _ = SearchField::new(search_id, &mut self.search.text, &style.search_field())
-                .placeholder("Search")
-                .show(ui, search_rect);
+            self.search
+                .show_field(ui, search_id, &style.search_field(), search_rect);
         }
     }
 
@@ -734,68 +1034,171 @@ impl LibraryBrowser {
         row: &LibraryBindingState,
         out: &mut UiOut,
     ) {
-        if row.scanning {
+        match command {
+            BrowserCommand::Create(choice) => {
+                if row.scanning {
+                    self.status_error =
+                        Some(String::from("wait for the current library scan to finish"));
+                    return;
+                }
+                self.start_create(choice, row, Pane::Content, out);
+            }
+        }
+    }
+
+    fn start_create(
+        &mut self,
+        choice: toolbar::CreateChoice,
+        row: &LibraryBindingState,
+        pane: Pane,
+        out: &mut UiOut,
+    ) {
+        let toolbar::CreateChoice {
+            parent,
+            name: default_stem,
+            kind,
+        } = choice;
+        let Some(snapshot) = row.snapshot.as_ref() else {
+            return;
+        };
+        let Some(parent_node) = self.model.tree.get(&parent) else {
+            self.status_error = Some(String::from("that folder no longer exists"));
+            return;
+        };
+        if !parent_node.is_folder() {
+            self.status_error = Some(String::from("that path is not a folder"));
+            return;
+        }
+        let name = match FileName::for_create(default_stem, kind) {
+            Ok(name) => name,
+            Err(error) => {
+                self.status_error = Some(error.message());
+                return;
+            }
+        };
+        if has_sister(&self.model.tree, &parent, &name, None) {
+            self.status_error = Some(format!("\"{name}\" already exists in this folder"));
+            return;
+        }
+        let path = parent.child_name(&name);
+        self.pending_create = Some(PendingCreate {
+            path: path.clone(),
+            generation: row.generation,
+            pane,
+        });
+        if pane == Pane::Content {
+            // Creating from the content pane leaves the search so the new row
+            // is visible to start its inline rename; a folder from a search
+            // result is opened first so the row lands on screen. A tree-row
+            // menu keeps the current view and search, like ProjectPanel.
+            self.search.close_for_navigation();
+            self.search.set_scope(SearchScope::All);
+            if self.model.view.active.as_ref() != Some(&parent) {
+                self.model.navigate(&parent);
+            }
+        }
+        self.status_error = None;
+        out.push(Action::AssetLibraries(
+            AssetLibrariesAction::CreateEntryRequested {
+                library: snapshot.manifest.id,
+                parent,
+                name,
+                kind,
+            },
+        ));
+    }
+
+    fn apply_menu_command(
+        &mut self,
+        ui: &mut Ui,
+        command: BrowserMenuCommand,
+        row: &LibraryBindingState,
+        pane: Pane,
+        background: bool,
+        out: &mut UiOut,
+    ) {
+        if row.scanning
+            && matches!(
+                &command,
+                BrowserMenuCommand::Create { .. }
+                    | BrowserMenuCommand::Rename { .. }
+                    | BrowserMenuCommand::Delete { .. }
+            )
+        {
             self.status_error = Some(String::from("wait for the current library scan to finish"));
             return;
         }
         match command {
-            BrowserCommand::Create(choice) => {
-                let toolbar::CreateChoice {
-                    parent,
-                    name: default_stem,
-                    kind,
-                } = choice;
-                let Some(snapshot) = row.snapshot.as_ref() else {
-                    return;
-                };
-                let Some(parent_node) = self.model.tree.get(&parent) else {
-                    self.status_error = Some(String::from("that folder no longer exists"));
-                    return;
-                };
-                if !parent_node.is_folder() {
-                    self.status_error = Some(String::from("that path is not a folder"));
-                    return;
-                }
-                let name = match FileName::for_create(default_stem, kind) {
-                    Ok(name) => name,
-                    Err(error) => {
-                        self.status_error = Some(error.message());
-                        return;
-                    }
-                };
-                if has_sister(&self.model.tree, &parent, &name, None) {
-                    self.status_error = Some(format!("\"{name}\" already exists in this folder"));
-                    return;
-                }
-                let path = parent.child_name(&name);
-                self.pending_create = Some(PendingCreate {
-                    path: path.clone(),
-                    generation: row.generation,
-                    pane: Pane::Content,
-                });
-                self.search.clear();
-                self.search.scope = SearchScope::All;
-                self.model.view.active = if parent.is_root() {
-                    None
+            BrowserMenuCommand::Open { targets } => {
+                if let [only] = targets.as_slice()
+                    && self.model.tree.get(only).is_some_and(Node::is_folder)
+                {
+                    self.search.close_for_navigation();
+                    let path = only.clone();
+                    self.model.navigate(&path);
+                    self.status_error = None;
                 } else {
-                    Some(parent.clone())
-                };
-                self.model.view.selection.clear();
-                self.status_error = None;
+                    for path in targets {
+                        if self
+                            .model
+                            .tree
+                            .get(&path)
+                            .is_some_and(|node| !node.is_folder())
+                        {
+                            out.push(Action::AssetLibraries(
+                                AssetLibrariesAction::OpenRequested {
+                                    library: row.binding.id,
+                                    path,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            BrowserMenuCommand::OpenWith { path, target } => {
                 out.push(Action::AssetLibraries(
-                    AssetLibrariesAction::CreateEntryRequested {
-                        library: snapshot.manifest.id,
-                        parent,
-                        name,
-                        kind,
+                    AssetLibrariesAction::OpenWithRequested {
+                        library: row.binding.id,
+                        path,
+                        target,
                     },
                 ));
             }
-            BrowserCommand::Delete { paths } => {
+            BrowserMenuCommand::OpenWithBrowse { path } => {
+                out.push(Action::AssetLibraries(
+                    AssetLibrariesAction::OpenWithBrowseRequested {
+                        library: row.binding.id,
+                        path,
+                    },
+                ));
+            }
+            BrowserMenuCommand::Create { parent, name, kind } => {
+                self.start_create(toolbar::CreateChoice { parent, name, kind }, row, pane, out)
+            }
+            BrowserMenuCommand::Rename { path } => {
+                let node = self.model.tree.get(&path).cloned();
+                if let Some(node) = node {
+                    let target_pane = if background { Pane::Tree } else { pane };
+                    if background {
+                        self.search.reveal_now(path);
+                    }
+                    self.rename = Some(RenameEdit::for_node(&node, target_pane));
+                }
+            }
+            BrowserMenuCommand::CopyPath { path } => ui.ctx().copy_text(path.to_string()),
+            BrowserMenuCommand::Reveal { path } => {
+                out.push(Action::AssetLibraries(
+                    AssetLibrariesAction::RevealRequested {
+                        library: row.binding.id,
+                        path,
+                    },
+                ));
+            }
+            BrowserMenuCommand::Delete { paths } => {
                 if !paths.is_empty() {
                     self.delete_confirm = Some(DeleteDialog {
                         paths,
-                        offset: vec2(0.0, 0.0),
+                        offset: Vec2::ZERO,
                     });
                 }
             }
@@ -865,35 +1268,31 @@ impl LibraryBrowser {
         ));
     }
 
-    fn menu(&mut self, ui: &mut Ui, row: &LibraryBindingState, out: &mut UiOut) {
+    fn menu(
+        &mut self,
+        ui: &mut Ui,
+        row: &LibraryBindingState,
+        external: &ExternalLaunchersState,
+        out: &mut UiOut,
+    ) {
         let Some(menu_state) = self.menu.as_mut() else {
             self.tag_menu.reset();
             return;
         };
-        let mut command = None;
-        let mut tag_action = None;
-        let mut open = menu_state.open;
-        let target = menu_state.target.clone();
-        let directory = menu_state.directory.clone();
+        let path = menu_state.path.clone();
         let pos = menu_state.pos;
-        let delete_targets = target
-            .as_ref()
-            .map(|target| selection_targets(&self.model, target))
-            .unwrap_or_default();
-        let tag_targets = delete_targets
-            .iter()
-            .filter(|path| {
-                self.model
-                    .tree
-                    .get(path)
-                    .is_some_and(|node| !node.is_folder())
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let all_tags = self.model.tags.index.all_tags();
-        let counts = tag_menu::selected_counts(&self.model.tags.index, &tag_targets);
-        let menu_style = MenuStyle::default();
-        let mut create_choice = None;
+        let pane = menu_state.pane;
+        let background = menu_state.background;
+        let Some(targets) = BrowserMenuTargets::resolve(&self.model, path.clone(), background)
+        else {
+            self.menu = None;
+            self.tag_menu.reset();
+            return;
+        };
+        let mut command: Option<BrowserMenuCommand> = None;
+        let mut open = menu_state.open;
+        let menu_style = browser_menu::menu_style();
+        let tag_targets = targets.tag_targets.clone();
         let _ = menu::context_menu(
             ui,
             &menu_style,
@@ -901,16 +1300,13 @@ impl LibraryBrowser {
             pos,
             &mut open,
             |ui| {
-                menu::submenu(ui, "Create", |ui| {
-                    toolbar::create_menu(
-                        ui,
-                        self.model.file_types.create_entries(),
-                        &[],
-                        &directory,
-                        &mut create_choice,
-                    );
-                });
-                if !tag_targets.is_empty() {
+                let tag_ui = |ui: &mut Ui| {
+                    if tag_targets.is_empty() {
+                        return;
+                    }
+                    let all_tags = self.model.tags.index.all_tags();
+                    let counts = tag_menu::selected_counts(&self.model.tags.index, &tag_targets);
+                    let mut tag_action = None;
                     menu::submenu(ui, "Tag", |ui| {
                         tag_action = tag_menu::contents(
                             ui,
@@ -922,32 +1318,24 @@ impl LibraryBrowser {
                             row.scanning,
                         );
                     });
-                }
-                if let Some(target) = &target
-                    && !target.is_root()
-                {
-                    menu::menu_separator(ui);
-                    if menu::menu_item(ui, "Delete").clicked() {
-                        command = Some(BrowserCommand::Delete {
-                            paths: delete_targets.clone(),
-                        });
+                    if let Some(tag_menu::TagMenuAction::Set { tag, attach }) = tag_action {
+                        out.push(Action::AssetLibraries(
+                            AssetLibrariesAction::SetTagRequested {
+                                library: row.binding.id,
+                                paths: tag_targets.clone(),
+                                tag,
+                                attach,
+                            },
+                        ));
                     }
+                };
+                if let Some(picked) =
+                    browser_menu::items(ui, &self.model, external, &targets, tag_ui)
+                {
+                    command = Some(picked);
                 }
             },
         );
-        if let Some(choice) = create_choice {
-            command = Some(BrowserCommand::Create(choice));
-        }
-        if let Some(tag_menu::TagMenuAction::Set { tag, attach }) = tag_action {
-            out.push(Action::AssetLibraries(
-                AssetLibrariesAction::SetTagRequested {
-                    library: row.binding.id,
-                    paths: tag_targets.clone(),
-                    tag,
-                    attach,
-                },
-            ));
-        }
         menu_state.open = open && command.is_none();
         if !menu_state.open {
             self.menu = None;
@@ -956,7 +1344,7 @@ impl LibraryBrowser {
         if let Some(command) = command {
             self.menu = None;
             self.tag_menu.reset();
-            self.apply_command(command, row, out);
+            self.apply_menu_command(ui, command, row, pane, background, out);
         }
     }
 
@@ -1022,12 +1410,31 @@ impl LibraryBrowser {
     }
 
     pub(crate) fn test_set_search(&mut self, text: &str) {
-        self.search.text = text.to_owned();
-        self.search.sync();
+        self.search.set_text(text);
+    }
+
+    pub(crate) fn test_search_active(&self) -> bool {
+        self.search.is_active()
+    }
+
+    pub(crate) fn test_tree_focused(&self) -> bool {
+        self.tree_focused
+    }
+
+    pub(crate) fn test_content_focused(&self) -> bool {
+        self.content_focused
+    }
+
+    pub(crate) fn test_drag_in_flight(&self) -> bool {
+        self.drag.is_some()
     }
 
     pub(crate) fn test_rename_buffer(&self) -> Option<&str> {
         self.rename.as_ref().map(|edit| edit.buffer.as_str())
+    }
+
+    pub(crate) fn test_rename_pane(&self) -> Option<Pane> {
+        self.rename.as_ref().map(|edit| edit.pane)
     }
 
     pub(crate) fn test_set_rename_buffer(&mut self, buffer: &str) {

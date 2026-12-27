@@ -142,10 +142,6 @@
     ],
     files: [
         (
-            path: "audio/.DS_Store",
-            digest: "c0adaf6364e115ed0e1c82cb3c1c155dccdd1007ab03e835b84b718fabc24d54",
-        ),
-        (
             path: "audio/bell.audio",
             digest: "5cdd1990e5f64584922ebce9ba08075e685a7eb5fb2556cc213aacb3fd208b56",
         ),
@@ -221,24 +217,24 @@
             path: "textures/brick.png",
             digest: "6b2c48dad4ff730b3e2fc946fe4fac1e09b3f33e31353f27181f5260ded3237f",
             tags: [
-                "building/test/walll",
                 "building/wall",
             ],
         ),
         (
             path: "textures/brick.png.meta",
-            digest: "b4a773f5e8013d1cae45b2ded73227746926dfe44fe9d3e899676d4f7f20b749",
+            digest: "d9178c685729e92f44335bc9eee07f5ef2e5e243f0a25b9cb6f9e963d9cbc2c3",
         ),
         (
             path: "textures/planks.png",
             digest: "7da0883eb94c5f41955bbfca7d46344a6740492e87cfd3354cfea5a6b52f4a6e",
             tags: [
                 "building/wall",
+                "test/plane",
             ],
         ),
         (
             path: "textures/planks.png.meta",
-            digest: "13f7f08e90926c8dae026a2f68cc7853013300aea0ccb1f7fec38c7a80400390",
+            digest: "0ad78a29c4999ea37979e04ec1ba77af094f3b8d23ce1eec45b6deb807652ba3",
         ),
         (
             path: "textures/props/rope.png",

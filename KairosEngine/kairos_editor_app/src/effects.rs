@@ -16,8 +16,9 @@ use kairos_editor_component::skin::SkinId;
 use kairos_editor_component::{PageSkin, PanelHost, PanelInstanceId, shared_style::SharedStyles};
 use kairos_editor_core::project::RelPath;
 use kairos_editor_core::{
-    Action, AppEffect, AssetLibrariesEffect, Effect, ExternalLaunchersEffect, LayoutEffect,
-    PanelId, ProjectAction, ProjectEffect, SharedStyleEffect, SourceSyncEffect, StyleEffect,
+    Action, AppEffect, AssetLibrariesAction, AssetLibrariesEffect, Effect, ExternalLaunchersEffect,
+    LayoutEffect, PanelId, ProjectAction, ProjectEffect, SharedStyleEffect, SourceSyncEffect,
+    StyleEffect,
 };
 use kairos_editor_docking::docker::DockState;
 use winit::window::Window;
@@ -106,7 +107,14 @@ impl<'a> EffectExecutor<'a> {
                 Vec::new()
             }
             Effect::Project(effect) => self.apply_project(effect),
-            Effect::AssetLibraries(effect) => self.apply_asset_libraries(effect),
+            Effect::AssetLibraries(effect) => match effect {
+                AssetLibrariesEffect::DragOut {
+                    content_root,
+                    paths,
+                    preview_icon,
+                } => self.apply_asset_libraries_drag_out(&content_root, paths, preview_icon),
+                effect => self.apply_asset_libraries(effect),
+            },
             Effect::ExternalLaunchers(effect) => self.apply_external_launchers(effect),
             Effect::Style(effect) => {
                 self.apply_style(effect, ctx);
@@ -165,14 +173,38 @@ impl<'a> EffectExecutor<'a> {
         paths: Vec<RelPath>,
         preview_icon: Option<PathBuf>,
     ) -> Vec<Action> {
+        self.start_drag_out(root, paths, preview_icon, |message| {
+            Action::Project(ProjectAction::Failed { message })
+        })
+    }
+
+    /// The Library Browser's drag-out: same native session, but a failure is
+    /// reported to the Asset Libraries panel's notice rather than the Project
+    /// status bar.
+    fn apply_asset_libraries_drag_out(
+        &mut self,
+        root: &Path,
+        paths: Vec<RelPath>,
+        preview_icon: Option<PathBuf>,
+    ) -> Vec<Action> {
+        self.start_drag_out(root, paths, preview_icon, |message| {
+            Action::AssetLibraries(AssetLibrariesAction::Failed { message })
+        })
+    }
+
+    fn start_drag_out(
+        &mut self,
+        root: &Path,
+        paths: Vec<RelPath>,
+        preview_icon: Option<PathBuf>,
+        failure: impl FnOnce(String) -> Action,
+    ) -> Vec<Action> {
         *self.pointer_release = true;
 
         let Some(window) = self.window else {
-            return vec![Action::Project(ProjectAction::Failed {
-                message: String::from(
-                    "dragging files out of the editor needs the editor window, which is not available",
-                ),
-            })];
+            return vec![failure(String::from(
+                "dragging files out of the editor needs the editor window, which is not available",
+            ))];
         };
 
         let files: Vec<PathBuf> = paths.iter().map(|path| root.join(path.as_str())).collect();
@@ -186,11 +218,11 @@ impl<'a> EffectExecutor<'a> {
             Err(error) => {
                 kairos_log::warn!(
                     target: "kairos_editor",
-                    "project drag-out: cannot start the drag session: {error}"
+                    "drag-out: cannot start the drag session: {error}"
                 );
-                vec![Action::Project(ProjectAction::Failed {
-                    message: format!("cannot drag files out of the editor: {error}"),
-                })]
+                vec![failure(format!(
+                    "cannot drag files out of the editor: {error}"
+                ))]
             }
         }
     }

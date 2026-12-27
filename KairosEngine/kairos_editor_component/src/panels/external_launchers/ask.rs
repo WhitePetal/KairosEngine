@@ -91,7 +91,13 @@ pub fn show(ctx: &Context, frame: &Frame, out: &mut UiOut) {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
             title_strip(ui, &style);
-            body(ui, &style, pending.path.name(), &candidates, &mut choice);
+            body(
+                ui,
+                &style,
+                pending.file.path().name(),
+                &candidates,
+                &mut choice,
+            );
         });
 
     // Escape is the keyboard's Cancel. A backdrop click is not an answer: the
@@ -208,7 +214,7 @@ mod tests {
         DetectedApp, DetectedAppKind, LauncherProgram, PendingAsk,
     };
     use kairos_editor_core::project::RelPath;
-    use kairos_editor_core::{EditorState, LauncherKey, ResolvedTarget};
+    use kairos_editor_core::{EditorState, LauncherKey, OpenFileRef, ResolvedTarget};
 
     struct EmptyHost;
 
@@ -231,7 +237,9 @@ mod tests {
         state.external_launchers.detected = vec![cursor()];
         state.external_launchers.pending_ask = Some(PendingAsk {
             key: LauncherKey::Unknown,
-            path: RelPath::parse("res/notes.unknown").expect("test path"),
+            file: OpenFileRef::Project {
+                path: RelPath::parse("res/notes.unknown").expect("test path"),
+            },
         });
         state
     }

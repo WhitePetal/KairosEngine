@@ -2268,8 +2268,13 @@ mod tests {
         let runs = painted_texts(&output);
 
         // The held block is not painted in place any more: its band appears
-        // once, under the pointer.
-        let bands: Vec<&PaintedText> = runs.iter().filter(|run| run.text == "Element 0").collect();
+        // once, under the pointer. Ignore the monospace list's own Element 0
+        // band below the proportional list.
+        let monospace_top = harness.rect_of(list_band(key, "monospace.0")).top();
+        let bands: Vec<&PaintedText> = runs
+            .iter()
+            .filter(|run| run.text == "Element 0" && run.rect.center().y < monospace_top)
+            .collect();
         assert_eq!(
             bands.len(),
             1,

@@ -11,8 +11,19 @@
                 path: "Preferences/Fonts/Inter-Medium.otf",
                 priority: Push,
             ),
+            (
+                name: "NotoSansSC",
+                path: "Preferences/Fonts/NotoSansSC-Regular.ttf",
+                priority: Push,
+            ),
         ],
-        monospace: [],
+        monospace: [
+            (
+                name: "NotoSansSC",
+                path: "Preferences/Fonts/NotoSansSC-Regular.ttf",
+                priority: Push,
+            ),
+        ],
     ),
     light: (
         proportional: [
@@ -26,7 +37,18 @@
                 path: "Preferences/Fonts/Inter-Medium.otf",
                 priority: Push,
             ),
+            (
+                name: "NotoSansSC",
+                path: "Preferences/Fonts/NotoSansSC-Regular.ttf",
+                priority: Push,
+            ),
         ],
-        monospace: [],
+        monospace: [
+            (
+                name: "NotoSansSC",
+                path: "Preferences/Fonts/NotoSansSC-Regular.ttf",
+                priority: Push,
+            ),
+        ],
     ),
 )

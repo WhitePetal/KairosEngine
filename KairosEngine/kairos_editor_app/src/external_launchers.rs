@@ -40,7 +40,7 @@ use std::time::Instant;
 use kairos_editor_core::project::FileTypeRegistry;
 use kairos_editor_core::{
     Action, BrowseTarget, DetectedApp, ExternalLaunchersAction, ExternalLaunchersEffect,
-    InstallRelease, LauncherSettings, MissingPrograms, ProjectAction,
+    InstallRelease, LauncherSettings, MissingPrograms, OpenFileRef, ProjectAction,
 };
 
 use settings::SettingsWriter;
@@ -475,8 +475,8 @@ impl ExternalLaunchersService {
                 BrowseTarget::Ask => vec![Action::ExternalLaunchers(
                     ExternalLaunchersAction::AskBrowseCompleted { program },
                 )],
-                BrowseTarget::OpenWith(path) => vec![Action::ExternalLaunchers(
-                    ExternalLaunchersAction::OpenWithBrowseCompleted { path, program },
+                BrowseTarget::OpenWith(file) => vec![Action::ExternalLaunchers(
+                    ExternalLaunchersAction::OpenWithBrowseCompleted { file, program },
                 )],
                 BrowseTarget::InstallLocation { .. } => {
                     unreachable!("the install-location picker returned before choose_program")
@@ -489,8 +489,13 @@ impl ExternalLaunchersService {
             // surface that should carry its picker error. The panel-level
             // picker keeps using the External Launchers error line as before.
             Err(message) => match target {
-                BrowseTarget::OpenWith(_) => {
+                BrowseTarget::OpenWith(OpenFileRef::Project { .. }) => {
                     vec![Action::Project(ProjectAction::Failed { message })]
+                }
+                BrowseTarget::OpenWith(OpenFileRef::Library { .. }) => {
+                    vec![Action::AssetLibraries(
+                        kairos_editor_core::AssetLibrariesAction::Failed { message },
+                    )]
                 }
                 BrowseTarget::InstallLocation { .. } => {
                     unreachable!("the install-location picker returned before choose_program")

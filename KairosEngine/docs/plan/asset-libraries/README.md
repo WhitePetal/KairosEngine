@@ -809,7 +809,54 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
 - 单击树行选中并更新当前目录（文件 → 父目录），双击文件夹导航/清空搜索；
   Content 中单击只改选择。Ctrl/Cmd-click 与 Shift-click 走和 ProjectPanel 相同的
   选择手势（树行用可见行范围，Content 按自己的可见顺序）。文件双击打开、任意重命名、
-  拖拽移动与键盘导航仍不在本轮。
+  拖拽移动与文件外部打开仍待后续轮次；键盘导航、缩放和双栏 reveal 已在 2026-12-27
+  Round 2 与 ProjectPanel 共享（见下）。
+
+2026-12-27 搜索定位与交互共享修订：ProjectPanel 与 Library Browser 的搜索生命周期
+统一由 `project::SearchSession` 持有，查询文本/范围/解析缓存和 pending reveal 不再
+各自复制一份可变状态。搜索框聚焦时 `Esc` 按 Unity 语义一次清空并结束编辑；搜索中
+选中结果后退出搜索（Esc / × / 删空查询）会按 anchor 优先规则定位选中项——展开祖先、
+把 active 切到其父目录（文件夹结果也是父目录）、保留整组选择，并在下一帧同时滚动
+Tree 和 Content。`F = Frame selected` 也走同一条路径；`Selected folder` 范围在树行
+点击时保持搜索，其他范围清搜索并导航。`LocateSink` 区分“用户退出搜索必须定位”与
+“显式导航直接清搜索”，防止 Browser 再次漏掉定位。完整交互矩阵与分轮计划见
+[browser-parity.md](../project-panel/browser-parity.md)。
+
+2026-12-27 Round 2：Library Browser 接入共享的键盘、reveal 与缩放类型。
+`project::browser_keyboard` 为树和内容网格提供同一套方向键/Home/End/Shift 扩展/Ctrl+A/
+Enter/F2/Delete/Esc 语义，两个 Panel 只负责把 `BrowserKeyOutcome` 适配到各自的
+action/local state；`project::browser_reveal` 把选择/搜索/键盘/重命名后的滚动定位统一为
+“一条路径 → Tree + Content 两个滚动目标”，并按“当前状态立即 reveal / 等 action 落地
+下一帧 reveal”区分；`project::browser_zoom` 统一状态栏缩放条几何、拖动本地预览、单击/
+拖拽提交一次和双击复位，ProjectPanel 写回 core action，Browser 直接写本地 synthetic view。
+键盘 F2 现在也支持树行的行内重命名取消/提交；文件 Enter/双击外部打开与右键菜单仍待
+Round 3。
+
+2026-12-27 Round 3：右键菜单与外部打开收口。`project::browser_menu` 定义共享的
+`BrowserMenuCommand` / `BrowserMenuTargets`，Open、Open With（含 Choose program…）、
+Create、Tag、Rename、Copy Path、Reveal、Delete 的顺序、可用性和选择范围只在共享模块
+计算一次，ProjectPanel 与 Library Browser 各自只写命令适配；Browser 现已补齐文件
+Open / Open With / Reveal / Copy Path、任意非根行 Rename（树与内容网格）、文件双击与
+Enter 打开。core 用 `OpenFileRef::{Project, Library{library, path}}` 统一启动器解析：
+Project 与 Library 文件走同一个 `effective_launcher`、Ask 队列和 `Open With` picker，
+库文件按绑定的 library root + snapshot `content_root` 解析真实绝对路径，由
+`AssetLibrariesEffect::{Open, Reveal}` 交给宿主；打开失败进入 Asset Libraries notice
+而非 Project 状态栏。已覆盖 core 路由测试、Browser 菜单/双击/Enter/Rename/Copy Path
+测试和宿主失败归类测试。
+
+2026-12-27 Round 4：拖拽移动与 OS 拖出收口。`project::browser_drag` 统一两栏的
+拖拽负载（选中项顶层路径）、最近文件夹 drop、内容网格只接受文件夹、跨栏
+target 解析、ghost 内容、`DragAdvance` 输出、Cannot Move 冲突弹窗和 OS 拖出预览
+图标；ProjectPanel 与 Library Browser 只把同一个 `DragAdvance` 映射到
+`ProjectAction` / `AssetLibrariesAction`。Library 新增
+`LibraryFileOperation::Move(Move)`：reducer 用当前 snapshot 建树后调用共享
+`plan_move`，把类型保证的 `Move` 交给宿主现有的 `FsOpKind::Move`（`.meta` 随行、
+索引重写、完成后 fresh scan），名字冲突/自嵌套在请求前按与 ProjectPanel 相同的
+文案拒绝。Browser 现可从树或内容网格拖拽移动、跨栏投放、Escape 取消、冲突弹窗，
+移动完成后像 ProjectPanel 一样保留整组移动项的选择并 reveal 目标目录。拖出窗口时
+发出带真实 content-root 路径与预览图标的 `DragOutRequested`；宿主
+`AssetLibrariesEffect::DragOut` 由拥有窗口的 `EffectExecutor` 走与 ProjectPanel
+相同的原生拖放会话，失败进入 Asset Libraries notice。
 
 2026-12-25 反馈修订：浏览器外面套一层 `browser_group_*` 的深色圆角 frame（1 px
 outline + 3 px inset），把 toolbar、header、两栏和 status bar 收成一个视觉 group；

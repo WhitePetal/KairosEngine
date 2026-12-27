@@ -19,13 +19,20 @@
 //! operation is refused before it can spawn a second worker on the same content
 //! root and `kairos.library.index`.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use kairos_editor_asset_library::{
     BindingScope, LibraryBinding, LibraryId, LibrarySnapshot, LibrarySource,
 };
 
-use crate::project::{CreateKind, FileName, FileTypeRegistry, RelPath, TagPath};
+use crate::external_launchers::{
+    BrowseTarget, ExternalLaunchersEffect, OpenFileRef, ResolvedTarget,
+};
+use crate::project::{
+    CreateKind, FileName, FileTypeRegistry, Move, MovePlan, MoveRefusal, NodeKind, OpenIntent,
+    ProjectTree, RelPath, ScanEntry, TagPath, plan_move,
+};
 use crate::{EditorState, Effect};
 
 /// The Asset Libraries slice of [`EditorState`](crate::EditorState).
@@ -120,6 +127,12 @@ pub enum LibraryFileOperation {
     Rename { path: RelPath, name: FileName },
     /// Move entries and their sidecars to the OS recycle bin.
     Delete { paths: Vec<RelPath> },
+    /// Move entries below one directory, keeping their names and sidecars.
+    ///
+    /// The [`Move`] is the normalized plan produced by `plan_move` over the
+    /// current snapshot tree; it is the only constructor, so the host receives
+    /// a validated move rather than a raw path pair.
+    Move(Move),
     /// Add one Tag to, or remove it from, every named file's `.meta`.
     SetTag {
         paths: Vec<RelPath>,
@@ -203,6 +216,34 @@ pub enum AssetLibrariesAction {
         tag: TagPath,
         attach: bool,
     },
+    /// The user asked to open one real library file with its effective
+    /// launcher. The browser never touches the OS; the reducer resolves the
+    /// file family and answers with host work or a pending chooser question.
+    OpenRequested { library: LibraryId, path: RelPath },
+    /// Open one library file with a chosen target, this time only.
+    OpenWithRequested {
+        library: LibraryId,
+        path: RelPath,
+        target: ResolvedTarget,
+    },
+    /// The native picker behind `Open With -> Choose program…` for a library
+    /// file.
+    OpenWithBrowseRequested { library: LibraryId, path: RelPath },
+    /// Show one library file in the OS file manager.
+    RevealRequested { library: LibraryId, path: RelPath },
+    /// The user dropped entries onto a folder in this local library.
+    MoveEntriesRequested {
+        library: LibraryId,
+        paths: Vec<RelPath>,
+        target: RelPath,
+    },
+    /// The user dragged entries out of the editor window: hand them to the OS
+    /// so another application can accept the drop.
+    DragOutRequested {
+        library: LibraryId,
+        paths: Vec<RelPath>,
+        preview_icon: Option<PathBuf>,
+    },
     /// A file operation failed before a fresh snapshot could be installed.
     FileOperationFailed {
         library: LibraryId,
@@ -252,6 +293,26 @@ pub enum AssetLibrariesEffect {
         operation: LibraryFileOperation,
         /// The file-type table's sidecar extensions ("meta").
         companions: Vec<&'static str>,
+    },
+    /// Open one real file under the library's content root with a resolved
+    /// target. The reducer already decided document vs import and whether the
+    /// file exists in the current snapshot.
+    Open {
+        content_root: PathBuf,
+        path: RelPath,
+        target: ResolvedTarget,
+        intent: OpenIntent,
+    },
+    /// Show one real library entry in the OS file manager.
+    Reveal {
+        content_root: PathBuf,
+        path: RelPath,
+    },
+    /// Start a native OS drag session with real files under `content_root`.
+    DragOut {
+        content_root: PathBuf,
+        paths: Vec<RelPath>,
+        preview_icon: Option<PathBuf>,
     },
 }
 
@@ -573,6 +634,70 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 LibraryFileOperation::SetTag { paths, tag, attach },
             );
         }
+        AssetLibrariesAction::OpenRequested { library, path } => {
+            return crate::reduce::open_file_request(
+                state,
+                OpenFileRef::Library { library, path },
+                None,
+            );
+        }
+        AssetLibrariesAction::OpenWithRequested {
+            library,
+            path,
+            target,
+        } => {
+            return crate::reduce::open_file_request(
+                state,
+                OpenFileRef::Library { library, path },
+                Some(target),
+            );
+        }
+        AssetLibrariesAction::OpenWithBrowseRequested { library, path } => {
+            if snapshot_has_file(state, library, &path) {
+                return vec![Effect::ExternalLaunchers(ExternalLaunchersEffect::Browse {
+                    target: BrowseTarget::OpenWith(OpenFileRef::Library { library, path }),
+                })];
+            }
+            return effects;
+        }
+        AssetLibrariesAction::RevealRequested { library, path } => {
+            if snapshot_has_entry(state, library, &path)
+                && let Some(content_root) = local_content_root(state, library)
+            {
+                effects.push(Effect::AssetLibraries(AssetLibrariesEffect::Reveal {
+                    content_root,
+                    path,
+                }));
+            }
+            return effects;
+        }
+        AssetLibrariesAction::MoveEntriesRequested {
+            library,
+            paths,
+            target,
+        } => {
+            return move_entries_requested(libraries, root, file_types, library, paths, target);
+        }
+        AssetLibrariesAction::DragOutRequested {
+            library,
+            paths,
+            preview_icon,
+        } => {
+            let paths: Vec<RelPath> = paths
+                .into_iter()
+                .filter(|path| snapshot_has_entry(state, library, path))
+                .collect();
+            if !paths.is_empty()
+                && let Some(content_root) = local_content_root(state, library)
+            {
+                effects.push(Effect::AssetLibraries(AssetLibrariesEffect::DragOut {
+                    content_root,
+                    paths,
+                    preview_icon,
+                }));
+            }
+            return effects;
+        }
         AssetLibrariesAction::FileOperationFailed {
             library,
             generation,
@@ -593,6 +718,189 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
         }
     }
     effects
+}
+
+/// Absolute content root of a bound local library's current snapshot.
+///
+/// The binding's path is relative to the project unless absolute; the content
+/// root is always relative to the library root. Returns `None` for Git sources
+/// (not part of this slice) and for rows without a snapshot.
+pub(crate) fn local_content_root(state: &EditorState, library: LibraryId) -> Option<PathBuf> {
+    let row = state.asset_libraries.library(library)?;
+    let snapshot = row.snapshot.as_ref()?;
+    let LibrarySource::Local { path } = &row.binding.source else {
+        return None;
+    };
+    let library_root = if path.is_absolute() {
+        path.clone()
+    } else {
+        state.project.root.join(path)
+    };
+    Some(library_root.join(snapshot.manifest.content_root.as_path()))
+}
+
+/// Whether `path` names a file in the library's current snapshot.
+pub(crate) fn snapshot_has_file(state: &EditorState, library: LibraryId, path: &RelPath) -> bool {
+    local_content_root(state, library).is_some()
+        && state
+            .asset_libraries
+            .library(library)
+            .and_then(|row| row.snapshot.as_ref())
+            .is_some_and(|snapshot| {
+                snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.path.as_str() == path.as_str())
+            })
+}
+
+/// Whether `path` names a file or directory in the library's current snapshot.
+pub(crate) fn snapshot_has_entry(state: &EditorState, library: LibraryId, path: &RelPath) -> bool {
+    local_content_root(state, library).is_some()
+        && state
+            .asset_libraries
+            .library(library)
+            .and_then(|row| row.snapshot.as_ref())
+            .is_some_and(|snapshot| {
+                snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.path.as_str() == path.as_str())
+                    || snapshot
+                        .directories
+                        .iter()
+                        .any(|directory| directory.as_str() == path.as_str())
+                    || path.is_root()
+            })
+}
+
+/// Move entries inside one library after planning against its current snapshot.
+///
+/// The browser already planned the drop for its highlight and dialog; this is
+/// the reducer's own guard against stale state and the place that turns the
+/// plan into [`LibraryFileOperation::Move`]. The [`Move`] type proves the
+/// normalized source list and destination for the snapshot used here.
+fn move_entries_requested(
+    libraries: &mut AssetLibrariesState,
+    root: PathBuf,
+    file_types: FileTypeRegistry,
+    library: LibraryId,
+    paths: Vec<RelPath>,
+    target: RelPath,
+) -> Vec<Effect> {
+    libraries.notice = None;
+    let Some(index) = libraries
+        .libraries
+        .iter()
+        .position(|state| state.binding.id == library)
+    else {
+        libraries.notice = Some(format!("Asset Library {library} is no longer bound"));
+        return Vec::new();
+    };
+    if libraries.libraries[index].scanning {
+        libraries.notice = Some(String::from(
+            "this Asset Library is already scanning; wait for that scan to finish",
+        ));
+        return Vec::new();
+    }
+    if libraries.libraries[index].snapshot.is_none() {
+        libraries.notice = Some(String::from(
+            "this Asset Library has no snapshot to browse yet; refresh it first",
+        ));
+        return Vec::new();
+    }
+    if !matches!(
+        libraries.libraries[index].binding.source,
+        LibrarySource::Local { .. }
+    ) {
+        libraries.notice = Some(String::from(
+            "only local Asset Libraries can be edited in this version",
+        ));
+        return Vec::new();
+    }
+    let plan = {
+        let snapshot = libraries.libraries[index]
+            .snapshot
+            .as_ref()
+            .expect("snapshot checked above");
+        let tree = snapshot_tree(snapshot);
+        plan_move(&tree, &paths, &target)
+    };
+    match plan {
+        MovePlan::Ready(plan) => request_file_operation(
+            libraries,
+            root,
+            file_types,
+            library,
+            LibraryFileOperation::Move(plan),
+        ),
+        MovePlan::NoChange => Vec::new(),
+        MovePlan::Refused(MoveRefusal::IntoItself(path)) => {
+            libraries.notice = Some(format!(
+                "Asset Library file operation: \"{}\" cannot be moved into itself",
+                path.name()
+            ));
+            Vec::new()
+        }
+        MovePlan::Refused(MoveRefusal::NameTaken(path)) => {
+            let target_label = if target.is_root() {
+                libraries.libraries[index]
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.manifest.name.clone())
+                    .unwrap_or_else(|| target.to_string())
+            } else {
+                target.to_string()
+            };
+            libraries.notice = Some(format!(
+                "Asset Library file operation: \"{}\" already exists in {target_label}",
+                path.name()
+            ));
+            Vec::new()
+        }
+    }
+}
+
+/// A plain tree over the snapshot so the panel and reducer plan moves with the
+/// same `plan_move` rules the Project panel uses.
+fn snapshot_tree(snapshot: &LibrarySnapshot) -> ProjectTree {
+    let mut directories = BTreeSet::new();
+    let mut entries = Vec::new();
+    let mut add_ancestors = |path: &RelPath| {
+        let mut cursor = Some(path.clone());
+        while let Some(path) = cursor {
+            if path.is_root() {
+                break;
+            }
+            if !directories.insert(path.clone()) {
+                break;
+            }
+            cursor = path.parent();
+        }
+    };
+    for path in &snapshot.directories {
+        if let Ok(path) = RelPath::parse(path.as_str()) {
+            add_ancestors(&path);
+        }
+    }
+    for file in &snapshot.files {
+        if let Ok(path) = RelPath::parse(file.path.as_str()) {
+            if let Some(parent) = path.parent() {
+                add_ancestors(&parent);
+            }
+            entries.push(ScanEntry {
+                path,
+                kind: NodeKind::File,
+            });
+        }
+    }
+    entries.extend(directories.into_iter().map(|path| ScanEntry {
+        path,
+        kind: NodeKind::Folder,
+    }));
+    let mut tree = ProjectTree::default();
+    tree.assemble(&entries, &[], false);
+    tree
 }
 
 /// Validate one browser-originated file operation against the snapshot the UI
@@ -643,6 +951,10 @@ fn validate_file_operation(
                 }
             }
         }
+        // Every `Move` comes from `plan_move` over a tree built from this same
+        // snapshot, so the normalized paths, destination and collision rules
+        // were already checked. Rebuilding the plan here would add nothing.
+        LibraryFileOperation::Move(_) => {}
         LibraryFileOperation::SetTag { paths, .. } => {
             if paths.is_empty() {
                 return Err(String::from("there is nothing selected to tag"));
@@ -1580,5 +1892,339 @@ mod tests {
             state.asset_libraries.notice.as_deref(),
             Some("cannot move file to the recycle bin")
         );
+    }
+
+    fn state_with_relative_library() -> (EditorState, LibraryId, PathBuf) {
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: LibraryBinding::local(id, "libraries/harbor-kit"),
+                snapshot: snapshot_with_material(id),
+            },
+        );
+        let content_root = PathBuf::from("/project")
+            .join("libraries/harbor-kit")
+            .join("assets");
+        (state, id, content_root)
+    }
+
+    fn snapshot_with_extra_file(id: LibraryId, path: &str) -> LibrarySnapshot {
+        let mut snapshot = snapshot_with_material(id);
+        snapshot.files.push(LibraryFile {
+            path: LibraryPath::parse(path).unwrap(),
+            digest: FileDigest::from_digest([9; 32]),
+            tags: Vec::new(),
+        });
+        snapshot
+    }
+
+    #[test]
+    fn opening_a_library_file_uses_its_content_root_and_launcher_policy() {
+        let (mut state, id, content_root) = state_with_relative_library();
+        let path = RelPath::parse("materials/brick.mat").unwrap();
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::OpenRequested {
+                library: id,
+                path: path.clone(),
+            },
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AssetLibraries(AssetLibrariesEffect::Open {
+                content_root: content_root.clone(),
+                path,
+                target: ResolvedTarget::SystemDefault,
+                intent: OpenIntent::Open,
+            })]
+        );
+
+        let program = crate::LauncherProgram::new("My Editor", "/opt/editor");
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::OpenWithRequested {
+                library: id,
+                path: RelPath::parse("materials/brick.mat").unwrap(),
+                target: ResolvedTarget::Program(program.clone()),
+            },
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AssetLibraries(AssetLibrariesEffect::Open {
+                content_root,
+                path: RelPath::parse("materials/brick.mat").unwrap(),
+                target: ResolvedTarget::Program(program),
+                intent: OpenIntent::Open,
+            })]
+        );
+    }
+
+    #[test]
+    fn a_library_ask_queues_and_resolves_to_the_library_open_effect() {
+        let (mut state, id, content_root) = state_with_relative_library();
+        let path = RelPath::parse("notes.xyz").unwrap();
+        let generation = state.asset_libraries.libraries[0].generation;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot_with_extra_file(id, "notes.xyz")),
+            },
+        );
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::OpenRequested {
+                library: id,
+                path: path.clone(),
+            },
+        );
+        assert!(effects.is_empty(), "the chooser answers the open");
+        assert_eq!(
+            state
+                .external_launchers
+                .pending_ask
+                .as_ref()
+                .map(|pending| &pending.file),
+            Some(&OpenFileRef::Library {
+                library: id,
+                path: path.clone(),
+            })
+        );
+
+        let effects = crate::reduce::reduce(
+            &mut state,
+            crate::Action::ExternalLaunchers(crate::ExternalLaunchersAction::AskResolved {
+                target: ResolvedTarget::SystemDefault,
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AssetLibraries(AssetLibrariesEffect::Open {
+                content_root,
+                path,
+                target: ResolvedTarget::SystemDefault,
+                intent: OpenIntent::Open,
+            })]
+        );
+        assert_eq!(state.external_launchers.pending_ask, None);
+    }
+
+    #[test]
+    fn library_open_with_browse_and_picker_completion_share_the_file_ref() {
+        let (mut state, id, content_root) = state_with_relative_library();
+        let path = RelPath::parse("materials/brick.mat").unwrap();
+        let file = OpenFileRef::Library {
+            library: id,
+            path: path.clone(),
+        };
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::OpenWithBrowseRequested {
+                library: id,
+                path: path.clone(),
+            },
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::ExternalLaunchers(ExternalLaunchersEffect::Browse {
+                target: BrowseTarget::OpenWith(file.clone()),
+            })]
+        );
+
+        let program = crate::LauncherProgram::new("My Editor", "/opt/editor");
+        let effects = crate::reduce::reduce(
+            &mut state,
+            crate::Action::ExternalLaunchers(
+                crate::ExternalLaunchersAction::OpenWithBrowseCompleted {
+                    file,
+                    program: program.clone(),
+                },
+            ),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AssetLibraries(AssetLibrariesEffect::Open {
+                content_root,
+                path,
+                target: ResolvedTarget::Program(program),
+                intent: OpenIntent::Open,
+            })]
+        );
+
+        // Folders and missing paths never reach the picker/open effect.
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::OpenWithBrowseRequested {
+                library: id,
+                path: RelPath::parse("materials").unwrap(),
+            },
+        );
+        assert!(effects.is_empty());
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::OpenRequested {
+                library: id,
+                path: RelPath::parse("materials/missing.mat").unwrap(),
+            },
+        );
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn revealing_a_library_entry_targets_its_content_root() {
+        let (mut state, id, content_root) = state_with_relative_library();
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RevealRequested {
+                library: id,
+                path: RelPath::parse("materials/brick.mat").unwrap(),
+            },
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AssetLibraries(AssetLibrariesEffect::Reveal {
+                content_root: content_root.clone(),
+                path: RelPath::parse("materials/brick.mat").unwrap(),
+            })]
+        );
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RevealRequested {
+                library: id,
+                path: RelPath::parse("materials").unwrap(),
+            },
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AssetLibraries(AssetLibrariesEffect::Reveal {
+                content_root,
+                path: RelPath::parse("materials").unwrap(),
+            })],
+            "a directory row is revealable too"
+        );
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::RevealRequested {
+                library: id,
+                path: RelPath::parse("materials/missing.mat").unwrap(),
+            },
+        );
+        assert!(effects.is_empty(), "a stale path never reaches the host");
+    }
+
+    #[test]
+    fn moving_a_library_entry_plans_against_the_snapshot_and_uses_the_edit_gate() {
+        let (mut state, id, _) = state_with_relative_library();
+        let path = RelPath::parse("materials/brick.mat").unwrap();
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::MoveEntriesRequested {
+                library: id,
+                paths: vec![path.clone()],
+                target: RelPath::default(),
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::ApplyFileOperation {
+            operation: LibraryFileOperation::Move(plan),
+            generation,
+            ..
+        }) = &effects[0]
+        else {
+            panic!("expected a library move effect: {effects:?}");
+        };
+        assert_eq!(plan.from(), &[path]);
+        assert_eq!(plan.to(), &RelPath::default());
+        assert!(state.asset_libraries.libraries[0].scanning);
+        assert_eq!(state.asset_libraries.libraries[0].generation, *generation);
+
+        // While the move's scan is in flight a second move is refused.
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::MoveEntriesRequested {
+                library: id,
+                paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
+                target: RelPath::default(),
+            },
+        );
+        assert!(effects.is_empty());
+        assert!(state.asset_libraries.notice.is_some());
+    }
+
+    #[test]
+    fn a_library_move_with_a_taken_name_is_refused_before_the_host() {
+        let (mut state, id, _) = state_with_relative_library();
+        let generation = state.asset_libraries.libraries[0].generation;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot_with_extra_file(id, "brick.mat")),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::MoveEntriesRequested {
+                library: id,
+                paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
+                target: RelPath::default(),
+            },
+        );
+        assert!(effects.is_empty());
+        assert!(
+            state
+                .asset_libraries
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("already exists")),
+            "{:?}",
+            state.asset_libraries.notice
+        );
+        assert!(!state.asset_libraries.libraries[0].scanning);
+    }
+
+    #[test]
+    fn dragging_library_entries_out_resolves_real_paths_under_the_content_root() {
+        let (mut state, id, content_root) = state_with_relative_library();
+        let valid = RelPath::parse("materials/brick.mat").unwrap();
+        let preview = PathBuf::from("icon.png");
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::DragOutRequested {
+                library: id,
+                paths: vec![
+                    valid.clone(),
+                    RelPath::parse("materials/missing.mat").unwrap(),
+                ],
+                preview_icon: Some(preview.clone()),
+            },
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::AssetLibraries(AssetLibrariesEffect::DragOut {
+                content_root,
+                paths: vec![valid],
+                preview_icon: Some(preview),
+            })]
+        );
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::DragOutRequested {
+                library: id,
+                paths: vec![RelPath::parse("materials/missing.mat").unwrap()],
+                preview_icon: None,
+            },
+        );
+        assert!(effects.is_empty(), "a stale payload never reaches the host");
     }
 }

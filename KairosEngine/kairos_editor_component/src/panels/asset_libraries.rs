@@ -1182,6 +1182,8 @@ fn scope_label(scope: BindingScope) -> &'static str {
 mod tests {
     use super::*;
     use crate::frame::HostView;
+    use crate::panels::project::browser_shell::BrowserLayout;
+    use crate::panels::project::browser_zoom::zoom_slider_rect;
     use crate::panels::project::toolbar;
     use crate::shared_style::SharedStyles;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, vec2};
@@ -1190,7 +1192,7 @@ mod tests {
         LibraryFile, LibraryId, LibraryManifest, LibraryPath, LibraryRevision, LibrarySnapshot,
         LibrarySource,
     };
-    use kairos_editor_core::project::{CreateKind, FileName, RelPath};
+    use kairos_editor_core::project::{CONTENT_ICON_DEFAULT, CreateKind, FileName, RelPath};
     use kairos_editor_core::{EditorState, LibraryBindingState, reduce};
     use kairos_editor_widgets::style::Style;
 
@@ -1474,6 +1476,25 @@ mod tests {
             self.out.take()
         }
 
+        fn double_click_at(&mut self, center: Pos2) -> Vec<Action> {
+            self.frame(vec![Event::PointerMoved(center)]);
+            for _ in 0..2 {
+                self.frame(vec![Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }]);
+                self.frame(vec![Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            self.out.take()
+        }
+
         fn click_with(&mut self, center: Pos2, modifiers: Modifiers) -> Vec<Action> {
             self.frame(vec![
                 Event::ModifiersChanged(modifiers),
@@ -1509,6 +1530,26 @@ mod tests {
             self.click_at(center)
         }
 
+        fn key(&mut self, key: egui::Key) -> Vec<Action> {
+            self.key_with(key, Modifiers::NONE)
+        }
+
+        fn key_with(&mut self, key: egui::Key, modifiers: Modifiers) -> Vec<Action> {
+            let _ = self.frame(vec![
+                Event::ModifiersChanged(modifiers),
+                Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ]);
+            let actions = self.out.take();
+            let _ = self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+            actions
+        }
+
         fn click_text(&mut self, label: &str) -> Vec<Action> {
             let output = self.frame(Vec::new());
             let center = text_rects(&output)
@@ -1518,6 +1559,95 @@ mod tests {
                 .1
                 .center();
             self.click_at(center)
+        }
+
+        fn click_text_output(&mut self, label: &str) -> egui::FullOutput {
+            let output = self.frame(Vec::new());
+            let center = text_rects(&output)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("no painted text {label:?}"))
+                .1
+                .center();
+            self.frame(vec![Event::PointerMoved(center)]);
+            self.frame(vec![Event::PointerButton {
+                pos: center,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            self.frame(vec![Event::PointerButton {
+                pos: center,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }])
+        }
+
+        fn double_click_text(&mut self, label: &str) -> Vec<Action> {
+            let output = self.frame(Vec::new());
+            let center = text_rects(&output)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("no painted text {label:?}"))
+                .1
+                .center();
+            self.double_click_at(center)
+        }
+
+        /// Click the lowest painted run with `label`: the search field repeats
+        /// the query above the content results, so tests targeting a result
+        /// must click the pane body, not the toolbar text.
+        fn click_result_text(&mut self, label: &str) -> Vec<Action> {
+            let output = self.frame(Vec::new());
+            let center = text_rects(&output)
+                .into_iter()
+                .filter(|(text, _)| text == label)
+                .max_by(|left, right| left.1.top().total_cmp(&right.1.top()))
+                .unwrap_or_else(|| panic!("no painted result text {label:?}"))
+                .1
+                .center();
+            self.click_at(center)
+        }
+
+        /// Click the rightmost painted run with `label`: content panes sit to
+        /// the right of the tree.
+        fn click_content_text(&mut self, label: &str) -> Vec<Action> {
+            let output = self.frame(Vec::new());
+            let center = text_rects(&output)
+                .into_iter()
+                .filter(|(text, _)| text == label)
+                .max_by(|left, right| left.1.center().x.total_cmp(&right.1.center().x))
+                .unwrap_or_else(|| panic!("no painted text {label:?}"))
+                .1
+                .center();
+            self.click_at(center)
+        }
+
+        /// The leftmost painted run with `label`: tree rows are painted before
+        /// the content pane.
+        fn text_center_leftmost(&mut self, label: &str) -> Pos2 {
+            let output = self.frame(Vec::new());
+            text_rects(&output)
+                .into_iter()
+                .filter(|(text, _)| text == label)
+                .min_by(|left, right| left.1.center().x.total_cmp(&right.1.center().x))
+                .unwrap_or_else(|| panic!("no painted text {label:?}"))
+                .1
+                .center()
+        }
+
+        /// The rightmost painted run with `label`: content cells sit right of
+        /// the tree.
+        fn text_center_rightmost(&mut self, label: &str) -> Pos2 {
+            let output = self.frame(Vec::new());
+            text_rects(&output)
+                .into_iter()
+                .filter(|(text, _)| text == label)
+                .max_by(|left, right| left.1.center().x.total_cmp(&right.1.center().x))
+                .unwrap_or_else(|| panic!("no painted text {label:?}"))
+                .1
+                .center()
         }
 
         fn secondary_click_at(&mut self, center: Pos2) -> Vec<Action> {
@@ -1569,6 +1699,19 @@ mod tests {
             let row =
                 Rect::from_min_size(inner.min, vec2(inner.width(), project_style.toolbar_height));
             toolbar::toolbar_create_rect(row, &project_style)
+        }
+
+        fn browser_zoom_slider_rect(&mut self) -> Rect {
+            let group = self.browser_group_rect();
+            let style = self.panel.style.clone();
+            let inner =
+                group.shrink(style.browser_group_padding + style.browser_group_border_width);
+            let project_style = ProjectStyle::dark();
+            let row =
+                Rect::from_min_size(inner.min, vec2(inner.width(), project_style.toolbar_height));
+            let body = Rect::from_min_max(pos2(inner.left(), row.bottom()), inner.max);
+            let layout = BrowserLayout::new(body, &project_style, 0.28);
+            zoom_slider_rect(layout.status_rect, layout.boundary, &project_style)
         }
 
         fn open_add_menu(&mut self) {
@@ -2548,6 +2691,318 @@ mod tests {
     }
 
     #[test]
+    fn browser_search_exit_locates_the_selected_result_in_both_panes() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_search("iron");
+        let actions = harness.click_result_text("iron");
+        assert!(actions.is_empty(), "selection stays inside the browser");
+        assert!(harness.panel.browser.test_search_active());
+
+        let actions = harness.key(egui::Key::Escape);
+        assert!(
+            actions.is_empty(),
+            "the browser locates its local model, not a project action: {actions:?}"
+        );
+        assert!(!harness.panel.browser.test_search_active());
+        let view = harness.panel.browser.test_view();
+        assert_eq!(
+            view.active,
+            Some(RelPath::parse("materials").unwrap()),
+            "the selected result's containing folder becomes active"
+        );
+        assert!(
+            view.expanded
+                .contains(&RelPath::parse("materials").unwrap()),
+            "the ancestor folder is expanded"
+        );
+        assert_eq!(
+            view.selection,
+            [RelPath::parse("materials/iron.mat").unwrap()]
+                .into_iter()
+                .collect(),
+            "the selection survives leaving search"
+        );
+        assert_eq!(
+            view.anchor,
+            Some(RelPath::parse("materials/iron.mat").unwrap())
+        );
+        let _ = harness.frame(Vec::new());
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "iron"),
+            "the located result is visible again: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn browser_search_exit_scrolls_both_panes_to_the_selected_result() {
+        let (mut state, id) = state_with_library();
+        let mut snapshot = snapshot(id, "Harbor Kit");
+        snapshot.revision = LibraryRevision::new("tall-tree-scroll");
+        snapshot.directories = vec![
+            LibraryPath::parse("deep").unwrap(),
+            LibraryPath::parse("deep/targetdir").unwrap(),
+        ];
+        let mut files = vec![library_file("deep/targetdir/zzz_target.txt", 1)];
+        for index in 0..90 {
+            files.push(library_file(
+                &format!("deep/targetdir/item_{index:02}.txt"),
+                2,
+            ));
+        }
+        snapshot.files = files;
+        state.asset_libraries.libraries[0].snapshot = Some(snapshot);
+
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_search("zzz_target");
+        let _ = harness.click_result_text("zzz_target");
+        let _ = harness.key(egui::Key::Escape);
+        assert_eq!(
+            harness.panel.browser.test_view().active,
+            Some(RelPath::parse("deep/targetdir").unwrap())
+        );
+
+        let group = harness.browser_group_rect();
+        let panel_style = harness.panel.style.clone();
+        let inner = group
+            .shrink(panel_style.browser_group_padding + panel_style.browser_group_border_width);
+        let boundary = inner.left() + inner.width() * 0.28;
+        let _ = harness.frame(Vec::new());
+        harness.time += 5.0;
+        let _ = harness.frame(Vec::new());
+        let output = harness.frame(Vec::new());
+        let painted: Vec<Rect> = text_rects(&output)
+            .into_iter()
+            .filter(|(text, _)| text == "zzz_target")
+            .map(|(_, rect)| rect)
+            .collect();
+        assert!(
+            painted
+                .iter()
+                .any(|rect| rect.center().x < boundary && rect.bottom() < harness.screen.y),
+            "the tree scrolled the selected row into view: {painted:?}"
+        );
+        assert!(
+            painted
+                .iter()
+                .any(|rect| rect.center().x > boundary && rect.bottom() < harness.screen.y),
+            "the content grid scrolled the selected cell into view: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn browser_frame_selected_exits_search_and_locates_the_result() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_search("iron");
+        let _ = harness.click_result_text("iron");
+        assert!(harness.panel.browser.test_search_active());
+
+        let actions = harness.key(egui::Key::F);
+        assert!(actions.is_empty());
+        assert!(!harness.panel.browser.test_search_active());
+        assert_eq!(
+            harness.panel.browser.test_view().active,
+            Some(RelPath::parse("materials").unwrap())
+        );
+    }
+
+    #[test]
+    fn browser_tree_click_closes_whole_library_search_but_not_selected_folder() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_search("iron");
+        let _ = harness.frame(Vec::new());
+        let actions = harness.click_text("materials");
+        assert!(actions.is_empty());
+        assert!(
+            !harness.panel.browser.test_search_active(),
+            "Whole library closes the search on a tree pick"
+        );
+        assert_eq!(
+            harness.panel.browser.test_view().active,
+            Some(RelPath::parse("materials").unwrap())
+        );
+
+        harness.panel.browser.test_set_search("iron");
+        let _ = harness.frame(Vec::new());
+        let _ = harness.click_text("Selected folder");
+        let _ = harness.click_text("shaders");
+        assert!(
+            harness.panel.browser.test_search_active(),
+            "Selected folder keeps the search active and follows the tree pick"
+        );
+    }
+
+    #[test]
+    fn browser_tree_keyboard_navigates_selects_and_navigates() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        let _ = harness.click_text("materials");
+        assert!(harness.panel.browser.test_tree_focused());
+
+        let _ = harness.key(egui::Key::ArrowDown);
+        assert_eq!(
+            harness.panel.browser.test_view().anchor,
+            Some(RelPath::parse("shaders").unwrap()),
+            "ArrowDown moves the tree selection to the next visible row"
+        );
+        let _ = harness.key(egui::Key::Home);
+        assert!(
+            harness
+                .panel
+                .browser
+                .test_view()
+                .selection
+                .contains(&RelPath::parse("materials").unwrap())
+        );
+        let _ = harness.key_with(egui::Key::ArrowDown, Modifiers::SHIFT);
+        assert_eq!(
+            harness.panel.browser.test_view().selection.len(),
+            2,
+            "Shift+Arrow extends the visible tree range"
+        );
+        let _ = harness.key_with(egui::Key::A, Modifiers::CTRL);
+        assert_eq!(harness.panel.browser.test_view().selection.len(), 2);
+        let _ = harness.key(egui::Key::Escape);
+        assert!(harness.panel.browser.test_view().selection.is_empty());
+
+        let _ = harness.key(egui::Key::Home);
+        let _ = harness.key(egui::Key::Enter);
+        let view = harness.panel.browser.test_view();
+        assert_eq!(
+            view.active,
+            Some(RelPath::parse("materials").unwrap()),
+            "Enter navigates into the selected tree folder"
+        );
+        assert!(
+            view.expanded
+                .contains(&RelPath::parse("materials").unwrap())
+        );
+    }
+
+    #[test]
+    fn browser_content_keyboard_moves_in_grid_and_navigates_folders() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.click_text("brick");
+        assert!(harness.panel.browser.test_content_focused());
+
+        let _ = harness.key(egui::Key::ArrowRight);
+        assert!(
+            harness
+                .panel
+                .browser
+                .test_view()
+                .selection
+                .contains(&RelPath::parse("materials/iron.mat").unwrap()),
+            "ArrowRight moves to the next content cell"
+        );
+        let _ = harness.key_with(egui::Key::A, Modifiers::CTRL);
+        assert_eq!(harness.panel.browser.test_view().selection.len(), 2);
+        let _ = harness.key(egui::Key::Escape);
+        assert!(harness.panel.browser.test_view().selection.is_empty());
+
+        let _ = harness.key(egui::Key::ArrowDown);
+        let view = harness.panel.browser.test_view();
+        assert_eq!(
+            view.selection,
+            [RelPath::parse("materials/brick.mat").unwrap()]
+                .into_iter()
+                .collect(),
+            "with no current cell the first arrow lands on the first cell"
+        );
+        let _ = harness.key_with(egui::Key::ArrowRight, Modifiers::SHIFT);
+        assert_eq!(
+            harness.panel.browser.test_view().selection.len(),
+            2,
+            "Shift+Arrow extends over the content grid's visible order"
+        );
+
+        harness.panel.browser.test_set_active("");
+        let _ = harness.frame(Vec::new());
+        let _ = harness.click_content_text("materials");
+        let _ = harness.key(egui::Key::Enter);
+        assert_eq!(
+            harness.panel.browser.test_view().active,
+            Some(RelPath::parse("materials").unwrap()),
+            "Enter on a content folder navigates into it"
+        );
+    }
+
+    #[test]
+    fn browser_keyboard_opens_rename_and_delete_for_the_selection() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.click_text("brick");
+
+        let _ = harness.key(egui::Key::F2);
+        assert_eq!(harness.panel.browser.test_rename_buffer(), Some("brick"));
+        let _ = harness.key(egui::Key::Escape);
+        assert_eq!(harness.panel.browser.test_rename_buffer(), None);
+
+        let _ = harness.click_text("brick");
+        let _ = harness.key(egui::Key::Delete);
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Delete Asset Library Entry"),
+            "Delete opens the shared confirmation dialog: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn browser_tree_f2_opens_and_cancels_inline_rename() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        let _ = harness.click_text("materials");
+        let _ = harness.key(egui::Key::F2);
+        assert_eq!(
+            harness.panel.browser.test_rename_buffer(),
+            Some("materials")
+        );
+        let _ = harness.key(egui::Key::Escape);
+        assert_eq!(
+            harness.panel.browser.test_rename_buffer(),
+            None,
+            "tree-row inline rename cancels through the shared TreeView edit lifecycle"
+        );
+    }
+
+    #[test]
+    fn browser_zoom_slider_changes_grid_and_double_click_resets() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        let slider = harness.browser_zoom_slider_rect();
+        let _ = harness.click_at(pos2(slider.left() + 1.0, slider.center().y));
+        assert_eq!(
+            harness.panel.browser.test_view().content_icon_size,
+            0.0,
+            "the far left of the slider selects list mode"
+        );
+
+        let _ = harness.click_at(pos2(slider.right() - 1.0, slider.center().y));
+        let size = harness.panel.browser.test_view().content_icon_size;
+        assert!(
+            size > 90.0,
+            "the right edge commits a large grid size: {size}"
+        );
+
+        // Let egui's previous click streak age out before the double click.
+        harness.time += 1.0;
+        let _ = harness.double_click_at(slider.center());
+        assert!(
+            (harness.panel.browser.test_view().content_icon_size - CONTENT_ICON_DEFAULT).abs()
+                < 0.001,
+            "double-click resets the browser's grid size"
+        );
+    }
+
+    #[test]
     fn browser_tags_come_from_the_selected_snapshot_for_search_and_editing() {
         let (mut state, id) = state_with_browser_library();
         let snapshot = state.asset_libraries.libraries[0]
@@ -2770,6 +3225,399 @@ mod tests {
                     paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
                 }
             )]
+        );
+    }
+
+    #[test]
+    fn browser_file_context_menu_offers_all_shared_commands_and_opens_library_files() {
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let actions = harness.secondary_click_text("brick");
+        assert!(
+            actions.is_empty(),
+            "opening the browser menu emits no action: {actions:?}"
+        );
+        harness.time += 2.0;
+        let texts = harness.texts();
+        for label in [
+            "Open",
+            "Open With",
+            "Create",
+            "Tag",
+            "Rename",
+            "Copy Path",
+            "Reveal",
+            "Delete",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the browser file menu is missing {label}: {texts:?}"
+            );
+        }
+
+        let actions = harness.click_text("Open");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::OpenRequested {
+                    library: id,
+                    path: RelPath::parse("materials/brick.mat").unwrap(),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn browser_open_with_browse_and_reveal_emit_library_file_actions() {
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let path = RelPath::parse("materials/brick.mat").unwrap();
+
+        harness.time += 1.0;
+        let _ = harness.secondary_click_text("brick");
+        harness.time += 2.0;
+        let _ = harness.click_text("Open With");
+        harness.time += 2.0;
+        let actions = harness.click_text("System default");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::OpenWithRequested {
+                    library: id,
+                    path: path.clone(),
+                    target: kairos_editor_core::ResolvedTarget::SystemDefault,
+                }
+            )]
+        );
+
+        harness.time += 1.0;
+        let _ = harness.secondary_click_text("brick");
+        harness.time += 2.0;
+        let _ = harness.click_text("Open With");
+        harness.time += 2.0;
+        let actions = harness.click_text("Choose program…");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::OpenWithBrowseRequested {
+                    library: id,
+                    path: path.clone(),
+                }
+            )]
+        );
+
+        harness.time += 1.0;
+        let _ = harness.secondary_click_text("brick");
+        harness.time += 2.0;
+        let actions = harness.click_text("Reveal");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::RevealRequested { library: id, path }
+            )]
+        );
+    }
+
+    #[test]
+    fn browser_context_menu_renames_and_copies_the_library_relative_path() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+
+        let _ = harness.secondary_click_text("brick");
+        harness.time += 2.0;
+        let actions = harness.click_text("Rename");
+        assert!(actions.is_empty(), "Rename is panel-local state");
+        assert_eq!(
+            harness.panel.browser.test_rename_buffer(),
+            Some("brick"),
+            "a file's inline rename edits its stem and keeps the extension"
+        );
+        let _ = harness.key(egui::Key::Escape);
+        assert_eq!(harness.panel.browser.test_rename_buffer(), None);
+
+        harness.time += 1.0;
+        let _ = harness.secondary_click_text("brick");
+        harness.time += 2.0;
+        let output = harness.click_text_output("Copy Path");
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    egui::OutputCommand::CopyText(text) if text == "materials/brick.mat"
+                )),
+            "Copy Path writes the content-relative library path: {:?}",
+            output.platform_output.commands
+        );
+    }
+
+    #[test]
+    fn browser_double_click_and_enter_open_library_files() {
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let expected = Action::AssetLibraries(AssetLibrariesAction::OpenRequested {
+            library: id,
+            path: RelPath::parse("materials/brick.mat").unwrap(),
+        });
+
+        let actions = harness.double_click_text("brick");
+        assert!(
+            actions.contains(&expected),
+            "double-clicking a file asks the host to open it: {actions:?}"
+        );
+
+        harness.time += 1.0;
+        let _ = harness.click_content_text("brick");
+        let actions = harness.key(egui::Key::Enter);
+        assert_eq!(
+            actions,
+            vec![expected],
+            "Enter on the selected content file is the same open request"
+        );
+    }
+
+    #[test]
+    fn browser_drag_moves_content_and_tree_entries_across_panes() {
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let brick = harness.text_center_rightmost("brick");
+        let shaders = harness.text_center_leftmost("shaders");
+        let actions = harness.drag_pointer(brick, shaders);
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::MoveEntriesRequested {
+                    library: id,
+                    paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
+                    target: RelPath::parse("shaders").unwrap(),
+                }
+            )],
+            "a content cell dropped on a tree folder is one library move"
+        );
+
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("");
+        let _ = harness.frame(Vec::new());
+        let shaders = harness.text_center_leftmost("shaders");
+        let materials = harness.text_center_rightmost("materials");
+        let actions = harness.drag_pointer(shaders, materials);
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::MoveEntriesRequested {
+                    library: id,
+                    paths: vec![RelPath::parse("shaders").unwrap()],
+                    target: RelPath::parse("materials").unwrap(),
+                }
+            )],
+            "a tree folder dropped on a content folder is one library move"
+        );
+    }
+
+    #[test]
+    fn browser_move_onto_a_taken_name_opens_the_shared_blocked_dialog() {
+        let (mut state, _) = state_with_browser_library();
+        state.asset_libraries.libraries[0]
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .directories
+            .push(LibraryPath::parse("shaders/materials").unwrap());
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("");
+        let _ = harness.frame(Vec::new());
+        let materials = harness.text_center_leftmost("materials");
+        let shaders = harness.text_center_rightmost("shaders");
+        let actions = harness.drag_pointer(materials, shaders);
+        assert!(
+            actions.is_empty(),
+            "a blocked move asks the host for nothing"
+        );
+        harness.time += 2.0;
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text == "Cannot Move"),
+            "the shared blocked dialog is shown: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("already exists")),
+            "the dialog names the collision: {texts:?}"
+        );
+        let actions = harness.click_text("OK");
+        assert!(actions.is_empty());
+        let texts = harness.texts();
+        assert!(!texts.iter().any(|text| text == "Cannot Move"));
+    }
+
+    #[test]
+    fn browser_move_selects_and_reveals_the_destination_after_rescan() {
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let brick = harness.text_center_rightmost("brick");
+        let shaders = harness.text_center_leftmost("shaders");
+        let actions = harness.drag_pointer(brick, shaders);
+        assert_eq!(actions.len(), 1);
+        let _ = reduce(&mut harness.state, actions.into_iter().next().unwrap());
+        let generation = harness.state.asset_libraries.libraries[0].generation;
+        let mut snapshot = harness.state.asset_libraries.libraries[0]
+            .snapshot
+            .clone()
+            .unwrap();
+        snapshot.files.retain(|file| {
+            file.path.as_str() != "materials/brick.mat"
+                && file.path.as_str() != "materials/brick.mat.meta"
+        });
+        snapshot.files.push(library_file("shaders/brick.mat", 1));
+        snapshot
+            .files
+            .push(library_file("shaders/brick.mat.meta", 6));
+        snapshot.revision = LibraryRevision::new("moved-brick");
+        let _ = harness.frame(Vec::new());
+        let _ = reduce(
+            &mut harness.state,
+            Action::AssetLibraries(AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot),
+            }),
+        );
+        let _ = harness.frame(Vec::new());
+        let view = harness.panel.browser.test_view();
+        let moved = RelPath::parse("shaders/brick.mat").unwrap();
+        assert_eq!(view.active, Some(RelPath::parse("shaders").unwrap()));
+        assert_eq!(view.anchor, Some(moved.clone()));
+        assert_eq!(view.selection.len(), 1);
+        assert!(view.selection.contains(&moved));
+    }
+
+    #[test]
+    fn browser_escape_cancels_a_drag_without_moving() {
+        let (state, _) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let brick = harness.text_center_rightmost("brick");
+        let shaders = harness.text_center_leftmost("shaders");
+        let _ = harness.frame(vec![Event::PointerMoved(brick)]);
+        let _ = harness.frame(vec![Event::PointerButton {
+            pos: brick,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        let _ = harness.frame(vec![Event::PointerMoved(shaders)]);
+        assert!(
+            harness.panel.browser.test_drag_in_flight(),
+            "the drag is in flight before Escape"
+        );
+        let _ = harness.frame(vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(!harness.panel.browser.test_drag_in_flight());
+        let _ = harness.frame(vec![Event::PointerButton {
+            pos: shaders,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(
+            harness.out.take().is_empty(),
+            "the release after Escape must not become a move"
+        );
+    }
+
+    #[test]
+    fn browser_dragging_out_of_the_window_emits_a_library_drag_out_with_its_preview() {
+        let (state, id) = state_with_browser_library();
+        let root = state.project.root.clone();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let brick = harness.text_center_rightmost("brick");
+        let actions = harness.drag_pointer(brick, pos2(2000.0, 100.0));
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::DragOutRequested {
+                    library: id,
+                    paths: vec![RelPath::parse("materials/brick.mat").unwrap()],
+                    preview_icon: Some(
+                        root.join("Preferences/Textures/project/types/material.png")
+                    ),
+                }
+            )],
+        );
+        assert!(!harness.panel.browser.test_drag_in_flight());
+    }
+
+    #[test]
+    fn browser_tree_context_create_arms_the_rename_in_the_tree_pane() {
+        let (state, id) = state_with_browser_library();
+        let mut harness = Harness::new(state);
+        harness.panel.browser.test_set_active("materials");
+        let _ = harness.frame(Vec::new());
+        let _ = harness.secondary_click_text("shaders");
+        harness.time += 2.0;
+        let _ = harness.click_text("Create");
+        harness.time += 2.0;
+        let actions = harness.click_text("Folder");
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::CreateEntryRequested {
+                    library: id,
+                    parent: RelPath::parse("shaders").unwrap(),
+                    name: FileName::parse("New Folder").unwrap(),
+                    kind: CreateKind::Folder,
+                }
+            )]
+        );
+        let _ = reduce(&mut harness.state, actions.into_iter().next().unwrap());
+        let generation = harness.state.asset_libraries.libraries[0].generation;
+        let mut snapshot = harness.state.asset_libraries.libraries[0]
+            .snapshot
+            .clone()
+            .unwrap();
+        snapshot
+            .directories
+            .push(LibraryPath::parse("shaders/New Folder").unwrap());
+        let _ = harness.frame(Vec::new());
+        let _ = reduce(
+            &mut harness.state,
+            Action::AssetLibraries(AssetLibrariesAction::Scanned {
+                library: id,
+                generation,
+                result: Ok(snapshot),
+            }),
+        );
+        let _ = harness.frame(Vec::new());
+        assert_eq!(
+            harness.panel.browser.test_rename_buffer(),
+            Some("New Folder")
+        );
+        assert_eq!(
+            harness.panel.browser.test_rename_pane(),
+            Some(crate::panels::project::Pane::Tree)
         );
     }
 }

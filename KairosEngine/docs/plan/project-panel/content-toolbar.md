@@ -83,12 +83,13 @@ ProjectPanel 顶部不再出现这四个文字按钮。`ProjectAction::CollapseA
 ### 2.1 搜索
 
 - **入口**：Toolbar 搜索框。`Ctrl/Cmd+F` 聚焦并全选；输入即搜（无去抖、无索引）；
-  `Esc` 两段：搜索框聚焦时，有文字 → 清空搜索并保持焦点，为空 → 释放焦点；
-  搜索激活但焦点在左树/内容网格（例如刚点完一个结果）时，第一次 `Esc` 清搜索并**保留**
-  树/网格的键盘焦点，第二次 `Esc` 才清选择（树与网格的 key filter 都锁住 `Esc`，面板
-  自己处理该键）。点 `×` → 清空并保持焦点。
+  `Esc` 按 Unity 搜索框语义一次清空并结束编辑（不再有“先清空保持编辑、再释放焦点”的
+  两段式）；搜索激活但焦点在左树/内容网格（例如刚点完一个结果）时，Kairos 仍允许
+  `Esc` 清搜索并保留树/网格焦点，下一次 `Esc` 由树/网格清选择（树与网格的 key filter
+  都锁住 `Esc`，面板自己处理该键）。点 `×` → 清空并保持焦点。
 - **结果位置**：Content 区平铺显示（Unity 行为），**不**过滤左树；左树保持完整。
-  搜索中单击树行仍更新 `active` / 选中；`Selected folder` 范围跟随 `view.active`。
+  搜索中单击树行：`All` / `In Assets` / `In Library` 清空搜索并按树行选中/导航（不定位
+  旧搜索结果）；`Selected folder` 保持搜索。`Selected folder` 范围始终跟随 `view.active`。
 - **范围**（`SearchScope`，默认 `Assets`，对应计划 D2 的 `In Assets`）：
   - `All` — 整个工程，含 `Library`（所有目录）。
   - `Assets` — 所有非系统目录（`!tree.is_under_system`），即默认。
@@ -96,6 +97,8 @@ ProjectPanel 顶部不再出现这四个文字按钮。`ProjectAction::CollapseA
   - `SelectedFolder` — `view.active`（选中的文件/文件夹所在目录；没有选中时为根）之下的子树。
     搜索中选中结果用 `SelectContent`（不改 `active`），因此范围不会因点选结果而漂移；
     在左树改选目录/双击面包屑则范围自然跟随 `active`。
+  - `All includes Library` 与 `In Library` 是 Kairos 对本地 `Library/` 系统目录的扩展；
+    Unity/Tuanjie 的经典范围是 All / In Packages / In Assets / Selected folder。
 - **语法**（`kairos_editor_core::project::search`，纯函数、表驱动测试）：
   - 空白分隔，逐词 AND；`-` 前缀 = 排除（`-t:meta` / `-p:tmp` / `-readme`）。
   - 裸词：名字子串（大小写不敏感）；含 `/` 时改为相对路径子串。
@@ -120,11 +123,15 @@ ProjectPanel 顶部不再出现这四个文字按钮。`ProjectAction::CollapseA
   与 `Select` 同样的 Replace / Toggle 规则，但**从不改 `active`**；Shift 区间由面板在
   自己的可见顺序上展开成路径列表后以 Replace 发送（内容视图的顺序面板才知道）。
   `Select` 保持原语义（树单击仍更新 `active`）。
-- **退出搜索定位**：搜索中选中结果后取消搜索（`Esc` 失去焦点时由面板清空、搜索框聚焦时
-  `Esc`、点 `×` 或把查询删空）时，若仍有选中结果，面板发出 `ProjectAction::Locate`：
+- **退出搜索定位**：搜索中选中结果后取消搜索（搜索框聚焦时一次 `Esc` 清空并结束编辑、
+  `Esc` 失去焦点时由面板清空、点 `×` 或把查询删空）时，若仍有选中结果，面板发出
+  `ProjectAction::Locate`：
   展开其折叠的祖先目录、把 `active` 切到其所在目录（文件与文件夹都以父目录为所在目录，
   使选中项本身在 Content 里保持选中可见），保留整组选择并把 anchor 跟到定位项；随后
   Tree 和 Content 都滚动到该行/格子。没有选中结果则只恢复原来目录视图。
+  `F`（**Frame selected**，Unity/Tuanjie 手册快捷键）同样退出搜索并定位当前活动选中项；
+  显式导航（双击文件夹结果、点面包屑、Create、非 Selected folder 的树行点击）直接清空
+  搜索并去新目标，不定位旧选区。
 
 ### 2.2 Content 网格 / 列表与缩放
 

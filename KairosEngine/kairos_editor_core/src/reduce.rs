@@ -24,6 +24,13 @@ mod style;
 
 use crate::{Action, EditorState, Effect};
 
+/// Open one project or Asset Library file through the shared launcher policy.
+///
+/// Sibling reducers (the Asset Libraries slice) call this instead of carrying
+/// their own copy of effective-launcher resolution, ask queueing and host
+/// effect construction.
+pub(crate) use project::open_file_request;
+
 pub fn reduce(state: &mut EditorState, action: Action) -> Vec<Effect> {
     match action {
         Action::Layout(action) => layout::reduce(state, action),
