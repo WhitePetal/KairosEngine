@@ -347,6 +347,19 @@ impl PublishPlan {
     }
 }
 
+/// The default commit/message text for a reviewed publish plan.
+///
+/// Local directories ignore it; Git publishes use it as the commit subject
+/// unless the user supplied their own message.
+pub fn default_publish_message(plan: &PublishPlan) -> String {
+    format!(
+        "Publish to {}: {} added, {} updated",
+        plan.library_name,
+        plan.new_count(),
+        plan.update_count()
+    )
+}
+
 /// Resolves one publish from a target snapshot and current project facts.
 ///
 /// The returned plan is deterministic for the same inputs. It never writes the

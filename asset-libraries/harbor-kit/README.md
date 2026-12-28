@@ -6,8 +6,11 @@ diagnostics and cache invalidation).
 
 Its public remote twin is
 [WhitePetal/Kairos-Harbor-Kit](https://github.com/WhitePetal/Kairos-Harbor-Kit),
-used to exercise the editor's Git source without cloning content into the
-project. The remote twin has its own manifest `LibraryId`, so both samples can
+and the team GitLab has a private twin at
+[baiaoxiang/Kairos-Harbor-Kit](https://git.17zjh.com/baiaoxiang/Kairos-Harbor-Kit)
+(LibraryId `655fd670-62d9-4bc9-b380-0aa7b9684d61`), used to exercise the
+editor's Git source, Update and Publish without cloning content into the
+project. Each remote twin has its own manifest `LibraryId`, so all samples can
 be bound in the same project.
 
 It lives at the repository root in `asset-libraries/harbor-kit/`, beside the
@@ -73,23 +76,26 @@ current project's `res/` assets.
   importing, the dialog shows a progress bar for the fetched/staged files;
   name collisions are automatically numbered (`brick 1.mat`, `brick 2.mat`)
   in the project without renaming anything in the Library.
-- **Update (M4, implemented for local libraries):** import `materials/brick.mat`,
+- **Update (M4, implemented for local and Git libraries):** import `materials/brick.mat`,
   then use **Check for Updates…** on Harbor Kit. Change `textures/brick.png` (or a texture setting in its
   `.meta`), rebuild the index, Refresh. `textures/brick.png`'s `EntryDigest`
   changes while `materials/brick.mat`'s stays the same (it only references the
   texture by GUID). Changing `materials/brick.mat` content changes the
   material digest itself. The update dialog offers fast-forward for clean entries
   and requires **Take Library / Keep Local / Save Local Copy + Take Library** when
-  both sides changed. Local edits can be pushed back with **Publish to Asset
+  both sides changed. Git libraries use the same dialog; their content is read
+  from the pinned commit. Local edits can be pushed back with **Publish to Asset
   Library…** from the Project panel; published library files are stripped of
-  `project.library` provenance and the index is regenerated.
+  `project.library` provenance and the index is regenerated. A Git branch
+  binding creates and fast-forward pushes a commit; tag/commit bindings are
+  read-only.
 - **Diagnostics (tolerant scan):** delete or corrupt a referenced file (or its
   `.meta`), point a material's `shader` at a GUID that is not present, add an
   unknown `asset_type`, or copy a `.meta` to introduce a duplicate GUID.
   Expect the related entries to become not importable with a path-scoped
   diagnostic; other entries remain usable. Rebuild the index after the
   exercise.
-- **Publish (M4):** a local library is writable; use it as the destination of
+- **Publish (M4):** a local library and a Git branch binding are writable; use one as the destination of
   a publish plan from the Project panel's **Publish to Asset Library…** menu.
   Preview shows the closure and the project→library path mapping; publishing
   regenerates this directory's index and advances the project's `.meta` base.

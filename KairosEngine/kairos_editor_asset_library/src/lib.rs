@@ -62,7 +62,7 @@ pub use manifest::{
 pub use manifest::{LibraryPath, LibraryPathError};
 pub use publish::{
     PublishAssetFacts, PublishBlocker, PublishDisposition, PublishEntryPlan, PublishFamilyFacts,
-    PublishFilePlan, PublishPlan, PublishProjectFacts, plan_publish,
+    PublishFilePlan, PublishPlan, PublishProjectFacts, default_publish_message, plan_publish,
 };
 pub use remote::snapshot_from_index;
 pub use update::{

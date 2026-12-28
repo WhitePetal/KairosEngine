@@ -391,8 +391,9 @@ impl AssetLibrariesService {
                 binding,
                 snapshot,
                 plan,
+                message,
             } => {
-                self.spawn_execute_publish(request, root, binding, snapshot, plan);
+                self.spawn_execute_publish(request, root, binding, snapshot, plan, message);
                 Vec::new()
             }
             AssetLibrariesEffect::ChooseImportDestination {
@@ -812,12 +813,18 @@ impl AssetLibrariesService {
         snapshot: LibrarySnapshot,
     ) {
         let contracts = self.contracts.clone();
+        let git = self.git.clone();
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name(String::from("asset-library-update-plan"))
             .spawn(move || {
-                let result =
-                    update::plan_update_for_project(&root, &binding, &snapshot, &contracts);
+                let result = update::plan_update_for_project(
+                    &root,
+                    &binding,
+                    &snapshot,
+                    &contracts,
+                    git.as_ref(),
+                );
                 let _ = sender.send(AssetLibrariesAction::UpdatePlanLoaded { request, result });
             });
         match spawned {
@@ -850,13 +857,21 @@ impl AssetLibrariesService {
         choices: Vec<(kairos_editor_asset_library::AssetGuid, UpdateChoice)>,
     ) {
         let contracts = self.contracts.clone();
+        let git = self.git.clone();
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name(String::from("asset-library-update-execute"))
             .spawn(move || {
                 let choices: BTreeMap<_, _> = choices.into_iter().collect();
-                let result =
-                    update::execute_update(&root, &binding, &snapshot, &plan, &choices, &contracts);
+                let result = update::execute_update(
+                    &root,
+                    &binding,
+                    &snapshot,
+                    &plan,
+                    &choices,
+                    &contracts,
+                    git.as_ref(),
+                );
                 let _ = sender.send(AssetLibrariesAction::UpdateCompleted { request, result });
             });
         match spawned {
@@ -885,23 +900,26 @@ impl AssetLibrariesService {
         &mut self,
         request: u64,
         root: PathBuf,
-        _binding: LibraryBinding,
+        binding: LibraryBinding,
         snapshot: LibrarySnapshot,
         paths: Vec<kairos_editor_core::project::RelPath>,
         destination: kairos_editor_asset_library::ImportDestination,
     ) {
         let contracts = self.contracts.clone();
+        let git = self.git.clone();
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name(String::from("asset-library-publish-plan"))
             .spawn(move || {
-                let result = publish::plan_publish_for_paths(
-                    &root,
-                    &snapshot,
-                    &paths,
-                    &destination,
-                    &contracts,
-                );
+                let result = publish::writable_git_branch(&binding, git.as_ref()).and_then(|_| {
+                    publish::plan_publish_for_paths(
+                        &root,
+                        &snapshot,
+                        &paths,
+                        &destination,
+                        &contracts,
+                    )
+                });
                 let _ = sender.send(AssetLibrariesAction::PublishPlanLoaded { request, result });
             });
         match spawned {
@@ -930,14 +948,23 @@ impl AssetLibrariesService {
         binding: LibraryBinding,
         snapshot: LibrarySnapshot,
         plan: PublishPlan,
+        message: String,
     ) {
         let contracts = self.contracts.clone();
+        let git = self.git.clone();
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name(String::from("asset-library-publish-execute"))
             .spawn(move || {
-                let result =
-                    publish::execute_publish(&root, &binding, &snapshot, &plan, &contracts);
+                let result = publish::execute_publish(
+                    &root,
+                    &binding,
+                    &snapshot,
+                    &plan,
+                    &contracts,
+                    &message,
+                    git.as_ref(),
+                );
                 let _ = sender.send(AssetLibrariesAction::PublishCompleted { request, result });
             });
         match spawned {
@@ -2277,6 +2304,70 @@ pub(crate) mod tests {
         let loaded = bindings::load_binding_files(project.path());
         assert_eq!(loaded.bindings.len(), 1);
         assert_eq!(loaded.bindings[0].1.id, binding.id);
+    }
+
+    #[test]
+    #[ignore = "requires access to the private GitLab Kairos-Harbor-Kit sample"]
+    fn the_gitlab_harbor_kit_sample_binds_as_a_private_remote_library() {
+        let git = GitCli::discover().expect("Git is required");
+        let project = tempfile::tempdir().unwrap();
+        let url = "git@git.17zjh.com:baiaoxiang/Kairos-Harbor-Kit.git";
+        let action = add_git_repository(
+            17,
+            project.path(),
+            url,
+            Some("main"),
+            &builtin_contracts(),
+            Some(&git),
+        );
+        let AssetLibrariesAction::AddGitCompleted {
+            request,
+            binding,
+            snapshot,
+        } = action
+        else {
+            panic!("the GitLab sample should bind: {action:?}");
+        };
+        assert_eq!(request, 17);
+        assert_eq!(
+            binding.id.to_string(),
+            "655fd670-62d9-4bc9-b380-0aa7b9684d61"
+        );
+        assert_eq!(snapshot.manifest.name, "Harbor Kit (GitLab)");
+        assert_eq!(snapshot.entries.len(), 11);
+        assert_eq!(snapshot.importable_count(), 11);
+        assert_eq!(snapshot.source_families.len(), 1);
+        assert!(
+            snapshot.diagnostics.is_empty(),
+            "{:?}",
+            snapshot.diagnostics
+        );
+        let material = snapshot
+            .files
+            .iter()
+            .find(|file| file.path.as_str() == "materials/brick.mat")
+            .expect("the GitLab sample lists materials/brick.mat");
+        let bytes = git::fetch_file(
+            project.path(),
+            binding.id,
+            &snapshot.revision,
+            &snapshot.manifest.content_root,
+            material,
+            &git,
+        )
+        .expect("one content blob is fetched on demand from GitLab");
+        assert_eq!(
+            kairos_editor_asset_library::FileDigest::from_bytes(&bytes),
+            material.digest
+        );
+        let binding_state = bindings::load_binding_files(project.path());
+        assert_eq!(binding_state.bindings.len(), 1);
+        assert!(matches!(binding.source, LibrarySource::Git { .. }));
+        assert_eq!(
+            crate::asset_library::access::writable_git_branch(&binding, Some(&git)).unwrap(),
+            Some(String::from("main")),
+            "the GitLab sample's main branch is the writable publish target"
+        );
     }
 
     #[test]

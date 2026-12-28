@@ -11,6 +11,7 @@
 //! through a blobless cache repository: refresh fetches only the manifest and
 //! index, and content blobs are fetched on demand and digest-verified.
 
+pub(crate) mod access;
 pub(crate) mod bindings;
 pub(crate) mod contracts;
 pub(crate) mod git;

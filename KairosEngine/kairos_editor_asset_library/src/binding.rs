@@ -34,8 +34,8 @@ pub enum LibrarySource {
         /// The directory containing `kairos.library.toml`.
         path: PathBuf,
     },
-    /// A Git repository. v1 reads it only after M5; the declaration format
-    /// already carries what that source needs.
+    /// A Git repository. Reads use the pinned revision; a branch binding may
+    /// also receive fast-forward publish commits.
     Git {
         /// Repository URL (or local clone path).
         url: String,

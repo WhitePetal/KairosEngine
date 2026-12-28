@@ -274,7 +274,7 @@ pub struct PublishDialog {
     pub request: u64,
     /// Project-relative paths selected in the Project panel (files or folders).
     pub paths: Vec<RelPath>,
-    /// The chosen local target library.
+    /// The chosen target library (local folder or writable Git branch).
     pub library: Option<LibraryId>,
     /// Target directory below the library content root.
     pub destination: String,
@@ -284,6 +284,9 @@ pub struct PublishDialog {
     pub in_flight: bool,
     /// The last successfully read publish plan.
     pub plan: Option<PublishPlan>,
+    /// Optional Git commit message. Empty means the host generates one from
+    /// the reviewed plan. Local folders ignore it.
+    pub commit_message: String,
     /// Inline validation / host error shown in the dialog.
     pub error: Option<String>,
 }
@@ -620,6 +623,8 @@ pub enum AssetLibrariesAction {
     PublishTargetChanged { library: LibraryId },
     /// The target folder draft changed (the plan must be reviewed again).
     PublishDestinationChanged { destination: String },
+    /// The Git commit message draft changed.
+    PublishMessageChanged { message: String },
     /// Rebuild the publish preview for the current library/destination.
     PublishPreviewRequested,
     /// Confirm the reviewed publish plan and execute it.
@@ -773,6 +778,7 @@ pub enum AssetLibrariesEffect {
         binding: LibraryBinding,
         snapshot: LibrarySnapshot,
         plan: PublishPlan,
+        message: String,
     },
 }
 
@@ -1786,15 +1792,6 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 ));
                 return effects;
             }
-            if !matches!(
-                libraries.libraries[index].binding.source,
-                LibrarySource::Local { .. }
-            ) {
-                libraries.notice = Some(String::from(
-                    "Check for Updates is only available for local Asset Libraries in M4",
-                ));
-                return effects;
-            }
             let Some(snapshot) = libraries.libraries[index].snapshot.clone() else {
                 libraries.notice = Some(String::from(
                     "this Asset Library has no snapshot to check against; refresh it first",
@@ -1926,15 +1923,6 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             {
                 libraries.notice = Some(String::from(
                     "this Asset Library is busy with a scan or publish; wait for it to finish",
-                ));
-                return effects;
-            }
-            if !matches!(
-                libraries.libraries[index].binding.source,
-                LibrarySource::Local { .. }
-            ) {
-                libraries.notice = Some(String::from(
-                    "Update is only available for local Asset Libraries in M4",
                 ));
                 return effects;
             }
@@ -2076,15 +2064,27 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                     Some(String::from("select at least one project asset to publish"));
                 return effects;
             }
-            let Some(index) = libraries.libraries.iter().position(|state| {
-                matches!(state.binding.source, LibrarySource::Local { .. })
-                    && state.snapshot.is_some()
-                    && !state.scanning
-                    && !publish_in_flight(libraries, state.binding.id)
-                    && !update_in_flight(libraries, state.binding.id)
-            }) else {
+            let Some(index) = libraries
+                .libraries
+                .iter()
+                .position(|state| {
+                    matches!(state.binding.source, LibrarySource::Local { .. })
+                        && state.snapshot.is_some()
+                        && !state.scanning
+                        && !publish_in_flight(libraries, state.binding.id)
+                        && !update_in_flight(libraries, state.binding.id)
+                })
+                .or_else(|| {
+                    libraries.libraries.iter().position(|state| {
+                        state.snapshot.is_some()
+                            && !state.scanning
+                            && !publish_in_flight(libraries, state.binding.id)
+                            && !update_in_flight(libraries, state.binding.id)
+                    })
+                })
+            else {
                 libraries.notice = Some(String::from(
-                    "bind a local Asset Library with a ready snapshot before publishing",
+                    "bind an Asset Library with a ready snapshot before publishing",
                 ));
                 return effects;
             };
@@ -2105,6 +2105,7 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 loading: true,
                 in_flight: false,
                 plan: None,
+                commit_message: String::new(),
                 error: None,
             });
             effects.push(Effect::AssetLibraries(AssetLibrariesEffect::PlanPublish {
@@ -2145,14 +2146,6 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 return effects;
             };
             let row = &libraries.libraries[index];
-            if !matches!(row.binding.source, LibrarySource::Local { .. }) {
-                if let Some(dialog) = libraries.publish_dialog.as_mut() {
-                    dialog.error = Some(String::from(
-                        "Publish is only available for local Asset Libraries in M4",
-                    ));
-                }
-                return effects;
-            }
             let Some(snapshot) = row.snapshot.clone() else {
                 if let Some(dialog) = libraries.publish_dialog.as_mut() {
                     dialog.error = Some(String::from(
@@ -2179,6 +2172,7 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 dialog.request = request;
                 dialog.library = Some(library);
                 dialog.destination = destination.as_str().to_owned();
+                dialog.commit_message.clear();
                 dialog.loading = true;
                 dialog.plan = None;
                 dialog.error = None;
@@ -2199,6 +2193,13 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 dialog.destination = destination;
                 dialog.plan = None;
                 dialog.error = None;
+            }
+        }
+        AssetLibrariesAction::PublishMessageChanged { message } => {
+            if let Some(dialog) = libraries.publish_dialog.as_mut()
+                && !dialog.in_flight
+            {
+                dialog.commit_message = message;
             }
         }
         AssetLibrariesAction::PublishPreviewRequested => {
@@ -2256,14 +2257,6 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 }
                 return effects;
             };
-            if !matches!(row.binding.source, LibrarySource::Local { .. }) {
-                if let Some(dialog) = libraries.publish_dialog.as_mut() {
-                    dialog.error = Some(String::from(
-                        "Publish is only available for local Asset Libraries in M4",
-                    ));
-                }
-                return effects;
-            }
             let binding = row.binding.clone();
             libraries.next_publish_request += 1;
             let request = libraries.next_publish_request;
@@ -2284,6 +2277,17 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             }));
         }
         AssetLibrariesAction::PublishPlanLoaded { request, result } => {
+            let default_message = match &result {
+                Ok(plan)
+                    if libraries.libraries.iter().any(|row| {
+                        row.binding.id == plan.library
+                            && matches!(row.binding.source, LibrarySource::Git { .. })
+                    }) =>
+                {
+                    Some(kairos_editor_asset_library::default_publish_message(plan))
+                }
+                _ => None,
+            };
             let Some(dialog) = libraries.publish_dialog.as_mut() else {
                 return effects;
             };
@@ -2293,6 +2297,11 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
             dialog.loading = false;
             match result {
                 Ok(plan) => {
+                    if dialog.commit_message.is_empty()
+                        && let Some(default_message) = default_message
+                    {
+                        dialog.commit_message = default_message;
+                    }
                     dialog.plan = Some(plan);
                     dialog.error = None;
                 }
@@ -2318,6 +2327,7 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 }
                 return effects;
             };
+            let message = dialog.commit_message.clone();
             let Some(library) = dialog.library else {
                 if let Some(dialog) = libraries.publish_dialog.as_mut() {
                     dialog.error = Some(String::from("choose a target library first"));
@@ -2366,15 +2376,6 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                 ));
                 return effects;
             }
-            if !matches!(
-                libraries.libraries[index].binding.source,
-                LibrarySource::Local { .. }
-            ) {
-                libraries.notice = Some(String::from(
-                    "Publish is only available for local Asset Libraries in M4",
-                ));
-                return effects;
-            }
             let Some(snapshot) = libraries.libraries[index].snapshot.clone() else {
                 libraries.notice = Some(String::from(
                     "this Asset Library has no snapshot to publish into; refresh it first",
@@ -2419,6 +2420,7 @@ pub(crate) fn reduce(state: &mut EditorState, action: AssetLibrariesAction) -> V
                     binding,
                     snapshot,
                     plan,
+                    message,
                 },
             ));
         }
@@ -5177,5 +5179,219 @@ mod tests {
                 .unwrap()
                 .contains("Published to Harbor Kit")
         );
+    }
+
+    #[test]
+    fn a_git_library_can_check_for_updates_and_apply_a_reviewed_plan() {
+        use kairos_editor_asset_library::{
+            ContentDigest, EntryDigest, LibraryOrigin, LibraryPath, UpdateEntryPlan, UpdatePlan,
+            UpdateVerdict,
+        };
+        use kairos_engine::asset::project::AssetTypeId;
+
+        let mut state = state("/project");
+        let id = LibraryId::new();
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddGitCompleted {
+                request: 1,
+                binding: git_binding(id),
+                snapshot: fresh_snapshot(snapshot_with_material(id)),
+            },
+        );
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::CheckForUpdatesRequested { library: id },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::PlanUpdate {
+            request, binding, ..
+        }) = &effects[0]
+        else {
+            panic!("a Git library must check for updates through the host: {effects:?}");
+        };
+        assert!(matches!(binding.source, LibrarySource::Git { .. }));
+        let request = *request;
+
+        let guid = AssetGuid::new();
+        let digest = EntryDigest::v1(
+            &AssetTypeId::new("material"),
+            ContentDigest::Bytes([3; 32]),
+            b"definition",
+        );
+        let entry = UpdateEntryPlan {
+            guid,
+            asset_type: AssetTypeId::new("material"),
+            path: LibraryPath::parse("res/env/materials/brick.mat").unwrap(),
+            library_path: Some(LibraryPath::parse("materials/brick.mat").unwrap()),
+            local: Some(digest.clone()),
+            current: Some(digest.clone()),
+            base: digest.clone(),
+            revision: LibraryRevision::new("rev"),
+            origin: LibraryOrigin {
+                asset: guid,
+                library: id,
+                source: guid,
+                base: digest,
+                revision: LibraryRevision::new("rev"),
+                source_base: None,
+            },
+            verdict: UpdateVerdict::FastForward,
+            structure_changed: false,
+            library_entry_usable: true,
+            files: Vec::new(),
+        };
+        let plan = UpdatePlan {
+            library: id,
+            library_name: String::from("Harbor Kit"),
+            revision: LibraryRevision::new("rev"),
+            entries: vec![entry],
+            blockers: Vec::new(),
+        };
+        reduce(
+            &mut state,
+            AssetLibrariesAction::UpdatePlanLoaded {
+                request,
+                result: Ok(plan),
+            },
+        );
+        let effects = reduce(&mut state, AssetLibrariesAction::UpdateApplyRequested);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::AssetLibraries(AssetLibrariesEffect::ExecuteUpdate { .. })
+            )),
+            "a Git library update must execute through the same host interface: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_git_library_can_be_selected_and_confirmed_as_a_publish_target() {
+        use kairos_editor_asset_library::{
+            ContentDigest, EntryDigest, ImportFileRole, ImportRole, LibraryPath,
+            PublishDisposition, PublishEntryPlan, PublishFilePlan, PublishPlan,
+        };
+        use kairos_engine::asset::project::AssetTypeId;
+
+        let local_id = LibraryId::new();
+        let git_id = LibraryId::new();
+        let mut state = state("/project");
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddLocalCompleted {
+                binding: local_binding(local_id),
+                snapshot: fresh_snapshot(snapshot_with_material(local_id)),
+            },
+        );
+        reduce(
+            &mut state,
+            AssetLibrariesAction::AddGitCompleted {
+                request: 1,
+                binding: git_binding(git_id),
+                snapshot: fresh_snapshot(snapshot_with_material(git_id)),
+            },
+        );
+        let path = RelPath::parse("res/env/materials/brick.mat").unwrap();
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::PublishDialogRequested {
+                paths: vec![path.clone()],
+            },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::PlanPublish {
+            request, binding, ..
+        }) = &effects[0]
+        else {
+            panic!("expected a publish plan effect: {effects:?}");
+        };
+        assert_eq!(
+            binding.id, local_id,
+            "a local library stays the default target when one is bound"
+        );
+        let request = *request;
+        let guid = AssetGuid::new();
+        let digest = EntryDigest::v1(
+            &AssetTypeId::new("material"),
+            ContentDigest::Bytes([4; 32]),
+            b"definition",
+        );
+        let publish_plan = |library: LibraryId| PublishPlan {
+            library,
+            library_name: String::from("Harbor Kit"),
+            revision: LibraryRevision::new("rev"),
+            destination: ImportDestination::parse("").unwrap(),
+            selection: vec![guid],
+            source_base: String::from("res/env/materials"),
+            entries: vec![PublishEntryPlan {
+                guid,
+                asset_type: AssetTypeId::new("material"),
+                project_path: LibraryPath::parse("res/env/materials/brick.mat").unwrap(),
+                target_path: LibraryPath::parse("materials/brick.mat").unwrap(),
+                digest: digest.clone(),
+                role: ImportRole::Requested,
+                disposition: PublishDisposition::New,
+                source_family: None,
+            }],
+            files: vec![PublishFilePlan {
+                project_path: LibraryPath::parse("res/env/materials/brick.mat").unwrap(),
+                target: LibraryPath::parse("materials/brick.mat").unwrap(),
+                role: ImportFileRole::Asset,
+                entry: Some(guid),
+                family: None,
+            }],
+            blockers: Vec::new(),
+        };
+        reduce(
+            &mut state,
+            AssetLibrariesAction::PublishPlanLoaded {
+                request,
+                result: Ok(publish_plan(local_id)),
+            },
+        );
+
+        let effects = reduce(
+            &mut state,
+            AssetLibrariesAction::PublishTargetChanged { library: git_id },
+        );
+        let Effect::AssetLibraries(AssetLibrariesEffect::PlanPublish {
+            request, binding, ..
+        }) = &effects[0]
+        else {
+            panic!("a Git library must be selectable as a publish target: {effects:?}");
+        };
+        assert_eq!(binding.id, git_id);
+        let request = *request;
+        reduce(
+            &mut state,
+            AssetLibrariesAction::PublishPlanLoaded {
+                request,
+                result: Ok(publish_plan(git_id)),
+            },
+        );
+        let dialog = state.asset_libraries.publish_dialog.as_ref().unwrap();
+        assert_eq!(
+            dialog.commit_message,
+            kairos_editor_asset_library::default_publish_message(&publish_plan(git_id)),
+            "a Git target starts with an editable generated commit message"
+        );
+        reduce(
+            &mut state,
+            AssetLibrariesAction::PublishMessageChanged {
+                message: String::from("Publish reviewed assets"),
+            },
+        );
+        let effects = reduce(&mut state, AssetLibrariesAction::PublishConfirmRequested);
+        let Some(Effect::AssetLibraries(AssetLibrariesEffect::ExecutePublish { message, .. })) =
+            effects.iter().find(|effect| {
+                matches!(
+                    effect,
+                    Effect::AssetLibraries(AssetLibrariesEffect::ExecutePublish { .. })
+                )
+            })
+        else {
+            panic!(
+                "a reviewed Git publish must execute through the same host interface: {effects:?}"
+            );
+        };
+        assert_eq!(message, "Publish reviewed assets");
     }
 }

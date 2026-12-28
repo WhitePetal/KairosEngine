@@ -75,7 +75,7 @@ ProjectPanel 和 Library Browser 共用一个 `Tag` 子菜单：
   `.meta`，不改 Library。
 - Library Browser 只列当前选中的 Library 快照中的 Tag。
 - Library 的编辑与其它浏览器文件操作共用每库 scanning gate；只有本地库
-  可写（Git 库仍只读）。写 `.meta` 后重扫、重写 `kairos.library.index`，
+  的浏览器可写（Git 库的浏览器仍只读）。写 `.meta` 后重扫、重写 `kairos.library.index`，
   其他绑定项目 Refresh 后看到新快照。Library 搜索只读当前选中库。
 - ProjectPanel 的跨 Library 搜索（`Asset Libraries` 开关，M2）已于 2026-12-27 接入；
   `tag:` 与裸词的 Tag 匹配同时作用于项目和库结果，沿用同一套语法。

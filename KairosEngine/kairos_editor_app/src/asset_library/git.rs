@@ -10,12 +10,14 @@
 //! content-addressed blob cache under `Library/asset_libraries/blobs/`.
 //!
 //! Git handles authentication (SSH keys, credential helpers). The editor runs
-//! Git non-interactively on a worker thread, never writes credentials into a
-//! binding and never force-pushes or mutates the remote library.
+//! Git non-interactively on a worker thread and never writes credentials into a
+//! binding. Binding, Refresh and Update are reads; Publish is the only writer,
+//! creating one normal commit on the bound branch and pushing it without force.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -400,6 +402,223 @@ pub(crate) fn remove_cache(project_root: &Path, library: LibraryId) {
     }
 }
 
+/// Reads a content blob that an earlier fetch already put in the digest
+/// cache. Used by planning where no network request may happen.
+pub(crate) fn load_cached_blob(project_root: &Path, file: &LibraryFile) -> Option<Vec<u8>> {
+    let path = project_root
+        .join(BLOB_CACHE_DIR)
+        .join(file.digest.to_string());
+    let bytes = fs::read(path).ok()?;
+    (FileDigest::from_bytes(&bytes) == file.digest).then_some(bytes)
+}
+
+/// Resolves whether a Git binding names a branch that may be written.
+///
+/// A pinned tag or commit is deliberately read-only. `None` means the binding
+/// uses the remote default branch, whose name is resolved through the same
+/// advertised symref the Add Git dialog shows.
+pub(crate) fn writable_branch(
+    git: &GitCli,
+    url: &str,
+    reference: Option<&str>,
+) -> Result<Option<String>, String> {
+    validate_git_url(url)?;
+    let reference = reference.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(reference) = reference {
+        validate_git_reference(reference)?;
+    }
+    let mut command = bare_command(git);
+    command.args(["ls-remote", "--symref", url, "HEAD", "refs/heads/*"]);
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot inspect Git branches of {url}: {error}"))?;
+    if !output.status.success() {
+        return Err(command_failure(
+            &format!("cannot inspect Git branches of {url}"),
+            &output,
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut branches = Vec::new();
+    let mut default_branch = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("ref: ") {
+            let mut parts = rest.split('\t');
+            let target = parts.next().unwrap_or_default();
+            let name = parts.next().unwrap_or_default();
+            if name == "HEAD"
+                && let Some(branch) = target.strip_prefix("refs/heads/")
+                && validate_git_reference(branch).is_ok()
+            {
+                default_branch = Some(branch.to_owned());
+            }
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let _object = parts.next();
+        let Some(branch) = parts
+            .next()
+            .and_then(|name| name.strip_prefix("refs/heads/"))
+        else {
+            continue;
+        };
+        if validate_git_reference(branch).is_ok() {
+            branches.push(branch.to_owned());
+        }
+    }
+    match reference {
+        Some(reference) => Ok(branches
+            .iter()
+            .any(|branch| branch == reference)
+            .then(|| reference.to_owned())),
+        None => Ok(default_branch),
+    }
+}
+
+/// Creates a commit on top of `base_commit` that replaces/creates only the
+/// files named by `files` plus `kairos.library.index`.
+///
+/// The cache repository is bare and blobless: `read-tree` + a temporary index
+/// preserve every untouched tree entry without fetching its blob. Only the
+/// published bytes are hashed into new blobs. The commit is not pushed yet so
+/// the caller can verify the index and project state first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_publish_commit(
+    project_root: &Path,
+    library: LibraryId,
+    base_commit: &str,
+    content_root: &LibraryPath,
+    files: &[(LibraryPath, Vec<u8>)],
+    index_bytes: &[u8],
+    message: &str,
+    git: &GitCli,
+) -> Result<String, String> {
+    let repo = repo_dir(&cache_dir(project_root, library));
+    if !repo.is_dir() {
+        return Err(format!(
+            "the Git cache for library {library} is missing; refresh the library first"
+        ));
+    }
+    if message.trim().is_empty() {
+        return Err(String::from("the publish commit message cannot be empty"));
+    }
+    let temp = tempfile::tempdir()
+        .map_err(|error| format!("cannot create a temporary Git index: {error}"))?;
+    let index_file = temp.path().join("index");
+
+    let mut read_tree = git_command(git, &repo);
+    read_tree
+        .env("GIT_INDEX_FILE", &index_file)
+        .args(["read-tree", base_commit]);
+    run_git_checked(
+        read_tree,
+        "cannot start the publish tree from the library revision",
+    )?;
+
+    let mut entries = String::new();
+    for (target, bytes) in files {
+        let blob = hash_object(git, &repo, bytes)?;
+        let path = format!(
+            "{}/{}",
+            content_root.as_str().trim_matches('/'),
+            target.as_str()
+        );
+        entries.push_str(&format!("100644 {blob}\t{path}\n"));
+    }
+    let index_blob = hash_object(git, &repo, index_bytes)?;
+    entries.push_str(&format!("100644 {index_blob}\t{LIBRARY_INDEX_FILE}\n"));
+
+    let mut update_index = git_command(git, &repo);
+    update_index
+        .env("GIT_INDEX_FILE", &index_file)
+        .args(["update-index", "--add", "--index-info"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = update_index
+        .spawn()
+        .map_err(|error| format!("cannot run Git update-index: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(entries.as_bytes())
+            .map_err(|error| format!("cannot write the publish index entries: {error}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("cannot run Git update-index: {error}"))?;
+    if !output.status.success() {
+        return Err(command_failure("cannot update the publish tree", &output));
+    }
+
+    let mut write_tree = git_command(git, &repo);
+    write_tree
+        .env("GIT_INDEX_FILE", &index_file)
+        .arg("write-tree");
+    let output = run_git_checked(write_tree, "cannot write the publish tree")?;
+    let tree = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if tree.is_empty() {
+        return Err(String::from("Git returned an empty publish tree id"));
+    }
+
+    let mut commit = git_command(git, &repo);
+    commit.args(["commit-tree", &tree, "-p", base_commit, "-m", message]);
+    let author_name = git_config_value(git, &repo, "user.name");
+    let author_email = git_config_value(git, &repo, "user.email");
+    if author_name.is_none() {
+        commit.env("GIT_AUTHOR_NAME", "Kairos Editor");
+        commit.env("GIT_COMMITTER_NAME", "Kairos Editor");
+    }
+    if author_email.is_none() {
+        commit.env("GIT_AUTHOR_EMAIL", "kairos-editor@localhost");
+        commit.env("GIT_COMMITTER_EMAIL", "kairos-editor@localhost");
+    }
+    let output = run_git_checked(commit, "cannot create the library publish commit")?;
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if commit.is_empty() {
+        return Err(String::from("Git returned an empty publish commit id"));
+    }
+    Ok(commit)
+}
+
+/// Pushes a publish commit to the bound branch. This is never forced: a moved
+/// branch, protected branch or unavailable credential is an explicit failure,
+/// and the remote is left untouched.
+pub(crate) fn push_publish_commit(
+    project_root: &Path,
+    library: LibraryId,
+    branch: &str,
+    commit: &str,
+    git: &GitCli,
+) -> Result<(), String> {
+    validate_git_reference(branch)?;
+    let repo = repo_dir(&cache_dir(project_root, library));
+    if !repo.is_dir() {
+        return Err(format!(
+            "the Git cache for library {library} is missing; refresh the library first"
+        ));
+    }
+    let mut push = git_command(git, &repo);
+    push.args([
+        "-c",
+        "push.force=false",
+        "push",
+        "origin",
+        &format!("{commit}:refs/heads/{branch}"),
+    ]);
+    let output = push
+        .output()
+        .map_err(|error| format!("cannot run Git push: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_failure(
+            &format!("cannot push the published commit to branch {branch}"),
+            &output,
+        ))
+    }
+}
+
 /// Fetches one content file at the pinned revision, verifies its exact-byte
 /// digest against the snapshot/index, and caches it under its digest.
 ///
@@ -407,7 +626,6 @@ pub(crate) fn remove_cache(project_root: &Path, library: LibraryId) {
 /// separate operation keeps binding/refresh/search from ever downloading asset
 /// bytes. A corrupt cache entry is replaced and a mismatching remote blob is
 /// rejected, never cached or returned.
-#[allow(dead_code)]
 pub(crate) fn fetch_file(
     project_root: &Path,
     library: LibraryId,
@@ -584,6 +802,58 @@ fn run_checked(mut command: Command, what: &str) -> Result<Output, GitSnapshotEr
             what, &output,
         )))
     }
+}
+
+fn run_git_checked(mut command: Command, what: &str) -> Result<Output, String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("{what}: cannot run Git: {error}"))?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(command_failure(what, &output))
+    }
+}
+
+fn hash_object(git: &GitCli, repo: &Path, bytes: &[u8]) -> Result<String, String> {
+    let mut hash = git_command(git, repo);
+    hash.args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = hash
+        .spawn()
+        .map_err(|error| format!("cannot run Git hash-object: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|error| format!("cannot write a library blob: {error}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("cannot run Git hash-object: {error}"))?;
+    if !output.status.success() {
+        return Err(command_failure("cannot store a library file", &output));
+    }
+    let object = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if object.is_empty() {
+        return Err(String::from(
+            "Git returned an empty blob id for a published file",
+        ));
+    }
+    Ok(object)
+}
+
+fn git_config_value(git: &GitCli, repo: &Path, key: &str) -> Option<String> {
+    let output = git_command(git, repo)
+        .args(["config", "--get", key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!value.is_empty()).then_some(value)
 }
 
 fn command_failure(what: &str, output: &Output) -> String {

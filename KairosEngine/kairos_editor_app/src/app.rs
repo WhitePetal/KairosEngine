@@ -1241,6 +1241,9 @@ fn describe(action: &Action) -> String {
             AssetLibrariesAction::PublishDestinationChanged { destination } => {
                 format!("asset library publish destination: {destination:?}")
             }
+            AssetLibrariesAction::PublishMessageChanged { message } => {
+                format!("asset library publish message: {message:?}")
+            }
             AssetLibrariesAction::PublishPreviewRequested => {
                 "asset library publish preview requested".to_owned()
             }
@@ -1319,6 +1322,7 @@ fn is_quiet(action: &Action) -> bool {
             | Action::SharedStyle(SharedStyleAction::Replace { .. })
             | Action::AssetLibraries(AssetLibrariesAction::ImportProgress { .. })
             | Action::AssetLibraries(AssetLibrariesAction::PublishDestinationChanged { .. })
+            | Action::AssetLibraries(AssetLibrariesAction::PublishMessageChanged { .. })
             // The arguments field emits one edit action per keystroke; the write
             // it schedules is debounced, and typing noise carries no information
             // the resulting settings line does not.

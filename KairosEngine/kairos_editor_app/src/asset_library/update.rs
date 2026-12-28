@@ -1,10 +1,11 @@
-//! Update planning and execution for local Asset Libraries (M4, §6).
+//! Update planning and execution for Asset Libraries (M4, §6).
 //!
 //! Planning maps every project asset whose `.meta` origin names the library to
 //! its library entry and runs the pure three-way planner. Execution rescans the
-//! library first (so a changed source is never overwritten from an old plan),
-//! applies the explicit conflict choices, copies library content to the asset's
-//! current project path, advances `.meta` baselines, and keeps every write in a
+//! library first (a local rescan, or a fresh Git fetch at the bound reference),
+//! applies the explicit conflict choices, reads library content from the local
+//! folder or from the pinned Git commit, copies it to the asset's current
+//! project path, advances `.meta` baselines, and keeps every project write in a
 //! rollback journal.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,18 +13,19 @@ use std::fs;
 use std::path::Path;
 
 use kairos_editor_asset_library::{
-    AssetGuid, AssetTypeRegistry, EntryDigest, FileDigest, LibraryBinding, LibraryOrigin,
-    LibraryPath, LibrarySnapshot, LibrarySource, UpdateAction, UpdateAssetFacts, UpdateChoice,
-    UpdatePlan, advanced_origin, plan_update,
+    AssetGuid, AssetTypeRegistry, EntryDigest, LibraryBinding, LibraryOrigin, LibraryPath,
+    LibrarySnapshot, LibrarySource, UpdateAction, UpdateAssetFacts, UpdateChoice, UpdatePlan,
+    advanced_origin, plan_update,
 };
 use kairos_editor_core::{UpdateFailure, UpdateOutcome};
 use kairos_engine::asset::project::{
     AssetCatalog, LibraryProvenance as ProjectLibraryProvenance, project_record_path,
 };
 
+use super::access;
+use super::git::GitCli;
 use super::imports;
 use super::provenance;
-use super::scan;
 use super::write::WriteTransaction;
 
 /// Builds the update plan for every project asset whose `.meta` names the
@@ -33,20 +35,10 @@ pub(crate) fn plan_update_for_project(
     binding: &LibraryBinding,
     snapshot: &LibrarySnapshot,
     contracts: &AssetTypeRegistry,
+    git: Option<&GitCli>,
 ) -> Result<UpdatePlan, String> {
     let catalog = AssetCatalog::load(root)
         .map_err(|error| format!("cannot read the project asset catalog: {error}"))?;
-    let content_root = match &binding.source {
-        LibrarySource::Local { path } => {
-            let library_root = if path.is_absolute() {
-                path.clone()
-            } else {
-                root.join(path)
-            };
-            Some(library_root.join(snapshot.manifest.content_root.as_path()))
-        }
-        LibrarySource::Git { .. } => None,
-    };
     let mut facts = Vec::new();
     for asset in catalog.assets() {
         let Some(origin) = imports::library_origin(asset) else {
@@ -80,21 +72,29 @@ pub(crate) fn plan_update_for_project(
                 .get(&asset.asset_type)
                 .expect("the contract was checked above");
             let dependencies = contract.dependencies(&value, &meta).ok();
-            let loader_changed = match (
-                content_root.as_ref(),
-                snapshot.entry(asset.guid),
-                contract.loader_kind(&meta),
-            ) {
-                (Some(content_root), Some(entry), Ok(local_kind))
-                    if entry.asset_type == asset.asset_type =>
-                {
-                    let library_meta = content_root.join(entry.path.with_suffix(".meta").as_path());
-                    match fs::read(&library_meta)
-                        .ok()
-                        .and_then(|bytes| contract.loader_kind(&bytes).ok())
-                    {
-                        Some(library_kind) => local_kind != library_kind,
-                        None => true,
+            let loader_changed = match (snapshot.entry(asset.guid), contract.loader_kind(&meta)) {
+                (Some(entry), Ok(local_kind)) if entry.asset_type == asset.asset_type => {
+                    let library_meta_path = entry.path.with_suffix(".meta");
+                    let library_meta = access::cached_file(
+                        root,
+                        binding,
+                        snapshot,
+                        &library_meta_path,
+                    )
+                    .or_else(|| {
+                        matches!(binding.source, LibrarySource::Git { .. })
+                            .then(|| {
+                                access::read_file(root, binding, snapshot, &library_meta_path, git)
+                                    .ok()
+                            })
+                            .flatten()
+                    });
+                    match library_meta {
+                        Some(library_meta) => match contract.loader_kind(&library_meta) {
+                            Ok(library_kind) => local_kind != library_kind,
+                            Err(_) => matches!(binding.source, LibrarySource::Local { .. }),
+                        },
+                        None => matches!(binding.source, LibrarySource::Local { .. }),
                     }
                 }
                 _ => false,
@@ -124,6 +124,7 @@ pub(crate) fn execute_update(
     confirmed: &UpdatePlan,
     choices: &BTreeMap<AssetGuid, UpdateChoice>,
     contracts: &AssetTypeRegistry,
+    git: Option<&GitCli>,
 ) -> Result<UpdateOutcome, UpdateFailure> {
     if binding.id != snapshot.manifest.id || confirmed.library != snapshot.manifest.id {
         return Err(UpdateFailure::Failed(format!(
@@ -131,20 +132,9 @@ pub(crate) fn execute_update(
             confirmed.library, binding.id
         )));
     }
-    let LibrarySource::Local { path: library_path } = &binding.source else {
-        return Err(UpdateFailure::Failed(String::from(
-            "Update is only available for local Asset Libraries in M4; Git libraries stay read-only",
-        )));
-    };
-    let library_root = if library_path.is_absolute() {
-        library_path.clone()
-    } else {
-        root.join(library_path)
-    };
-    let fresh = scan::scan_local_library(root, &library_root, Some(binding.id), contracts)
+    let fresh = access::snapshot(root, binding, contracts, git).map_err(UpdateFailure::Failed)?;
+    let current = plan_update_for_project(root, binding, &fresh, contracts, git)
         .map_err(UpdateFailure::Failed)?;
-    let current =
-        plan_update_for_project(root, binding, &fresh, contracts).map_err(UpdateFailure::Failed)?;
     if fresh.revision != confirmed.revision || &current != confirmed {
         return Err(UpdateFailure::PlanChanged {
             plan: Box::new(current),
@@ -156,14 +146,6 @@ pub(crate) fn execute_update(
             "the update plan has blockers or nothing selected to apply",
         )));
     }
-    let content_root = library_root.join(fresh.manifest.content_root.as_path());
-    let canonical_content = fs::canonicalize(&content_root).map_err(|error| {
-        UpdateFailure::Failed(format!(
-            "cannot resolve library content root {}: {error}",
-            content_root.display()
-        ))
-    })?;
-
     let mut transaction = WriteTransaction::new();
     let mut taken = 0usize;
     let mut advanced = 0usize;
@@ -182,13 +164,10 @@ pub(crate) fn execute_update(
                         )
                     })?;
                     let library_meta_path = library_asset_path.with_suffix(".meta");
-                    let asset_bytes = read_verified_library_file(
-                        &canonical_content,
-                        &library_asset_path,
-                        &fresh,
-                    )?;
+                    let asset_bytes =
+                        access::read_file(root, binding, &fresh, &library_asset_path, git)?;
                     let library_meta_bytes =
-                        read_verified_library_file(&canonical_content, &library_meta_path, &fresh)?;
+                        access::read_file(root, binding, &fresh, &library_meta_path, git)?;
                     let current_digest = entry.current.ok_or_else(|| {
                         format!("{} has no current library digest to record", entry.guid)
                     })?;
@@ -274,26 +253,6 @@ pub(crate) fn execute_update(
     })
 }
 
-fn read_verified_library_file(
-    content_root: &Path,
-    path: &LibraryPath,
-    snapshot: &LibrarySnapshot,
-) -> Result<Vec<u8>, String> {
-    let file = snapshot
-        .file(path)
-        .ok_or_else(|| format!("{path} is missing from the library snapshot file table"))?;
-    let bytes = fs::read(content_root.join(path.as_path()))
-        .map_err(|error| format!("cannot read library file {path}: {error}"))?;
-    let actual = FileDigest::from_bytes(&bytes);
-    if actual != file.digest {
-        return Err(format!(
-            "library content for {path} does not match the snapshot digest: expected {}, got {actual}",
-            file.digest
-        ));
-    }
-    Ok(bytes)
-}
-
 fn updated_provenance(
     origin: &LibraryOrigin,
     snapshot: &LibrarySnapshot,
@@ -363,11 +322,13 @@ mod tests {
     use super::*;
     use crate::asset_library::contracts::builtin_contracts;
     use crate::asset_library::imports::tests::Fixture;
+    use crate::asset_library::scan;
     use kairos_editor_asset_library::{
         ImportDestination, ImportDisposition, LIBRARY_INDEX_FILE, UpdateVerdict,
     };
     use kairos_engine::asset::project::AssetCatalog;
     use std::path::PathBuf;
+    use std::process::Command;
 
     fn imported_fixture() -> (Fixture, AssetTypeRegistry) {
         let fixture = Fixture::new();
@@ -450,9 +411,14 @@ mod tests {
         let (fixture, contracts) = imported_fixture();
         change_material(&library_material(&fixture), "library");
         let snapshot = rescan_library(&fixture, &contracts);
-        let plan =
-            plan_update_for_project(&fixture.project, &fixture.binding(), &snapshot, &contracts)
-                .unwrap();
+        let plan = plan_update_for_project(
+            &fixture.project,
+            &fixture.binding(),
+            &snapshot,
+            &contracts,
+            None,
+        )
+        .unwrap();
         let entry = plan
             .entries
             .iter()
@@ -469,6 +435,7 @@ mod tests {
             &plan,
             &BTreeMap::new(),
             &contracts,
+            None,
         )
         .unwrap();
         assert_eq!(outcome.taken, 1);
@@ -496,9 +463,14 @@ mod tests {
         change_material(&project_material(&fixture), "project");
         let local_before = fs::read(project_material(&fixture)).unwrap();
         let snapshot = rescan_library(&fixture, &contracts);
-        let plan =
-            plan_update_for_project(&fixture.project, &fixture.binding(), &snapshot, &contracts)
-                .unwrap();
+        let plan = plan_update_for_project(
+            &fixture.project,
+            &fixture.binding(),
+            &snapshot,
+            &contracts,
+            None,
+        )
+        .unwrap();
         let entry = plan
             .entries
             .iter()
@@ -515,6 +487,7 @@ mod tests {
             &plan,
             &choices,
             &contracts,
+            None,
         )
         .unwrap();
         assert_eq!(outcome.advanced, 1);
@@ -536,9 +509,14 @@ mod tests {
         change_material(&project_material(&fixture), "project");
         let local_bytes = fs::read(project_material(&fixture)).unwrap();
         let snapshot = rescan_library(&fixture, &contracts);
-        let plan =
-            plan_update_for_project(&fixture.project, &fixture.binding(), &snapshot, &contracts)
-                .unwrap();
+        let plan = plan_update_for_project(
+            &fixture.project,
+            &fixture.binding(),
+            &snapshot,
+            &contracts,
+            None,
+        )
+        .unwrap();
         let mut choices = BTreeMap::new();
         choices.insert(fixture.material_guid, UpdateChoice::SaveLocalCopy);
         let outcome = execute_update(
@@ -548,6 +526,7 @@ mod tests {
             &plan,
             &choices,
             &contracts,
+            None,
         )
         .unwrap();
         assert_eq!(outcome.taken, 1);
@@ -583,9 +562,14 @@ mod tests {
         fs::remove_file(library_material(&fixture)).unwrap();
         fs::remove_file(fixture.library.join("content/materials/brick.mat.meta")).unwrap();
         let snapshot = rescan_library(&fixture, &contracts);
-        let plan =
-            plan_update_for_project(&fixture.project, &fixture.binding(), &snapshot, &contracts)
-                .unwrap();
+        let plan = plan_update_for_project(
+            &fixture.project,
+            &fixture.binding(),
+            &snapshot,
+            &contracts,
+            None,
+        )
+        .unwrap();
         let entry = plan
             .entries
             .iter()
@@ -601,6 +585,7 @@ mod tests {
             &plan,
             &choices,
             &contracts,
+            None,
         )
         .unwrap();
         assert_eq!(outcome.cleared_origins, 1);
@@ -620,9 +605,14 @@ mod tests {
         let (fixture, contracts) = imported_fixture();
         change_material(&library_material(&fixture), "library");
         let snapshot = rescan_library(&fixture, &contracts);
-        let plan =
-            plan_update_for_project(&fixture.project, &fixture.binding(), &snapshot, &contracts)
-                .unwrap();
+        let plan = plan_update_for_project(
+            &fixture.project,
+            &fixture.binding(),
+            &snapshot,
+            &contracts,
+            None,
+        )
+        .unwrap();
         change_material(&project_material(&fixture), "project");
         let error = execute_update(
             &fixture.project,
@@ -631,6 +621,7 @@ mod tests {
             &plan,
             &BTreeMap::new(),
             &contracts,
+            None,
         )
         .unwrap_err();
         let UpdateFailure::PlanChanged { plan, .. } = error else {
@@ -658,9 +649,14 @@ mod tests {
         assert_ne!(text, changed);
         fs::write(&meta_path, changed).unwrap();
         let snapshot = rescan_library(&fixture, &contracts);
-        let plan =
-            plan_update_for_project(&fixture.project, &fixture.binding(), &snapshot, &contracts)
-                .unwrap();
+        let plan = plan_update_for_project(
+            &fixture.project,
+            &fixture.binding(),
+            &snapshot,
+            &contracts,
+            None,
+        )
+        .unwrap();
         let entry = plan
             .entries
             .iter()
@@ -670,5 +666,195 @@ mod tests {
         assert!(entry.structure_changed);
         assert!(entry.files.is_empty());
         assert!(!plan.can_apply(&BTreeMap::new()));
+    }
+
+    fn git_ok(git: &crate::asset_library::git::GitCli, cwd: &Path, args: &[&str]) -> String {
+        let output = Command::new(git.program())
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run Git for an update fixture");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn git_dir_ok(git: &crate::asset_library::git::GitCli, repo: &Path, args: &[&str]) -> String {
+        let output = Command::new(git.program())
+            .arg("--git-dir")
+            .arg(repo)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run Git for an update fixture");
+        assert!(
+            output.status.success(),
+            "git --git-dir {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn copy_directory(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_directory(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    struct GitUpdateFixture {
+        _temp: tempfile::TempDir,
+        remote: PathBuf,
+        binding: LibraryBinding,
+        snapshot: LibrarySnapshot,
+    }
+
+    fn git_update_fixture(
+        fixture: &Fixture,
+        contracts: &AssetTypeRegistry,
+        git: &crate::asset_library::git::GitCli,
+    ) -> GitUpdateFixture {
+        let temp = tempfile::tempdir().unwrap();
+        let seed = temp.path().join("seed");
+        copy_directory(&fixture.library, &seed);
+        change_material(
+            &seed.join("content/materials/brick.mat"),
+            "library from git",
+        );
+        let mut snapshot = scan::scan_local_library(
+            &fixture.project,
+            &seed,
+            Some(fixture.snapshot.manifest.id),
+            contracts,
+        )
+        .unwrap();
+        snapshot.diagnostics.retain(|diagnostic| {
+            !matches!(
+                diagnostic.kind,
+                kairos_editor_asset_library::DiagnosticKind::IndexStale
+                    | kairos_editor_asset_library::DiagnosticKind::InvalidIndex
+            )
+        });
+        snapshot.index_state = kairos_editor_asset_library::IndexState::Fresh;
+        fs::write(
+            seed.join(LIBRARY_INDEX_FILE),
+            snapshot.to_index().serialize(),
+        )
+        .unwrap();
+        let checked = scan::scan_local_library(
+            &fixture.project,
+            &seed,
+            Some(fixture.snapshot.manifest.id),
+            contracts,
+        )
+        .unwrap();
+        assert!(!checked.is_stale(), "{:?}", checked.diagnostics);
+        git_ok(git, &seed, &["init", "-q", "-b", "main"]);
+        git_ok(git, &seed, &["config", "user.name", "Kairos Test"]);
+        git_ok(
+            git,
+            &seed,
+            &["config", "user.email", "kairos@example.invalid"],
+        );
+        git_ok(git, &seed, &["add", "-A"]);
+        git_ok(git, &seed, &["commit", "-q", "-m", "library update"]);
+        let remote = temp.path().join("remote.git");
+        git_ok(
+            git,
+            temp.path(),
+            &[
+                "clone",
+                "--bare",
+                "-q",
+                seed.to_str().unwrap(),
+                remote.to_str().unwrap(),
+            ],
+        );
+        git_dir_ok(git, &remote, &["config", "uploadpack.allowFilter", "true"]);
+        git_dir_ok(
+            git,
+            &remote,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let binding = LibraryBinding::git(
+            fixture.snapshot.manifest.id,
+            remote.to_string_lossy().into_owned(),
+            Some("main".into()),
+        )
+        .unwrap();
+        let snapshot = access::snapshot(&fixture.project, &binding, contracts, Some(git)).unwrap();
+        GitUpdateFixture {
+            _temp: temp,
+            remote,
+            binding,
+            snapshot,
+        }
+    }
+
+    #[test]
+    fn a_git_library_update_reads_the_pinned_commit_and_advances_the_origin() {
+        let Some(git) = crate::asset_library::git::GitCli::discover().ok() else {
+            return;
+        };
+        let (fixture, contracts) = imported_fixture();
+        let git_fixture = git_update_fixture(&fixture, &contracts, &git);
+        let plan = plan_update_for_project(
+            &fixture.project,
+            &git_fixture.binding,
+            &git_fixture.snapshot,
+            &contracts,
+            Some(&git),
+        )
+        .unwrap();
+        let entry = plan
+            .entries
+            .iter()
+            .find(|entry| entry.guid == fixture.material_guid)
+            .unwrap();
+        assert_eq!(entry.verdict, UpdateVerdict::FastForward);
+        assert_eq!(entry.files.len(), 2);
+        assert!(plan.can_apply(&BTreeMap::new()));
+
+        let outcome = execute_update(
+            &fixture.project,
+            &git_fixture.binding,
+            &git_fixture.snapshot,
+            &plan,
+            &BTreeMap::new(),
+            &contracts,
+            Some(&git),
+        )
+        .unwrap();
+        assert_eq!(outcome.taken, 1);
+        assert!(
+            fs::read_to_string(project_material(&fixture))
+                .unwrap()
+                .contains("# library from git")
+        );
+        let catalog = AssetCatalog::load(&fixture.project).unwrap();
+        let provenance = catalog
+            .get(fixture.material_guid)
+            .unwrap()
+            .library
+            .as_ref()
+            .unwrap();
+        assert_eq!(provenance.base, entry.current.unwrap().to_string());
+        assert_eq!(provenance.revision, git_fixture.snapshot.revision.as_str());
+        assert_eq!(provenance.library, git_fixture.binding.id.to_string());
+        assert_eq!(
+            git_dir_ok(&git, &git_fixture.remote, &["rev-parse", "refs/heads/main"]),
+            git_fixture.snapshot.revision.as_str(),
+            "update reads the pinned commit and never writes the library"
+        );
     }
 }

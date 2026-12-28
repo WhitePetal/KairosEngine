@@ -9,6 +9,7 @@
 use egui::{Align, Layout, RichText, Ui, vec2};
 use kairos_editor_asset_library::{
     ImportDestination, LibrarySource, PublishDisposition, PublishEntryPlan, PublishPlan,
+    default_publish_message,
 };
 use kairos_editor_core::{Action, AssetLibrariesAction, PublishDialog};
 use kairos_editor_widgets::button::{Button, ButtonAlign};
@@ -76,20 +77,21 @@ fn draw_body(
                     .find(|row| row.binding.id == id)
                     .map(|row| row.display_name())
             })
-            .unwrap_or_else(|| String::from("Choose a local library"));
+            .unwrap_or_else(|| String::from("Choose a library"));
         ui.add_enabled_ui(!busy, |ui| {
             egui::ComboBox::from_id_salt("asset-libraries-publish-target")
                 .selected_text(current_name)
                 .show_ui(ui, |ui| {
                     for row in libraries {
-                        if !matches!(row.binding.source, LibrarySource::Local { .. })
-                            || row.snapshot.is_none()
-                        {
+                        if row.snapshot.is_none() {
                             continue;
                         }
+                        let mut label = row.display_name();
+                        if matches!(row.binding.source, LibrarySource::Git { .. }) {
+                            label.push_str(" (Git)");
+                        }
                         let selected = dialog.library == Some(row.binding.id);
-                        if ui.selectable_label(selected, row.display_name()).clicked() && !selected
-                        {
+                        if ui.selectable_label(selected, label).clicked() && !selected {
                             actions.push(AssetLibrariesAction::PublishTargetChanged {
                                 library: row.binding.id,
                             });
@@ -98,6 +100,48 @@ fn draw_body(
                 });
         });
     });
+    let git_target = dialog.library.is_some_and(|id| {
+        libraries
+            .iter()
+            .find(|row| row.binding.id == id)
+            .is_some_and(|row| matches!(row.binding.source, LibrarySource::Git { .. }))
+    });
+    if git_target {
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Publishing to a Git library creates a commit and pushes it to the bound branch. The push is fast-forward only and is never forced.",
+                )
+                .size((style.text_size - 1.5).max(8.5))
+                .color(style.text.gamma_multiply(0.72)),
+            )
+            .wrap(),
+        );
+    }
+    if git_target {
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(
+                RichText::new("Commit message")
+                    .size(style.text_size)
+                    .color(style.text),
+            ));
+            let mut message = dialog.commit_message.clone();
+            let hint = dialog
+                .plan
+                .as_ref()
+                .map(|plan| default_publish_message(plan))
+                .unwrap_or_else(|| String::from("Generated from the publish plan"));
+            let response = ui.add_enabled(
+                !busy,
+                egui::TextEdit::singleline(&mut message)
+                    .desired_width(380.0)
+                    .hint_text(hint),
+            );
+            if response.changed() {
+                actions.push(AssetLibrariesAction::PublishMessageChanged { message });
+            }
+        });
+    }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(
@@ -418,6 +462,7 @@ mod tests {
                 loading: false,
                 in_flight: false,
                 plan: Some(plan),
+                commit_message: String::new(),
                 error: None,
             }),
             ..Default::default()

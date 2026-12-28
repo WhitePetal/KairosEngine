@@ -138,23 +138,7 @@ pub(crate) fn scan_local_library(
         // Tags are file-level metadata: a `.meta` describes the file next to
         // it, including a file that is not a project asset. Keep only valid,
         // de-duplicated spellings, and attach them only when that file exists.
-        let mut seen = BTreeSet::new();
-        let mut tags = minimal
-            .tags
-            .iter()
-            .filter_map(|raw| TagPath::parse(raw).ok())
-            .filter(|tag| seen.insert(tag.key()))
-            .collect::<Vec<_>>();
-        tags.sort_by(|left, right| {
-            left.as_str()
-                .to_lowercase()
-                .cmp(&right.as_str().to_lowercase())
-                .then_with(|| left.as_str().cmp(right.as_str()))
-        });
-        let tags = tags
-            .iter()
-            .map(|tag| tag.as_str().to_owned())
-            .collect::<Vec<_>>();
+        let tags = normalized_meta_tags(&minimal.tags);
         if !tags.is_empty() && files.contains_key(&asset_path) {
             file_tags.insert(asset_path.clone(), tags);
         }
@@ -384,6 +368,26 @@ fn scan_entry(
     }
     entry.importable = true;
     entry
+}
+
+/// Normalises the Tag strings stored in a `.meta` sidecar exactly as the
+/// library scan does: valid Tag paths only, de-duplicated by key and ordered
+/// case-insensitively. Publish uses the same rule when it rebuilds a Git
+/// library's index from the files it just wrote.
+pub(crate) fn normalized_meta_tags(raw: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut tags = raw
+        .iter()
+        .filter_map(|raw| TagPath::parse(raw).ok())
+        .filter(|tag| seen.insert(tag.key()))
+        .collect::<Vec<_>>();
+    tags.sort_by(|left, right| {
+        left.as_str()
+            .to_lowercase()
+            .cmp(&right.as_str().to_lowercase())
+            .then_with(|| left.as_str().cmp(right.as_str()))
+    });
+    tags.iter().map(|tag| tag.as_str().to_owned()).collect()
 }
 
 fn mark_duplicate_guids(entries: &mut [LibraryEntry], diagnostics: &mut Vec<LibraryDiagnostic>) {

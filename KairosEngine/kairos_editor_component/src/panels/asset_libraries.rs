@@ -848,7 +848,8 @@ impl AssetLibrariesPanel {
                         ui.add(
                             egui::Label::new(style.body().rich(
                                 "Choose the branch to bind. The Git library is read-only and \
-                                 shared with this project once added.",
+                                 shared with this project once added; a branch binding can \
+                                 publish commits while the Library Browser stays read-only.",
                             ))
                             .wrap(),
                         );
@@ -1723,7 +1724,7 @@ fn detail_section(
             if refresh.clicked() {
                 commands.refresh = Some(row.binding.id);
             }
-            if matches!(row.binding.source, LibrarySource::Local { .. }) && row.snapshot.is_some() {
+            if row.snapshot.is_some() {
                 let updates = ui.add(
                     Button::new("Check for Updates…", &style.button_style())
                         .id(check_updates_button_id(row.binding.id))
@@ -1759,8 +1760,9 @@ fn detail_section(
     if matches!(row.binding.source, LibrarySource::Git { .. }) {
         ui.add(
             egui::Label::new(style.secondary().rich(
-                "Git libraries are read-only; the browser shows the metadata index. \
-                     File contents are not cached yet and cannot be opened from the browser.",
+                "The Library Browser is read-only for Git libraries and shows the metadata \
+                 index. Check for Updates reads the fetched revision; Publish creates a \
+                 commit and pushes it to the bound branch (fast-forward only).",
             ))
             .wrap(),
         );
@@ -3404,8 +3406,8 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|text| text.contains("File contents are not cached yet")),
-            "Git details explain that content is not cached: {texts:?}"
+                .any(|text| text.contains("The Library Browser is read-only for Git libraries")),
+            "Git details explain the read-only browser and branch publish/update: {texts:?}"
         );
         assert!(
             texts.iter().any(|text| text == "Git" || text == "⚠ Git"),
@@ -3940,8 +3942,8 @@ mod tests {
         let texts = harness.texts();
         assert!(
             texts.iter().any(|text| {
-                text.contains("Git libraries are read-only")
-                    && text.contains("File contents are not cached yet")
+                text.contains("The Library Browser is read-only for Git libraries")
+                    && text.contains("Check for Updates reads the fetched revision")
             }),
             "the successful library's real detail is shown: {texts:?}"
         );

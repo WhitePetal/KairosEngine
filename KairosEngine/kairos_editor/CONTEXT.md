@@ -35,7 +35,7 @@ The background pass that looks for known IDEs on this machine (Cursor, VS Code, 
 ## Asset Libraries
 
 **Asset Library**:
-An external directory (or a Git snapshot of one) with a `kairos.library.toml` manifest. It is a discovery, search and import source — not a runtime asset source and not the project's `Library/` directory. A local directory's content root can also be edited in place (create, rename-after-create, delete) by the embedded Library Browser, which rescans and rewrites the index; Git libraries remain read-only in this slice. Its contents stay outside the project catalog until an explicit Import copies them in.
+An external directory (or a Git snapshot of one) with a `kairos.library.toml` manifest. It is a discovery, search and import source — not a runtime asset source and not the project's `Library/` directory. A local directory's content root can also be edited in place (create, rename-after-create, delete) by the embedded Library Browser, which rescans and rewrites the index; the Git library's browser remains read-only and its writes go through branch publish commits. Its contents stay outside the project catalog until an explicit Import copies them in.
 *Avoid*: library, project, asset source, the project `Library/`
 
 **LibraryBinding**:
@@ -47,7 +47,7 @@ The metadata-only view of one `LibraryRevision`: manifest, `LibraryEntry` record
 *Avoid*: library catalog, mirror, clone
 
 **LibraryRevision**:
-The opaque version of a snapshot. A Git source will use its resolved commit (M5); a local directory derives it from the canonical manifest, the path+byte-digest of every file and the diagnostics. Never stored in an `AssetRef`.
+The opaque version of a snapshot. A Git source uses its resolved commit; a local directory derives it from the canonical manifest, the path+byte-digest of every file and the diagnostics. Never stored in an `AssetRef`.
 
 **LibraryEntry**:
 One library file carrying a `project.asset` record: identity `(LibraryId, AssetGuid)`, stable `AssetTypeId`, content-root-relative path, `EntryDigest`, dependency specs, optional source family and importability. A source file is not an entry; it can belong to a `SourceFamily`.
@@ -62,10 +62,10 @@ The Library origin and update baseline stored in an imported asset's own `.meta`
 Copy the selected entries and their complete hard dependency closure from a library snapshot into the project, preserving GUID and type and keeping the content-root-relative layout. A snapshot, not a subscription. Import conflicts on different-GUID target paths are numbered locally without changing the Library. (M3, implemented; explicit Attach/Re-import/replace confirmations are not.)
 
 **Update**:
-An explicit three-way comparison (base / local / library current) for an asset with a `LibraryOrigin`. Never automatic, never a field-level merge. Fast-forward, converged and Keep Local advance the `.meta` baseline; conflicts require Take Library, Keep Local or Save Local Copy + Take Library; structural changes are reported as NeedsReimport and never rewritten in place. (M4, local libraries implemented; explicit Re-import entry is not.)
+An explicit three-way comparison (base / local / library current) for an asset with a `LibraryOrigin`. Never automatic, never a field-level merge. Fast-forward, converged and Keep Local advance the `.meta` baseline; conflicts require Take Library, Keep Local or Save Local Copy + Take Library; structural changes are reported as NeedsReimport and never rewritten in place. (M4, local and Git remote libraries implemented through the same interface; explicit Re-import entry is not.)
 
 **Publish**:
-  Write the project asset's closure into a local library, preserving GUIDs, stripping project provenance from library `.meta` files, regenerating the library index and producing a new revision. Existing GUIDs update at their existing library path; successful publish also advances the project `.meta` base/revision. (M4, local libraries implemented; Git publish/push is not.)
+  Write the project asset's closure into a local or Git library, preserving GUIDs, stripping project provenance from library `.meta` files, regenerating the library index and producing a new revision. Existing GUIDs update at their existing library path; successful publish also advances the project `.meta` base/revision. A Git branch binding creates one normal commit and fast-forward pushes it without force; a tag/commit binding is read-only. (M4, local and Git remote libraries implemented; explicit Re-import entry is not.)
 
 ## File Tags
 

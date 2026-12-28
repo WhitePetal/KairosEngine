@@ -80,8 +80,8 @@ Status: accepted
    未变。临时读不到/解析失败时保留上次成功快照并标「未更新」；只有 `LibraryId`
    不一致才丢掉旧快照，避免它冒充另一个库。`.meta` 的 loader/processor 语义不变；
    M3 已落地普通 Import、自动重名编号、导入进度条及 `.meta` 的 Library provenance；
-   M4 的本地库 Update/Publish 也已落地，Git 发布/推送与显式 Re-import/Attach
-   仍在后续。
+   M4 的 Update/Publish 对本地库与 Git 远程库共用同一套接口并已落地；显式
+   Re-import/Attach 仍在后续。
 
 ## 2026-12-25 补充：本地库内嵌浏览器
 
@@ -92,7 +92,7 @@ ProjectPanel 相同的 Create 表创建（成功后行内命名）、可确认�
 手势）；任意重命名、移动、全套键盘快捷键和文件打开仍不在本轮。
 
 这有意修订「绑定只读、库写入只经 Publish」的约束：**仅本地目录库**可从浏览器直接写
-`content_root`；Git 库仍只读，M5 的分支/提交规则不变。写入仍由 core 校验并分配
+`content_root`；Git 库的浏览器仍只读，其写入只经分支上的发布 commit。写入仍由 core 校验并分配
 generation，app 在内容根上用 `project::fs` 的同一实现执行，随后重扫并写回
 `kairos.library.index`（成功后 Fresh）；错误经统一的可见错误路径返回。界面仍然
 不直接碰文件系统，且浏览器读的仍是 `LibrarySnapshot`，不进入 `EditorState::project`
@@ -143,8 +143,8 @@ Git 缓存（裸仓库与 `snapshot.ron`）和按摘要寻址的 blob 缓存都�
 标「未更新」；离线重启后也能从持久化的元数据快照恢复。若清单的 LibraryId 改变，则按
 既有规则丢弃旧快照并清除该库缓存。Remove 删除绑定及该库的 Git 元数据缓存，不删除共享的
 内容寻址 blob。按需取单个 blob 并核对 `LibraryFile.digest` 的实现已由 M3 Import 接入；
-M4 的 Update/Publish 只针对本地库；Git 发布/推送仍未实现，所以这里只把 Git 只读来源视为 M5 的第一段
-落地，不宣称完整 M5 完成。示例远库为
+2026-12-28 起 M4 的 Update/Publish 也覆盖 Git 远程库（见下方补充），因此 Git 来源的
+M5 范围已落地。示例远库为
 [WhitePetal/Kairos-Harbor-Kit](https://github.com/WhitePetal/Kairos-Harbor-Kit)。
 
 Add Git 的交互拆成两步：先输入 URL/SSH，再由后台 `git ls-remote --symref`
@@ -203,8 +203,7 @@ staging 时写入。跨库搜索结果不再出现重复的 Library 命中，
 保留项目文件自身，并用其 `.meta` 来源显示 Library badge、
 tooltip 和状态栏来源；双击打开项目文件。导入完成后的焦点重扫选中并定位该文件。
 
-仍然未实现的是显式 Attach/Re-import/替换流程、Git 发布/推送及
-Inspector 中的来源/更新状态展示。
+仍然未实现的是显式 Attach/Re-import/替换流程及 Inspector 中的来源/更新状态展示。
 
 ## 2026-12-28 补充：M4 Update / Publish（本地库）
 
@@ -229,7 +228,35 @@ Inspector 中的来源/更新状态展示。
   revision 推进到这次发布。库文件、索引与项目 `.meta` 在同一回滚日志内；项目在
   发布期间再次变化会回滚并返回新计划。
 - 本轮仍不含：显式 Re-import/Attach/替换确认入口（结构变化仅识别并阻塞）、Git
-  发布/推送与分支可写判定、管理器的 Publish to… 入口、Inspector 的来源/更新状态。
+  发布/推送与分支可写判定（已在下方补充中接入）、管理器的 Publish to… 入口、
+  Inspector 的来源/更新状态。
+
+## 2026-12-28 补充：Git 远程库 M4 Update / Publish
+
+远程库不再另起一套流程：`plan_update` / `plan_publish`、core 的 action/effect、
+Check for Updates / Publish to Asset Library 对话框和项目 `.meta` 的 base/revision
+推进全部沿用本地库的同一套接口；宿主只按 `LibrarySource` 选择内容读取与写入方式。
+
+- **Update** 以当前快照规划；执行前重新 fetch 绑定引用并比对 revision，变化则返回
+  `PlanChanged` 与新快照。快进/Take Library 按固定 commit 取所需资产与 `.meta` blob，
+  逐文件核对快照摘要，再在项目当前路径写入并推进 `.meta`；Keep Local / Converged
+  / Clear Origin 语义与本地库一致。loader 种类比对只读摘要缓存，必要时再按需取
+  `.meta` blob，不改变 Update 的结构判定。
+- **Publish** 以目标快照为 base，执行前 fetch 一次确认远端未移动。只有绑定引用是
+  **分支**（或省略引用时远端默认分支）才可写；tag/commit 绑定返回可见的只读错误。
+  发布在裸缓存仓库里用临时 index + `commit-tree` 创建一个正常 commit：替换发布的
+  文件、剥除 `.meta` 的 `project.library`、重建并校验 `kairos.library.index`，其他
+  tree 条目不动。提交信息由计划自动生成，并在对话框中可编辑。
+- push 只到绑定声明的分支，关闭 `push.force`、绝不 force。非 fast-forward、受保护
+  分支、凭证失败都在 push 阶段成为可见错误；此时远端、快照和项目 `.meta` 都不前进，
+  失败 commit 只留在缓存里，不进快照/搜索，重试需要重新 fetch 后重出计划。成功后
+  新 commit 即 `LibraryRevision`，新快照被缓存；另一个项目 Refresh 后仍需显式
+  Check for Updates，不会自动覆盖。
+- Git 库的内嵌浏览器仍为只读；直接创建/删除/重命名库内条目仍只对本地目录开放。
+  发布对话框的目标库列表同时列出本地库与可写 Git 库（Git 标注），并提示会创建
+  commit 并 fast-forward push。
+- 仍未接入：显式 Re-import/Attach/替换确认入口、管理器的 Publish to… 入口、
+  Inspector 的来源/更新状态。自动创建 PR 不在 v1。
 
 ## 考虑过的替代
 
@@ -262,9 +289,9 @@ Inspector 中的来源/更新状态展示。
   报告，确认后在错误仍存在期间不再重复弹出。绑定与扫描在 boot 进入 inbox；扫描完成按
   generation 合并。
 - M0 契约、M1 本地库/绑定、本地库内嵌浏览器、文件 Tag、M2 ProjectPanel 跨库搜索、
-  M3 Import（本地与 Git 来源）、M4 本地库 Update/Publish 与 Git 远程库只读来源（M5
-  第一段：绑定/刷新/离线缓存/按需取 blob）已落地；Git 发布/推送、显式
-  Re-import/Attach 仍未实现。对已有目录的
+  M3 Import（本地与 Git 来源）、M4 Update/Publish（本地与 Git 远程库）与 Git 来源
+  （M5：绑定/刷新/离线缓存/按需取 blob/分支 commit 与 fast-forward push）已落地；
+  显式 Re-import/Attach 仍未实现。对已有目录的
   `Initialize as Library…` 仍留到后续；当前能读、能核对索引，测试构造索引验证 stale。
 - ADR 0021/0022 的资产身份、`AssetRef` 与单一 `.meta` 模型保持有效；本决定加的是
   编辑器侧的发现/导入来源，运行时资产模型只多了一个不参与加载的身份旁注字段。

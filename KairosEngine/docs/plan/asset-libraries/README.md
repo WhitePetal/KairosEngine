@@ -39,7 +39,7 @@
 > Browser 文件菜单与 ProjectPanel 跨库搜索命中双击/右键都能打开。同 GUID 的更新/重导入、无来源替换、显式 Attach 与 Re-import 仍按矩阵阻塞；
 > 内容更新已由下方 M4 的显式 Check for Updates 处理，普通 Import 不代替它。
 >
-> **Update / Publish（M4 本地库，2026-12-28 已落地）**：纯域新增 `plan_update`
+> **Update / Publish（M4，本地与 Git 远程库，2026-12-28 已落地）**：纯域新增 `plan_update`
 > 与 `plan_publish`。Update 从项目自身 `.meta` 的 Library origin 读取 base/revision，
 > 读取当前本地 EntryDigest 与契约依赖边，按三方摘要矩阵输出快进、仅本地改动、已收敛、
 > 冲突、库中消失、本地缺失、结构变化（类型/依赖边/已导入 source family 变化，
@@ -58,8 +58,16 @@
 > 路径映射、New/Update/Unchanged 与目标库/目录选择（Preview 后才可 Publish）。宿主
 > 重新扫描目标库并核对计划，写入库的 `.meta` 会剥除 `project.library` provenance，
 > 成功后重新生成 `kairos.library.index`、得到 Fresh 快照并推进项目 `.meta` 的 base /
-> revision；所有库文件和项目 `.meta` 写入都可回滚。Git 发布/推送、分支/tag 可写判定
-> 仍未接入，Git 库保持只读。
+> revision；所有库文件和项目 `.meta` 写入都可回滚。
+>
+> 2026-12-28 补充：同一套 core action/effect、纯计划与对话框也覆盖 Git 远程库。
+> **Check for Updates…** 对 Git 快照工作，执行前重新 fetch 绑定引用并比对 revision；
+> 闭包内容按固定 commit 取 blob 并逐文件校验摘要。**Publish** 只对分支绑定可写
+> （tag/commit 绑定仍只读）：在缓存裸库中用临时 index 在已审阅 commit 上创建一个新
+> commit，只写入发布的文件与重建的 `kairos.library.index`，commit message 由计划自动
+> 生成且可编辑；只接受 fast-forward push，绝不 force。push 被拒/远端已移动时，远端与
+> 项目 `.meta` 都不前进，需重新 fetch 后出计划。成功后新 commit 成为 revision，另一个
+> 项目 Refresh 后可见且仍需显式 Check for Updates。Git 库的内嵌浏览器仍保持只读。
 >
 > **Git 远程库只读来源（M5 第一段，2026-12-27 已落地）**：`Add Git Repository…` 以
 > 项目共享绑定写入 `kairos.libraries.toml`。绑定/Refresh 通过裸的 blobless Git 缓存
@@ -70,8 +78,9 @@
 > `Library/asset_libraries/git/<LibraryId>/`（已忽略），刷新失败或重启离线时回退到上次
 > 成功快照并标「未更新」；同一 `LibraryId` 的清单变化仍按 `IdentityMismatch` 丢弃旧快照。
 > 内容取回按固定 commit 只取所需单个 blob，按索引的文件摘要校验后进入
-> `Library/asset_libraries/blobs/<digest>`，已接入 M3 Import。Git 库只读；本地库的
-> M4 Update/Publish 已接入，但 Git 发布/推送仍未接入，因此本节不把完整 M5 标为完成。
+> `Library/asset_libraries/blobs/<digest>`，已接入 M3 Import。Git 库的 M4
+> Update/Publish 与本地库共用同一套计划/执行接口：Update 走固定 commit 内容读取，
+> Publish 只对分支绑定创建 commit 并 fast-forward push。
 > 2026-12-28 起，快照可用的 Git 库也显示只读 Library Browser：目录树、网格、搜索、
 > 选择、隐藏文件眼睛与 Copy Path 可用；工具栏不画 Create，右键菜单不提供
 > Create/Rename/Delete/Tag/Reveal/Open With 与文件 Open，拖拽移动/拖出以及快捷键
@@ -92,8 +101,8 @@
 > 已替换为**内嵌的 ProjectPanel 风格 Library Browser**，不新增独立 Panel。按与用户
 > 对齐的范围，本轮做浏览、查找、创建、删除：搜索沿用 ProjectPanel 的语法与控件，
 > 创建来自同一张文件类型 Create 表（含模板与创建后行内命名），删除沿用确认框、系统
-> 回收站与 `.meta` 伴生规则。仅本地目录库可写；写入 `content_root` 后重扫并重写
-> `kairos.library.index`。Git 库仍为只读；指针多选沿用 ProjectPanel 的 Ctrl/Cmd-click
+> 回收站与 `.meta` 伴生规则。仅本地目录库可直接编辑；写入 `content_root` 后重扫并重写
+> `kairos.library.index`。Git 库的浏览器仍为只读（发布/更新走 M4 计划与提交）；指针多选沿用 ProjectPanel 的 Ctrl/Cmd-click
 > 与 Shift-click 规则；任意重命名、移动、全套快捷键和文件打开不在本轮。细节见
 > [§8.6](#86-本地库内嵌浏览器2026-12-25-已落地)。
 >
@@ -124,7 +133,7 @@
 > `<父目录>/<名称>/`（manifest、空索引、`res` 内容根、`scripts/`、默认的引擎图标
 > `icon.png`）并建立本机绑定；不复制引擎工程。库的 `icon` 可选字段（相对库根）用于
 > 列表和详情的图标，缺失时回退引擎图标。M3 Import（本地与 Git 来源）与 M4
-> Update/Publish（本地库）已落地；Git 发布/推送、显式 Re-import/Attach 与对已有目录的
+> Update/Publish（本地与 Git 远程库）已落地；显式 Re-import/Attach 与对已有目录的
 > `Initialize as Library…` 尚未实现。
 >
 > **本地示例库**：仓库根的
@@ -155,7 +164,7 @@
 |---|---|
 | 资产库是仓库还是服务？ | **资产库是一种仓库格式**，不是一个必须启动的服务。v1 支持本地目录和 Git 仓库；以后可以有可选的远程服务，但它只是同一个索引/内容接口的另一种来源。 |
 | **必须整库镜像到本地吗？** | **不。** 绑定只取小的**元数据索引**；搜索/浏览/出计划都只看它。真正导入时才按闭包取需要的文件；取回的按摘要缓存，可淘汰，不是全量镜像。Git 用部分读取拿索引和所需文件，不要求完整 checkout。 |
-| 「绑定资产库」是什么？ | 项目里的一条声明：把某个库作为资产发现、搜索和导入的来源。它不把库资产复制进当前项目，也不形成 runtime 依赖。它和 Blender 的 Link 无关。2026-12-25 起，**本地目录库**的 `content_root` 可经 Asset Libraries 的内嵌浏览器直接创建/删除条目；Git 库仍是只读来源（§8.6）。 |
+| 「绑定资产库」是什么？ | 项目里的一条声明：把某个库作为资产发现、搜索和导入的来源。它不把库资产复制进当前项目，也不形成 runtime 依赖。它和 Blender 的 Link 无关。2026-12-25 起，**本地目录库**的 `content_root` 可经 Asset Libraries 的内嵌浏览器直接创建/删除条目；Git 库的浏览器仍只读（§8.6），远程更新/发布走 M4 的同一套计划与提交接口。 |
 | 资产怎么导入？ | 选中库条目 → 自动收集其完整硬依赖闭包 → 在文件夹树中确认要带进去的资产 → 选项目里的目标目录 → 按库内相对路径保留结构复制进来。**GUID、类型和加载定义不变**，所以现有 `AssetRef` 直接能解析。来源和更新基线在导入时直接写入资产自身 `.meta` 的 `project.library`；同名路径冲突时自动在项目内加 ` 1`、` 2` 编号，不修改源库。默认是一键完整导入；可选内容才可裁。 |
 | 本地资产怎么上传？ | 发布（Publish）把所选资产的闭包复制进库、保留 GUID、写 `.meta`、重新生成库索引，并产生一个新库版本；Git 库可以提交并推送。 |
 | 库里改了，本地怎么办？ | **不自动更新**。用「基线 / 本地 / 库」三方比较：只有本地没改的才能快进；本地也改了就是冲突，必须让人选「保留本地 / 采用库 / 保留本地为新资产再采用库」。 |
@@ -209,7 +218,7 @@ project catalog 的路径无关性。
 **AssetLibrary（资产库）**：
 一个带 `kairos.library.toml` 清单的目录（或它的 Git 快照），里面的资产使用 Kairos 的
 `.meta` 项目记录。它是发现/导入来源，不是当前项目的一部分；本地目录库的
-`content_root` 可由内嵌浏览器直接编辑，Git 库仍是只读来源（§8.6）。它还可以带一份
+`content_root` 可由内嵌浏览器直接编辑，Git 库的浏览器仍是只读来源（§8.6），远程更新/发布走 M4 的同一套计划与提交接口。它还可以带一份
 `kairos.library.index`——由发布者生成的元数据索引，供远端只取「有什么」而不取文件。
 *避免*：把项目根的 `Library/` 叫作资产库；把库叫作「项目」。
 
@@ -790,6 +799,12 @@ Git 库的写流程以它的本地快照为起点，fetch 最新后在当前工�
 重算，不能覆盖别人刚写的内容。它若自身是个 Git worktree，提交由用户自己的 Git 流程
 负责；编辑器不擅自 commit。
 
+2026-12-28 落地：Git 绑定的分支可写性由 `git ls-remote --symref` 解析（省略
+`reference` 时用远端默认分支）；发布在裸缓存仓库里用临时 index + `commit-tree` 生成
+一个正常提交，只替换发布的文件与 `kairos.library.index`，其他 tree 条目保持不动。
+提交信息由发布计划自动生成并在对话框里可编辑。push 关闭 `push.force`，被拒时远端不
+变，快照和项目 `.meta` 也不前进；成功后才以新索引生成并缓存新快照、推进项目 `.meta`。
+
 ### 7.4 发布后的同步
 
 发布成功后，如果本地资产在发布期间没有再次修改，把它 `.meta` 里的 base 推进到这次
@@ -1295,8 +1310,8 @@ hard edge），但必须先有 Code/Module 资产类型与运行时。另：Pref
 | **M1 库格式与本地绑定** | manifest、LibraryId、索引/内容分层（snapshot 无字节）、条目摘要/诊断；本地目录 source；共享/本机绑定文件；管理器的最小列表与 Add/Refresh/Remove | 给现有项目加清单后可绑定；绑定不下载全库/不把资产复制进 catalog；移除绑定不影响项目；坏 `.meta` 有条目级诊断；内容在确认后被改会被摘要校验拦住。 |
 | **M2 库搜索（2026-12-27 已落地）** | 候选字段抽象、库结果类型、`Asset Libraries` 开关、badge/排序/计数、缓存失效 | 开关关时与今天搜索完全一致；开时库命中追加；搜索中不读盘/不联网；刷新快照后不会用旧命中。 |
 | **M3 Import（2026-12-28 已落地）** | 依赖声明图、硬闭包 + 可选 source family、按需取内容并校验摘要、路径映射、碰撞计划、staging 执行、`.meta` provenance 与更新基线写入、自动重名编号、导入进度条、导入预览对话框 | 默认一键导入材质带 shader/texture；带 source 时整组带；导入后删掉库目录仍能加载；移动/改名后仍按同 GUID 加载；同 GUID 碰撞或同 GUID 无来源时文件一个字节不改；不同 GUID 的目标路径冲突自动命名为 `name 1.ext` 且不动源库；导入期间进度条随文件暂存推进。本轮只做普通 Import；Attach/Re-import/Update 与替换确认仍阻塞并归 M4。 |
-| **M4 Update / Publish（本地库，2026-12-28 已落地）** | 三方摘要矩阵、冲突三选（另存副本不改引用）、结构变化判定为 NeedsReimport、批处理；本地库发布计划/写入/索引重建、发布后 base 推进 | 本地没改可快进；本地也改必须选；选 Keep Local 后 base 已推进、同一库版本不再作为更新出现；结构变化不被原地 update 猜路径或换 loader（显式 Re-import 入口仍留待后续）；发布新资产后在另一个项目 Refresh 可见；同 GUID 发布更新已有库路径而不是新增；库内 `.meta` 不带项目 provenance。 |
-| **M5 Git 来源** | 部分取回索引（不 clone 全库）、按需取 blob、commit revision、显式 Refresh；index 写回；branch 才可写、发布 commit/fetch/push 与保护分支/非快进失败的状态；离线 | 两个项目共享一个 Git 库；索引里能看到全部条目但不下载内容；导入只取闭包；发布后另一端能更新；push 被拒时不 force、不进快照、重试重算；搜索不访问网络。 |
+| **M4 Update / Publish（本地与 Git 远程库，2026-12-28 已落地）** | 三方摘要矩阵、冲突三选（另存副本不改引用）、结构变化判定为 NeedsReimport、批处理；本地库与 Git 分支绑定的同一套发布计划/写入/索引重建、发布后 base 推进 | 本地没改可快进；本地也改必须选；选 Keep Local 后 base 已推进、同一库版本不再作为更新出现；结构变化不被原地 update 猜路径或换 loader（显式 Re-import 入口仍留待后续）；发布新资产后在另一个项目 Refresh 可见；同 GUID 发布更新已有库路径而不是新增；库内 `.meta` 不带项目 provenance；Git 分支发布生成 commit 并 fast-forward push，tag/commit 绑定只读；Git 更新从固定 commit 取内容并校验摘要。 |
+| **M5 Git 来源（2026-12-28 已落地）** | 部分取回索引（不 clone 全库）、按需取 blob、commit revision、显式 Refresh；index 写回；branch 才可写、发布 commit/fetch/push 与保护分支/非快进失败的状态；离线 | 两个项目共享一个 Git 库；索引里能看到全部条目但不下载内容；导入只取闭包；发布后另一端能更新；push 被拒时不 force、不进快照、重试重算；搜索不访问网络。 |
 | 之后（可选） | 远程服务 adapter、独立 Tag 注册表/分类树、索引服务、live Link 另行设计 | 不在本期承诺。 |
 
 验收时优先用真实库演练一遍 §8.5：绑定 → 开搜索 → 导入 → 改库 → 更新 → 改本地 →
