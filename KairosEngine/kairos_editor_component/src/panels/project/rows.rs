@@ -265,14 +265,14 @@ pub(crate) fn library_content_item<'a>(
     icons: Icons<'a>,
     selected: bool,
 ) -> ContentGridItem<'a> {
-    let path = hit.entry.path.as_str();
+    let path = hit.entry().path.as_str();
     let name = path.rsplit('/').next().unwrap_or(path);
     let icon = types
         .lookup(name)
         .and_then(|kind| icons.type_icon(kind.id))
         .unwrap_or(icons.file);
-    let mut detail = format!("Library: {}", hit.library_name);
-    if let Some(tags) = crate::panels::project::tag_menu::tooltip_detail_from_tags(&hit.tags) {
+    let mut detail = format!("Library: {}", hit.library_name());
+    if let Some(tags) = crate::panels::project::tag_menu::tooltip_detail_from_tags(hit.tags()) {
         detail.push_str("\n\n");
         detail.push_str(&tags);
     }
@@ -284,7 +284,7 @@ pub(crate) fn library_content_item<'a>(
         icon: Some(icon),
         thumbnail: None,
         selected,
-        badge: Some(hit.library_name.as_str()),
+        badge: Some(hit.library_name()),
     }
 }
 

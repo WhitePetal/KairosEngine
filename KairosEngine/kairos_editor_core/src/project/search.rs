@@ -45,9 +45,7 @@
 //! files, names case-insensitively, system roots last at the root; pre-order
 //! DFS — the same order [`ProjectTree::visible_rows`] uses).
 
-use std::collections::HashMap;
-
-use kairos_editor_asset_library::{LibraryEntry, LibraryId};
+use kairos_editor_asset_library::{LibraryEntry, LibraryId, LibrarySnapshot};
 
 use super::file_type::extension as file_extension;
 use super::{
@@ -503,162 +501,131 @@ pub fn search_with_libraries(
     SearchResults { project, libraries }
 }
 
-/// One Asset Library entry matching the Project panel's cross-library search.
-///
-/// The hit owns its snapshot entry (identity, stable type, content-root-
-/// relative path and importability) and the Library's display name, so the
-/// content grid can draw its badge without touching the snapshot or the disk.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Position in a shared, immutable snapshot. Holding the exact snapshot
+/// keeps entry indices valid across refreshes without copying metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryHit {
-    /// The bound Library the entry came from.
     pub library: LibraryId,
-    /// The Library's display name at snapshot time (badge text).
-    pub library_name: String,
-    /// The matched entry in the Library snapshot.
-    pub entry: LibraryEntry,
-    /// The entry file's Tag paths from the same snapshot.
-    pub tags: Vec<String>,
+    snapshot: LibrarySnapshot,
+    position: usize,
 }
 
-/// A bound Library that cannot contribute hits yet (no snapshot, or a scan is
-/// still in flight). The Project panel shows these as a visible status line
-/// instead of pretending the Library returned no matches.
+impl LibraryHit {
+    pub fn entry(&self) -> &LibraryEntry {
+        &self.snapshot.entries[self.position]
+    }
+
+    pub fn library_name(&self) -> &str {
+        &self.snapshot.manifest.name
+    }
+
+    pub fn tags(&self) -> &[String] {
+        self.snapshot
+            .file(&self.entry().path)
+            .map_or(&[], |file| file.tags.as_slice())
+    }
+}
+
+/// A live status can accompany results from the last successful scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibrarySearchIssue {
-    /// The Library's stable identity.
     pub library: LibraryId,
-    /// A short display name to lead the status line with.
     pub name: String,
-    /// The complete status message, including range/error detail.
     pub message: String,
+    pub using_cached_snapshot: bool,
 }
 
-/// A derived, in-memory search index over the bound Libraries' snapshots.
-///
-/// Building it reads only metadata already present in
-/// [`AssetLibrariesState`]; searching never touches the file system or the
-/// network. The caller caches this value under the Libraries' snapshot
-/// generation/revision signature and throws it away as soon as that signature
-/// changes, so a refreshed snapshot can never be searched through stale data.
+/// The searchable metadata follows successful snapshots. In-flight status
+/// and errors can change without a new revision or even a new generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LibrarySearchIndex {
-    libraries: Vec<SearchableLibrary>,
+    libraries: Vec<LibrarySnapshot>,
     issues: Vec<LibrarySearchIssue>,
     bound_libraries: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SearchableLibrary {
-    id: LibraryId,
-    name: String,
-    entries: Vec<SearchableEntry>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SearchableEntry {
-    entry: LibraryEntry,
-    tags: Vec<String>,
-    tags_lower: Vec<String>,
-}
-
 impl LibrarySearchIndex {
-    /// Project the bound Libraries and their current snapshots into a search
-    /// index, preserving binding order and each snapshot's entry order.
     pub fn from_state(state: &AssetLibrariesState) -> Self {
-        let mut libraries = Vec::new();
-        let mut issues = Vec::new();
-        for row in &state.libraries {
-            let Some(snapshot) = row.snapshot.as_ref() else {
-                let name = row.display_name();
-                let message = if row.scanning {
-                    format!("{name}: scanning…")
-                } else if let Some(error) = &row.error {
-                    format!("{name}: {error}")
-                } else {
-                    format!("{name}: no snapshot available")
-                };
-                issues.push(LibrarySearchIssue {
-                    library: row.binding.id,
-                    name,
-                    message,
-                });
-                continue;
-            };
-            let name = snapshot.manifest.name.clone();
-            let tags_by_path: HashMap<&str, &Vec<String>> = snapshot
-                .files
-                .iter()
-                .map(|file| (file.path.as_str(), &file.tags))
-                .collect();
-            let entries = snapshot
-                .entries
-                .iter()
-                .map(|entry| {
-                    let tags = tags_by_path
-                        .get(entry.path.as_str())
-                        .map(|tags| (*tags).clone())
-                        .unwrap_or_default();
-                    let tags_lower = tags.iter().map(|tag| tag.to_lowercase()).collect();
-                    SearchableEntry {
-                        entry: entry.clone(),
-                        tags,
-                        tags_lower,
-                    }
-                })
-                .collect();
-            libraries.push(SearchableLibrary {
-                id: row.binding.id,
-                name,
-                entries,
-            });
-        }
-        Self {
-            libraries,
-            issues,
-            bound_libraries: state.libraries.len(),
-        }
+        let mut index = Self::default();
+        index.synchronize(state);
+        index
     }
 
-    /// Libraries that cannot contribute hits right now.
+    /// Refresh the status projection on every pass. Only a change of
+    /// searchable snapshots or binding order requires a new hit list.
+    pub fn synchronize(&mut self, state: &AssetLibrariesState) -> bool {
+        self.bound_libraries = state.libraries.len();
+        self.issues.clear();
+        for row in &state.libraries {
+            let cached = row.snapshot.is_some();
+            if cached && !row.scanning && row.error.is_none() {
+                continue;
+            }
+            let name = row.display_name();
+            let message = match (cached, row.scanning, row.error.as_deref()) {
+                (true, true, _) => format!("{name}: refreshing… showing cached results"),
+                (true, false, Some(error)) => format!("{name}: cached results · {error}"),
+                (false, true, _) => format!("{name}: scanning…"),
+                (false, false, Some(error)) => format!("{name}: {error}"),
+                _ => format!("{name}: no snapshot available"),
+            };
+            self.issues.push(LibrarySearchIssue {
+                library: row.binding.id,
+                name,
+                message,
+                using_cached_snapshot: cached,
+            });
+        }
+        let snapshots = state
+            .libraries
+            .iter()
+            .filter_map(|row| row.snapshot.as_ref());
+        let mut current = snapshots.clone();
+        if self
+            .libraries
+            .iter()
+            .all(|old| current.next().is_some_and(|new| old.shares_data_with(new)))
+            && current.next().is_none()
+        {
+            return false;
+        }
+        self.libraries.clear();
+        self.libraries.extend(snapshots.cloned());
+        true
+    }
+
     pub fn issues(&self) -> &[LibrarySearchIssue] {
         &self.issues
     }
 
-    /// How many valid bindings the project has (including ones without a
-    /// snapshot yet).
     pub fn bound_libraries(&self) -> usize {
         self.bound_libraries
     }
 
-    /// The matching entries across all Libraries in binding order, then entry
-    /// order. An empty query deliberately returns no entries: the cross-library
-    /// toggle is only active while there is a search term.
+    /// Binding order, then snapshot order. All file tags are pre-indexed.
     pub fn hits(&self, types: &FileTypeRegistry, query: &SearchQuery) -> Vec<LibraryHit> {
         if query.is_empty() {
             return Vec::new();
         }
         let mut hits = Vec::new();
-        for library in &self.libraries {
-            for item in &library.entries {
-                let path = item.entry.path.as_str();
+        for snapshot in &self.libraries {
+            for (position, entry) in snapshot.entries.iter().enumerate() {
+                let path = entry.path.as_str();
                 let name = path.rsplit('/').next().unwrap_or(path);
-                let file_type = types.lookup(name);
                 let candidate = SearchCandidate {
                     name,
                     path,
                     is_folder: false,
-                    file_type,
+                    file_type: types.lookup(name),
                     extension: file_extension(name),
-                    asset_type: Some(item.entry.asset_type.as_str()),
+                    asset_type: Some(entry.asset_type.as_str()),
                 };
-                let tag_matches =
-                    |needle: &str| item.tags_lower.iter().any(|tag| tag.contains(needle));
+                let tag_matches = |needle: &str| snapshot.entry_tag_contains(position, needle);
                 if query.matches_candidate(&candidate, &tag_matches) {
                     hits.push(LibraryHit {
-                        library: library.id,
-                        library_name: library.name.clone(),
-                        entry: item.entry.clone(),
-                        tags: item.tags.clone(),
+                        library: snapshot.manifest.id,
+                        snapshot: snapshot.clone(),
+                        position,
                     });
                 }
             }

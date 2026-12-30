@@ -578,15 +578,23 @@ impl EditorApp {
                 .and_then(|location| RelPath::parse(&location.path).ok()),
             _ => None,
         });
-        let records_changed = batch.iter().any(|action| {
-            matches!(
-                action,
-                Action::AssetLibraries(
-                    AssetLibrariesAction::UpdateCompleted { result: Ok(_), .. }
-                        | AssetLibrariesAction::PublishCompleted { result: Ok(_), .. }
-                )
-            )
-        });
+        // A refreshed icon may have different pixels at the same path.
+        // Evict it once at scan completion, never while drawing either pane.
+        for action in &batch {
+            if let Action::AssetLibraries(
+                AssetLibrariesAction::Scanned {
+                    result: Ok(snapshot),
+                    ..
+                }
+                | AssetLibrariesAction::AddLocalCompleted { snapshot, .. }
+                | AssetLibrariesAction::CreateLocalLibraryCompleted { snapshot, .. },
+            ) = action
+                && let Some(path) = snapshot.resolved_icon.as_deref().and_then(|p| p.to_str())
+            {
+                ctx.forget_image(&kairos_editor_widgets::ui_image::file_uri(path));
+            }
+        }
+        let records_changed = batch.iter().any(library_records_changed);
         self.apply_actions(batch);
         if imported || records_changed {
             // The project watcher may also report these files, but the import
@@ -1048,8 +1056,38 @@ fn describe(action: &Action) -> String {
             }
         },
         Action::AssetLibraries(action) => match action {
+            AssetLibrariesAction::PendingPublishesLoaded { revisions } => {
+                format!("{} pending library publishes", revisions.len())
+            }
+            AssetLibrariesAction::RecoverPublishRequested { library } => {
+                format!("recover project origins for {library}")
+            }
+            AssetLibrariesAction::PublishRecoveryCompleted {
+                library, result, ..
+            } => format!(
+                "project origins for {library} recovered = {}",
+                result.is_ok()
+            ),
             AssetLibrariesAction::Loaded { bindings, .. } => {
                 format!("asset libraries loaded: {} binding(s)", bindings.len())
+            }
+            AssetLibrariesAction::Initialize(action) => {
+                use kairos_editor_core::asset_libraries::InitializeAction as I;
+                match action {
+                    I::Choose | I::Open { .. } => "asset library initialization opened".into(),
+                    I::Edit { .. } => "asset library initialization edited".into(),
+                    I::Preview => "asset library initialization preview requested".into(),
+                    I::Confirm => "asset library initialization confirmed".into(),
+                    I::Cancel => "asset library initialization cancelled".into(),
+                    I::Reviewed { request, result } => format!(
+                        "asset library preview {request} succeeded={}",
+                        result.is_ok()
+                    ),
+                    I::Completed { request, result } => format!(
+                        "asset library initialization {request} succeeded={}",
+                        result.is_ok()
+                    ),
+                }
             }
             AssetLibrariesAction::AddLocalFolderRequested => {
                 "asset libraries: add local folder requested".to_owned()
@@ -1081,7 +1119,7 @@ fn describe(action: &Action) -> String {
                     branches.len()
                 )
             }
-            AssetLibrariesAction::GitBranchesFailed { url, message } => {
+            AssetLibrariesAction::GitBranchesFailed { url, message, .. } => {
                 format!("asset libraries: Git branch lookup failed for {url}: {message}")
             }
             AssetLibrariesAction::CreateLocalLibraryRequested { name } => {
@@ -1105,9 +1143,12 @@ fn describe(action: &Action) -> String {
             AssetLibrariesAction::RemoveRequested { library } => {
                 format!("asset library remove requested: {library}")
             }
-            AssetLibrariesAction::Removed { library } => {
-                format!("asset library removed: {library}")
-            }
+            AssetLibrariesAction::RemovalCompleted {
+                library, result, ..
+            } => match result {
+                Ok(()) => format!("asset library removed: {library}"),
+                Err(message) => format!("asset library removal failed: {message}"),
+            },
             AssetLibrariesAction::CreateEntryRequested { library, .. } => {
                 format!("asset library create entry requested: {library}")
             }
@@ -1159,6 +1200,15 @@ fn describe(action: &Action) -> String {
                 "asset library import dialog: {library} ({} selected)",
                 guids.len()
             ),
+            AssetLibrariesAction::ReimportRequested { entry } => {
+                format!("asset library re-import requested for {entry}")
+            }
+            AssetLibrariesAction::ImportChoiceRequested { entry, choice } => {
+                format!("asset library import choice for {entry}: {choice:?}")
+            }
+            AssetLibrariesAction::ImportFolderRequested => {
+                "asset library import destination requested".into()
+            }
             AssetLibrariesAction::ImportReplanRequested {
                 guids,
                 include_source_families,
@@ -1204,6 +1254,12 @@ fn describe(action: &Action) -> String {
                 ),
                 Err(_) => format!("asset library import {request} failed"),
             },
+            AssetLibrariesAction::CheckAssetUpdatesRequested { library, entry } => {
+                format!("asset library check {library} for {entry}")
+            }
+            AssetLibrariesAction::PublishSelectionRequested { library } => {
+                format!("asset library publish selection to {library}")
+            }
             AssetLibrariesAction::CheckForUpdatesRequested { library } => {
                 format!("asset library check for updates: {library}")
             }
@@ -1267,6 +1323,10 @@ fn describe(action: &Action) -> String {
                     "asset library publish {request} completed: {} added, {} updated",
                     outcome.added, outcome.updated
                 ),
+                Err(kairos_editor_core::PublishFailure::Pushed { snapshot, .. }) => format!(
+                    "asset library publish {request} pushed {}, local recovery pending",
+                    snapshot.revision.as_str()
+                ),
                 Err(_) => format!("asset library publish {request} failed"),
             },
         },
@@ -1284,25 +1344,46 @@ fn describe(action: &Action) -> String {
     }
 }
 
+/// A publish to another library may leave every project origin untouched.
+fn library_records_changed(action: &Action) -> bool {
+    match action {
+        Action::AssetLibraries(AssetLibrariesAction::PublishRecoveryCompleted {
+            result: Ok(_),
+            ..
+        }) => true,
+        Action::AssetLibraries(AssetLibrariesAction::UpdateCompleted {
+            result: Ok(outcome),
+            ..
+        }) => outcome.project_changed,
+        Action::AssetLibraries(AssetLibrariesAction::PublishCompleted {
+            result: Ok(outcome),
+            ..
+        }) => outcome.project_changed,
+        _ => false,
+    }
+}
+
 /// Whether handling this action may have changed files that carry project
 /// records (or completed a filesystem operation that did).
 ///
 /// The catalog is rebuilt before the next UI pass, never inside this predicate:
 /// file effects run after the reducer, so the refresh must happen after them.
 fn may_change_project_records(action: &Action) -> bool {
-    matches!(
-        action,
-        Action::Project(ProjectAction::FsCompleted { result: Ok(_), .. })
-            | Action::Project(ProjectAction::Scanned { .. })
-            | Action::AssetLibraries(AssetLibrariesAction::ImportCompleted { result: Ok(_), .. })
-            | Action::AssetLibraries(AssetLibrariesAction::UpdateCompleted { result: Ok(_), .. })
-            | Action::AssetLibraries(AssetLibrariesAction::PublishCompleted { result: Ok(_), .. })
-            | Action::SourceSync(
-                SourceSyncAction::ReimportRequested
-                    | SourceSyncAction::ExportRequested
-                    | SourceSyncAction::Decided { .. }
-            )
-    )
+    library_records_changed(action)
+        || matches!(
+            action,
+            Action::Project(ProjectAction::FsCompleted { result: Ok(_), .. })
+                | Action::Project(ProjectAction::Scanned { .. })
+                | Action::AssetLibraries(AssetLibrariesAction::ImportCompleted {
+                    result: Ok(_),
+                    ..
+                })
+                | Action::SourceSync(
+                    SourceSyncAction::ReimportRequested
+                        | SourceSyncAction::ExportRequested
+                        | SourceSyncAction::Decided { .. }
+                )
+        )
 }
 
 /// Whether an action is too frequent to log.
@@ -3460,6 +3541,40 @@ mod tests {
     }
 
     #[test]
+    fn library_publish_refreshes_the_catalog_and_project_only_for_project_changes() {
+        use crate::asset_library::{contracts, scan, service::tests::write_mini_library};
+        let root = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let id = write_mini_library(library.path());
+        let snapshot = scan::scan_local_library(
+            root.path(),
+            library.path(),
+            Some(id),
+            &contracts::builtin_contracts(),
+        )
+        .unwrap();
+        for project_changed in [false, true] {
+            let action = Action::AssetLibraries(AssetLibrariesAction::PublishCompleted {
+                request: 1,
+                result: Ok(kairos_editor_core::PublishOutcome {
+                    library: id,
+                    library_name: snapshot.manifest.name.clone(),
+                    revision: snapshot.revision.as_str().to_owned(),
+                    added: 1,
+                    updated: 0,
+                    unchanged: 0,
+                    files_written: 2,
+                    snapshot: Box::new(snapshot.clone()),
+                    locations: Vec::new(),
+                    project_changed,
+                }),
+            });
+            assert_eq!(library_records_changed(&action), project_changed);
+            assert_eq!(may_change_project_records(&action), project_changed);
+        }
+    }
+
+    #[test]
     fn a_bound_local_library_is_scanned_through_the_app_inbox() {
         use kairos_editor_asset_library::{BindingScope, BindingsFile, LibraryBinding};
 
@@ -3557,7 +3672,7 @@ mod tests {
                 .asset_libraries
                 .import_dialog
                 .as_ref()
-                .is_some_and(|dialog| dialog.plan.is_some() && !dialog.loading)
+                .is_some_and(|dialog| dialog.plan.is_some() && !dialog.phase.busy())
         });
         let plan = app.state.asset_libraries.import_dialog.as_ref().unwrap();
         let plan = plan.plan.as_ref().unwrap();
@@ -3625,5 +3740,413 @@ mod tests {
             app.state.project.tree.find(&imported_path).is_some()
                 && app.state.project.view.selection.contains(&imported_path)
         });
+    }
+
+    #[test]
+    fn asset_library_initialize_existing_directory_cancel_then_confirm_runs_through_editor_frames()
+    {
+        use crate::asset_library::{bindings, service};
+        use kairos_editor_asset_library::{IndexState, LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE};
+        use kairos_editor_core::asset_libraries::InitializeAction as I;
+        use std::fs;
+        scratch_style_root();
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let directory = other.path();
+        service::tests::write_mini_library(directory);
+        fs::remove_file(directory.join(LIBRARY_MANIFEST_FILE)).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::with_root(&ctx, root.to_owned());
+        app.begin_frame(&ctx);
+        let send = |app: &mut EditorApp, action| {
+            apply(
+                app,
+                Action::AssetLibraries(AssetLibrariesAction::Initialize(action)),
+                &ctx,
+            )
+        };
+        for cancel in [true, false] {
+            send(
+                &mut app,
+                I::Open {
+                    directory: directory.into(),
+                },
+            );
+            send(
+                &mut app,
+                I::Edit {
+                    name: "Existing Kit".into(),
+                    content_root: "assets".into(),
+                },
+            );
+            send(&mut app, I::Preview);
+            wait_until(&mut app, &ctx, |app| {
+                app.state
+                    .asset_libraries
+                    .initialization
+                    .as_ref()
+                    .is_some_and(|d| !d.phase.busy())
+            });
+            let dialog = app.state.asset_libraries.initialization.as_ref().unwrap();
+            let plan = dialog
+                .preview
+                .as_ref()
+                .unwrap_or_else(|| panic!("{:?}", dialog.error));
+            assert_eq!(plan.snapshot.importable_count(), 2);
+            assert!(plan.can_install());
+            assert!(!directory.join(LIBRARY_MANIFEST_FILE).exists());
+            assert!(!directory.join(LIBRARY_INDEX_FILE).exists());
+            if cancel {
+                send(&mut app, I::Cancel);
+                assert!(app.state.asset_libraries.initialization.is_none());
+                assert!(bindings::load_binding_files(root).bindings.is_empty());
+            } else {
+                let id = dialog.id;
+                send(&mut app, I::Confirm);
+                wait_until(&mut app, &ctx, |app| {
+                    app.state.asset_libraries.library(id).is_some()
+                });
+                let snapshot = app
+                    .state
+                    .asset_libraries
+                    .library(id)
+                    .unwrap()
+                    .snapshot
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(snapshot.manifest.name, "Existing Kit");
+                assert_eq!(snapshot.index_state, IndexState::Fresh);
+                assert_eq!(bindings::load_binding_files(root).bindings[0].1.id, id);
+            }
+        }
+    }
+
+    #[test]
+    fn asset_library_project_inspection_update_and_manager_publish_preview_use_current_selection() {
+        use crate::asset_library::{bindings, contracts, imports, scan, service};
+        use kairos_editor_asset_library::{
+            BindingScope, BindingsFile, ImportDestination, LibraryBinding, UpdateVerdict,
+        };
+        use kairos_editor_core::{AssetLibrariesAction as A, project::RelPath};
+        use std::fs;
+        scratch_style_root();
+        let project = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let library = service::tests::write_mini_library(lib.path());
+        let binding = LibraryBinding::local(library, lib.path());
+        let mut file = BindingsFile::default();
+        file.upsert(binding.clone());
+        bindings::write_bindings(root, BindingScope::Local, &file).unwrap();
+        let contracts = contracts::builtin_contracts();
+        let snapshot =
+            scan::scan_local_library(root, lib.path(), Some(library), &contracts).unwrap();
+        let entry = snapshot.entry_by_path("materials/brick.mat").unwrap().guid;
+        let shader = snapshot.entry_by_path("shaders/light.wgsl").unwrap().guid;
+        let plan = imports::plan_import_for_project(
+            root,
+            &snapshot,
+            &[entry],
+            &ImportDestination::parse("res").unwrap(),
+            true,
+            &contracts,
+        )
+        .unwrap();
+        imports::execute_import(root, &binding, &snapshot, &plan, &contracts, None).unwrap();
+        let source = lib.path().join("assets/materials/brick.mat");
+        let current = fs::read_to_string(&source).unwrap() + "\n# review\n";
+        fs::write(&source, &current).unwrap();
+        fs::write(
+            lib.path().join("assets/shaders/light.wgsl"),
+            "// updated separately",
+        )
+        .unwrap();
+        let local = "res/materials/brick.mat";
+        let local_shader = "res/shaders/light.wgsl";
+        let original = fs::read(root.join(local_shader)).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::with_root(&ctx, root.to_owned());
+        app.begin_frame(&ctx);
+        wait_until(&mut app, &ctx, |app| {
+            let state = &app.state.asset_libraries;
+            state
+                .library(library)
+                .is_some_and(|r| r.snapshot.is_some() && !r.scanning)
+                && state.imported_path(library, entry) == Some(local)
+                && app
+                    .state
+                    .project
+                    .tree
+                    .find(&RelPath::parse(local).unwrap())
+                    .is_some()
+        });
+        let send = |app: &mut EditorApp, action| apply(app, Action::AssetLibraries(action), &ctx);
+        send(&mut app, A::CheckAssetUpdatesRequested { library, entry });
+        wait_until(&mut app, &ctx, |app| {
+            app.state
+                .asset_libraries
+                .update_dialog
+                .as_ref()
+                .is_some_and(|d| !d.phase.busy())
+        });
+        let s = &app.state.asset_libraries;
+        let dialog = s.update_dialog.as_ref().unwrap();
+        assert_eq!(dialog.plan.as_ref().unwrap().entries.len(), 1);
+        assert_eq!(
+            s.checked_verdict(
+                app.state.project.tree.revision(),
+                s.provenance_for_path(local).unwrap()
+            ),
+            Some(UpdateVerdict::FastForward)
+        );
+        send(&mut app, A::UpdateApplyRequested);
+        wait_until(&mut app, &ctx, |app| {
+            app.state.asset_libraries.update_dialog.is_none()
+        });
+        assert_eq!(fs::read_to_string(root.join(local)).unwrap(), current);
+        assert_eq!(fs::read(root.join(local_shader)).unwrap(), original);
+        assert_eq!(
+            app.state.asset_libraries.imported_path(library, shader),
+            Some(local_shader)
+        );
+        app.state.project.view.selection =
+            std::collections::BTreeSet::from([RelPath::parse(local_shader).unwrap()]);
+        send(&mut app, A::PublishSelectionRequested { library });
+        wait_until(&mut app, &ctx, |app| {
+            app.state
+                .asset_libraries
+                .publish_dialog
+                .as_ref()
+                .is_some_and(|d| !d.phase.busy())
+        });
+        let dialog = app.state.asset_libraries.publish_dialog.as_ref().unwrap();
+        let plan = dialog
+            .plan
+            .as_ref()
+            .expect("manager opens a publish preview");
+        assert_eq!(plan.library, library);
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].guid, shader);
+        send(&mut app, A::PublishCancelRequested);
+        assert_eq!(
+            fs::read_to_string(lib.path().join("assets/shaders/light.wgsl")).unwrap(),
+            "// updated separately"
+        );
+    }
+
+    #[test]
+    fn asset_library_reimport_preview_cancel_confirm_and_refresh_run_through_editor_frames() {
+        use crate::asset_library::{bindings, contracts, imports, scan, service};
+        use kairos_editor_asset_library::{
+            AssetGuid, BindingScope, BindingsFile, ImportDestination, LibraryBinding, UpdateVerdict,
+        };
+        use kairos_editor_core::AssetLibrariesAction as A;
+        use std::fs;
+
+        scratch_style_root();
+        let project = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let id = service::tests::write_mini_library(library.path());
+        let binding = LibraryBinding::local(id, library.path());
+        let mut file = BindingsFile::default();
+        file.upsert(binding.clone());
+        bindings::write_bindings(root, BindingScope::Local, &file).unwrap();
+        let contracts = contracts::builtin_contracts();
+        let initial = scan::scan_local_library(root, library.path(), Some(id), &contracts).unwrap();
+        let entry = initial.entry_by_path("materials/brick.mat").unwrap().guid;
+        let shader = initial.entry_by_path("shaders/light.wgsl").unwrap().guid;
+        let plan = imports::plan_import_for_project(
+            root,
+            &initial,
+            &[entry],
+            &ImportDestination::parse("res").unwrap(),
+            true,
+            &contracts,
+        )
+        .unwrap();
+        imports::execute_import(root, &binding, &initial, &plan, &contracts, None).unwrap();
+
+        let new = AssetGuid::new();
+        let assets = library.path().join("assets");
+        let path = assets.join("materials/brick.mat");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(path, text.replace(&shader.to_string(), &new.to_string())).unwrap();
+        fs::write(assets.join("shaders/next.wgsl"), "// next").unwrap();
+        let meta = fs::read_to_string(assets.join("shaders/light.wgsl.meta")).unwrap();
+        fs::write(
+            assets.join("shaders/next.wgsl.meta"),
+            meta.replace(&shader.to_string(), &new.to_string()),
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::with_root(&ctx, root.to_owned());
+        app.begin_frame(&ctx);
+        wait_until(&mut app, &ctx, |app| {
+            app.state
+                .asset_libraries
+                .library(id)
+                .is_some_and(|row| row.snapshot.is_some() && !row.scanning)
+        });
+        let send = |app: &mut EditorApp, action| apply(app, Action::AssetLibraries(action), &ctx);
+        let verdict = |app: &EditorApp| {
+            let dialog = app.state.asset_libraries.update_dialog.as_ref()?;
+            if dialog.phase.busy() {
+                return None;
+            }
+            Some(
+                dialog
+                    .plan
+                    .as_ref()?
+                    .entries
+                    .iter()
+                    .find(|row| row.guid == entry)?
+                    .verdict,
+            )
+        };
+        send(&mut app, A::CheckForUpdatesRequested { library: id });
+        wait_until(&mut app, &ctx, |app| {
+            verdict(app) == Some(UpdateVerdict::NeedsReimport)
+        });
+        let preview = |app: &EditorApp| {
+            app.state
+                .asset_libraries
+                .import_dialog
+                .as_ref()
+                .is_some_and(|dialog| {
+                    !dialog.phase.busy()
+                        && dialog.plan.as_ref().is_some_and(|plan| plan.can_import())
+                })
+        };
+        let material = root.join("res/materials/brick.mat");
+        let before = fs::read(&material).unwrap();
+        let next = "res/materials/shaders/next.wgsl";
+        for cancel in [true, false] {
+            send(&mut app, A::ReimportRequested { entry });
+            wait_until(&mut app, &ctx, preview);
+            send(&mut app, A::ImportFolderRequested);
+            wait_until(&mut app, &ctx, preview);
+            if cancel {
+                send(&mut app, A::ImportCancelRequested);
+                assert_eq!(verdict(&app), Some(UpdateVerdict::NeedsReimport));
+                assert!(app.state.asset_libraries.import_dialog.is_none());
+                assert_eq!(fs::read(&material).unwrap(), before);
+                assert!(!root.join(next).exists());
+            } else {
+                send(&mut app, A::ImportConfirmRequested);
+            }
+        }
+        wait_until(&mut app, &ctx, |app| {
+            verdict(app) == Some(UpdateVerdict::UpToDate)
+        });
+        assert!(app.state.asset_libraries.import_dialog.is_none());
+        assert_eq!(app.state.asset_libraries.imported_path(id, new), Some(next));
+        assert!(root.join(next).is_file());
+        assert!(
+            fs::read_to_string(material)
+                .unwrap()
+                .contains(&new.to_string())
+        );
+    }
+
+    #[test]
+    fn asset_library_attach_can_cancel_before_confirming_a_sidecar_only_import() {
+        use crate::asset_library::{bindings, imports::tests::Fixture};
+        use kairos_editor_asset_library::{BindingScope, BindingsFile, ImportChoice};
+        use kairos_editor_core::AssetLibrariesAction as A;
+        use std::fs;
+        scratch_style_root();
+        let f = Fixture::new();
+        let library = f.snapshot.manifest.id;
+        let entry = f.shader_guid;
+        let mut bindings = BindingsFile::default();
+        bindings.upsert(f.binding());
+        bindings::write_bindings(&f.project, BindingScope::Local, &bindings).unwrap();
+        let here = "res/local.wgsl";
+        for suffix in ["", ".meta"] {
+            fs::copy(
+                f.library
+                    .join(format!("content/shaders/light.wgsl{suffix}")),
+                f.project.join(format!("{here}{suffix}")),
+            )
+            .unwrap();
+        }
+        let sidecar = f.project.join(format!("{here}.meta"));
+        let before = fs::read(&sidecar).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::with_root(&ctx, f.project.clone());
+        app.begin_frame(&ctx);
+        wait_until(&mut app, &ctx, |app| {
+            app.state
+                .asset_libraries
+                .library(library)
+                .is_some_and(|r| r.snapshot.is_some() && !r.scanning)
+        });
+        let send = |app: &mut EditorApp, action| apply(app, Action::AssetLibraries(action), &ctx);
+        for cancel in [true, false] {
+            send(
+                &mut app,
+                A::ImportDialogRequested {
+                    library,
+                    guids: vec![entry],
+                    destination: "res".into(),
+                },
+            );
+            wait_until(&mut app, &ctx, |app| {
+                app.state
+                    .asset_libraries
+                    .import_dialog
+                    .as_ref()
+                    .is_some_and(|d| {
+                        !d.phase.busy()
+                            && d.plan.as_ref().is_some_and(|p| {
+                                p.conflicts.contains_key(&entry) && !p.can_import()
+                            })
+                    })
+            });
+            send(
+                &mut app,
+                A::ImportChoiceRequested {
+                    entry,
+                    choice: Some(ImportChoice::Attach),
+                },
+            );
+            wait_until(&mut app, &ctx, |app| {
+                app.state
+                    .asset_libraries
+                    .import_dialog
+                    .as_ref()
+                    .is_some_and(|d| {
+                        !d.phase.busy()
+                            && d.plan
+                                .as_ref()
+                                .is_some_and(|p| p.can_import() && p.files.is_empty())
+                    })
+            });
+            assert_eq!(before, fs::read(&sidecar).unwrap());
+            if cancel {
+                send(&mut app, A::ImportCancelRequested);
+                assert_eq!(before, fs::read(&sidecar).unwrap());
+                assert!(
+                    app.state
+                        .asset_libraries
+                        .imported_path(library, entry)
+                        .is_none()
+                );
+            } else {
+                send(&mut app, A::ImportConfirmRequested);
+            }
+        }
+        wait_until(&mut app, &ctx, |app| {
+            app.state.asset_libraries.imported_path(library, entry) == Some(here)
+        });
+        assert!(
+            fs::read_to_string(sidecar)
+                .unwrap()
+                .contains(&library.to_string())
+        );
+        assert_eq!(fs::read(f.project.join(here)).unwrap(), b"// light");
     }
 }

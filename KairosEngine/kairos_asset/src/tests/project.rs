@@ -6,7 +6,7 @@ use crate::import::{AssetGuid, AssetKind, Fingerprint, ImportEntry, ImportRecord
 use crate::meta::{AssetAction, AssetMeta, AssetMetaDyn};
 use crate::project::{
     AssetCatalog, AssetRef, AssetTypeId, CatalogError, LibraryProvenance, ProjectAssetType,
-    ProjectRecord, ResolveAssetRefError, project_record_path,
+    ProjectRecord, ProjectRecords, ResolveAssetRefError, project_record_path,
 };
 use crate::server::AssetServer;
 use crate::{UntypedAssetId, VisitAssetDependencies};
@@ -165,6 +165,28 @@ fn a_library_origin_is_part_of_the_asset_record_and_survives_a_catalog_scan() {
             .library
             .is_none()
     );
+}
+
+#[test]
+fn repair_records_keep_missing_identities_and_still_reject_duplicates() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let guid = AssetGuid::new();
+    write_asset_record(root, "a.png", guid, "texture");
+    fs::remove_file(root.join("a.png")).unwrap();
+    let records = ProjectRecords::load(root).unwrap();
+    assert!(records.is_missing(guid));
+    assert_eq!(
+        records.get(guid).unwrap().path,
+        std::path::Path::new("a.png")
+    );
+    assert!(!records.is_missing(AssetGuid::new()));
+    write_asset_record(root, "b.png", guid, "texture");
+    let errors = ProjectRecords::load(root).unwrap_err();
+    assert!(matches!(
+        errors.0.as_slice(),
+        [CatalogError::DuplicateGuid { .. }]
+    ));
 }
 
 #[test]

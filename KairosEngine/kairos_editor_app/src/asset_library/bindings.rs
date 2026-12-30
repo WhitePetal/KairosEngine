@@ -8,6 +8,7 @@
 //! `kairos_editor_asset_library::binding`.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use kairos_editor_asset_library::{
@@ -76,8 +77,27 @@ pub(crate) fn read_bindings_for_write(
     }
 }
 
-/// Writes a binding file (creating `Library/` when needed) atomically enough:
-/// write a sibling temp file, then rename it over the old file.
+/// Serialize both scopes for this project. The lock must live on a stable
+/// file, since replacing either TOML changes the file behind its path.
+/// The handle releases the lock on drop, including on early errors.
+fn lock_bindings(root: &Path) -> Result<super::ProjectFileLock, String> {
+    let directory = root.join("Library/asset_libraries");
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join("bindings.lock"))
+        .map_err(|error| format!("cannot open the Asset Library binding lock: {error}"))?;
+    lock.lock()
+        .map_err(|error| format!("cannot lock Asset Library bindings: {error}"))?;
+    Ok(super::ProjectFileLock(lock))
+}
+
+/// Atomically replace the declaration with a unique sibling file. A failed
+/// rename must never fall back to truncating the previous valid declaration.
 pub(crate) fn write_bindings(
     project_root: &Path,
     scope: BindingScope,
@@ -89,21 +109,22 @@ pub(crate) fn write_bindings(
     let parent = path.parent().expect("a binding path has a parent");
     fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-    let temp = path.with_file_name(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("bindings")
-    ));
-    fs::write(&temp, file.to_toml())
-        .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
-    if let Err(first) = fs::rename(&temp, &path) {
-        // Windows refuses to rename over an existing file. Fall back to a
-        // direct write and remove the temp; either way the error is reported.
-        let _ = fs::remove_file(&temp);
-        fs::write(&path, file.to_toml())
-            .map_err(|error| format!("cannot write {}: {error} ({first})", path.display()))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".kairos-bindings-")
+        .tempfile_in(parent)
+        .map_err(|error| format!("cannot stage {}: {error}", path.display()))?;
+    if let Ok(metadata) = fs::metadata(&path) {
+        temp.as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|error| {
+                format!("cannot preserve permissions on {}: {error}", path.display())
+            })?;
     }
+    temp.write_all(file.to_toml().as_bytes())
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    temp.persist(&path)
+        .map_err(|error| format!("cannot replace {}: {error}", path.display()))?;
     Ok(())
 }
 
@@ -132,6 +153,7 @@ fn add_binding(
     scope: BindingScope,
     binding: LibraryBinding,
 ) -> Result<(), String> {
+    let _lock = lock_bindings(project_root)?;
     // Check both raw files, not only merged valid bindings: an id already
     // declared in both files is a conflict, and adding a third copy must not
     // quietly turn it into a "successful" add.
@@ -164,6 +186,7 @@ pub(crate) fn remove_binding(
     scope: BindingScope,
     id: LibraryId,
 ) -> Result<bool, String> {
+    let _lock = lock_bindings(project_root)?;
     let mut file = read_bindings_for_write(project_root, scope)?;
     if !file.remove(id) {
         return Ok(false);
@@ -236,6 +259,37 @@ mod tests {
         assert_eq!(loaded.bindings, vec![(BindingScope::Shared, binding)]);
         let error = add_local_binding(dir.path(), LibraryBinding::local(id, "/tmp/x")).unwrap_err();
         assert!(error.contains("already bound"), "{error}");
+    }
+
+    #[test]
+    fn concurrent_binding_changes_survive_reloading_both_files() {
+        use std::sync::Barrier;
+        let dir = root();
+        let root = dir.path();
+        let old = LibraryId::new();
+        add_shared_binding(root, LibraryBinding::git(old, "file:///old", None).unwrap()).unwrap();
+        let additions: Vec<_> = (0..8).map(|_| LibraryId::new()).collect();
+        let start = Barrier::new(additions.len() + 1);
+        std::thread::scope(|scope| {
+            for id in &additions {
+                let start = &start;
+                scope.spawn(move || {
+                    let binding = LibraryBinding::git(*id, format!("file:///{id}"), None).unwrap();
+                    start.wait();
+                    add_shared_binding(root, binding).unwrap();
+                });
+            }
+            start.wait();
+            assert!(remove_binding(root, BindingScope::Shared, old).unwrap());
+        });
+        let loaded = load_binding_files(root);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.bindings.len(), additions.len());
+        assert!(
+            additions
+                .iter()
+                .all(|id| loaded.bindings.iter().any(|(_, b)| b.id == *id))
+        );
     }
 
     #[test]

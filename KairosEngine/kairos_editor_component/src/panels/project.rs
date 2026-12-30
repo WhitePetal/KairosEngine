@@ -439,19 +439,9 @@ impl Panel for ProjectPanel {
         if selected_library_hit.is_some() && !project.view.selection.is_empty() {
             *selected_library_hit = None;
         }
-        if selected_library_hit
-            .as_ref()
-            .is_some_and(|(library, path)| {
-                !library_hits
-                    .iter()
-                    .any(|hit| hit.library == *library && hit.entry.path.as_str() == path)
-            })
-        {
-            *selected_library_hit = None;
-        }
         if library_menu.as_ref().is_some_and(|library_menu| {
             !library_hits.iter().any(|hit| {
-                hit.library == library_menu.library && hit.entry.guid == library_menu.guid
+                hit.library == library_menu.library && hit.entry().guid == library_menu.guid
             })
         }) {
             *library_menu = None;
@@ -459,8 +449,11 @@ impl Panel for ProjectPanel {
         let selected_library_index = selected_library_hit.as_ref().and_then(|(library, path)| {
             library_hits
                 .iter()
-                .position(|hit| hit.library == *library && hit.entry.path.as_str() == path)
+                .position(|hit| hit.library == *library && hit.entry().path.as_str() == path)
         });
+        if selected_library_index.is_none() {
+            *selected_library_hit = None;
+        }
         let columns = (*content_columns).max(1);
 
         // A pending create asks its row to start renaming in the pane it came
@@ -605,7 +598,9 @@ impl Panel for ProjectPanel {
         let mut content_output = ContentOutput::default();
         let content_libraries = content::ContentLibraries {
             hits: library_hits,
-            provenance: frame.state.asset_libraries.imported_assets.as_slice(),
+            provenance: Some(&frame.state.asset_libraries.imported_assets),
+            entries: content_update.entries,
+            show_badges: content_update.show_badges,
             issues: library_issues,
             bound: bound_libraries,
             active: library_mode,
@@ -645,7 +640,7 @@ impl Panel for ProjectPanel {
         }
         if let Some(index) = content_output.library_clicked {
             if let Some(hit) = library_hits.get(index) {
-                *selected_library_hit = Some((hit.library, hit.entry.path.as_str().to_owned()));
+                *selected_library_hit = Some((hit.library, hit.entry().path.as_str().to_owned()));
                 if !project.view.selection.is_empty() {
                     out.push(Action::Project(ProjectAction::SelectContent {
                         paths: Vec::new(),
@@ -660,7 +655,7 @@ impl Panel for ProjectPanel {
             out.push(Action::AssetLibraries(
                 AssetLibrariesAction::ImportDialogRequested {
                     library: hit.library,
-                    guids: vec![hit.entry.guid],
+                    guids: vec![hit.entry().guid],
                     destination: import_destination_for_hit(
                         project,
                         &frame.state.asset_libraries,
@@ -672,7 +667,7 @@ impl Panel for ProjectPanel {
         if let Some(index) = content_output.library_secondary_clicked
             && let Some(hit) = library_hits.get(index)
         {
-            *selected_library_hit = Some((hit.library, hit.entry.path.as_str().to_owned()));
+            *selected_library_hit = Some((hit.library, hit.entry().path.as_str().to_owned()));
             if !project.view.selection.is_empty() {
                 out.push(Action::Project(ProjectAction::SelectContent {
                     paths: Vec::new(),
@@ -681,9 +676,9 @@ impl Panel for ProjectPanel {
             }
             *library_menu = Some(LibraryHitMenu {
                 library: hit.library,
-                library_name: hit.library_name.clone(),
-                guid: hit.entry.guid,
-                path: hit.entry.path.as_str().to_owned(),
+                library_name: hit.library_name().to_owned(),
+                guid: hit.entry().guid,
+                path: hit.entry().path.as_str().to_owned(),
                 pos: content_output
                     .secondary_pos
                     .unwrap_or_else(|| pos2(0.0, 0.0)),
@@ -787,7 +782,8 @@ impl Panel for ProjectPanel {
         let selected_library_label = selected_library_index.map(|index| {
             let label = format!(
                 "{} / {}",
-                library_hits[index].library_name, library_hits[index].entry.path
+                library_hits[index].library_name(),
+                library_hits[index].entry().path
             );
             label
         });
@@ -1078,6 +1074,7 @@ fn row_context_menu(
         tag_menu.reset();
         return;
     };
+    let mut check = None;
     let mut command: Option<MenuCommand> = None;
     let mut open = state.open;
     let menu_style = browser_menu::menu_style();
@@ -1085,6 +1082,20 @@ fn row_context_menu(
     // Whether the popup was shown this pass is egui's business; the caller only
     // reads the open flag back.
     let _ = menu::context_menu(ui, &menu_style, &path, pos, &mut open, |ui| {
+        if let Some(origin) = targets
+            .single_file
+            .as_ref()
+            .and_then(|path| libraries.provenance_for_path(path.as_str()))
+            && let Some(row) = libraries.library(origin.library)
+            && row.snapshot.is_some()
+            && !row.scanning
+            && menu::menu_item(ui, "Check for Updates…").clicked()
+        {
+            check = Some(AssetLibrariesAction::CheckAssetUpdatesRequested {
+                library: origin.library,
+                entry: origin.entry,
+            });
+        }
         let tag_ui = |ui: &mut Ui| {
             if tag_targets.is_empty() {
                 return;
@@ -1125,7 +1136,10 @@ fn row_context_menu(
 
     // A picked item closes the menu; so does egui (outside click, Escape), which
     // writes false through the open flag.
-    state.open = open && command.is_none();
+    state.open = open && command.is_none() && check.is_none();
+    if let Some(action) = check {
+        out.push(Action::AssetLibraries(action));
+    }
     if !state.open {
         *menu = None;
         tag_menu.reset();
@@ -1414,7 +1428,7 @@ fn import_destination_for_hit(
     kairos_editor_core::asset_libraries::default_import_destination(
         &project.tree,
         snapshot,
-        &[hit.entry.guid],
+        &[hit.entry().guid],
         &fallback,
     )
 }
@@ -1827,7 +1841,8 @@ mod tests {
                 tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             })
             .collect::<Vec<_>>();
-        LibrarySnapshot {
+        LibrarySnapshot::new(kairos_editor_asset_library::SnapshotData {
+            resolved_icon: None,
             manifest: LibraryManifest {
                 format_version: 1,
                 id,
@@ -1845,7 +1860,7 @@ mod tests {
             directories: Vec::new(),
             diagnostics: Vec::new(),
             index_state: IndexState::NotPresent,
-        }
+        })
     }
 
     fn install_library(
@@ -3394,6 +3409,41 @@ mod tests {
                 "the row menu is missing {label}: {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn imported_asset_library_file_menu_checks_only_its_origin() {
+        let mut harness = ProjectHarness::new(&["res"]);
+        let library = install_library(&mut harness, "Kit", &[("readme.md", "text", &[])]);
+        let entry = harness
+            .state
+            .asset_libraries
+            .library(library)
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .guid;
+        harness.state.asset_libraries.imported_assets.push(
+            kairos_editor_core::ImportedAssetLocation {
+                library,
+                library_name: "Kit".into(),
+                entry,
+                path: "res/readme.md".into(),
+            },
+        );
+        let actions = harness.right_click(row_center(2));
+        harness.apply(&actions);
+        harness.time += 2.0;
+        assert!(harness.texts().iter().any(|s| s == "Check for Updates…"));
+        let actions = harness.click_text("Check for Updates…");
+        assert!(
+            actions.contains(&Action::AssetLibraries(
+                AssetLibrariesAction::CheckAssetUpdatesRequested { library, entry }
+            )),
+            "{actions:?}"
+        );
     }
 
     #[test]
@@ -5562,7 +5612,8 @@ mod tests {
         project.tags.index =
             TagIndex::from_records([(rel("res/a.rs"), vec![String::from("Project/Buffer")])], 1);
         let id = LibraryId::new();
-        let snapshot = LibrarySnapshot {
+        let snapshot = LibrarySnapshot::new(kairos_editor_asset_library::SnapshotData {
+            resolved_icon: None,
             manifest: LibraryManifest {
                 format_version: 1,
                 id,
@@ -5584,7 +5635,7 @@ mod tests {
             directories: Vec::new(),
             diagnostics: Vec::new(),
             index_state: IndexState::NotPresent,
-        };
+        });
         let libraries = AssetLibrariesState {
             libraries: vec![LibraryBindingState {
                 binding: LibraryBinding::local(id, "D:/library"),
@@ -6083,6 +6134,148 @@ mod tests {
             !texts
                 .iter()
                 .any(|text| text == "2 results · 2 in libraries")
+        );
+    }
+
+    /// Run this test alone with KAIROS_LIBRARY_BENCH_SIZE=10000 or 100000.
+    /// Half the hits also exist in the project, under their own project paths.
+    #[test]
+    fn cross_library_search_scale_and_imported_hit_deduplication() {
+        use kairos_editor_core::ImportedAssetLocation;
+        use std::time::Instant;
+        let count: usize = std::env::var("KAIROS_LIBRARY_BENCH_SIZE")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(500);
+        let mut harness = ProjectHarness::content_fixture();
+        let paths: Vec<_> = (0..count)
+            .map(|i| format!("textures/brick_{i:06}.png"))
+            .collect();
+        let entries: Vec<_> = paths
+            .iter()
+            .map(|path| (path.as_str(), "texture", &["Set/Stone"][..]))
+            .collect();
+        let id = install_library(&mut harness, "Quarry", &entries);
+        let libraries = &mut harness.state.asset_libraries;
+        let snapshot = libraries.libraries[0].snapshot.as_ref().unwrap();
+        let mut files = vec![entry("res", NodeKind::Folder)];
+        let mut imports = Vec::new();
+        for (i, item) in snapshot.entries.iter().take(count / 2).enumerate() {
+            let path = format!("res/brick_{i:06}.png");
+            files.push(entry(&path, NodeKind::File));
+            imports.push(ImportedAssetLocation {
+                library: id,
+                library_name: "Quarry".into(),
+                entry: item.guid,
+                path,
+            });
+        }
+        libraries.imported_assets.replace(imports);
+        let project = &mut harness.state.project;
+        project.tree.assemble(&files, &[], false);
+        let mut search = SearchSession::default();
+        search.set_text("brick");
+        let mut content = ContentState::new();
+        let start = Instant::now();
+        let first = content.update_project(project, &search, libraries);
+        let wide = start.elapsed();
+        assert_eq!(first.library_hits.len(), count - count / 2);
+        assert_eq!(first.items.len(), count / 2);
+        let start = Instant::now();
+        for _ in 0..100 {
+            let same = content.update_project(project, &search, libraries);
+            assert!(!same.reset_scroll);
+            std::hint::black_box(same);
+        }
+        let idle = start.elapsed() / 100;
+        let start = Instant::now();
+        let copy = std::hint::black_box(snapshot.clone());
+        let clone_time = start.elapsed();
+        assert_eq!(copy.entries.len(), count);
+        eprintln!("entries={count} wide={wide:?} idle={idle:?} clone={clone_time:?}");
+        libraries.libraries[0].scanning = true;
+        let refreshing = content.update_project(project, &search, libraries);
+        assert!(!refreshing.reset_scroll);
+        assert_eq!(refreshing.library_hits.len(), count - count / 2);
+        assert!(refreshing.library_issues[0].using_cached_snapshot);
+        libraries.libraries[0].scanning = false;
+        libraries.libraries[0].error = Some("offline".into());
+        let offline = content.update_project(project, &search, libraries);
+        assert!(!offline.reset_scroll);
+        assert!(offline.library_issues[0].message.contains("offline"));
+        libraries.libraries[0].error = None;
+        if std::env::var_os("KAIROS_LIBRARY_BENCH_PAINT").is_some() {
+            harness.panel.search = search;
+            harness.panel.content = content;
+            let _ = harness.frame_output(Vec::new());
+            let start = Instant::now();
+            for _ in 0..100 {
+                let _ = std::hint::black_box(harness.frame_output(Vec::new()));
+            }
+            eprintln!("headless_project_frame={:?}", start.elapsed() / 100);
+            let totals = format!("{count} results · {} in libraries", count - count / 2);
+            assert!(harness.texts().contains(&totals));
+        } else {
+            libraries.imported_assets.replace(Vec::new());
+            let detached = content.update_project(project, &search, libraries);
+            assert!(detached.reset_scroll);
+            assert_eq!(detached.library_hits.len(), count);
+        }
+    }
+
+    #[test]
+    fn cross_library_search_updates_status_without_changing_the_query_or_revision() {
+        let mut harness = ProjectHarness::content_fixture();
+        install_library(
+            &mut harness,
+            "Harbor Kit",
+            &[("materials/brick.mat", "material", &[])],
+        );
+        let row = &mut harness.state.asset_libraries.libraries[0];
+        let snapshot = row.snapshot.take();
+        row.scanning = true;
+        let _ = harness.type_search("brick");
+        assert!(harness.texts().iter().any(|text| text.contains("scanning")));
+        let row = &mut harness.state.asset_libraries.libraries[0];
+        row.scanning = false;
+        row.error = Some("unreachable".into());
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text.contains("unreachable")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text.contains("scanning")));
+        let row = &mut harness.state.asset_libraries.libraries[0];
+        row.snapshot = snapshot;
+        let texts = harness.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "1 results · 1 in libraries"),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("unreachable") && text.contains("cached")),
+            "{texts:?}"
+        );
+        let row = &mut harness.state.asset_libraries.libraries[0];
+        row.error = None;
+        row.scanning = true;
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|text| text.contains("refreshing")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "brick"));
+        harness.state.asset_libraries.libraries[0].scanning = false;
+        let texts = harness.texts();
+        assert!(texts.iter().any(|text| text == "brick"));
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("refreshing") || text.contains("unreachable"))
         );
     }
 

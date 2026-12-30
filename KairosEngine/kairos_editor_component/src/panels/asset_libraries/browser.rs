@@ -20,9 +20,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, CornerRadius, Pos2, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2};
-use kairos_editor_asset_library::{
-    LibraryId, LibraryPath, LibraryRevision, LibrarySnapshot, LibrarySource,
-};
+use kairos_editor_asset_library::{LibraryId, LibrarySnapshot, LibrarySource};
 use kairos_editor_core::project::search::SearchScope;
 use kairos_editor_core::project::{
     FileName, Node, NodeKind, ProjectState, ProjectTree, ProjectView, RelPath, ScanEntry, TagIndex,
@@ -217,8 +215,7 @@ pub(crate) struct LibraryBrowser {
     /// A synthetic ProjectState so the Project panel's pure tree/search/row
     /// projections can be reused without exposing any project action or tree.
     model: ProjectState,
-    revision: Option<LibraryRevision>,
-    directories: Vec<LibraryPath>,
+    projected: Option<LibrarySnapshot>,
     rows: ProjectRows,
     content: ContentState,
     search: SearchSession,
@@ -245,8 +242,7 @@ impl Default for LibraryBrowser {
             active: None,
             read_only: false,
             model: ProjectState::default(),
-            revision: None,
-            directories: Vec::new(),
+            projected: None,
             rows: ProjectRows::default(),
             content: ContentState::default(),
             search: SearchSession::new(SearchScope::All),
@@ -282,8 +278,7 @@ impl LibraryBrowser {
         self.active = Some(library);
         self.read_only = read_only;
         self.model = model;
-        self.revision = None;
-        self.directories.clear();
+        self.projected = None;
         self.rows = ProjectRows::default();
         self.content = ContentState::default();
         self.search.reset(SearchScope::All);
@@ -343,9 +338,11 @@ impl LibraryBrowser {
         }
         self.model.file_types = file_types;
 
-        let changed = self.revision.as_ref() != Some(&snapshot.revision)
-            || self.directories != snapshot.directories;
-        if changed {
+        if self
+            .projected
+            .as_ref()
+            .is_none_or(|old| !old.shares_data_with(snapshot))
+        {
             let entries = snapshot_entries(snapshot);
             // Keep the same ProjectTree object: assemble bumps its revision,
             // which invalidates the row/content caches even when a new
@@ -354,8 +351,7 @@ impl LibraryBrowser {
             self.model.tags.index = snapshot_tag_index(snapshot);
             self.model.tags.ready = true;
             self.prune_view();
-            self.revision = Some(snapshot.revision.clone());
-            self.directories.clone_from(&snapshot.directories);
+            self.projected = Some(snapshot.clone());
         }
 
         self.advance_pending(row);
@@ -611,7 +607,7 @@ impl LibraryBrowser {
         // The content cache is rebuilt only when its ProjectPanel key changes.
         // Search dismissal/locate has already updated the local model above, so
         // the target's containing folder and both reveal targets are current.
-        let (content_items, reset_scroll) = self.content.update(&self.model, &self.search);
+        let (content_items, reset_scroll, entries) = self.content.update(&self.model, &self.search);
         let content_len = content_items.len();
         let row_ids = self
             .rows
@@ -821,7 +817,10 @@ impl LibraryBrowser {
                 style,
                 &self.model,
                 &self.search,
-                content::ContentLibraries::default(),
+                content::ContentLibraries {
+                    entries,
+                    ..Default::default()
+                },
                 &SEARCH_SCOPES,
                 "asset-libraries-browser-content",
                 content_items,
@@ -1285,11 +1284,7 @@ impl LibraryBrowser {
                 };
                 let mut guids = Vec::new();
                 for path in paths {
-                    let Some(entry) = snapshot
-                        .entries
-                        .iter()
-                        .find(|entry| entry.path.as_str() == path.as_str())
-                    else {
+                    let Some(entry) = snapshot.entry_by_path(path.as_str()) else {
                         self.status_error = Some(String::from(
                             "only project assets listed in the library snapshot can be imported",
                         ));

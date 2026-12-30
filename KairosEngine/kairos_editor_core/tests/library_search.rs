@@ -42,7 +42,8 @@ fn snapshot(
                 .unwrap_or_default(),
         })
         .collect();
-    LibrarySnapshot {
+    LibrarySnapshot::new(kairos_editor_asset_library::SnapshotData {
+        resolved_icon: None,
         manifest: LibraryManifest {
             format_version: 1,
             id,
@@ -60,7 +61,7 @@ fn snapshot(
         directories: Vec::new(),
         diagnostics: Vec::new(),
         index_state: IndexState::NotPresent,
-    }
+    })
 }
 
 fn row(snapshot: LibrarySnapshot) -> LibraryBindingState {
@@ -113,7 +114,12 @@ fn hit_paths(state: &AssetLibrariesState, query: &str) -> Vec<(String, String)> 
     index
         .hits(&types, &SearchQuery::parse(query))
         .into_iter()
-        .map(|hit| (hit.library_name, hit.entry.path.as_str().to_owned()))
+        .map(|hit| {
+            (
+                hit.library_name().to_owned(),
+                hit.entry().path.as_str().to_owned(),
+            )
+        })
         .collect()
 }
 
@@ -240,4 +246,35 @@ fn library_search_reports_unavailable_libraries_without_inventing_empty_hits() {
     assert!(index.issues()[1].message.contains("permission denied"));
     assert_eq!(index.issues()[0].library, scanning);
     assert_eq!(index.issues()[1].library, broken);
+}
+
+#[test]
+fn library_search_reuses_snapshots_across_offline_status_and_invalidates_on_replacement() {
+    let mut state = fixture();
+    let mut index = LibrarySearchIndex::from_state(&state);
+    let types = FileTypeRegistry::builtin();
+    let query = SearchQuery::parse("brick");
+    let old = index.hits(&types, &query);
+    assert_eq!(old.len(), 3);
+    state.libraries[0].scanning = true;
+    assert!(!index.synchronize(&state));
+    assert!(index.issues()[0].message.contains("refreshing"));
+    state.libraries[0].scanning = false;
+    state.libraries[0].error = Some("offline".into());
+    assert!(!index.synchronize(&state));
+    assert!(index.issues()[0].message.contains("offline"));
+    assert!(index.issues()[0].using_cached_snapshot);
+    assert_eq!(index.hits(&types, &query), old);
+    state.libraries[0].error = None;
+    assert!(!index.synchronize(&state));
+    assert!(index.issues().is_empty());
+    state.libraries[0]
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .entries
+        .clear();
+    assert!(index.synchronize(&state));
+    assert_eq!(index.hits(&types, &query).len(), 1);
+    assert_eq!(old[0].entry().path.as_str(), "materials/brick.mat");
 }

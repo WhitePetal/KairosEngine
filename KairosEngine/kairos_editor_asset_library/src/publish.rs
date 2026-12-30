@@ -11,11 +11,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kairos_asset::import::AssetGuid;
-use kairos_asset::project::AssetTypeId;
+use kairos_asset::project::{AssetTypeId, LibraryProvenance};
 
 use crate::contracts::DependencySpec;
 use crate::digest::{EntryDigest, SourceFamilyDigest};
 use crate::import::{ImportDestination, ImportFileRole, ImportRole};
+use crate::index::EntryMatch;
 use crate::index::{LibraryRevision, LibrarySnapshot};
 use crate::manifest::{LibraryId, LibraryPath};
 
@@ -28,6 +29,8 @@ pub struct PublishAssetFacts {
     pub asset_type: AssetTypeId,
     /// Project-relative path of the asset file.
     pub path: LibraryPath,
+    /// Exact origin in the project sidecar, including its previous baseline.
+    pub project_origin: Option<LibraryProvenance>,
     /// The EntryDigest, or `None` when the type has no library contract.
     pub digest: Option<EntryDigest>,
     /// Hard dependency edges computed from the parsed project value and `.meta`.
@@ -78,6 +81,54 @@ pub enum PublishDisposition {
     },
 }
 
+/// Project-side effect reviewed alongside each library write. Switching
+/// libraries requires a separate explicit operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishOrigin {
+    /// Preserve the current sidecar byte-for-byte, even when publishing content.
+    Preserve(Option<LibraryProvenance>),
+    /// Begin tracking a newly published project asset.
+    Attach,
+    /// Advance an existing relationship with the target library.
+    Advance(LibraryProvenance),
+}
+
+impl PublishOrigin {
+    fn for_asset(
+        asset: &PublishAssetFacts,
+        target: LibraryId,
+        disposition: &PublishDisposition,
+    ) -> Self {
+        if matches!(disposition, PublishDisposition::Unchanged { .. }) {
+            return Self::Preserve(asset.project_origin.clone());
+        }
+        match &asset.project_origin {
+            None => Self::Attach,
+            Some(origin)
+                if origin.entry == asset.guid
+                    && origin.library.parse::<LibraryId>().ok() == Some(target) =>
+            {
+                Self::Advance(origin.clone())
+            }
+            Some(origin) => Self::Preserve(Some(origin.clone())),
+        }
+    }
+
+    /// Expected sidecar origin before publishing. A difference requires review.
+    pub fn previous(&self) -> Option<&LibraryProvenance> {
+        match self {
+            Self::Attach => None,
+            Self::Advance(origin) => Some(origin),
+            Self::Preserve(origin) => origin.as_ref(),
+        }
+    }
+
+    /// Whether the project sidecar participates in the write transaction.
+    pub fn writes_project(&self) -> bool {
+        !matches!(self, Self::Preserve(_))
+    }
+}
+
 /// One asset in the publish plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishEntryPlan {
@@ -95,6 +146,8 @@ pub struct PublishEntryPlan {
     pub digest: EntryDigest,
     /// Why the entry is in the plan.
     pub role: ImportRole,
+    /// How this publish affects the project update relationship.
+    pub origin: PublishOrigin,
     /// New / Update / Unchanged.
     pub disposition: PublishDisposition,
     /// The source-family digest included with this entry, when one exists.
@@ -543,13 +596,8 @@ pub fn plan_publish(
             }
             _ => None,
         };
-        let matches: Vec<_> = snapshot
-            .entries
-            .iter()
-            .filter(|entry| entry.guid == *guid)
-            .collect();
-        let (target_path, disposition) = match matches.as_slice() {
-            [] => {
+        let (target_path, disposition) = match snapshot.lookup_entry(*guid) {
+            EntryMatch::Missing => {
                 let target = match map_target(destination, &plan.source_base, &asset.path) {
                     Ok(target) => target,
                     Err(message) => {
@@ -560,7 +608,7 @@ pub fn plan_publish(
                 };
                 (target, PublishDisposition::New)
             }
-            [entry] => {
+            EntryMatch::Unique(entry) => {
                 if entry.asset_type != asset.asset_type {
                     plan.blockers.push(PublishBlocker::TypeConflict {
                         guid: *guid,
@@ -602,7 +650,7 @@ pub fn plan_publish(
                     }
                 }
             }
-            _ => {
+            EntryMatch::Ambiguous(_) => {
                 plan.blockers
                     .push(PublishBlocker::DuplicateLibraryEntry { guid: *guid });
                 continue;
@@ -625,6 +673,7 @@ pub fn plan_publish(
             target_path,
             digest,
             role: *role,
+            origin: PublishOrigin::for_asset(asset, snapshot.manifest.id, &disposition),
             disposition,
             source_family: local_family,
         });
@@ -947,7 +996,8 @@ mod tests {
                 ]
             })
             .collect();
-        LibrarySnapshot {
+        LibrarySnapshot::new(crate::index::SnapshotData {
+            resolved_icon: None,
             manifest: manifest(library),
             revision: LibraryRevision::new("rev-1"),
             entries,
@@ -956,11 +1006,12 @@ mod tests {
             directories: Vec::new(),
             diagnostics: Vec::new(),
             index_state: IndexState::Fresh,
-        }
+        })
     }
 
     fn asset(guid: AssetGuid, path: &str, digest: Option<EntryDigest>) -> PublishAssetFacts {
         PublishAssetFacts {
+            project_origin: None,
             guid,
             asset_type: AssetTypeId::new("material"),
             path: LibraryPath::parse(path).unwrap(),

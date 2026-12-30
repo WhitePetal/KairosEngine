@@ -45,13 +45,15 @@ pub use decisions::{
 };
 pub use digest::{ContentDigest, DigestParseError, EntryDigest, FileDigest, SourceFamilyDigest};
 pub use import::{
-    ImportBlocker, ImportDestination, ImportDisposition, ImportEntryPlan, ImportFilePlan,
-    ImportFileRole, ImportPlan, ImportRole, LibraryOrigin, ProjectAssetFacts, ProjectImportFacts,
-    plan_import,
+    ImportBlocker, ImportChoice, ImportConflict, ImportDestination, ImportDisposition,
+    ImportEntryPlan, ImportFilePlan, ImportFileRole, ImportMode, ImportPlan, ImportRole,
+    LibraryOrigin, ProjectAssetFacts, ProjectImportFacts, plan_import, plan_import_with_mode,
+    plan_reimport,
 };
 pub use index::{
     DiagnosticKind, IndexError, IndexState, LIBRARY_INDEX_FORMAT_VERSION, LibraryDiagnostic,
-    LibraryEntry, LibraryFile, LibraryIndex, LibraryRevision, LibrarySnapshot, SourceFamily,
+    LibraryEntry, LibraryFile, LibraryIndex, LibraryRevision, LibrarySnapshot, SnapshotData,
+    SourceFamily,
 };
 /// The durable project-asset identity shared by snapshots and plans.
 pub use kairos_asset::import::AssetGuid;
@@ -62,10 +64,12 @@ pub use manifest::{
 pub use manifest::{LibraryPath, LibraryPathError};
 pub use publish::{
     PublishAssetFacts, PublishBlocker, PublishDisposition, PublishEntryPlan, PublishFamilyFacts,
-    PublishFilePlan, PublishPlan, PublishProjectFacts, default_publish_message, plan_publish,
+    PublishFilePlan, PublishOrigin, PublishPlan, PublishProjectFacts, default_publish_message,
+    plan_publish,
 };
 pub use remote::snapshot_from_index;
 pub use update::{
     UpdateAction, UpdateAssetFacts, UpdateBlocker, UpdateChoice, UpdateEntryPlan, UpdateFilePlan,
-    UpdatePlan, UpdateWorkSummary, advanced_origin, plan_update,
+    UpdateLocalFiles, UpdatePlan, UpdateScope, UpdateWorkSummary, advanced_origin,
+    plan_scoped_update, plan_update,
 };

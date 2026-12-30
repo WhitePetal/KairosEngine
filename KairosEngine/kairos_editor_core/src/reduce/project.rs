@@ -864,36 +864,40 @@ fn fs_completed(
 fn rewrite_imported_locations(libraries: &mut AssetLibrariesState, outcome: &FsOutcome) {
     match outcome {
         FsOutcome::Moved(pairs) => {
-            for location in &mut libraries.imported_assets {
-                let Ok(path) = RelPath::parse(&location.path) else {
-                    continue;
-                };
-                for (from, to) in pairs {
-                    let remapped = if &path == from {
-                        Some(to.clone())
-                    } else if path.is_under(from) {
-                        let suffix = path
-                            .strip_prefix(from)
-                            .expect("a path under `from` has a suffix");
-                        Some(to.join(&suffix))
-                    } else {
-                        None
+            libraries.imported_assets.edit(|rows| {
+                for location in rows {
+                    let Ok(path) = RelPath::parse(&location.path) else {
+                        continue;
                     };
-                    if let Some(remapped) = remapped {
-                        location.path = remapped.as_str().to_owned();
-                        break;
+                    for (from, to) in pairs {
+                        let remapped = if &path == from {
+                            Some(to.clone())
+                        } else if path.is_under(from) {
+                            let suffix = path
+                                .strip_prefix(from)
+                                .expect("a path under `from` has a suffix");
+                            Some(to.join(&suffix))
+                        } else {
+                            None
+                        };
+                        if let Some(remapped) = remapped {
+                            location.path = remapped.as_str().to_owned();
+                            break;
+                        }
                     }
                 }
-            }
+            });
         }
         FsOutcome::Trashed(paths) => {
-            libraries.imported_assets.retain(|location| {
-                let Ok(path) = RelPath::parse(&location.path) else {
-                    return true;
-                };
-                !paths
-                    .iter()
-                    .any(|trashed| &path == trashed || path.is_under(trashed))
+            libraries.imported_assets.edit(|rows| {
+                rows.retain(|location| {
+                    let Ok(path) = RelPath::parse(&location.path) else {
+                        return true;
+                    };
+                    !paths
+                        .iter()
+                        .any(|trashed| &path == trashed || path.is_under(trashed))
+                })
             });
         }
         FsOutcome::Created(_) => {}

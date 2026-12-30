@@ -107,6 +107,9 @@ pub enum UpdateVerdict {
     /// The library no longer offers this GUID; keep the local file, offer to
     /// clear the origin.
     LibraryMissing,
+    /// Multiple library entries claim this identity. Keep the origin until
+    /// the duplicates are resolved in the library.
+    LibraryAmbiguous,
     /// The local file is missing, so there is nothing to compare; it can be
     /// imported again from the library.
     LocalMissing,

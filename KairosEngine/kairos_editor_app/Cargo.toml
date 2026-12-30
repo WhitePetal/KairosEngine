@@ -76,6 +76,9 @@ sha2 = "0.10"
 tempfile = "3"
 
 [dev-dependencies]
+# Build an isolated runtime world rooted at a temporary consumer project.
+kairos_ecs = { path = "../kairos_ecs" }
+
 # Project-slice tests build real directory trees (src/project/scanner.rs,
 # src/project/watcher.rs) instead of mocking `std::fs`.
 

@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Align, Color32, Layout, Pos2, RichText, Sense, Stroke, Ui, vec2};
 use kairos_editor_asset_library::{
-    AssetGuid, ImportDisposition, ImportEntryPlan, ImportFileRole, ImportPlan, ImportRole,
+    AssetGuid, ImportChoice, ImportDisposition, ImportEntryPlan, ImportFileRole, ImportMode,
+    ImportPlan, ImportRole,
 };
 use kairos_editor_core::{Action, AssetLibrariesAction, ImportDialog};
 use kairos_editor_widgets::button::{Button, ButtonAlign};
@@ -33,7 +34,12 @@ pub fn show(ui: &mut Ui, frame: &Frame, out: &mut UiOut) {
     style.width = 560.0;
 
     let mut actions: Vec<AssetLibrariesAction> = Vec::new();
-    let choice = Modal::new("asset-libraries-import", "Import Asset Package", "")
+    let title = match dialog.mode {
+        ImportMode::Import => "Import Asset Package",
+        ImportMode::Resolve(_) => "Review Import Changes",
+        ImportMode::Reimport(_) => "Review Re-import",
+    };
+    let choice = Modal::new("asset-libraries-import", title, "")
         .buttons(&[])
         .show_ui(ui, &style, |ui| {
             draw_body(ui, frame, dialog, &style, &mut actions);
@@ -72,21 +78,11 @@ fn draw_body(
         .wrap(),
     );
     ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new("Select the assets to import:")
-                .size(style.text_size)
-                .color(style.text),
-        )
-        .wrap(),
-    );
-    ui.add_space(6.0);
-
-    let busy = dialog.in_flight || dialog.loading || dialog.choosing_destination;
-    if dialog.loading && !dialog.in_flight {
+    let busy = dialog.phase.busy();
+    if dialog.phase.planning() {
         status_line(ui, style, "Building the import preview…");
     }
-    if dialog.in_flight {
+    if dialog.phase.executing() {
         let total = dialog.progress_total;
         let done = dialog.progress_done.min(total);
         let label = if total > 0 {
@@ -109,9 +105,85 @@ fn draw_body(
         );
         ui.add_space(4.0);
     }
-    if dialog.choosing_destination {
+    if dialog.phase.choosing_destination() {
         status_line(ui, style, "Choose a destination folder…");
     }
+
+    if let ImportMode::Reimport(origin) = &dialog.mode {
+        let folder = if dialog.destination.is_empty() {
+            "Project root"
+        } else {
+            &dialog.destination
+        };
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    Button::new("Choose Folder…", &style.button_style(ModalRole::Default))
+                        .enabled(!busy)
+                        .height(style.button.y)
+                        .align(ButtonAlign::Center),
+                )
+                .clicked()
+            {
+                actions.push(AssetLibrariesAction::ImportFolderRequested);
+            }
+            ui.label(format!("New files go under {folder}"));
+        });
+        status_line(
+            ui,
+            style,
+            "Existing assets keep their paths and tags. All listed changes are applied together.",
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("reimport-files")
+            .max_height((ui.available_height() - 90.0).clamp(120.0, 360.0))
+            .show(ui, |ui| {
+                if let Some(plan) = &dialog.plan {
+                    ui.label(format!(
+                        "Revision {} → {}",
+                        origin.revision.short(),
+                        plan.revision.short()
+                    ));
+                    for blocker in &plan.blockers {
+                        ui.colored_label(style.danger_hover, blocker.message());
+                    }
+                    for file in &plan.files {
+                        let action = if plan.overwrites.contains_key(&file.target) {
+                            "Replace"
+                        } else {
+                            "Add"
+                        };
+                        ui.add(
+                            egui::Label::new(format!(
+                                "{action}   {} → {}",
+                                file.source, file.target
+                            ))
+                            .wrap(),
+                        );
+                    }
+                    for entry in plan
+                        .entries
+                        .iter()
+                        .filter(|e| !e.disposition.copies_bytes())
+                    {
+                        ui.add(egui::Label::new(format!("Keep   {}", entry.target_path)).wrap());
+                    }
+                }
+                if let Some(message) = &dialog.error {
+                    ui.colored_label(style.danger_hover, message);
+                }
+            });
+        return;
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new("Select the assets to import:")
+                .size(style.text_size)
+                .color(style.text),
+        )
+        .wrap(),
+    );
+    ui.add_space(6.0);
 
     let project_style = ProjectStyle::default();
     let mut new_guids = dialog.guids.clone();
@@ -125,9 +197,9 @@ fn draw_body(
     let mut tree_state = ui
         .data(|data| data.get_temp::<ImportTreeState>(state_id))
         .unwrap_or_default();
-    if tree_state.request != dialog.request {
+    if tree_state.request != dialog.phase.request() {
         tree_state = ImportTreeState {
-            request: dialog.request,
+            request: dialog.phase.request(),
             ..ImportTreeState::default()
         };
     }
@@ -141,6 +213,7 @@ fn draw_body(
             let Some(plan) = dialog.plan.as_ref() else {
                 return;
             };
+            draw_import_choices(ui, plan, busy, style, actions);
             let tree = ImportTree::from_plan(plan);
             if tree.root.is_empty() {
                 ui.add(
@@ -215,6 +288,69 @@ fn draw_body(
     }
 }
 
+fn draw_import_choices(
+    ui: &mut Ui,
+    plan: &ImportPlan,
+    busy: bool,
+    style: &kairos_editor_widgets::modal::ModalStyle,
+    actions: &mut Vec<AssetLibrariesAction>,
+) {
+    for (&entry, conflict) in &plan.conflicts {
+        ui.push_id(entry, |ui| {
+            let chosen = plan.choice(entry);
+            ui.strong(conflict.local.path.as_str());
+            if let Some(prior) = &conflict.local.origin {
+                ui.label(format!(
+                    "Current library {} · {}",
+                    prior.library,
+                    prior.revision.short()
+                ));
+                ui.colored_label(
+                    style.danger_hover,
+                    "Switching or replacing stops updates from the current library.",
+                );
+            } else {
+                ui.label("No current library");
+            }
+            ui.label(format!(
+                "Incoming library {} · {}",
+                plan.library_name, plan.library
+            ));
+            ui.horizontal_wrapped(|ui| {
+                for &choice in conflict.choices() {
+                    let label = match choice {
+                        ImportChoice::Attach => "Attach to library",
+                        ImportChoice::Keep => "Keep current source",
+                        ImportChoice::Switch => "Switch source",
+                        ImportChoice::Replace => "Save local copy and replace",
+                    };
+                    let selected = chosen == Some(choice);
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(label).selected(selected))
+                        .clicked()
+                    {
+                        actions.push(AssetLibrariesAction::ImportChoiceRequested {
+                            entry,
+                            choice: (!selected).then_some(choice),
+                        });
+                    }
+                }
+            });
+            if let Some(copy) = plan.local_copies.get(&entry) {
+                ui.label(format!(
+                    "Save original as {copy} with a new GUID and no library."
+                ));
+                ui.label("Existing references will use the replacement.");
+            } else if chosen == Some(ImportChoice::Keep) {
+                ui.label("The existing asset keeps its current update relationship.");
+            } else if matches!(chosen, Some(ImportChoice::Attach | ImportChoice::Switch)) {
+                ui.label("Only the library origin and baseline will change for this asset.");
+            }
+            ui.separator();
+        });
+    }
+}
+
 fn draw_summary(
     ui: &mut Ui,
     plan: &ImportPlan,
@@ -244,16 +380,21 @@ fn draw_summary(
     );
     if !closure_blockers.is_empty() {
         ui.add_space(4.0);
-        for blocker in closure_blockers {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("• {}", blocker.message()))
-                        .size((style.text_size - 1.0).max(9.0))
-                        .color(style.danger_hover),
-                )
-                .wrap(),
-            );
-        }
+        egui::ScrollArea::vertical()
+            .id_salt("import-blockers")
+            .max_height(80.0)
+            .show(ui, |ui| {
+                for blocker in closure_blockers {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("• {}", blocker.message()))
+                                .size((style.text_size - 1.0).max(9.0))
+                                .color(style.danger_hover),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
     }
     if !destination_blockers.is_empty() {
         ui.add_space(4.0);
@@ -287,9 +428,11 @@ fn draw_summary(
         .entries
         .iter()
         .filter(|entry| {
-            plan.destination
-                .join(&entry.source_path)
-                .is_ok_and(|default| default != entry.target_path)
+            entry.disposition == ImportDisposition::Copy
+                && plan
+                    .destination
+                    .join(&entry.source_path)
+                    .is_ok_and(|default| default != entry.target_path)
         })
         .collect();
     if !renamed.is_empty() {
@@ -317,6 +460,9 @@ fn draw_summary(
         ui.add_space(4.0);
         status_line(ui, style, "All selected assets are already in the project.");
     }
+    if matches!(dialog.mode, ImportMode::Resolve(_)) {
+        return;
+    }
     ui.add_space(4.0);
     ui.add(
         egui::Label::new(
@@ -338,18 +484,53 @@ fn draw_footer(
 ) {
     ui.add_space(style.footer_gap);
     let width = style.width - f32::from(style.padding.left) - f32::from(style.padding.right);
-    let busy = dialog.in_flight || dialog.loading || dialog.choosing_destination;
+    let busy = dialog.phase.busy();
     let plan = dialog.plan.as_ref();
-    let import_enabled = !busy && plan.is_some_and(ImportPlan::can_choose_destination);
-    let cancel_enabled = !dialog.in_flight && !dialog.choosing_destination;
+    let (label, allowed) = match dialog.mode {
+        ImportMode::Import => (
+            "Import",
+            plan.is_some_and(ImportPlan::can_choose_destination),
+        ),
+        ImportMode::Reimport(_) => ("Re-import", plan.is_some_and(ImportPlan::can_import)),
+        ImportMode::Resolve(_) => ("Confirm", plan.is_some_and(ImportPlan::can_import)),
+    };
+    if matches!(dialog.mode, ImportMode::Resolve(_)) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("Reset choices"))
+                .clicked()
+            {
+                actions.push(AssetLibrariesAction::ImportReplanRequested {
+                    guids: dialog.guids.clone(),
+                    include_source_families: dialog.include_source_families,
+                });
+            }
+            if let Some(plan) = plan
+                && plan
+                    .files
+                    .iter()
+                    .any(|f| !plan.overwrites.contains_key(&f.target))
+            {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Choose Folder…"))
+                    .clicked()
+                {
+                    actions.push(AssetLibrariesAction::ImportFolderRequested);
+                }
+                ui.label(format!("New files go under {}", plan.destination));
+            }
+        });
+    }
+    let import_enabled = !busy && allowed;
+    let cancel_enabled = dialog.phase.can_cancel();
     ui.allocate_ui_with_layout(
         vec2(width, style.button.y),
         Layout::right_to_left(Align::Center),
         |ui| {
             let import = ui.add(
-                Button::new("Import", &style.button_style(ModalRole::Default))
+                Button::new(label, &style.button_style(ModalRole::Default))
                     .enabled(import_enabled)
-                    .width(style.button.x.max(74.0))
+                    .width(style.button.x.max(96.0))
                     .height(style.button.y)
                     .align(ButtonAlign::Center),
             );
@@ -806,6 +987,10 @@ mod tests {
         let guid = AssetGuid::new();
         let shader_guid = AssetGuid::new();
         ImportPlan {
+            mode: Default::default(),
+            conflicts: Default::default(),
+            local_copies: Default::default(),
+            overwrites: Default::default(),
             library,
             library_name: String::from("Harbor Kit"),
             revision: LibraryRevision::new("0123456789abcdef"),
@@ -876,15 +1061,12 @@ mod tests {
             state.asset_libraries = AssetLibrariesState::default();
             let plan = test_plan();
             state.asset_libraries.import_dialog = Some(CoreImportDialog {
-                request: 1,
+                mode: Default::default(),
+                phase: kairos_editor_core::asset_libraries::DialogPhase::Ready(1),
                 library: plan.library,
                 guids: plan.selection.clone(),
                 destination: plan.destination.as_str().to_owned(),
                 include_source_families: true,
-                loading: false,
-                in_flight: false,
-                choosing_destination: false,
-                execute_after_destination: false,
                 plan: Some(plan),
                 progress_done: 0,
                 progress_total: 0,
@@ -978,6 +1160,97 @@ mod tests {
     }
 
     #[test]
+    fn switching_sources_shows_both_libraries_and_requests_only_a_preview() {
+        use kairos_editor_asset_library::{
+            IndexState, LibraryEntry, LibraryManifest, LibraryOrigin, LibraryPath, LibrarySnapshot,
+            ProjectAssetFacts, ProjectImportFacts, SnapshotData, plan_import,
+        };
+        let mut harness = DialogHarness::new();
+        let dialog = harness
+            .state
+            .asset_libraries
+            .import_dialog
+            .as_mut()
+            .unwrap();
+        let first = dialog.plan.as_ref().unwrap().entries[0].clone();
+        let entry = first.guid;
+        let old = LibraryId::new();
+        let snapshot = LibrarySnapshot::new(SnapshotData {
+            resolved_icon: None,
+            manifest: LibraryManifest {
+                format_version: 1,
+                id: dialog.library,
+                name: "Harbor Kit".into(),
+                icon: None,
+                description: None,
+                authors: vec![],
+                license: None,
+                content_root: LibraryPath::parse("assets").unwrap(),
+            },
+            revision: LibraryRevision::new("next"),
+            entries: vec![LibraryEntry {
+                guid: entry,
+                asset_type: first.asset_type.clone(),
+                path: first.source_path,
+                digest: Some(first.digest),
+                dependencies: vec![],
+                source_family: None,
+                importable: true,
+            }],
+            source_families: vec![],
+            files: vec![],
+            directories: vec![],
+            diagnostics: vec![],
+            index_state: IndexState::Fresh,
+        });
+        let facts = ProjectImportFacts {
+            assets: vec![ProjectAssetFacts {
+                guid: entry,
+                asset_type: first.asset_type,
+                path: first.target_path,
+                digest: Some(first.digest),
+                origin: Some(LibraryOrigin {
+                    asset: entry,
+                    source: entry,
+                    library: old,
+                    base: first.digest,
+                    source_base: None,
+                    revision: LibraryRevision::new("old"),
+                }),
+            }],
+            ..Default::default()
+        };
+        dialog.plan = Some(plan_import(
+            &snapshot,
+            &[entry],
+            &ImportDestination::parse("res").unwrap(),
+            true,
+            &facts,
+        ));
+        let texts = harness.texts().join(" ");
+        for text in [
+            old.to_string(),
+            snapshot.manifest.id.to_string(),
+            "stops updates".into(),
+            "Keep current source".into(),
+            "Switch source".into(),
+        ] {
+            assert!(texts.contains(&text), "{texts}");
+        }
+        let actions = harness.click_text("Switch source");
+        let [
+            Action::AssetLibraries(AssetLibrariesAction::ImportChoiceRequested {
+                entry: guid,
+                choice: Some(ImportChoice::Switch),
+            }),
+        ] = actions.as_slice()
+        else {
+            panic!("{actions:?}")
+        };
+        assert_eq!(*guid, entry);
+    }
+
+    #[test]
     fn the_import_panel_shows_a_folder_tree_and_import_opens_the_destination_step() {
         let mut harness = DialogHarness::new();
         let texts = harness.texts();
@@ -1026,6 +1299,65 @@ mod tests {
             actions,
             vec![Action::AssetLibraries(
                 AssetLibrariesAction::ImportCancelRequested
+            )]
+        );
+    }
+
+    #[test]
+    fn reimport_shows_each_destination_and_separates_folder_selection_from_confirmation() {
+        use kairos_editor_asset_library::{FileDigest, ImportFilePlan, LibraryOrigin};
+        let mut harness = DialogHarness::new();
+        let dialog = harness
+            .state
+            .asset_libraries
+            .import_dialog
+            .as_mut()
+            .unwrap();
+        let plan = dialog.plan.as_mut().unwrap();
+        let first = &plan.entries[0];
+        dialog.mode = ImportMode::Reimport(Box::new(LibraryOrigin {
+            asset: first.guid,
+            library: plan.library,
+            source: first.guid,
+            base: first.digest,
+            revision: LibraryRevision::new("old"),
+            source_base: None,
+        }));
+        plan.mode = dialog.mode.clone();
+        plan.overwrites
+            .insert(first.target_path.clone(), FileDigest::from_bytes(b"old"));
+        for e in &plan.entries {
+            plan.files.push(ImportFilePlan {
+                source: e.source_path.clone(),
+                target: e.target_path.clone(),
+                digest: FileDigest::from_bytes(b"new"),
+                role: ImportFileRole::Asset,
+                entry: Some(e.guid),
+                family: None,
+            });
+        }
+        let _ = harness.texts();
+        let text = harness.texts().join(" ");
+        for expected in [
+            "Review Re-import",
+            "Replace",
+            "Add",
+            "res/materials/brick.mat",
+            "res/shaders/light.wgsl",
+        ] {
+            assert!(text.contains(expected), "{text:?}");
+        }
+        assert!(!text.contains("Select the assets"));
+        assert_eq!(
+            harness.click_text("Choose Folder…"),
+            [Action::AssetLibraries(
+                AssetLibrariesAction::ImportFolderRequested
+            )]
+        );
+        assert_eq!(
+            harness.click_text("Re-import"),
+            [Action::AssetLibraries(
+                AssetLibrariesAction::ImportConfirmRequested
             )]
         );
     }
@@ -1104,8 +1436,8 @@ mod tests {
             .import_dialog
             .as_mut()
             .unwrap();
-        dialog.in_flight = true;
-        dialog.loading = true;
+        dialog.phase =
+            kairos_editor_core::asset_libraries::DialogPhase::Executing(dialog.phase.request());
         dialog.progress_done = 2;
         dialog.progress_total = 5;
         let texts = harness.texts();

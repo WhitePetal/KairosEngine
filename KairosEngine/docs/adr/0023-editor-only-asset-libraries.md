@@ -7,6 +7,8 @@ Status: accepted
 > 2026-12-22 与用户确认 R1–R4。设计全文见
 > [docs/plan/asset-libraries/README.md](../plan/asset-libraries/README.md)；本文记录
 > 已拍板的系统级决定及其落地边界，不重复整份提案。
+> 历史补充按当日实现记录。早期延期项的现状以 2026-12-30 补充和
+> [实施与验收记录](../plan/asset-libraries/implementation.md)为准。
 
 ## 背景
 
@@ -81,7 +83,7 @@ Status: accepted
    不一致才丢掉旧快照，避免它冒充另一个库。`.meta` 的 loader/processor 语义不变；
    M3 已落地普通 Import、自动重名编号、导入进度条及 `.meta` 的 Library provenance；
    M4 的 Update/Publish 对本地库与 Git 远程库共用同一套接口并已落地；显式
-   Re-import/Attach 仍在后续。
+   Re-import/Attach 及来源切换通过单独审阅确认。
 
 ## 2026-12-25 补充：本地库内嵌浏览器
 
@@ -258,6 +260,40 @@ Check for Updates / Publish to Asset Library 对话框和项目 `.meta` 的 base
 - 仍未接入：显式 Re-import/Attach/替换确认入口、管理器的 Publish to… 入口、
   Inspector 的来源/更新状态。自动创建 PR 不在 v1。
 
+## 2026-12-30 补充
+
+### 内容、来源与提交边界
+
+- 本地和 Git 取回内容时共用身份、类型、加载动作、依赖与摘要校验。Keep Local 和
+  Converged 也先核对本轮承认的库版本，再推进基线。重新生成索引时只保留内容诊断，
+  旧索引本身的过期及解析错误只存在于扫描结果。
+- 同源产物按已导入组一起审阅。更新保留项目标签，重新预览时审阅事实变化的行重选。
+  同 GUID 多个库内路径会阻止清除来源。编辑器可以从留存的侧车恢复缺失文件，
+  运行时目录仍严格检查实际文件。
+- 发布保留外库来源，逐项显示将写入的基线。已推送而项目侧车未更新的操作可以在
+  重启后按 revision 恢复。普通本地事务支持遇错回滚，进程崩溃时不保证跨文件原子性。
+
+### 2026-12-30 结构变化与来源冲突
+
+- 更新列表提供显式 Re-import，重用导入计划器。授权限于已审阅的资产和同源产物组，
+  已有成员保留项目路径。硬依赖仍按普通碰撞规则检查，新增文件单独预览落点。
+- 导入预览提供显式 Attach、保留或切换来源、另存副本后替换。切换来源会终止原库的
+  更新关系，单独确认后生效。替换只给用户选择保留的本地副本分配新 GUID，既有
+  `AssetRef` 和库内 GUID 不变。取消不写入。详见[分阶段验收记录](../plan/asset-libraries/implementation.md)。
+
+### 2026-12-30 逐资产检查与发布入口
+
+- Project 和 Inspector 以 GUID 请求检查，按已导入的源文件组扩展范围。预览和提交共用
+  有范围的更新计划，选中条目失去来源时阻塞。管理器可继续检查整库。
+- Inspector 展示项目来源与最近显式检查结果。项目树、来源映射或快照变化后旧结果失效。
+- 管理器将 Project 选区提交给当前库的发布预览，沿用同一套 Git 分支检查与用户确认。
+
+### 2026-12-30 已有目录初始化
+
+- 管理器提供 Initialize as Library。复用扫描器做只读预览，列出拟生成的清单、索引和诊断。
+  身份歧义或扫描不完整阻止提交。确认时重新核对预览，目录中的资产和侧车保持原样。
+- 仅新建清单和索引，复查索引后建立本机绑定。绑定失败回滚本次新文件。
+
 ## 考虑过的替代
 
 - **把库挂成 named `AssetSource` 并直接引用**：运行时、导出、cook 都会依赖库路径，
@@ -291,7 +327,7 @@ Check for Updates / Publish to Asset Library 对话框和项目 `.meta` 的 base
 - M0 契约、M1 本地库/绑定、本地库内嵌浏览器、文件 Tag、M2 ProjectPanel 跨库搜索、
   M3 Import（本地与 Git 来源）、M4 Update/Publish（本地与 Git 远程库）与 Git 来源
   （M5：绑定/刷新/离线缓存/按需取 blob/分支 commit 与 fast-forward push）已落地；
-  显式 Re-import/Attach 仍未实现。对已有目录的
-  `Initialize as Library…` 仍留到后续；当前能读、能核对索引，测试构造索引验证 stale。
+  已接入显式 Re-import、Attach、来源切换和替换确认。已有目录可通过
+  `Initialize as Library…` 预览后建库。
 - ADR 0021/0022 的资产身份、`AssetRef` 与单一 `.meta` 模型保持有效；本决定加的是
   编辑器侧的发现/导入来源，运行时资产模型只多了一个不参与加载的身份旁注字段。

@@ -18,7 +18,7 @@
 //! Files without a project field are not project assets and are never given a
 //! guessed identity.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -361,12 +361,18 @@ pub struct AssetCatalog {
     by_path: BTreeMap<PathBuf, AssetGuid>,
 }
 
-impl AssetCatalog {
-    /// Rebuilds the catalog from every `.meta` record under `root`.
-    ///
-    /// Fails if any record is internally inconsistent or if two records claim
-    /// one GUID. There is no "first one wins": a ambiguous GUID cannot safely
-    /// serve as a reference target.
+/// Validated sidecar identities for editor tools that can repair missing files.
+/// An absent value still reserves its GUID. Only an [`AssetCatalog`] can
+/// resolve runtime references.
+#[derive(Debug)]
+pub struct ProjectRecords {
+    catalog: AssetCatalog,
+    missing: BTreeSet<AssetGuid>,
+    import_records: Vec<(PathBuf, ImportRecord)>,
+}
+
+impl ProjectRecords {
+    /// Checks identities, types and import ledgers, including orphaned records.
     pub fn load(root: &Path) -> Result<Self, CatalogErrors> {
         let mut errors = Vec::new();
         let metas = match project_meta_files(root) {
@@ -379,7 +385,8 @@ impl AssetCatalog {
             }
         };
 
-        let mut catalog = Self::default();
+        let mut catalog = AssetCatalog::default();
+        let mut missing = BTreeSet::new();
         let mut import_records = Vec::new();
         for relative_meta in metas {
             let full_meta = root.join(&relative_meta);
@@ -441,12 +448,20 @@ impl AssetCatalog {
                 continue;
             };
 
-            if !root.join(&relative_asset).is_file() {
-                errors.push(CatalogError::MissingAssetFile {
-                    path: relative_asset,
-                    guid,
-                });
-                continue;
+            match fs::metadata(root.join(&relative_asset)) {
+                Ok(metadata) if metadata.is_file() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing.insert(guid);
+                }
+                result => {
+                    errors.push(CatalogError::Io {
+                        path: relative_asset,
+                        message: result
+                            .err()
+                            .map_or_else(|| "expected an asset file".into(), |e| e.to_string()),
+                    });
+                    continue;
+                }
             }
 
             if let Some(first) = catalog.by_guid.get(&guid) {
@@ -468,7 +483,7 @@ impl AssetCatalog {
             catalog.by_guid.insert(guid, asset);
         }
 
-        for (record_path, import_record) in import_records {
+        for (record_path, import_record) in &import_records {
             let Some(source_path) = record_path
                 .to_str()
                 .and_then(|path| path.strip_suffix(PROJECT_RECORD_SUFFIX))
@@ -492,10 +507,59 @@ impl AssetCatalog {
         }
 
         if errors.is_empty() {
-            Ok(catalog)
+            Ok(Self {
+                catalog,
+                missing,
+                import_records,
+            })
         } else {
             Err(CatalogErrors(errors))
         }
+    }
+
+    /// Includes records whose asset value needs repair.
+    pub fn assets(&self) -> impl Iterator<Item = &ProjectAsset> {
+        self.catalog.assets()
+    }
+
+    pub fn get(&self, guid: AssetGuid) -> Option<&ProjectAsset> {
+        self.catalog.get(guid)
+    }
+
+    /// True only for a known identity with an absent value.
+    pub fn is_missing(&self, guid: AssetGuid) -> bool {
+        self.missing.contains(&guid)
+    }
+
+    /// Source sidecar paths relative to the project root, and their ledgers.
+    pub fn import_records(&self) -> impl Iterator<Item = (&Path, &ImportRecord)> {
+        self.import_records
+            .iter()
+            .map(|(path, record)| (path.as_path(), record))
+    }
+}
+
+impl AssetCatalog {
+    /// Rebuilds the catalog from every `.meta` record under `root`.
+    ///
+    /// Fails if any record is internally inconsistent or if two records claim
+    /// one GUID. There is no "first one wins": an ambiguous GUID cannot safely
+    /// serve as a reference target.
+    pub fn load(root: &Path) -> Result<Self, CatalogErrors> {
+        let records = ProjectRecords::load(root)?;
+        if !records.missing.is_empty() {
+            return Err(CatalogErrors(
+                records
+                    .assets()
+                    .filter(|asset| records.is_missing(asset.guid))
+                    .map(|asset| CatalogError::MissingAssetFile {
+                        path: asset.path.clone(),
+                        guid: asset.guid,
+                    })
+                    .collect(),
+            ));
+        }
+        Ok(records.catalog)
     }
 
     /// The project asset with this identity, if any.

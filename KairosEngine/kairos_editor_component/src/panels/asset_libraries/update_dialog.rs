@@ -16,6 +16,16 @@ use crate::frame::{Frame, UiOut};
 
 /// Draws the update dialog when one is open; otherwise draws nothing.
 pub fn show(ui: &mut Ui, frame: &Frame, out: &mut UiOut) {
+    // A re-import overlays this review. Preserve unresolved choices on cancel.
+    if frame
+        .state
+        .asset_libraries
+        .import_dialog
+        .as_ref()
+        .is_some_and(|d| matches!(d.mode, kairos_editor_asset_library::ImportMode::Reimport(_)))
+    {
+        return;
+    }
     let Some(dialog) = frame.state.asset_libraries.update_dialog.as_ref() else {
         return;
     };
@@ -65,10 +75,20 @@ fn draw_body(
         .wrap(),
     );
     ui.add_space(4.0);
-    if dialog.loading && !dialog.in_flight {
+    if matches!(
+        dialog.scope,
+        kairos_editor_asset_library::UpdateScope::Asset(_)
+    ) {
+        status_line(
+            ui,
+            style,
+            "Checking only the selected asset and its imported source group.",
+        );
+    }
+    if dialog.phase.planning() {
         status_line(ui, style, "Checking imported assets for updates…");
     }
-    if dialog.in_flight {
+    if dialog.phase.executing() {
         status_line(ui, style, "Applying the update…");
     }
     if let Some(error) = &dialog.error {
@@ -104,7 +124,8 @@ fn draw_body(
         return;
     }
 
-    let busy = dialog.in_flight || dialog.loading;
+    let busy = dialog.phase.busy();
+    let deferred = plan.deferred_families(&dialog.choices);
     let max_height = (ui.available_height() - 170.0).clamp(140.0, 380.0);
     egui::ScrollArea::vertical()
         .id_salt("asset-libraries-update-entries")
@@ -113,6 +134,17 @@ fn draw_body(
         .show(ui, |ui| {
             for entry in &plan.entries {
                 draw_entry(ui, dialog, entry, style, busy, actions);
+                if entry
+                    .origin
+                    .source_base
+                    .is_some_and(|family| deferred.contains(&family))
+                {
+                    status_line(
+                        ui,
+                        style,
+                        "Source group on hold until all members are ready.",
+                    );
+                }
                 ui.add_space(8.0);
             }
         });
@@ -197,6 +229,17 @@ fn draw_entry(
     if let Some(library_path) = &entry.library_path {
         details.push(format!("library path: {library_path}"));
     }
+    if entry.verdict == UpdateVerdict::LibraryAmbiguous {
+        details.push(format!(
+            "conflicting paths: {}",
+            entry
+                .conflicting_paths
+                .iter()
+                .map(|path| path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if entry.verdict == UpdateVerdict::NeedsReimport && entry.structure_changed {
         details.push(String::from(
             "type, dependency or source-family structure changed; re-import it explicitly",
@@ -216,6 +259,13 @@ fn draw_entry(
         .wrap(),
     );
     match entry.verdict {
+        UpdateVerdict::NeedsReimport if entry.can_reimport() => {
+            if ui.add(Button::new("Review Re-import…", &style.button_style(ModalRole::Default))
+                .enabled(!busy).height(style.button.y).align(ButtonAlign::Center)
+                .tooltip("Review existing paths, new dependencies and the entire source family before writing.")).clicked() {
+                actions.push(AssetLibrariesAction::ReimportRequested {entry:entry.guid});
+            }
+        }
         UpdateVerdict::Conflict => {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
@@ -266,6 +316,26 @@ fn draw_entry(
                 );
             }
         }
+        UpdateVerdict::LocalMissing if entry.can_restore() => {
+            let selected = dialog.choices.get(&entry.guid) == Some(&UpdateChoice::RestoreMissing);
+            let button = ui.add(
+                Button::new("Restore from Library", &style.button_style(ModalRole::Default))
+                    .selected(selected)
+                    .enabled(!busy)
+                    .height(style.button.y)
+                    .align(ButtonAlign::Center)
+                    .tooltip("Restore the library version at the recorded project path. An existing file will never be overwritten."),
+            );
+            if button.clicked() {
+                actions.push(AssetLibrariesAction::UpdateChoiceChanged {
+                    entry: entry.guid,
+                    choice: (!selected).then_some(UpdateChoice::RestoreMissing),
+                });
+            }
+        }
+        UpdateVerdict::LocalMissing => {
+            ui.label("Cannot restore safely. Check the library entry, loader, dependencies and source group.");
+        }
         UpdateVerdict::LibraryMissing => {
             let selected = dialog.choices.get(&entry.guid) == Some(&UpdateChoice::ClearOrigin);
             let button = ui.add(
@@ -297,13 +367,13 @@ fn draw_footer(
 ) {
     ui.add_space(style.footer_gap);
     let width = style.width - f32::from(style.padding.left) - f32::from(style.padding.right);
-    let busy = dialog.in_flight || dialog.loading;
+    let busy = dialog.phase.busy();
     let can_apply = !busy
         && dialog
             .plan
             .as_ref()
             .is_some_and(|plan| plan.can_apply(&dialog.choices));
-    let cancel_enabled = !dialog.in_flight;
+    let cancel_enabled = !dialog.phase.executing();
     ui.allocate_ui_with_layout(
         vec2(width, style.button.y),
         Layout::right_to_left(Align::Center),
@@ -333,7 +403,7 @@ fn draw_footer(
     );
 }
 
-fn verdict_label(verdict: UpdateVerdict) -> &'static str {
+pub(crate) fn verdict_label(verdict: UpdateVerdict) -> &'static str {
     match verdict {
         UpdateVerdict::UpToDate => "Up to date",
         UpdateVerdict::FastForward => "Update available (fast-forward)",
@@ -341,6 +411,9 @@ fn verdict_label(verdict: UpdateVerdict) -> &'static str {
         UpdateVerdict::Converged => "Both sides have the same content — advance base",
         UpdateVerdict::Conflict => "Conflict — choose what to keep",
         UpdateVerdict::LibraryMissing => "The library no longer offers this asset",
+        UpdateVerdict::LibraryAmbiguous => {
+            "Duplicate GUID in library — resolve the conflicting paths"
+        }
         UpdateVerdict::LocalMissing => "Local asset file is missing",
         UpdateVerdict::IncomparableDigestVersion => "Digest version differs — re-import needed",
         UpdateVerdict::NeedsReimport => "Structure changed — re-import needed",
@@ -352,7 +425,9 @@ fn verdict_color(
     style: &kairos_editor_widgets::modal::ModalStyle,
 ) -> Color32 {
     match verdict {
-        UpdateVerdict::Conflict | UpdateVerdict::NeedsReimport => style.danger_hover,
+        UpdateVerdict::Conflict
+        | UpdateVerdict::LibraryAmbiguous
+        | UpdateVerdict::NeedsReimport => style.danger_hover,
         UpdateVerdict::FastForward | UpdateVerdict::Converged => style.title,
         UpdateVerdict::UpToDate => style.text.gamma_multiply(0.65),
         _ => style.text.gamma_multiply(0.8),
@@ -439,10 +514,12 @@ mod tests {
             source_base: None,
         };
         let entry = UpdateEntryPlan {
+            local_files: None,
             guid,
             asset_type: kairos_engine::asset::project::AssetTypeId::new("material"),
             path: LibraryPath::parse("res/materials/brick.mat").unwrap(),
             library_path: Some(LibraryPath::parse("materials/brick.mat").unwrap()),
+            conflicting_paths: Vec::new(),
             local: Some(digest),
             current: Some(digest),
             base: digest,
@@ -456,11 +533,11 @@ mod tests {
         let mut state = EditorState::new();
         state.asset_libraries = AssetLibrariesState {
             update_dialog: Some(UpdateDialog {
-                request: 1,
+                scope: Default::default(),
+                phase: kairos_editor_core::asset_libraries::DialogPhase::Ready(1),
                 library,
-                loading: false,
-                in_flight: false,
                 plan: Some(UpdatePlan {
+                    scope: Default::default(),
                     library,
                     library_name: String::from("Harbor Kit"),
                     revision: LibraryRevision::new("rev"),
@@ -473,6 +550,63 @@ mod tests {
             ..Default::default()
         };
         (state, guid)
+    }
+
+    #[test]
+    fn reimport_is_offered_only_for_usable_structural_updates() {
+        let (mut state, _) = state_with_update_dialog(UpdateVerdict::NeedsReimport);
+        assert!(texts(&state).join(" ").contains("Review Re-import"));
+        state
+            .asset_libraries
+            .update_dialog
+            .as_mut()
+            .unwrap()
+            .plan
+            .as_mut()
+            .unwrap()
+            .entries[0]
+            .library_entry_usable = false;
+        assert!(!texts(&state).join(" ").contains("Review Re-import"));
+    }
+
+    #[test]
+    fn restore_button_requires_verified_missing_value() {
+        use kairos_editor_asset_library::{FileDigest, UpdateLocalFiles};
+        let (mut state, _) = state_with_update_dialog(UpdateVerdict::LocalMissing);
+        assert!(!texts(&state).join(" ").contains("Restore from Library"));
+        let row = &mut state
+            .asset_libraries
+            .update_dialog
+            .as_mut()
+            .unwrap()
+            .plan
+            .as_mut()
+            .unwrap()
+            .entries[0];
+        row.local = None;
+        row.local_files = Some(UpdateLocalFiles {
+            value: None,
+            meta: FileDigest::from_bytes(b"meta"),
+        });
+        assert!(texts(&state).join(" ").contains("Restore from Library"));
+    }
+
+    #[test]
+    fn duplicate_guid_lists_the_conflicting_paths_without_clear_origin() {
+        let (mut state, _) = state_with_update_dialog(UpdateVerdict::LibraryAmbiguous);
+        let dialog = state.asset_libraries.update_dialog.as_mut().unwrap();
+        let entry = &mut dialog.plan.as_mut().unwrap().entries[0];
+        entry.library_path = None;
+        entry.conflicting_paths = ["a.mat", "b.mat"]
+            .into_iter()
+            .map(|path| kairos_editor_asset_library::LibraryPath::parse(path).unwrap())
+            .collect();
+        let painted = texts(&state).join(" ");
+        assert!(
+            painted.contains("Duplicate GUID") && painted.contains("a.mat, b.mat"),
+            "{painted}"
+        );
+        assert!(!painted.contains("Clear Origin"));
     }
 
     #[test]

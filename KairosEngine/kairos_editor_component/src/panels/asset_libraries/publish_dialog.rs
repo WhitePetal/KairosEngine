@@ -8,8 +8,8 @@
 
 use egui::{Align, Layout, RichText, Ui, vec2};
 use kairos_editor_asset_library::{
-    ImportDestination, LibrarySource, PublishDisposition, PublishEntryPlan, PublishPlan,
-    default_publish_message,
+    ImportDestination, LibrarySource, PublishDisposition, PublishEntryPlan, PublishOrigin,
+    PublishPlan, default_publish_message,
 };
 use kairos_editor_core::{Action, AssetLibrariesAction, PublishDialog};
 use kairos_editor_widgets::button::{Button, ButtonAlign};
@@ -46,7 +46,7 @@ fn draw_body(
     style: &kairos_editor_widgets::modal::ModalStyle,
     actions: &mut Vec<AssetLibrariesAction>,
 ) {
-    let busy = dialog.loading || dialog.in_flight;
+    let busy = dialog.phase.busy();
     let selected = if dialog.paths.len() == 1 {
         dialog.paths[0].as_str().to_owned()
     } else {
@@ -178,10 +178,10 @@ fn draw_body(
     );
     ui.add_space(4.0);
 
-    if dialog.loading && !dialog.in_flight {
+    if dialog.phase.planning() {
         status_line(ui, style, "Building the publish preview…");
     }
-    if dialog.in_flight {
+    if dialog.phase.executing() {
         status_line(ui, style, "Publishing to the library…");
     }
     if let Some(error) = &dialog.error {
@@ -243,7 +243,7 @@ fn draw_plan(ui: &mut Ui, plan: &PublishPlan, style: &kairos_editor_widgets::mod
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for entry in &plan.entries {
-                draw_entry(ui, entry, style);
+                draw_entry(ui, entry, &plan.library_name, style);
                 ui.add_space(6.0);
             }
         });
@@ -281,6 +281,7 @@ fn draw_plan(ui: &mut Ui, plan: &PublishPlan, style: &kairos_editor_widgets::mod
 fn draw_entry(
     ui: &mut Ui,
     entry: &PublishEntryPlan,
+    target: &str,
     style: &kairos_editor_widgets::modal::ModalStyle,
 ) {
     let (label, color) = match &entry.disposition {
@@ -313,16 +314,22 @@ fn draw_entry(
     if entry.source_family.is_some() {
         detail.push(String::from("source family included"));
     }
-    if !detail.is_empty() {
-        ui.add(
-            egui::Label::new(
-                RichText::new(detail.join(" · "))
-                    .size((style.text_size - 1.5).max(8.5))
-                    .color(style.text.gamma_multiply(0.72)),
-            )
-            .wrap(),
-        );
-    }
+    detail.push(match &entry.origin {
+        PublishOrigin::Attach => format!("Track updates from {target}"),
+        PublishOrigin::Advance(_) => format!("Advance baseline in {target}"),
+        PublishOrigin::Preserve(None) => String::from("Keep without a library origin"),
+        PublishOrigin::Preserve(Some(origin)) => {
+            format!("Keep origin {} ({})", origin.library_name, origin.library)
+        }
+    });
+    ui.add(
+        egui::Label::new(
+            RichText::new(detail.join(" · "))
+                .size((style.text_size - 1.5).max(8.5))
+                .color(style.text.gamma_multiply(0.72)),
+        )
+        .wrap(),
+    );
 }
 
 fn draw_footer(
@@ -333,7 +340,7 @@ fn draw_footer(
 ) {
     ui.add_space(style.footer_gap);
     let width = style.width - f32::from(style.padding.left) - f32::from(style.padding.right);
-    let busy = dialog.in_flight || dialog.loading;
+    let busy = dialog.phase.busy();
     let destination_ok = ImportDestination::parse(&dialog.destination)
         .ok()
         .is_some_and(|destination| {
@@ -351,7 +358,7 @@ fn draw_footer(
                 .is_some_and(|plan| plan.library == library && plan.can_publish())
         });
     let can_preview = !busy && dialog.library.is_some();
-    let cancel_enabled = !dialog.in_flight;
+    let cancel_enabled = !dialog.phase.executing();
     ui.allocate_ui_with_layout(
         vec2(width, style.button.y),
         Layout::right_to_left(Align::Center),
@@ -430,6 +437,7 @@ mod tests {
             selection: vec![guid],
             source_base: String::from("res/env"),
             entries: vec![PublishEntryPlan {
+                origin: PublishOrigin::Attach,
                 guid,
                 asset_type: AssetTypeId::new("material"),
                 project_path: LibraryPath::parse("res/env/materials/brick.mat").unwrap(),
@@ -452,15 +460,13 @@ mod tests {
         state.project = ProjectState::at("D:/project");
         state.asset_libraries = AssetLibrariesState {
             publish_dialog: Some(CorePublishDialog {
-                request: 1,
+                phase: kairos_editor_core::asset_libraries::DialogPhase::Ready(1),
                 paths: vec![
                     kairos_editor_core::project::RelPath::parse("res/env/materials/brick.mat")
                         .unwrap(),
                 ],
                 library: Some(library),
                 destination: String::new(),
-                loading: false,
-                in_flight: false,
                 plan: Some(plan),
                 commit_message: String::new(),
                 error: None,
@@ -510,6 +516,7 @@ mod tests {
             "Publish",
             "Cancel",
             "New",
+            "Track updates from Harbor Kit",
             "res/env/materials/brick.mat → materials/brick.mat",
         ] {
             assert!(

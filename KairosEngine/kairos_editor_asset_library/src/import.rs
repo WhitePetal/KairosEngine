@@ -13,6 +13,10 @@
 //! `ProjectRecord.library` field; nothing in this pure planner reads or writes
 //! that file.
 
+mod choices;
+mod reimport;
+pub use choices::{ImportApproval, ImportChoice, ImportConflict, local_copy_path};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -23,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::contracts::DependencySpec;
 use crate::decisions::{ImportCollision, LocalAssetFacts, classify_import};
 use crate::digest::{EntryDigest, FileDigest, SourceFamilyDigest};
+use crate::index::EntryMatch;
 use crate::index::{IndexState, LibraryEntry, LibraryRevision, LibrarySnapshot, SourceFamily};
 use crate::manifest::{LibraryId, LibraryPath};
 
@@ -142,6 +147,10 @@ pub struct ProjectAssetFacts {
 /// Facts the host reads from the project before planning an import.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectImportFacts {
+    /// Only the local ledgers reached from a re-import's selected family.
+    pub source_families: Vec<SourceFamily>,
+    /// Exact fingerprints for existing paths eligible for replacement.
+    pub local_files: BTreeMap<LibraryPath, FileDigest>,
     /// Existing project assets, keyed by GUID in the planner.
     pub assets: Vec<ProjectAssetFacts>,
     /// Every existing project-relative file and directory that could collide
@@ -188,12 +197,33 @@ pub enum ImportRole {
 pub enum ImportDisposition {
     /// The file bytes and `.meta` will be copied.
     Copy,
+    /// Replace a verified, origin-backed member at its existing project path.
+    Reimport,
+    /// Take the library value after reserving a separate local copy.
+    Replace,
+    /// Explicitly attach or switch the origin on an identical local entry.
+    SetOrigin,
     /// Same GUID, same type, same digest, no provenance: leave it alone and do
     /// not write provenance implicitly.
     AlreadyPresent,
     /// Already present with provenance to this library: no bytes are copied,
     /// but the asset's `.meta` origin baseline is refreshed.
     AlreadyPresentFromLibrary,
+}
+
+impl ImportDisposition {
+    pub fn copies_bytes(self) -> bool {
+        matches!(self, Self::Copy | Self::Reimport | Self::Replace)
+    }
+}
+
+/// Explicit authority carried through preview, destination changes and execution.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ImportMode {
+    #[default]
+    Import,
+    Reimport(Box<LibraryOrigin>),
+    Resolve(BTreeMap<AssetGuid, ImportApproval>),
 }
 
 /// What one copied file is in the plan.
@@ -250,12 +280,25 @@ pub struct ImportFilePlan {
 /// Why an import plan cannot be executed.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ImportBlocker {
+    ResolutionConflict {
+        guid: AssetGuid,
+        reason: String,
+    },
+    /// The confirmed origin, member identities or local bytes no longer agree.
+    ReimportConflict {
+        guid: AssetGuid,
+        reason: String,
+    },
     /// The selection did not name any entry.
     EmptySelection,
     /// No entry in the snapshot has this GUID.
-    UnknownEntry { guid: AssetGuid },
+    UnknownEntry {
+        guid: AssetGuid,
+    },
     /// More than one snapshot entry claims this GUID.
-    DuplicateEntry { guid: AssetGuid },
+    DuplicateEntry {
+        guid: AssetGuid,
+    },
     /// The snapshot's checked-in index is stale; its entries are not trustworthy.
     StaleSnapshot,
     /// The entry itself is marked not importable (bad `.meta`, unsafe type...).
@@ -283,9 +326,14 @@ pub enum ImportBlocker {
         actual: AssetTypeId,
     },
     /// An unknown dependency kind cannot be checked and must fail closed.
-    UnsupportedDependency { from: AssetGuid },
+    UnsupportedDependency {
+        from: AssetGuid,
+    },
     /// The entry has no EntryDigest, so no base can be recorded.
-    MissingDigest { guid: AssetGuid, path: LibraryPath },
+    MissingDigest {
+        guid: AssetGuid,
+        path: LibraryPath,
+    },
     /// The snapshot file table does not contain a required file.
     MissingLibraryFile {
         path: LibraryPath,
@@ -317,10 +365,16 @@ pub enum ImportBlocker {
     },
     /// Same GUID, different digest, already from this library: this needs the
     /// explicit Update / Re-import path instead of a plain Import.
-    NeedsUpdateOrReimport { guid: AssetGuid, path: LibraryPath },
+    NeedsUpdateOrReimport {
+        guid: AssetGuid,
+        path: LibraryPath,
+    },
     /// Same GUID, different digest, no usable base: replacing needs an explicit
     /// confirmation / backup path not offered by plain Import.
-    ReplaceNeedsConfirmation { guid: AssetGuid, path: LibraryPath },
+    ReplaceNeedsConfirmation {
+        guid: AssetGuid,
+        path: LibraryPath,
+    },
     /// Same GUID, same digest, but provenance names another library.
     OtherLibraryOrigin {
         guid: AssetGuid,
@@ -328,14 +382,18 @@ pub enum ImportBlocker {
         origin: LibraryId,
     },
     /// The destination or one mapped target path is not a portable relative path.
-    InvalidTargetPath { message: String },
+    InvalidTargetPath {
+        message: String,
+    },
     /// Two mapped files collide with each other or an existing project path.
     TargetPathConflict {
         path: LibraryPath,
         existing_guid: Option<AssetGuid>,
     },
     /// Two planned files map to the same target.
-    DuplicateTargetPath { path: LibraryPath },
+    DuplicateTargetPath {
+        path: LibraryPath,
+    },
 }
 
 impl ImportBlocker {
@@ -354,6 +412,8 @@ impl ImportBlocker {
     /// One readable line for the import dialog.
     pub fn message(&self) -> String {
         match self {
+            Self::ResolutionConflict { guid, reason } => format!("Cannot resolve {guid}. {reason}"),
+            Self::ReimportConflict { guid, reason } => format!("Cannot re-import {guid}. {reason}"),
             Self::EmptySelection => String::from("select at least one library entry to import"),
             Self::UnknownEntry { guid } => {
                 format!("the selected entry {guid} is not in the library snapshot")
@@ -438,6 +498,11 @@ impl ImportBlocker {
 /// The pure import plan the dialog shows and the host executes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportPlan {
+    pub mode: ImportMode,
+    pub conflicts: BTreeMap<AssetGuid, ImportConflict>,
+    pub local_copies: BTreeMap<AssetGuid, LibraryPath>,
+    /// Exact preconditions for in-place writes. Every other target must be new.
+    pub overwrites: BTreeMap<LibraryPath, FileDigest>,
     /// The source library identity.
     pub library: LibraryId,
     /// The source library display name at planning time.
@@ -446,7 +511,7 @@ pub struct ImportPlan {
     pub revision: LibraryRevision,
     /// The requested entry GUIDs in request order, de-duplicated.
     pub selection: Vec<AssetGuid>,
-    /// The project-relative directory all mapped files share.
+    /// The project-relative directory for new arrivals.
     pub destination: ImportDestination,
     /// Whether optional source-family blocks were included.
     pub include_source_families: bool,
@@ -492,7 +557,7 @@ impl ImportPlan {
     pub fn copy_entry_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| entry.disposition == ImportDisposition::Copy)
+            .filter(|entry| entry.disposition.copies_bytes())
             .count()
     }
 
@@ -500,7 +565,7 @@ impl ImportPlan {
     pub fn already_present_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| entry.disposition != ImportDisposition::Copy)
+            .filter(|entry| !entry.disposition.copies_bytes())
             .count()
     }
 
@@ -522,6 +587,24 @@ impl ImportPlan {
     }
 }
 
+/// Rebuild the selected, origin-backed family and its hard dependencies.
+/// Existing members stay at their project paths. Only new files use the destination.
+pub fn plan_reimport(
+    snapshot: &LibrarySnapshot,
+    origin: &LibraryOrigin,
+    destination: &ImportDestination,
+    facts: &ProjectImportFacts,
+) -> ImportPlan {
+    plan(
+        snapshot,
+        &[origin.asset],
+        destination,
+        true,
+        facts,
+        ImportMode::Reimport(Box::new(origin.clone())),
+    )
+}
+
 /// Resolves one import from a metadata snapshot and current project facts.
 ///
 /// The returned plan is deterministic for the same inputs. It never fetches
@@ -533,8 +616,69 @@ pub fn plan_import(
     include_source_families: bool,
     facts: &ProjectImportFacts,
 ) -> ImportPlan {
+    plan(
+        snapshot,
+        selection,
+        destination,
+        include_source_families,
+        facts,
+        ImportMode::Import,
+    )
+}
+
+fn protect_pair(
+    path: &LibraryPath,
+    facts: &ProjectImportFacts,
+    overwrites: &mut BTreeMap<LibraryPath, FileDigest>,
+) -> Result<(), String> {
+    for target in [path.clone(), path.with_suffix(".meta")] {
+        let digest = facts
+            .local_files
+            .get(&target)
+            .ok_or_else(|| format!("missing reviewed bytes for {target}"))?;
+        if overwrites.insert(target.clone(), *digest).is_some() {
+            return Err(format!("multiple entries would replace {target}"));
+        }
+    }
+    Ok(())
+}
+
+/// Rebuild the entire preview with explicit, fact-bound decisions.
+pub fn plan_import_with_mode(
+    snapshot: &LibrarySnapshot,
+    selection: &[AssetGuid],
+    destination: &ImportDestination,
+    include_source_families: bool,
+    facts: &ProjectImportFacts,
+    mode: &ImportMode,
+) -> ImportPlan {
+    match mode {
+        ImportMode::Reimport(origin) => plan_reimport(snapshot, origin, destination, facts),
+        _ => plan(
+            snapshot,
+            selection,
+            destination,
+            include_source_families,
+            facts,
+            mode.clone(),
+        ),
+    }
+}
+
+fn plan(
+    snapshot: &LibrarySnapshot,
+    selection: &[AssetGuid],
+    destination: &ImportDestination,
+    include_source_families: bool,
+    facts: &ProjectImportFacts,
+    mode: ImportMode,
+) -> ImportPlan {
     let selection = dedup_preserve(selection);
     let mut plan = ImportPlan {
+        mode,
+        conflicts: BTreeMap::new(),
+        local_copies: BTreeMap::new(),
+        overwrites: BTreeMap::new(),
         library: snapshot.manifest.id,
         library_name: snapshot.manifest.name.clone(),
         revision: snapshot.revision.clone(),
@@ -594,18 +738,13 @@ pub fn plan_import(
         if !traversed.insert(guid) {
             continue;
         }
-        let matches: Vec<&LibraryEntry> = snapshot
-            .entries
-            .iter()
-            .filter(|entry| entry.guid == guid)
-            .collect();
-        let entry = match matches.as_slice() {
-            [] => {
+        let entry = match snapshot.lookup_entry(guid) {
+            EntryMatch::Missing => {
                 plan.blockers.push(ImportBlocker::UnknownEntry { guid });
                 continue;
             }
-            [_] => matches[0],
-            _ => {
+            EntryMatch::Unique(entry) => entry,
+            EntryMatch::Ambiguous(_) => {
                 plan.blockers.push(ImportBlocker::DuplicateEntry { guid });
                 continue;
             }
@@ -634,28 +773,22 @@ pub fn plan_import(
                     guid: dependency_guid,
                     expected_type,
                 } => {
-                    let target_matches: Vec<&LibraryEntry> = snapshot
-                        .entries
-                        .iter()
-                        .filter(|target| target.guid == *dependency_guid)
-                        .collect();
-                    match target_matches.as_slice() {
-                        [] => {
+                    let target = match snapshot.lookup_entry(*dependency_guid) {
+                        EntryMatch::Missing => {
                             plan.blockers.push(ImportBlocker::MissingDependency {
                                 from: guid,
                                 dependency: *dependency_guid,
                             });
                             continue;
                         }
-                        [_] => {}
-                        _ => {
+                        EntryMatch::Unique(entry) => entry,
+                        EntryMatch::Ambiguous(_) => {
                             plan.blockers.push(ImportBlocker::DuplicateEntry {
                                 guid: *dependency_guid,
                             });
                             continue;
                         }
-                    }
-                    let target = target_matches[0];
+                    };
                     if &target.asset_type != expected_type {
                         plan.blockers.push(ImportBlocker::DependencyTypeMismatch {
                             from: guid,
@@ -699,22 +832,29 @@ pub fn plan_import(
             }
         }
     }
+    let replacements = reimport::review(snapshot, facts, &local_by_guid, &mut plan);
     // Classify every included entry against the local project.
     let mut entries = Vec::new();
     for (guid, role) in &included {
-        let Some(entry) = snapshot.entries.iter().find(|entry| entry.guid == *guid) else {
+        let Some(entry) = snapshot.entry(*guid) else {
             continue;
         };
         let Some(digest) = entry.digest else {
             continue;
         };
-        let target_path = match destination.join(&entry.path) {
-            Ok(path) => path,
-            Err(message) => {
-                plan.blockers
-                    .push(ImportBlocker::InvalidTargetPath { message });
-                continue;
-            }
+        let mut target_path = match local_by_guid
+            .get(guid)
+            .filter(|_| matches!(plan.mode, ImportMode::Reimport(_)))
+        {
+            Some(local) => local.path.clone(),
+            None => match destination.join(&entry.path) {
+                Ok(path) => path,
+                Err(message) => {
+                    plan.blockers
+                        .push(ImportBlocker::InvalidTargetPath { message });
+                    continue;
+                }
+            },
         };
         let mut disposition = ImportDisposition::Copy;
         if let Some(local) = local_by_guid.get(guid) {
@@ -740,45 +880,56 @@ pub fn plan_import(
                     continue;
                 }
             };
-            match collision {
-                ImportCollision::New => {}
-                ImportCollision::AlreadySatisfied => {
-                    disposition = ImportDisposition::AlreadyPresent;
-                }
-                ImportCollision::AlreadySatisfiedFromLibrary => {
-                    disposition = ImportDisposition::AlreadyPresentFromLibrary;
-                }
-                ImportCollision::TypeConflict => {
-                    plan.blockers.push(ImportBlocker::TypeConflict {
-                        guid: *guid,
-                        local_path: local.path.clone(),
-                        local_type: local.asset_type.clone(),
-                        incoming_type: entry.asset_type.clone(),
-                    });
-                }
-                ImportCollision::UpdateOrReimport => {
-                    plan.blockers.push(ImportBlocker::NeedsUpdateOrReimport {
-                        guid: *guid,
-                        path: entry.path.clone(),
-                    });
-                }
-                ImportCollision::ReplaceNeedsConfirmation => {
-                    plan.blockers.push(ImportBlocker::ReplaceNeedsConfirmation {
-                        guid: *guid,
-                        path: entry.path.clone(),
-                    });
-                }
-                ImportCollision::SameDigestOtherLibrary => {
-                    let origin = local
-                        .origin
-                        .as_ref()
-                        .map(|origin| origin.library)
-                        .unwrap_or(snapshot.manifest.id);
-                    plan.blockers.push(ImportBlocker::OtherLibraryOrigin {
-                        guid: *guid,
-                        path: entry.path.clone(),
-                        origin,
-                    });
+            if let Some(resolution) = plan.resolve_collision(local, collision, digest, facts) {
+                disposition = resolution;
+                target_path = local.path.clone();
+            } else {
+                match collision {
+                    ImportCollision::AlreadySatisfiedFromLibrary
+                    | ImportCollision::UpdateOrReimport
+                        if replacements.entries.contains(guid) =>
+                    {
+                        disposition = ImportDisposition::Reimport
+                    }
+                    ImportCollision::New => {}
+                    ImportCollision::AlreadySatisfied => {
+                        disposition = ImportDisposition::AlreadyPresent;
+                    }
+                    ImportCollision::AlreadySatisfiedFromLibrary => {
+                        disposition = ImportDisposition::AlreadyPresentFromLibrary;
+                    }
+                    ImportCollision::TypeConflict => {
+                        plan.blockers.push(ImportBlocker::TypeConflict {
+                            guid: *guid,
+                            local_path: local.path.clone(),
+                            local_type: local.asset_type.clone(),
+                            incoming_type: entry.asset_type.clone(),
+                        });
+                    }
+                    ImportCollision::UpdateOrReimport => {
+                        plan.blockers.push(ImportBlocker::NeedsUpdateOrReimport {
+                            guid: *guid,
+                            path: entry.path.clone(),
+                        });
+                    }
+                    ImportCollision::ReplaceNeedsConfirmation => {
+                        plan.blockers.push(ImportBlocker::ReplaceNeedsConfirmation {
+                            guid: *guid,
+                            path: entry.path.clone(),
+                        });
+                    }
+                    ImportCollision::SameDigestOtherLibrary => {
+                        let origin = local
+                            .origin
+                            .as_ref()
+                            .map(|origin| origin.library)
+                            .unwrap_or(snapshot.manifest.id);
+                        plan.blockers.push(ImportBlocker::OtherLibraryOrigin {
+                            guid: *guid,
+                            path: entry.path.clone(),
+                            origin,
+                        });
+                    }
                 }
             }
         }
@@ -805,7 +956,7 @@ pub fn plan_import(
     let mut families_to_copy: BTreeSet<SourceFamilyDigest> = BTreeSet::new();
     for entry in &entries {
         if include_source_families
-            && entry.disposition == ImportDisposition::Copy
+            && entry.disposition.copies_bytes()
             && let Some(digest) = entry.source_family
         {
             families_to_copy.insert(digest);
@@ -821,7 +972,7 @@ pub fn plan_import(
 
     let mut files = Vec::new();
     for entry in &entries {
-        if entry.disposition != ImportDisposition::Copy {
+        if !entry.disposition.copies_bytes() {
             continue;
         }
         add_entry_files(
@@ -853,7 +1004,17 @@ pub fn plan_import(
                 });
                 continue;
             };
-            match destination.join(&path) {
+            let target = match &replacements.source {
+                Some((digest, source)) if digest == family_digest => {
+                    Ok(if role == ImportFileRole::Source {
+                        source.clone()
+                    } else {
+                        source.with_suffix(".meta")
+                    })
+                }
+                _ => destination.join(&path),
+            };
+            match target {
                 Ok(target) => match validate_target_path(&target) {
                     Ok(()) => files.push(ImportFilePlan {
                         source: path,
@@ -901,7 +1062,7 @@ pub fn plan_import(
             });
             continue;
         }
-        if existing_by_key.contains_key(&key) {
+        if existing_by_key.contains_key(&key) && !plan.overwrites.contains_key(&file.target) {
             plan.blockers.push(ImportBlocker::TargetPathConflict {
                 path: file.target.clone(),
                 existing_guid: existing_guid_by_key.get(&key).copied(),
@@ -940,9 +1101,11 @@ pub fn plan_import(
             families_to_copy.contains(&digest)
                 && included
                     .get(&entry.guid)
-                    .is_some_and(|_| entry.disposition == ImportDisposition::Copy)
+                    .is_some_and(|_| entry.disposition.copies_bytes())
         }) {
             entry.source_family
+        } else if entry.disposition == ImportDisposition::Reimport {
+            None
         } else if same_library {
             existing.and_then(|origin| origin.source_base)
         } else {
@@ -969,6 +1132,7 @@ pub fn plan_import(
     });
     plan.entries = entries;
     plan.files = files;
+    plan.check_choices(facts);
     plan.origins = origins;
     finish_plan(plan)
 }
@@ -1389,7 +1553,71 @@ mod tests {
     }
 
     #[test]
-    fn source_family_is_an_atomic_optional_block() {
+    fn reimport_keeps_moved_paths_and_only_maps_new_dependencies_to_the_destination() {
+        let (snapshot, material, shader, _) = material_fixture();
+        let origin = LibraryOrigin {
+            asset: material,
+            library: snapshot.manifest.id,
+            source: material,
+            base: digest(9),
+            revision: LibraryRevision::new("old"),
+            source_base: None,
+        };
+        let mut facts = ProjectImportFacts::default();
+        let moved = path("res/moved/brick.mat");
+        facts.assets.push(ProjectAssetFacts {
+            guid: material,
+            asset_type: AssetTypeId::new("material"),
+            path: moved.clone(),
+            digest: Some(origin.base),
+            origin: Some(origin.clone()),
+        });
+        facts.existing_paths = vec![moved.clone(), moved.with_suffix(".meta")];
+        for target in &facts.existing_paths {
+            facts
+                .local_files
+                .insert(target.clone(), FileDigest::from_bytes(b"old"));
+        }
+        let dest = ImportDestination::parse("res/new").unwrap();
+        let review = |facts: &ProjectImportFacts| plan_reimport(&snapshot, &origin, &dest, facts);
+        let plan = review(&facts);
+        assert!(plan.can_import(), "{:?}", plan.blockers);
+        assert_eq!(
+            plan.entries
+                .iter()
+                .find(|e| e.guid == material)
+                .unwrap()
+                .target_path,
+            moved
+        );
+        assert_eq!(
+            plan.entries
+                .iter()
+                .find(|e| e.guid == shader)
+                .unwrap()
+                .target_path,
+            path("res/new/shaders/light.wgsl")
+        );
+        assert_eq!(plan.files.len(), 6);
+        assert!(
+            plan.files
+                .iter()
+                .any(|f| f.target == moved.with_suffix(".meta"))
+        );
+        assert!(!plan_import(&snapshot, &[material], &dest, true, &facts).can_import());
+
+        facts.assets[0].digest = Some(digest(8));
+        assert!(review(&facts).is_blocked(), "unsaved local choice");
+        facts.assets[0].digest = Some(origin.base);
+        facts.assets[0].origin.as_mut().unwrap().revision = LibraryRevision::new("other");
+        assert!(review(&facts).is_blocked(), "stale authorization");
+        facts.assets[0].origin = None;
+        assert!(review(&facts).is_blocked(), "missing base");
+        facts.assets.clear();
+        assert!(review(&facts).is_blocked(), "missing primary");
+    }
+
+    fn family_fixture() -> (LibrarySnapshot, AssetGuid, AssetGuid, SourceFamilyDigest) {
         let material = guid(10);
         let derived = guid(11);
         let family_digest = SourceFamilyDigest::v1(
@@ -1437,6 +1665,89 @@ mod tests {
             entry.source_family = Some(family_digest);
         }
         snapshot.diagnostics.clear();
+        (snapshot, material, derived, family_digest)
+    }
+
+    #[test]
+    fn reimport_updates_the_moved_family_source_and_blocks_conflicts() {
+        let (snapshot, primary, added, new_digest) = family_fixture();
+        let old_digest = format!("kairos.source-family-digest.v1:{}", "33".repeat(32))
+            .parse()
+            .unwrap();
+        let origin = LibraryOrigin {
+            asset: primary,
+            source: primary,
+            library: snapshot.manifest.id,
+            base: digest(1),
+            revision: LibraryRevision::new("old"),
+            source_base: Some(old_digest),
+        };
+        let mut facts = ProjectImportFacts::default();
+        facts.assets.push(ProjectAssetFacts {
+            guid: primary,
+            asset_type: AssetTypeId::new("material"),
+            path: path("res/edited/a.mat"),
+            digest: Some(origin.base),
+            origin: Some(origin.clone()),
+        });
+        facts.source_families.push(SourceFamily {
+            source: path("res/src/moved.fbx"),
+            digest: old_digest,
+            members: vec![primary],
+        });
+        for target in ["res/edited/a.mat", "res/src/moved.fbx"] {
+            for file in [path(target), path(target).with_suffix(".meta")] {
+                facts.existing_paths.push(file.clone());
+                facts
+                    .local_files
+                    .insert(file, FileDigest::from_bytes(b"old"));
+            }
+        }
+        let review = |facts: &ProjectImportFacts| {
+            plan_reimport(
+                &snapshot,
+                &origin,
+                &ImportDestination::parse("res/new").unwrap(),
+                facts,
+            )
+        };
+        let plan = review(&facts);
+        assert!(plan.can_import(), "{:?}", plan.blockers);
+        assert_eq!(plan.overwrites.len(), 4);
+        assert!(
+            plan.files
+                .iter()
+                .any(|f| f.target == path("res/src/moved.fbx") && f.role == ImportFileRole::Source)
+        );
+        assert!(
+            plan.files
+                .iter()
+                .any(|f| f.entry == Some(added) && f.target == path("res/new/materials/b.mat"))
+        );
+        assert!(
+            plan.origins
+                .iter()
+                .all(|o| o.source_base == Some(new_digest))
+        );
+        facts.source_families[0].digest = new_digest;
+        assert!(review(&facts).is_blocked());
+        facts.source_families[0].digest = old_digest;
+        facts.assets.push(ProjectAssetFacts {
+            guid: added,
+            asset_type: AssetTypeId::new("material"),
+            path: path("res/existing.mat"),
+            digest: Some(digest(2)),
+            origin: None,
+        });
+        assert!(
+            review(&facts).is_blocked(),
+            "cannot adopt an unrelated family member"
+        );
+    }
+
+    #[test]
+    fn source_family_is_an_atomic_optional_block() {
+        let (snapshot, material, derived, family_digest) = family_fixture();
         let destination = ImportDestination::parse("res").unwrap();
 
         let with_source = plan_import(
@@ -1513,6 +1824,74 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn import_choices_require_matching_facts_and_replacement_reserves_a_copy() {
+        let (snapshot, _, guid, _) = material_fixture();
+        let dest = ImportDestination::parse("res/new").unwrap();
+        let here = path("res/edited.wgsl");
+        let mut facts = ProjectImportFacts::default();
+        facts.assets.push(ProjectAssetFacts {
+            guid,
+            asset_type: AssetTypeId::new("shader"),
+            path: here.clone(),
+            digest: Some(digest(2)),
+            origin: None,
+        });
+        for target in [here.clone(), here.with_suffix(".meta")] {
+            facts.existing_paths.push(target.clone());
+            facts
+                .local_files
+                .insert(target, FileDigest::from_bytes(b"reviewed"));
+        }
+        let review =
+            |facts: &ProjectImportFacts, mode| plan(&snapshot, &[guid], &dest, true, facts, mode);
+        let initial = review(&facts, ImportMode::Import);
+        assert!(!initial.can_import());
+        assert!(initial.choose(guid, Some(ImportChoice::Replace)).is_none());
+        let attach = initial.choose(guid, Some(ImportChoice::Attach)).unwrap();
+        let attached = review(&facts, attach.clone());
+        assert!(attached.can_import() && attached.files.is_empty());
+        assert_eq!(attached.origins[0].library, snapshot.manifest.id);
+        let mut other = attached.origins[0].clone();
+        other.library = LibraryId::new();
+        facts.assets[0].origin = Some(other);
+        assert!(!review(&facts, attach).can_import());
+        let cross = review(&facts, ImportMode::Import);
+        assert!(cross.is_blocked());
+        let keep = review(
+            &facts,
+            cross.choose(guid, Some(ImportChoice::Keep)).unwrap(),
+        );
+        assert!(!keep.is_blocked() && keep.origins.is_empty() && keep.files.is_empty());
+        let switch = cross.choose(guid, Some(ImportChoice::Switch)).unwrap();
+        let switched = review(&facts, switch.clone());
+        assert!(switched.can_import() && switched.files.is_empty());
+        facts.assets[0].digest = Some(digest(9));
+        assert!(!review(&facts, switch).can_import());
+        facts
+            .existing_paths
+            .push(path("res/edited (Local Copy).wgsl.meta"));
+        let replace = review(&facts, ImportMode::Import)
+            .choose(guid, Some(ImportChoice::Replace))
+            .unwrap();
+        let replaced = review(&facts, replace.clone());
+        assert!(replaced.can_import(), "{:?}", replaced.blockers);
+        assert_eq!(replaced.entries[0].target_path, here);
+        assert_eq!(replaced.overwrites, facts.local_files);
+        assert_eq!(
+            replaced.local_copies[&guid],
+            path("res/edited (Local Copy 2).wgsl")
+        );
+        facts.assets[0].origin = None;
+        assert!(!review(&facts, replace).can_import());
+        facts.assets[0].asset_type = AssetTypeId::new("material");
+        assert!(
+            review(&facts, ImportMode::Import)
+                .choose(guid, Some(ImportChoice::Replace))
+                .is_none()
+        );
     }
 
     #[test]

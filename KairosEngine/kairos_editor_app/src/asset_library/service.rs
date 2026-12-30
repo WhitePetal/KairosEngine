@@ -15,10 +15,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::collections::BTreeMap;
 
 use kairos_editor_asset_library::{
-    AssetTypeRegistry, DiagnosticKind, IndexState, LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE,
-    LibraryBinding, LibraryId, LibraryManifest, LibraryPath, LibrarySnapshot, LibrarySource,
-    PublishPlan, UpdateChoice, UpdatePlan, validate_git_reference, validate_git_url,
+    AssetTypeRegistry, LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE, LibraryBinding, LibraryId,
+    LibraryManifest, LibraryPath, LibrarySnapshot, LibrarySource, PublishPlan, UpdateChoice,
+    UpdatePlan, validate_git_reference, validate_git_url,
 };
+use kairos_editor_core::asset_libraries::{InitializeAction, InitializeEffect};
 use kairos_editor_core::project::FsOpKind;
 use kairos_editor_core::{
     Action, AssetLibrariesAction, AssetLibrariesEffect, ImportFailure, LibraryFileOperation,
@@ -30,6 +31,7 @@ use super::contracts::builtin_contracts;
 use super::git::{self, GitCli, GitSnapshotError};
 use super::imports;
 use super::publish;
+use super::recovery;
 use super::scan;
 use super::update;
 
@@ -69,8 +71,10 @@ struct Job {
 #[derive(Clone)]
 enum JobKind {
     AddLocal,
+    PreviewInitialization { request: u64 },
+    InstallInitialization { request: u64 },
     AddGit { request: u64 },
-    FetchGitBranches { url: String },
+    FetchGitBranches { request: u64, url: String },
     CreateLocal,
     Scan { library: LibraryId, generation: u64 },
     FileOperation { library: LibraryId, generation: u64 },
@@ -80,89 +84,135 @@ enum JobKind {
     ExecuteUpdate { request: u64 },
     PlanPublish { request: u64 },
     ExecutePublish { request: u64 },
+    RecoverPublish { library: LibraryId, generation: u64 },
 }
 
 impl JobKind {
-    fn disconnected_action(&self) -> AssetLibrariesAction {
+    /// A start failure and a lost worker must release the same request or
+    /// generation as the successful path. Generic errors leave dialogs busy.
+    fn failure(&self, message: String) -> AssetLibrariesAction {
+        use AssetLibrariesAction as A;
         match self {
-            Self::AddLocal => AssetLibrariesAction::Failed {
-                message: String::from(
-                    "an Asset Library add worker stopped without a result; try again",
-                ),
-            },
-            Self::AddGit { request } => AssetLibrariesAction::AddGitFailed {
+            Self::PreviewInitialization { request } => A::Initialize(InitializeAction::Reviewed {
                 request: *request,
-                message: String::from(
-                    "an Asset Library Git add worker stopped without a result; try again",
-                ),
+                result: Err(message),
+            }),
+            Self::InstallInitialization { request } => A::Initialize(InitializeAction::Completed {
+                request: *request,
+                result: Err(message),
+            }),
+            Self::AddLocal | Self::CreateLocal => A::Failed { message },
+            Self::AddGit { request } => A::AddGitFailed {
+                request: *request,
+                message,
             },
-            Self::FetchGitBranches { url } => AssetLibrariesAction::GitBranchesFailed {
+            Self::FetchGitBranches { request, url } => A::GitBranchesFailed {
+                request: *request,
                 url: url.clone(),
-                message: String::from(
-                    "the Git branch lookup worker stopped without a result; try again",
-                ),
-            },
-            Self::CreateLocal => AssetLibrariesAction::Failed {
-                message: String::from(
-                    "an Asset Library create worker stopped without a result; try again",
-                ),
+                message,
             },
             Self::Scan {
                 library,
                 generation,
-            } => AssetLibrariesAction::Scanned {
+            } => A::Scanned {
                 library: *library,
                 generation: *generation,
-                result: Err(LibraryScanFailure::Unavailable(String::from(
-                    "the Asset Library scan worker stopped without a result; refresh to retry",
-                ))),
+                result: Err(LibraryScanFailure::Unavailable(message)),
             },
             Self::FileOperation {
                 library,
                 generation,
-            } => AssetLibrariesAction::FileOperationFailed {
+            } => A::FileOperationFailed {
                 library: *library,
                 generation: *generation,
-                message: String::from(
-                    "Asset Library file operation: the worker stopped without a result; refresh to retry",
+                message,
+            },
+            Self::PlanImport { request } => A::ImportPlanLoaded {
+                request: *request,
+                result: Err(message),
+            },
+            Self::ExecuteImport { request } => A::ImportCompleted {
+                request: *request,
+                result: Err(ImportFailure::Failed(message)),
+            },
+            Self::PlanUpdate { request } => A::UpdatePlanLoaded {
+                request: *request,
+                result: Err(message),
+            },
+            Self::ExecuteUpdate { request } => A::UpdateCompleted {
+                request: *request,
+                result: Err(UpdateFailure::Failed(message)),
+            },
+            Self::PlanPublish { request } => A::PublishPlanLoaded {
+                request: *request,
+                result: Err(message),
+            },
+            Self::ExecutePublish { request } => A::PublishCompleted {
+                request: *request,
+                result: Err(PublishFailure::Failed(message)),
+            },
+            Self::RecoverPublish {
+                library,
+                generation,
+            } => A::PublishRecoveryCompleted {
+                library: *library,
+                generation: *generation,
+                result: Err(message),
+            },
+        }
+    }
+}
+
+impl Job {
+    /// A worker returns one terminal result. Its callback can only publish
+    /// progress, so a dropped worker cannot masquerade as a completed job.
+    fn spawn(
+        name: &'static str,
+        kind: JobKind,
+        work: impl FnOnce(&mut dyn FnMut(usize, usize)) -> AssetLibrariesAction + Send + 'static,
+    ) -> Self {
+        let (sender, result) = mpsc::channel();
+        let fallback = sender.clone();
+        let progress_request = match &kind {
+            JobKind::ExecuteImport { request } => Some(*request),
+            _ => None,
+        };
+        let started = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let terminal = work(&mut |completed, total| {
+                    if let Some(request) = progress_request {
+                        let _ = sender.send(AssetLibrariesAction::ImportProgress {
+                            request,
+                            completed,
+                            total,
+                        });
+                    }
+                });
+                let _ = sender.send(terminal);
+            });
+        if let Err(error) = started {
+            let _ = fallback.send(kind.failure(format!("cannot start {name}: {error}")));
+        }
+        Self { kind, result }
+    }
+
+    /// Drain all ready progress and retire the channel at its first terminal
+    /// result. A later disconnect cannot generate a second completion.
+    fn poll(&self, actions: &mut Vec<Action>) -> bool {
+        loop {
+            let action = match self.result.try_recv() {
+                Ok(action) => action,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => self.kind.failure(
+                    "Asset Library worker stopped without a result. Check the operation before retrying.".into()
                 ),
-            },
-            Self::PlanImport { request } => AssetLibrariesAction::ImportPlanLoaded {
-                request: *request,
-                result: Err(String::from(
-                    "the import planning worker stopped without a result; try again",
-                )),
-            },
-            Self::ExecuteImport { request } => AssetLibrariesAction::ImportCompleted {
-                request: *request,
-                result: Err(ImportFailure::Failed(String::from(
-                    "the import worker stopped without a result; review the plan and try again",
-                ))),
-            },
-            Self::PlanUpdate { request } => AssetLibrariesAction::UpdatePlanLoaded {
-                request: *request,
-                result: Err(String::from(
-                    "the update planning worker stopped without a result; try again",
-                )),
-            },
-            Self::ExecuteUpdate { request } => AssetLibrariesAction::UpdateCompleted {
-                request: *request,
-                result: Err(UpdateFailure::Failed(String::from(
-                    "the update worker stopped without a result; review the plan and try again",
-                ))),
-            },
-            Self::PlanPublish { request } => AssetLibrariesAction::PublishPlanLoaded {
-                request: *request,
-                result: Err(String::from(
-                    "the publish planning worker stopped without a result; try again",
-                )),
-            },
-            Self::ExecutePublish { request } => AssetLibrariesAction::PublishCompleted {
-                request: *request,
-                result: Err(PublishFailure::Failed(String::from(
-                    "the publish worker stopped without a result; review the plan and try again",
-                ))),
-            },
+            };
+            let progress = matches!(action, AssetLibrariesAction::ImportProgress { .. });
+            actions.push(Action::AssetLibraries(action));
+            if !progress {
+                return false;
+            }
         }
     }
 }
@@ -172,7 +222,19 @@ impl AssetLibrariesService {
     /// read from both binding files. The reducer turns that action into one
     /// scan per local binding.
     pub(crate) fn boot(root: PathBuf) -> (Self, Vec<Action>) {
-        let loaded = bindings::load_binding_files(&root);
+        let mut loaded = bindings::load_binding_files(&root);
+        let mut revisions = BTreeMap::new();
+        for (_, binding) in &loaded.bindings {
+            if matches!(binding.source, LibrarySource::Git { .. }) {
+                match recovery::pending(&root, binding.id) {
+                    Ok(Some(revision)) => {
+                        revisions.insert(binding.id, revision);
+                    }
+                    Ok(None) => {}
+                    Err(error) => loaded.problems.push(error),
+                }
+            }
+        }
         let action = AssetLibrariesAction::Loaded {
             bindings: loaded.bindings,
             problems: loaded.problems,
@@ -194,6 +256,7 @@ impl AssetLibrariesService {
             },
             vec![
                 Action::AssetLibraries(action),
+                Action::AssetLibraries(AssetLibrariesAction::PendingPublishesLoaded { revisions }),
                 Action::AssetLibraries(AssetLibrariesAction::ImportLocationsLoaded {
                     imports: imported,
                 }),
@@ -204,57 +267,22 @@ impl AssetLibrariesService {
     /// Completions from background workers since the last frame.
     pub(crate) fn poll(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
-        let mut still_running = Vec::with_capacity(self.jobs.len());
-        for job in self.jobs.drain(..) {
-            if matches!(job.kind, JobKind::ExecuteImport { .. }) {
-                let mut keep = true;
-                loop {
-                    match job.result.try_recv() {
-                        Ok(action) => {
-                            let terminal =
-                                matches!(action, AssetLibrariesAction::ImportCompleted { .. });
-                            actions.push(Action::AssetLibraries(action));
-                            if terminal {
-                                keep = false;
-                                break;
-                            }
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            actions.push(Action::AssetLibraries(job.kind.disconnected_action()));
-                            keep = false;
-                            break;
-                        }
-                    }
-                }
-                if keep {
-                    still_running.push(job);
-                }
-                continue;
-            }
-            match job.result.try_recv() {
-                Ok(action) => actions.push(Action::AssetLibraries(action)),
-                Err(TryRecvError::Empty) => still_running.push(job),
-                Err(TryRecvError::Disconnected) => {
-                    actions.push(Action::AssetLibraries(job.kind.disconnected_action()))
-                }
-            }
-        }
-        self.jobs = still_running;
+        self.jobs.retain(|job| job.poll(&mut actions));
         actions
     }
 
     /// Runs one effect.
     pub(crate) fn execute(&mut self, effect: AssetLibrariesEffect) -> Vec<Action> {
         match effect {
+            AssetLibrariesEffect::Initialize(job) => self.initialize(job),
             AssetLibrariesEffect::ChooseLocalFolder { root } => {
                 if let Some(path) = pick_folder() {
                     self.spawn_add_local(root, path);
                 }
                 Vec::new()
             }
-            AssetLibrariesEffect::FetchGitBranches { url } => {
-                self.spawn_fetch_git_branches(url);
+            AssetLibrariesEffect::FetchGitBranches { request, url } => {
+                self.spawn_fetch_git_branches(request, url);
                 Vec::new()
             }
             AssetLibrariesEffect::AddGitRepository {
@@ -270,6 +298,33 @@ impl AssetLibrariesService {
                 if let Some(path) = pick_create_folder() {
                     self.spawn_create_local(root, path, name);
                 }
+                Vec::new()
+            }
+            AssetLibrariesEffect::RecoverPublish {
+                root,
+                binding,
+                revision,
+                generation,
+            } => {
+                let library = binding.id;
+                let contracts = self.contracts.clone();
+                let git = self.git.clone();
+                self.jobs.push(Job::spawn(
+                    "asset-library-recover",
+                    JobKind::RecoverPublish {
+                        library,
+                        generation,
+                    },
+                    move |_| {
+                        let result =
+                            recovery::recover(&root, &binding, &revision, &contracts, git.as_ref());
+                        AssetLibrariesAction::PublishRecoveryCompleted {
+                            library,
+                            generation,
+                            result,
+                        }
+                    },
+                ));
                 Vec::new()
             }
             AssetLibrariesEffect::Scan {
@@ -292,19 +347,22 @@ impl AssetLibrariesService {
                 root,
                 library,
                 scope,
+                generation,
             } => {
-                let action = match bindings::remove_binding(&root, scope, library) {
-                    Ok(removed) => {
+                let result = bindings::remove_binding(&root, scope, library)
+                    .map(|removed| {
                         if removed {
                             git::remove_cache(&root, library);
                         }
-                        AssetLibrariesAction::Removed { library }
-                    }
-                    Err(message) => AssetLibrariesAction::Failed {
-                        message: format!("Remove Asset Library: {message}"),
+                    })
+                    .map_err(|message| format!("Remove Asset Library: {message}"));
+                vec![Action::AssetLibraries(
+                    AssetLibrariesAction::RemovalCompleted {
+                        library,
+                        generation,
+                        result,
                     },
-                };
-                vec![Action::AssetLibraries(action)]
+                )]
             }
             AssetLibrariesEffect::ApplyFileOperation {
                 root,
@@ -325,6 +383,7 @@ impl AssetLibrariesService {
                 Vec::new()
             }
             AssetLibrariesEffect::PlanImport {
+                mode,
                 request,
                 root,
                 binding,
@@ -334,6 +393,7 @@ impl AssetLibrariesService {
                 include_source_families,
             } => {
                 self.spawn_plan_import(
+                    mode,
                     request,
                     root,
                     binding,
@@ -355,12 +415,13 @@ impl AssetLibrariesService {
                 Vec::new()
             }
             AssetLibrariesEffect::PlanUpdate {
+                scope,
                 request,
                 root,
                 binding,
                 snapshot,
             } => {
-                self.spawn_plan_update(request, root, binding, snapshot);
+                self.spawn_plan_update(request, root, binding, snapshot, scope);
                 Vec::new()
             }
             AssetLibrariesEffect::ExecuteUpdate {
@@ -444,144 +505,107 @@ impl AssetLibrariesService {
         let contracts = self.contracts.clone();
         let git = self.git.clone();
         let library = binding.id;
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-scan"))
-            .spawn(move || {
+        self.jobs.push(Job::spawn(
+            "asset-library-scan",
+            JobKind::Scan {
+                library,
+                generation,
+            },
+            move |_| {
                 let result = scan_binding(&root, &binding, &contracts, git.as_ref());
-                let _ = sender.send(AssetLibrariesAction::Scanned {
+                AssetLibrariesAction::Scanned {
                     library,
                     generation,
                     result,
-                });
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::Scan {
-                    library,
-                    generation,
-                },
-            }),
-            Err(error) => {
-                // No sender exists: put the failure directly in the inbox via
-                // the next poll slot. Store a disconnect-free channel result.
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::Scanned {
-                    library,
-                    generation,
-                    result: Err(LibraryScanFailure::Unavailable(format!(
-                        "cannot start the Asset Library scan thread: {error}"
-                    ))),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::Scan {
-                        library,
-                        generation,
-                    },
-                });
-            }
-        }
+                }
+            },
+        ));
     }
 
     fn spawn_repair_index(&mut self, root: PathBuf, binding: LibraryBinding, generation: u64) {
         let contracts = self.contracts.clone();
         let git = self.git.clone();
         let library = binding.id;
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-index-repair"))
-            .spawn(move || {
+        self.jobs.push(Job::spawn(
+            "asset-library-index-repair",
+            JobKind::Scan {
+                library,
+                generation,
+            },
+            move |_| {
                 let result = repair_library_index(&root, &binding, &contracts, git.as_ref());
-                let _ = sender.send(AssetLibrariesAction::Scanned {
+                AssetLibrariesAction::Scanned {
                     library,
                     generation,
                     result,
-                });
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::Scan {
-                    library,
-                    generation,
-                },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::Scanned {
-                    library,
-                    generation,
-                    result: Err(LibraryScanFailure::Unavailable(format!(
-                        "cannot start the Asset Library index-repair thread: {error}"
-                    ))),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::Scan {
-                        library,
-                        generation,
-                    },
-                });
+                }
+            },
+        ));
+    }
+
+    fn initialize(&mut self, job: InitializeEffect) -> Vec<Action> {
+        let contracts = self.contracts.clone();
+        match job {
+            InitializeEffect::Choose => {
+                return pick_folder()
+                    .into_iter()
+                    .map(|directory| {
+                        Action::AssetLibraries(AssetLibrariesAction::Initialize(
+                            InitializeAction::Open { directory },
+                        ))
+                    })
+                    .collect();
             }
+            InitializeEffect::Preview {
+                request,
+                root,
+                directory,
+                manifest,
+            } => self.jobs.push(Job::spawn(
+                "asset-library-preview-initialization",
+                JobKind::PreviewInitialization { request },
+                move |_| {
+                    let result =
+                        super::initialize::preview(&root, &directory, manifest, &contracts);
+                    AssetLibrariesAction::Initialize(InitializeAction::Reviewed { request, result })
+                },
+            )),
+            InitializeEffect::Install {
+                request,
+                root,
+                plan,
+            } => self.jobs.push(Job::spawn(
+                "asset-library-install-initialization",
+                JobKind::InstallInitialization { request },
+                move |_| {
+                    let result = super::initialize::install(&root, &plan, &contracts);
+                    AssetLibrariesAction::Initialize(InitializeAction::Completed {
+                        request,
+                        result,
+                    })
+                },
+            )),
         }
+        Vec::new()
     }
 
     fn spawn_add_local(&mut self, root: PathBuf, path: PathBuf) {
         let contracts = self.contracts.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-add"))
-            .spawn(move || {
-                let action = add_local_folder(&root, &path, &contracts);
-                let _ = sender.send(action);
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::AddLocal,
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::Failed {
-                    message: format!("cannot start the Asset Library add worker: {error}"),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::AddLocal,
-                });
-            }
-        }
+        self.jobs.push(Job::spawn(
+            "asset-library-add",
+            JobKind::AddLocal,
+            move |_| add_local_folder(&root, &path, &contracts),
+        ));
     }
 
-    fn spawn_fetch_git_branches(&mut self, url: String) {
+    fn spawn_fetch_git_branches(&mut self, request: u64, url: String) {
         let git = self.git.clone();
         let worker_url = url.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-git-branches"))
-            .spawn(move || {
-                let action = fetch_git_branches_action(&worker_url, git.as_ref());
-                let _ = sender.send(action);
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::FetchGitBranches { url },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::GitBranchesFailed {
-                    url: url.clone(),
-                    message: format!("cannot start the Git branch lookup worker: {error}"),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::FetchGitBranches { url },
-                });
-            }
-        }
+        self.jobs.push(Job::spawn(
+            "asset-library-git-branches",
+            JobKind::FetchGitBranches { request, url },
+            move |_| fetch_git_branches_action(request, &worker_url, git.as_ref()),
+        ));
     }
 
     fn spawn_add_git(
@@ -593,64 +617,29 @@ impl AssetLibrariesService {
     ) {
         let contracts = self.contracts.clone();
         let git = self.git.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-git-add"))
-            .spawn(move || {
-                let action = add_git_repository(
+        self.jobs.push(Job::spawn(
+            "asset-library-git-add",
+            JobKind::AddGit { request },
+            move |_| {
+                add_git_repository(
                     request,
                     &root,
                     &url,
                     reference.as_deref(),
                     &contracts,
                     git.as_ref(),
-                );
-                let _ = sender.send(action);
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::AddGit { request },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::AddGitFailed {
-                    request,
-                    message: format!("cannot start the Git Asset Library add worker: {error}"),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::AddGit { request },
-                });
-            }
-        }
+                )
+            },
+        ));
     }
 
     fn spawn_create_local(&mut self, root: PathBuf, directory: PathBuf, name: String) {
         let contracts = self.contracts.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-create"))
-            .spawn(move || {
-                let action = create_local_library(&root, &directory, &name, &contracts);
-                let _ = sender.send(action);
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::CreateLocal,
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::Failed {
-                    message: format!("cannot start the Asset Library create worker: {error}"),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::CreateLocal,
-                });
-            }
-        }
+        self.jobs.push(Job::spawn(
+            "asset-library-create",
+            JobKind::CreateLocal,
+            move |_| create_local_library(&root, &directory, &name, &contracts),
+        ));
     }
 
     fn spawn_file_operation(
@@ -664,11 +653,14 @@ impl AssetLibrariesService {
     ) {
         let contracts = self.contracts.clone();
         let library = binding.id;
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-edit"))
-            .spawn(move || {
-                let action = file_operation_action(
+        self.jobs.push(Job::spawn(
+            "asset-library-edit",
+            JobKind::FileOperation {
+                library,
+                generation,
+            },
+            move |_| {
+                file_operation_action(
                     &root,
                     &binding,
                     generation,
@@ -676,40 +668,14 @@ impl AssetLibrariesService {
                     &operation,
                     &companions,
                     &contracts,
-                );
-                let _ = sender.send(action);
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::FileOperation {
-                    library,
-                    generation,
-                },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::FileOperationFailed {
-                    library,
-                    generation,
-                    message: format!(
-                        "Asset Library file operation: cannot start the worker: {error}"
-                    ),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::FileOperation {
-                        library,
-                        generation,
-                    },
-                });
-            }
-        }
+                )
+            },
+        ));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn spawn_plan_import(
         &mut self,
+        mode: kairos_editor_asset_library::ImportMode,
         request: u64,
         root: PathBuf,
         _binding: LibraryBinding,
@@ -719,37 +685,22 @@ impl AssetLibrariesService {
         include_source_families: bool,
     ) {
         let contracts = self.contracts.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-import-plan"))
-            .spawn(move || {
-                let result = imports::plan_import_for_project(
+        self.jobs.push(Job::spawn(
+            "asset-library-import-plan",
+            JobKind::PlanImport { request },
+            move |_| {
+                let result = imports::plan_for_mode(
                     &root,
                     &snapshot,
                     &guids,
                     &destination,
                     include_source_families,
+                    &mode,
                     &contracts,
                 );
-                let _ = sender.send(AssetLibrariesAction::ImportPlanLoaded { request, result });
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::PlanImport { request },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::ImportPlanLoaded {
-                    request,
-                    result: Err(format!("cannot start the import planning worker: {error}")),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::PlanImport { request },
-                });
-            }
-        }
+                AssetLibrariesAction::ImportPlanLoaded { request, result }
+            },
+        ));
     }
 
     fn spawn_execute_import(
@@ -762,11 +713,10 @@ impl AssetLibrariesService {
     ) {
         let contracts = self.contracts.clone();
         let git = self.git.clone();
-        let (sender, receiver) = mpsc::channel();
-        let progress_sender = sender.clone();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-import-execute"))
-            .spawn(move || {
+        self.jobs.push(Job::spawn(
+            "asset-library-import-execute",
+            JobKind::ExecuteImport { request },
+            move |progress| {
                 let result = imports::execute_import_reporting(
                     &root,
                     &binding,
@@ -774,35 +724,11 @@ impl AssetLibrariesService {
                     &plan,
                     &contracts,
                     git.as_ref(),
-                    &mut |completed, total| {
-                        let _ = progress_sender.send(AssetLibrariesAction::ImportProgress {
-                            request,
-                            completed,
-                            total,
-                        });
-                    },
+                    progress,
                 );
-                let _ = sender.send(AssetLibrariesAction::ImportCompleted { request, result });
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::ExecuteImport { request },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::ImportCompleted {
-                    request,
-                    result: Err(ImportFailure::Failed(format!(
-                        "cannot start the import worker: {error}"
-                    ))),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::ExecuteImport { request },
-                });
-            }
-        }
+                AssetLibrariesAction::ImportCompleted { request, result }
+            },
+        ));
     }
 
     fn spawn_plan_update(
@@ -811,42 +737,27 @@ impl AssetLibrariesService {
         root: PathBuf,
         binding: LibraryBinding,
         snapshot: LibrarySnapshot,
+        scope: kairos_editor_asset_library::UpdateScope,
     ) {
         let contracts = self.contracts.clone();
         let git = self.git.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-update-plan"))
-            .spawn(move || {
-                let result = update::plan_update_for_project(
+        self.jobs.push(Job::spawn(
+            "asset-library-update-plan",
+            JobKind::PlanUpdate { request },
+            move |_| {
+                let result = update::plan_for_scope(
                     &root,
                     &binding,
                     &snapshot,
+                    scope,
                     &contracts,
                     git.as_ref(),
                 );
-                let _ = sender.send(AssetLibrariesAction::UpdatePlanLoaded { request, result });
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::PlanUpdate { request },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::UpdatePlanLoaded {
-                    request,
-                    result: Err(format!("cannot start the update planning worker: {error}")),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::PlanUpdate { request },
-                });
-            }
-        }
+                AssetLibrariesAction::UpdatePlanLoaded { request, result }
+            },
+        ));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn spawn_execute_update(
         &mut self,
         request: u64,
@@ -858,10 +769,10 @@ impl AssetLibrariesService {
     ) {
         let contracts = self.contracts.clone();
         let git = self.git.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-update-execute"))
-            .spawn(move || {
+        self.jobs.push(Job::spawn(
+            "asset-library-update-execute",
+            JobKind::ExecuteUpdate { request },
+            move |_| {
                 let choices: BTreeMap<_, _> = choices.into_iter().collect();
                 let result = update::execute_update(
                     &root,
@@ -872,30 +783,11 @@ impl AssetLibrariesService {
                     &contracts,
                     git.as_ref(),
                 );
-                let _ = sender.send(AssetLibrariesAction::UpdateCompleted { request, result });
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::ExecuteUpdate { request },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::UpdateCompleted {
-                    request,
-                    result: Err(UpdateFailure::Failed(format!(
-                        "cannot start the update worker: {error}"
-                    ))),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::ExecuteUpdate { request },
-                });
-            }
-        }
+                AssetLibrariesAction::UpdateCompleted { request, result }
+            },
+        ));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn spawn_plan_publish(
         &mut self,
         request: u64,
@@ -907,10 +799,10 @@ impl AssetLibrariesService {
     ) {
         let contracts = self.contracts.clone();
         let git = self.git.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-publish-plan"))
-            .spawn(move || {
+        self.jobs.push(Job::spawn(
+            "asset-library-publish-plan",
+            JobKind::PlanPublish { request },
+            move |_| {
                 let result = publish::writable_git_branch(&binding, git.as_ref()).and_then(|_| {
                     publish::plan_publish_for_paths(
                         &root,
@@ -920,25 +812,9 @@ impl AssetLibrariesService {
                         &contracts,
                     )
                 });
-                let _ = sender.send(AssetLibrariesAction::PublishPlanLoaded { request, result });
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::PlanPublish { request },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::PublishPlanLoaded {
-                    request,
-                    result: Err(format!("cannot start the publish planning worker: {error}")),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::PlanPublish { request },
-                });
-            }
-        }
+                AssetLibrariesAction::PublishPlanLoaded { request, result }
+            },
+        ));
     }
 
     fn spawn_execute_publish(
@@ -952,10 +828,10 @@ impl AssetLibrariesService {
     ) {
         let contracts = self.contracts.clone();
         let git = self.git.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("asset-library-publish-execute"))
-            .spawn(move || {
+        self.jobs.push(Job::spawn(
+            "asset-library-publish-execute",
+            JobKind::ExecutePublish { request },
+            move |_| {
                 let result = publish::execute_publish(
                     &root,
                     &binding,
@@ -965,27 +841,9 @@ impl AssetLibrariesService {
                     &message,
                     git.as_ref(),
                 );
-                let _ = sender.send(AssetLibrariesAction::PublishCompleted { request, result });
-            });
-        match spawned {
-            Ok(_) => self.jobs.push(Job {
-                result: receiver,
-                kind: JobKind::ExecutePublish { request },
-            }),
-            Err(error) => {
-                let (sender, receiver) = mpsc::channel();
-                let _ = sender.send(AssetLibrariesAction::PublishCompleted {
-                    request,
-                    result: Err(PublishFailure::Failed(format!(
-                        "cannot start the publish worker: {error}"
-                    ))),
-                });
-                self.jobs.push(Job {
-                    result: receiver,
-                    kind: JobKind::ExecutePublish { request },
-                });
-            }
-        }
+                AssetLibrariesAction::PublishCompleted { request, result }
+            },
+        ));
     }
 }
 
@@ -1199,16 +1057,8 @@ fn repair_library_index(
             library_root.display()
         ))
     })?;
-    let mut replacement = snapshot;
-    replacement.diagnostics.retain(|diagnostic| {
-        !matches!(
-            diagnostic.kind,
-            DiagnosticKind::IndexStale | DiagnosticKind::InvalidIndex
-        )
-    });
-    replacement.index_state = IndexState::Fresh;
     let index_path = canonical_library.join(LIBRARY_INDEX_FILE);
-    fs::write(&index_path, replacement.to_index().serialize()).map_err(|error| {
+    fs::write(&index_path, snapshot.to_index().serialize()).map_err(|error| {
         LibraryScanFailure::Unavailable(format!("cannot write {}: {error}", index_path.display()))
     })?;
     scan_binding(root, binding, contracts, git)
@@ -1336,17 +1186,7 @@ fn scan_after_edit(
     library: kairos_editor_asset_library::LibraryId,
     contracts: &AssetTypeRegistry,
 ) -> Result<LibrarySnapshot, String> {
-    let mut snapshot = scan::scan_local_library(root, library_root, Some(library), contracts)?;
-    // A stale/invalid index adds a diagnostic about the OLD index. That
-    // diagnostic is not content: writing it into the replacement index would
-    // make the very next scan stale again.
-    snapshot.diagnostics.retain(|diagnostic| {
-        !matches!(
-            diagnostic.kind,
-            DiagnosticKind::IndexStale | DiagnosticKind::InvalidIndex
-        )
-    });
-    snapshot.index_state = IndexState::Fresh;
+    let snapshot = scan::scan_local_library(root, library_root, Some(library), contracts)?;
     let index_path = library_root.join(LIBRARY_INDEX_FILE);
     fs::write(&index_path, snapshot.to_index().serialize())
         .map_err(|error| format!("cannot write {}: {error}", index_path.display()))?;
@@ -1361,6 +1201,15 @@ pub(crate) fn add_local_folder(
     directory: &Path,
     contracts: &AssetTypeRegistry,
 ) -> AssetLibrariesAction {
+    // Recognize other Kairos projects, but never initialize them implicitly.
+    if fs::symlink_metadata(directory.join(LIBRARY_MANIFEST_FILE))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && directory.join("res").is_dir()
+        && let (Ok(project), Ok(directory)) = (root.canonicalize(), directory.canonicalize())
+        && !directory.starts_with(project)
+    {
+        return AssetLibrariesAction::Initialize(InitializeAction::Open { directory });
+    }
     match try_add_local_folder(root, directory, contracts) {
         Ok((binding, snapshot)) => AssetLibrariesAction::AddLocalCompleted { binding, snapshot },
         Err(message) => AssetLibrariesAction::Failed {
@@ -1402,9 +1251,14 @@ fn try_add_local_folder(
 
 /// Lists the branches advertised by `url` off the UI thread and answers the
 /// Add Git dialog's URL step. This does not fetch objects or write bindings.
-pub(crate) fn fetch_git_branches_action(url: &str, git: Option<&GitCli>) -> AssetLibrariesAction {
+pub(crate) fn fetch_git_branches_action(
+    request: u64,
+    url: &str,
+    git: Option<&GitCli>,
+) -> AssetLibrariesAction {
     let Some(git) = git else {
         return AssetLibrariesAction::GitBranchesFailed {
+            request,
             url: url.to_owned(),
             message: String::from(
                 "Git was not found; install Git, add it to PATH, or set KAIROS_GIT to the git \
@@ -1414,11 +1268,13 @@ pub(crate) fn fetch_git_branches_action(url: &str, git: Option<&GitCli>) -> Asse
     };
     match git::list_branches(git, url) {
         Ok(remote) => AssetLibrariesAction::GitBranchesLoaded {
+            request,
             url: url.to_owned(),
             branches: remote.branches,
             default_branch: remote.default_branch,
         },
         Err(message) => AssetLibrariesAction::GitBranchesFailed {
+            request,
             url: url.to_owned(),
             message,
         },
@@ -1630,13 +1486,82 @@ fn try_create_local_library(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use kairos_editor_asset_library::LibraryId;
+    use kairos_editor_asset_library::{DiagnosticKind, IndexState, LibraryId};
     use kairos_editor_core::project::{
         CreateKind, FileName, MovePlan, NodeKind, OpenIntent, ProjectTree, RelPath, ScanEntry,
         TagPath, plan_move,
     };
     use kairos_editor_core::{ExternalLaunchersAction, ResolvedTarget};
     use kairos_engine::asset::import::AssetGuid;
+
+    #[test]
+    fn library_worker_start_errors_keep_request_identity_and_disconnect_retires_once() {
+        let failure = JobKind::ExecuteUpdate { request: 72 }.failure("start failed".into());
+        assert!(
+            matches!(failure, AssetLibrariesAction::UpdateCompleted { request: 72, result: Err(UpdateFailure::Failed(message)) } if message == "start failed")
+        );
+        let library = LibraryId::new();
+        let (sender, result) = mpsc::channel();
+        drop(sender);
+        let mut jobs = vec![Job {
+            result,
+            kind: JobKind::RecoverPublish {
+                library,
+                generation: 18,
+            },
+        }];
+        let mut actions = Vec::new();
+        for _ in 0..2 {
+            jobs.retain(|job| job.poll(&mut actions));
+        }
+        assert!(
+            matches!(actions.as_slice(), [Action::AssetLibraries(AssetLibrariesAction::PublishRecoveryCompleted {
+            library: id, generation:18, result:Err(_),
+        })] if *id == library)
+        );
+    }
+
+    #[test]
+    fn a_library_worker_delivers_progress_then_one_terminal_action() {
+        let request = 4;
+        let job = Job::spawn(
+            "asset-library-test",
+            JobKind::ExecuteImport { request },
+            move |progress| {
+                progress(1, 2);
+                progress(2, 2);
+                AssetLibrariesAction::ImportCompleted {
+                    request,
+                    result: Err(ImportFailure::Failed("simulated".into())),
+                }
+            },
+        );
+        let mut actions = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while job.poll(&mut actions) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::AssetLibraries(AssetLibrariesAction::ImportProgress {
+                    request: 4,
+                    completed: 1,
+                    total: 2
+                }),
+                Action::AssetLibraries(AssetLibrariesAction::ImportProgress {
+                    request: 4,
+                    completed: 2,
+                    total: 2
+                }),
+                Action::AssetLibraries(AssetLibrariesAction::ImportCompleted {
+                    request: 4,
+                    result: Err(_)
+                }),
+            ]
+        ));
+    }
 
     #[test]
     fn a_dropped_worker_is_answered_as_its_own_scan_or_edit_completion() {
@@ -1906,6 +1831,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_existing_project_with_res_offers_initialization_without_writing() {
+        let project = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("res")).unwrap();
+        let action = add_local_folder(project.path(), directory.path(), &builtin_contracts());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+        assert!(
+            matches!(
+                action,
+                AssetLibrariesAction::Initialize(InitializeAction::Open { .. })
+            ),
+            "{action:?}"
+        );
+    }
+
+    #[test]
     fn add_local_folder_refuses_a_directory_without_a_manifest_and_writes_nothing() {
         let project = tempfile::tempdir().unwrap();
         let library_dir = tempfile::tempdir().unwrap();
@@ -1953,8 +1895,9 @@ pub(crate) mod tests {
         git_ok(&git, remote.path(), &["branch", "dev"]);
         let url = remote.path().to_string_lossy().into_owned();
 
-        let action = fetch_git_branches_action(&url, Some(&git));
+        let action = fetch_git_branches_action(7, &url, Some(&git));
         let AssetLibrariesAction::GitBranchesLoaded {
+            request: 7,
             url: listed_url,
             branches,
             default_branch,
@@ -1966,12 +1909,12 @@ pub(crate) mod tests {
         assert_eq!(branches, vec!["main", "dev"]);
         assert_eq!(default_branch.as_deref(), Some("main"));
 
-        let failed = fetch_git_branches_action("--upload-pack=evil", Some(&git));
+        let failed = fetch_git_branches_action(8, "--upload-pack=evil", Some(&git));
         assert!(matches!(
             failed,
             AssetLibrariesAction::GitBranchesFailed { .. }
         ));
-        let no_git = fetch_git_branches_action(&url, None);
+        let no_git = fetch_git_branches_action(7, &url, None);
         assert!(
             matches!(no_git, AssetLibrariesAction::GitBranchesFailed { message, .. } if message.contains("Git was not found"))
         );
@@ -2182,6 +2125,7 @@ pub(crate) mod tests {
             panic!("the local Harbor Kit should bind first: {local_action:?}");
         };
         let listed = fetch_git_branches_action(
+            9,
             "https://github.com/WhitePetal/Kairos-Harbor-Kit.git",
             Some(&git),
         );

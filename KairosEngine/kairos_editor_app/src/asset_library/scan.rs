@@ -19,9 +19,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use kairos_editor_asset_library::{
-    AssetTypeRegistry, ContentDigest, DependencySpec, DiagnosticKind,
+    AssetTypeRegistry, DependencySpec, DiagnosticKind,
     DiagnosticKind::{IndexStale, InvalidIndex},
-    EntryDigest, FileDigest, IndexState, LIBRARY_INDEX_FILE, LIBRARY_INDEX_FORMAT_VERSION,
+    FileDigest, IndexState, LIBRARY_INDEX_FILE, LIBRARY_INDEX_FORMAT_VERSION,
     LIBRARY_MANIFEST_FILE, LibraryDiagnostic, LibraryEntry, LibraryFile, LibraryId, LibraryIndex,
     LibraryManifest, LibraryPath, LibraryRevision, LibrarySnapshot, SourceFamily,
     SourceFamilyDigest,
@@ -62,6 +62,17 @@ pub(crate) fn scan_local_library(
         ));
     }
 
+    scan_with_manifest(&canonical_project, &canonical_library, manifest, contracts)
+}
+
+/// Reuse the normal tolerant scan for an initialization preview without
+/// placing any files in the proposed library. Both roots are canonical.
+pub(super) fn scan_with_manifest(
+    canonical_project: &Path,
+    canonical_library: &Path,
+    manifest: LibraryManifest,
+    contracts: &AssetTypeRegistry,
+) -> Result<LibrarySnapshot, String> {
     // The library's `.meta` records must never be scanned as project assets.
     // The design rejects a local library inside the project root for that
     // reason; the check is on canonical paths, not on what the text looks like.
@@ -255,16 +266,30 @@ pub(crate) fn scan_local_library(
     diagnostics.sort();
     let revision = LibraryRevision::local(&manifest, &library_files, &diagnostics);
 
-    Ok(LibrarySnapshot {
-        manifest,
-        revision,
-        entries,
-        source_families: families,
-        files: library_files,
-        directories,
-        diagnostics,
-        index_state,
-    })
+    Ok(LibrarySnapshot::new(
+        kairos_editor_asset_library::SnapshotData {
+            resolved_icon: resolve_library_icon(&canonical_library, &manifest),
+            manifest,
+            revision,
+            entries,
+            source_families: families,
+            files: library_files,
+            directories,
+            diagnostics,
+            index_state,
+        },
+    ))
+}
+
+/// Resolve on each successful host scan. Neither the checked-in index nor
+/// remote metadata can supply a device-local image path.
+fn resolve_library_icon(
+    canonical_root: &Path,
+    manifest: &LibraryManifest,
+) -> Option<std::path::PathBuf> {
+    let relative = manifest.icon.as_ref()?;
+    let icon = fs::canonicalize(canonical_root.join(relative.as_path())).ok()?;
+    (icon.starts_with(canonical_root) && icon.is_file()).then_some(icon)
 }
 
 struct SourceRecord {
@@ -329,8 +354,9 @@ fn scan_entry(
         }
     };
 
-    let definition = match contract.definition(meta_bytes) {
-        Ok(definition) => definition,
+    match super::contracts::entry_digest(contract.as_ref(), &value_bytes, meta_bytes, *file_digest)
+    {
+        Ok(digest) => entry.digest = Some(digest),
         Err(error) => {
             diagnostics.push(LibraryDiagnostic::new(
                 Some(meta_path.clone()),
@@ -339,21 +365,7 @@ fn scan_entry(
             ));
             return entry;
         }
-    };
-
-    let content = match contract.semantic_content_digest(&value_bytes) {
-        Ok(Some(digest)) => ContentDigest::Semantic(digest),
-        Ok(None) => ContentDigest::Bytes(*file_digest.as_bytes()),
-        Err(error) => {
-            diagnostics.push(LibraryDiagnostic::new(
-                Some(asset_path.clone()),
-                DiagnosticKind::ContractError,
-                format!("{asset_path}: {error}"),
-            ));
-            return entry;
-        }
-    };
-    entry.digest = Some(EntryDigest::v1(&entry.asset_type, content, &definition));
+    }
 
     match contract.dependencies(&value_bytes, meta_bytes) {
         Ok(dependencies) => entry.dependencies = dependencies,
@@ -892,6 +904,29 @@ mod tests {
     }
 
     #[test]
+    fn library_icon_resolution_refreshes_and_rejects_missing_or_outside_files() {
+        let fixture = Fixture::new();
+        let root = fixture.library.path();
+        let manifest = root.join(LIBRARY_MANIFEST_FILE);
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, format!("{text}icon = \"icon.png\"\n")).unwrap();
+        let icon = root.join("icon.png");
+        assert!(fixture.scan().unwrap().resolved_icon.is_none());
+        fs::write(&icon, b"icon").unwrap();
+        let loaded = fixture.scan().unwrap();
+        assert_eq!(loaded.resolved_icon, Some(fs::canonicalize(&icon).unwrap()));
+        fs::remove_file(&icon).unwrap();
+        assert!(fixture.scan().unwrap().resolved_icon.is_none());
+        #[cfg(unix)]
+        {
+            let outside = fixture.project.path().join("outside.png");
+            fs::write(&outside, b"outside").unwrap();
+            std::os::unix::fs::symlink(outside, &icon).unwrap();
+            assert!(fixture.scan().unwrap().resolved_icon.is_none());
+        }
+    }
+
+    #[test]
     fn a_complete_material_closure_is_importable_and_entries_are_sorted_by_path() {
         let fixture = Fixture::new();
         let shader = AssetGuid::new();
@@ -1092,9 +1127,12 @@ mod tests {
                 .any(|diagnostic| diagnostic.kind == DiagnosticKind::IndexStale)
         );
 
+        assert_eq!(stale.to_index(), fresh.to_index());
+
         fs::write(&index_path, b"not an index").unwrap();
         let invalid = fixture.scan().unwrap();
         assert_eq!(invalid.index_state, IndexState::Stale);
+        assert_eq!(invalid.to_index(), fresh.to_index());
         assert!(
             invalid
                 .diagnostics
@@ -1189,6 +1227,29 @@ mod tests {
             before_digest,
             "content is part of the digest"
         );
+    }
+
+    #[test]
+    fn unloadable_shader_actions_block_the_shader_and_its_material() {
+        let fixture = Fixture::new();
+        let shader = AssetGuid::new();
+        let material = AssetGuid::new();
+        let path = fixture.add_shader(shader, "light.wgsl");
+        fixture.add_material(material, shader, "brick.mat");
+        let meta = fixture.meta(shader, "shader", SHADER_LOADER);
+        let action = format!(r#"Load(loader: "{SHADER_LOADER}", settings: ())"#);
+        for replacement in ["Ignore", r#"Load(loader: "other::Loader", settings: ())"#] {
+            fixture.write(&format!("{path}.meta"), meta.replace(&action, replacement));
+            let snapshot = fixture.scan().unwrap();
+            assert!(!snapshot.entry(shader).unwrap().importable, "{replacement}");
+            assert!(!snapshot.entry(material).unwrap().importable);
+            assert!(
+                snapshot
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.kind == DiagnosticKind::ContractError)
+            );
+        }
     }
 
     #[test]

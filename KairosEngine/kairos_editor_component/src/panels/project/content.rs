@@ -17,8 +17,7 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Ui, UiBuilder, pos2,
     vec2,
 };
-use kairos_editor_asset_library::{AssetGuid, LibraryId, LibraryRevision};
-use kairos_editor_core::asset_libraries::{AssetLibrariesState, ImportedAssetLocation};
+use kairos_editor_core::asset_libraries::{AssetLibrariesState, ImportedAssets};
 use kairos_editor_core::project::search::{
     LibraryHit, LibrarySearchIndex, LibrarySearchIssue, SearchQuery, SearchScope,
 };
@@ -28,6 +27,7 @@ use kairos_editor_widgets::color::ColorExt;
 use kairos_editor_widgets::content_grid::{ContentGrid, ContentGridItem, ContentGridOutput};
 use kairos_editor_widgets::menu::{self, MenuStyle};
 use kairos_editor_widgets::text::TextStyle;
+use std::collections::HashSet;
 
 use super::rows::{self, Icons};
 use super::style::ProjectStyle;
@@ -137,7 +137,9 @@ pub(crate) struct ContentLibraries<'a> {
     /// Project files whose own `.meta` records a Library origin. A hit whose
     /// entry already has one of these is represented by that project item,
     /// never by a second Library row.
-    pub(crate) provenance: &'a [ImportedAssetLocation],
+    pub(crate) provenance: Option<&'a ImportedAssets>,
+    pub(crate) entries: &'a [ContentEntry],
+    pub(crate) show_badges: bool,
     pub(crate) issues: &'a [LibrarySearchIssue],
     pub(crate) bound: usize,
     pub(crate) active: bool,
@@ -146,7 +148,7 @@ pub(crate) struct ContentLibraries<'a> {
 
 /// One entry in the combined Project + Library content grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum ContentEntry {
+pub(crate) enum ContentEntry {
     Project(NodeId),
     Library(usize),
 }
@@ -163,23 +165,23 @@ enum ContentEntry {
 pub(crate) struct ContentState {
     items: Vec<NodeId>,
     library_hits: Vec<LibraryHit>,
-    library_issues: Vec<LibrarySearchIssue>,
+    grid: Vec<ContentEntry>,
+    show_badges: bool,
+    badge_revision: u64,
     library_index: LibrarySearchIndex,
-    library_signature: Vec<LibrarySignature>,
     library_mode: bool,
-    bound_libraries: usize,
     key: Option<ContentKey>,
     /// Set when the key changed: the grid should start at the top rather than
     /// keep the previous directory's scroll offset.
     reset_scroll: bool,
 }
 
-type LibrarySignature = (LibraryId, u64, Option<LibraryRevision>);
-
 /// What the project panel's content cache produced for this pass.
 pub(crate) struct ContentUpdate<'a> {
     pub(crate) items: &'a [NodeId],
     pub(crate) library_hits: &'a [LibraryHit],
+    pub(crate) entries: &'a [ContentEntry],
+    pub(crate) show_badges: bool,
     pub(crate) library_issues: &'a [LibrarySearchIssue],
     /// Whether cross-library results are actually active for this pass
     /// (`include_libraries`, a non-empty parsed query and a project panel).
@@ -208,12 +210,8 @@ enum ContentKey {
         /// Only `SelectedFolder` resolves against the active directory; the
         /// other scopes ignore it, so their cache survives tree clicks.
         active: Option<RelPath>,
-        /// Snapshot generation/revision signature when cross-library search is
-        /// active; `None` keeps the pre-M2 project-only cache key.
-        libraries: Option<Vec<LibrarySignature>>,
-        /// Imported-entry → project-path rows; an import completion changes
-        /// which Library hits are merged with project hits.
-        imported: Option<Vec<(LibraryId, AssetGuid, String)>>,
+        /// None for project-only searches. Origin edits affect hit merging.
+        imported: Option<u64>,
     },
 }
 
@@ -230,9 +228,9 @@ impl ContentState {
         &mut self,
         project: &ProjectState,
         search: &SearchSession,
-    ) -> (&[NodeId], bool) {
+    ) -> (&[NodeId], bool, &[ContentEntry]) {
         self.rebuild(project, search, None);
-        (&self.items, self.reset_scroll)
+        (&self.items, self.reset_scroll, &self.grid)
     }
 
     /// Rebuild for the Project panel, including the cross-library half when
@@ -247,9 +245,11 @@ impl ContentState {
         ContentUpdate {
             items: &self.items,
             library_hits: &self.library_hits,
-            library_issues: &self.library_issues,
+            library_issues: self.library_index.issues(),
+            entries: &self.grid,
+            show_badges: self.show_badges,
             library_mode: self.library_mode,
-            bound_libraries: self.bound_libraries,
+            bound_libraries: self.library_index.bound_libraries(),
             reset_scroll: self.reset_scroll,
         }
     }
@@ -275,25 +275,9 @@ impl ContentState {
             let library_mode = libraries.is_some_and(|state| !state.libraries.is_empty())
                 && project.view.include_libraries
                 && !search.query().is_empty();
-            let signature = if library_mode {
-                libraries.map(|state| {
-                    state
-                        .libraries
-                        .iter()
-                        .map(|row| {
-                            (
-                                row.binding.id,
-                                row.generation,
-                                row.snapshot
-                                    .as_ref()
-                                    .map(|snapshot| snapshot.revision.clone()),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })
-            } else {
-                None
-            };
+            let active_libraries = libraries.filter(|_| library_mode);
+            let snapshots_changed =
+                active_libraries.is_some_and(|state| self.library_index.synchronize(state));
             let key = ContentKey::Search {
                 revision,
                 nodes,
@@ -302,33 +286,13 @@ impl ContentState {
                 scope: search.scope(),
                 tags: project.tags.index.revision(),
                 active,
-                libraries: signature.clone(),
-                imported: if library_mode {
-                    libraries.map(|state| {
-                        state
-                            .imported_assets
-                            .iter()
-                            .map(|location| {
-                                (location.library, location.entry, location.path.clone())
-                            })
-                            .collect()
-                    })
-                } else {
-                    None
-                },
+                imported: active_libraries.map(|state| state.imported_assets.revision()),
             };
-            if self.key.as_ref() != Some(&key) {
-                if let (Some(state), Some(signature)) = (libraries, signature) {
-                    if self.library_signature != signature {
-                        self.library_index = LibrarySearchIndex::from_state(state);
-                        self.library_signature = signature;
-                    }
-                    self.library_issues = self.library_index.issues().to_vec();
-                    self.bound_libraries = self.library_index.bound_libraries();
-                    self.library_mode = true;
-                } else {
+            if snapshots_changed || self.key.as_ref() != Some(&key) {
+                if !library_mode {
                     self.clear_library_results();
                 }
+                self.library_mode = library_mode;
                 let results = kairos_editor_core::project::search::search_with_libraries(
                     &project.tree,
                     &project.view,
@@ -339,10 +303,16 @@ impl ContentState {
                     self.library_mode.then_some(&self.library_index),
                 );
                 let mut items = results.project;
-                let mut library_hits = Vec::with_capacity(results.libraries.len());
-                for hit in results.libraries {
+                let mut library_hits = results.libraries;
+                let mut seen = HashSet::new();
+                if !library_hits.is_empty()
+                    && libraries.is_some_and(|state| !state.imported_assets.is_empty())
+                {
+                    seen.extend(items.iter().copied());
+                }
+                library_hits.retain(|hit| {
                     let imported_id = libraries
-                        .and_then(|state| state.imported_path(hit.library, hit.entry.guid))
+                        .and_then(|state| state.imported_path(hit.library, hit.entry().guid))
                         .and_then(|path| RelPath::parse(path).ok())
                         .and_then(|path| project.tree.find(&path));
                     if let Some(id) = imported_id {
@@ -351,13 +321,14 @@ impl ContentState {
                         // shows its Library origin from its own .meta) and drop
                         // the duplicate Library row. A query that matched only
                         // the Library-relative path still surfaces the item.
-                        if !items.contains(&id) {
+                        if seen.insert(id) {
                             items.push(id);
                         }
+                        false
                     } else {
-                        library_hits.push(hit);
+                        true
                     }
-                }
+                });
                 self.items = items;
                 self.library_hits = library_hits;
                 self.key = Some(key);
@@ -397,14 +368,33 @@ impl ContentState {
                 false
             }
         };
+        if changed {
+            self.grid.clear();
+            self.grid
+                .extend(self.items.iter().copied().map(ContentEntry::Project));
+            self.grid
+                .extend((0..self.library_hits.len()).map(ContentEntry::Library));
+        }
+        let revision = libraries.map_or(0, |state| state.imported_assets.revision());
+        if changed || revision != self.badge_revision {
+            self.badge_revision = revision;
+            self.show_badges = !self.library_hits.is_empty()
+                || libraries.is_some_and(|state| {
+                    !state.imported_assets.is_empty()
+                        && self.items.iter().any(|id| {
+                            project.tree.node(*id).is_some_and(|node| {
+                                state.provenance_for_path(node.path.as_str()).is_some()
+                            })
+                        })
+                });
+        }
         self.reset_scroll = changed;
     }
 
     fn clear_library_results(&mut self) {
         self.library_hits.clear();
-        self.library_issues.clear();
+        self.library_index = LibrarySearchIndex::default();
         self.library_mode = false;
-        self.bound_libraries = 0;
     }
 }
 
@@ -548,7 +538,12 @@ pub(crate) fn content(
                         "No results",
                         Some("No Asset Libraries are bound to this project."),
                     );
-                } else if libraries.active && !libraries.issues.is_empty() {
+                } else if libraries.active
+                    && libraries
+                        .issues
+                        .iter()
+                        .any(|issue| !issue.using_cached_snapshot)
+                {
                     empty_state(
                         ui,
                         style,
@@ -575,9 +570,6 @@ pub(crate) fn content(
     let tree = &project.tree;
     let view = &project.view;
     let types = &project.file_types;
-    let mut entries = Vec::with_capacity(items.len() + library_hits.len());
-    entries.extend(items.iter().copied().map(ContentEntry::Project));
-    entries.extend((0..library_hits.len()).map(ContentEntry::Library));
     let mut grid_style = style.content_grid();
     if !opaque_surfaces {
         // The embedded Library Browser owns its surface through its group
@@ -585,37 +577,24 @@ pub(crate) fn content(
         // second rectangle produces visible seams around the header and grid.
         grid_style.bg = Color32::TRANSPARENT;
     }
-    let has_imported_items = items.iter().any(|id| {
-        tree.node(*id).is_some_and(|node| {
-            libraries
-                .provenance
-                .iter()
-                .any(|location| location.path == node.path.as_str())
-        })
-    });
-    if !library_hits.is_empty() || has_imported_items {
+    if libraries.show_badges {
         grid_style.badge_height = 15.0;
     }
 
     ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
         let mut grid = ContentGrid::new(
             format!("{id_salt}-grid"),
-            &entries,
+            libraries.entries,
             icon_size,
             &grid_style,
             |entry| match entry {
                 ContentEntry::Project(id) => {
-                    let library = tree
+                    let origin = tree
                         .node(id)
-                        .and_then(|node| {
-                            libraries
-                                .provenance
-                                .iter()
-                                .find(|location| location.path == node.path.as_str())
-                        })
+                        .and_then(|node| libraries.provenance?.for_path(node.path.as_str()))
                         .map(|location| location.library_name.as_str())
-                        .filter(|name| !name.is_empty())
-                        .or(project_library);
+                        .filter(|name| !name.is_empty());
+                    let library = origin.or(project_library);
                     let mut item = rows::content_item_with_tags_and_library(
                         tree,
                         view,
@@ -636,16 +615,7 @@ pub(crate) fn content(
                         selected: false,
                         badge: None,
                     });
-                    if let Some(origin) = libraries
-                        .provenance
-                        .iter()
-                        .find(|location| {
-                            tree.node(id)
-                                .is_some_and(|node| location.path == node.path.as_str())
-                        })
-                        .map(|location| location.library_name.as_str())
-                        .filter(|name| !name.is_empty())
-                    {
+                    if let Some(origin) = origin {
                         item.badge = Some(origin);
                     }
                     item
@@ -1061,14 +1031,14 @@ mod tests {
         let mut search = SearchSession::default();
         let mut content = ContentState::new();
 
-        let (items, reset) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &search);
         assert!(reset, "the first pass builds the list");
         assert_eq!(names(&project, items), vec!["res", "Library"]);
-        let (_, reset) = content.update(&project, &search);
+        let (_, reset, _) = content.update(&project, &search);
         assert!(!reset, "an unchanged key reuses the cached list");
 
         project.view.active = Some(rel("res"));
-        let (items, reset) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &search);
         assert!(reset, "moving the active directory rebuilds");
         assert_eq!(
             names(&project, items),
@@ -1077,7 +1047,7 @@ mod tests {
         );
 
         project.view.show_hidden = true;
-        let (items, reset) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &search);
         assert!(reset);
         assert_eq!(
             names(&project, items),
@@ -1085,12 +1055,12 @@ mod tests {
         );
 
         search.set_text("hidden");
-        let (items, reset) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &search);
         assert!(reset, "a query change switches to the search list");
         assert_eq!(names(&project, items), vec!["res/.hidden.png"]);
 
         search.set_text("logs");
-        let (items, reset) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &search);
         assert!(reset);
         assert!(
             names(&project, items).is_empty(),
@@ -1098,7 +1068,7 @@ mod tests {
         );
 
         search.set_scope(SearchScope::Library);
-        let (items, _) = content.update(&project, &search);
+        let (items, _, _) = content.update(&project, &search);
         assert_eq!(names(&project, items), vec!["Library/Logs"]);
     }
 }

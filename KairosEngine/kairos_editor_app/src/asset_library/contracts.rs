@@ -13,7 +13,8 @@
 //! as the EntryDigest definition — the raw RON text never leaves this module.
 
 use kairos_editor_asset_library::{
-    AssetTypeContract, AssetTypeRegistry, ContractError, DependencySpec,
+    AssetTypeContract, AssetTypeRegistry, ContentDigest, ContractError, DependencySpec,
+    EntryDigest, FileDigest,
 };
 use kairos_engine::asset::project::{AssetRef, AssetTypeId, ProjectAssetType};
 use kairos_engine::asset::{AssetLoader, AssetMeta};
@@ -70,6 +71,22 @@ pub(crate) fn builtin_contracts() -> AssetTypeRegistry {
     registry
 }
 
+/// Compute the same versioned digest for scans, project comparisons and
+/// verified library reads. Reuse the file hash already checked by the caller.
+pub(crate) fn entry_digest(
+    contract: &dyn AssetTypeContract,
+    value: &[u8],
+    meta: &[u8],
+    digest: FileDigest,
+) -> Result<EntryDigest, ContractError> {
+    let definition = contract.definition(meta)?;
+    let content = match contract.semantic_content_digest(value)? {
+        Some(semantic) => ContentDigest::Semantic(semantic),
+        None => ContentDigest::Bytes(*digest.as_bytes()),
+    };
+    Ok(EntryDigest::v1(contract.asset_type(), content, &definition))
+}
+
 /// Canonical definition bytes of a typed loader/processor action.
 ///
 /// The `.meta` is deserialised into the loader's real settings type first, so
@@ -82,6 +99,15 @@ fn typed_definition<L: AssetLoader>(meta_bytes: &[u8]) -> Result<Vec<u8>, Contra
             L::loader_name()
         ))
     })?;
+    // The runtime dispatches by the recorded loader name. Deserializing
+    // settings alone also accepts Ignore, Process and unrelated loaders.
+    if meta.asset.loader_name() != Some(L::loader_name()) {
+        return Err(ContractError::new(format!(
+            "expected a Load action for {}, found {}",
+            L::loader_name(),
+            meta.asset.loader_name().unwrap_or("a non-load action"),
+        )));
+    }
     let action = ron::ser::to_string(&meta.asset)
         .map_err(|error| ContractError::new(format!("cannot serialise the definition: {error}")))?;
     Ok(action.into_bytes())

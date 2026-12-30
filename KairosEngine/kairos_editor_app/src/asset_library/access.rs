@@ -10,8 +10,12 @@ use std::fs;
 use std::path::Path;
 
 use kairos_editor_asset_library::{
-    AssetTypeRegistry, FileDigest, LibraryBinding, LibraryPath, LibrarySnapshot, LibrarySource,
+    AssetGuid, AssetTypeRegistry, FileDigest, LibraryBinding, LibraryPath, LibrarySnapshot,
+    LibrarySource, SourceFamilyDigest,
 };
+
+use kairos_engine::asset::meta::AssetMetaMinimal;
+use kairos_engine::asset::project::ProjectRecord;
 
 use super::git::{self, GitCli};
 use super::scan;
@@ -66,6 +70,16 @@ pub(crate) fn read_file(
     path: &LibraryPath,
     git: Option<&GitCli>,
 ) -> Result<Vec<u8>, String> {
+    read_verified_file(root, binding, snapshot, path, git).map(|(bytes, _)| bytes)
+}
+
+fn read_verified_file(
+    root: &Path,
+    binding: &LibraryBinding,
+    snapshot: &LibrarySnapshot,
+    path: &LibraryPath,
+    git: Option<&GitCli>,
+) -> Result<(Vec<u8>, FileDigest), String> {
     let file = snapshot
         .file(path)
         .ok_or_else(|| format!("{path} is missing from the library snapshot file table"))?;
@@ -100,7 +114,118 @@ pub(crate) fn read_file(
             file.digest
         ));
     }
-    Ok(bytes)
+    Ok((bytes, actual))
+}
+
+/// Fetch an asset and its sidecar from the same revision. Exact file digests
+/// do not prove that the index describes the identity stored in the sidecar.
+pub(crate) fn read_entry(
+    root: &Path,
+    binding: &LibraryBinding,
+    snapshot: &LibrarySnapshot,
+    guid: AssetGuid,
+    contracts: &AssetTypeRegistry,
+    git: Option<&GitCli>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let entry = snapshot
+        .entry(guid)
+        .ok_or_else(|| format!("missing or ambiguous library entry {guid}"))?;
+    let path = &entry.path;
+    let meta_path = path.with_suffix(".meta");
+    let meta = read_file(root, binding, snapshot, &meta_path, git)?;
+    let record = project_record(&meta_path, &meta)?;
+    let identity = record
+        .asset
+        .ok_or_else(|| format!("{meta_path}: missing asset identity"))?;
+    if identity.guid != guid || identity.asset_type != entry.asset_type {
+        return Err(format!(
+            "{meta_path}: identity mismatch with library index, expected {guid} ({}), got {} ({})",
+            entry.asset_type, identity.guid, identity.asset_type
+        ));
+    }
+    let (value, digest) = read_verified_file(root, binding, snapshot, path, git)?;
+    let contract = contracts
+        .get(&entry.asset_type)
+        .ok_or_else(|| format!("{path}: no contract for {}", entry.asset_type))?;
+    let actual_digest = super::contracts::entry_digest(contract.as_ref(), &value, &meta, digest)
+        .map_err(|error| format!("{path}: {error}"))?;
+    if entry.digest != Some(actual_digest) {
+        return Err(format!(
+            "{path}: EntryDigest disagrees with the library index"
+        ));
+    }
+    let mut actual = contract
+        .dependencies(&value, &meta)
+        .map_err(|error| format!("{path}: {error}"))?;
+    let mut expected = entry.dependencies.clone();
+    actual.sort();
+    expected.sort();
+    if actual != expected {
+        return Err(format!(
+            "{path}: dependencies disagree with the library index"
+        ));
+    }
+    Ok((value, meta))
+}
+
+fn project_record(path: &LibraryPath, bytes: &[u8]) -> Result<ProjectRecord, String> {
+    let record = AssetMetaMinimal::deserialize(bytes)
+        .map_err(|error| format!("{path}: {error}"))?
+        .project
+        .ok_or_else(|| format!("{path}: missing project record"))?;
+    record
+        .validate()
+        .map_err(|error| format!("{path}: {error}"))?;
+    Ok(record)
+}
+
+/// The source bytes are verified separately by read_file. Check the ledger
+/// against that exact hash and the members the user actually reviewed.
+pub(crate) fn verify_source_meta(
+    snapshot: &LibrarySnapshot,
+    path: &LibraryPath,
+    bytes: &[u8],
+    expected: SourceFamilyDigest,
+) -> Result<(), String> {
+    let family = snapshot
+        .source_families
+        .iter()
+        .find(|family| family.digest == expected && family.source.with_suffix(".meta") == *path)
+        .ok_or_else(|| format!("{path}: missing source family in library index"))?;
+    let source = snapshot
+        .file(&family.source)
+        .ok_or_else(|| format!("{path}: missing source family file"))?;
+    let record = project_record(path, bytes)?;
+    if record.asset.is_some() {
+        return Err(format!(
+            "{path}: source family would install an extra asset identity"
+        ));
+    }
+    let ledger = record
+        .import_record
+        .ok_or_else(|| format!("{path}: missing source family import record"))?;
+    let mut members = Vec::with_capacity(ledger.entries.len());
+    for member in &ledger.entries {
+        if !snapshot.entry(member.guid).is_some_and(|entry| {
+            entry.asset_type.as_str() == member.kind.as_str()
+                && entry.source_family == Some(expected)
+        }) {
+            return Err(format!(
+                "{path}: source family member {} has a conflicting identity or type",
+                member.guid
+            ));
+        }
+        members.push(member.guid);
+    }
+    members.sort();
+    let mut indexed = family.members.clone();
+    indexed.sort();
+    if members != indexed || SourceFamilyDigest::v1(&source.digest, &ledger) != expected {
+        return Err(format!(
+            "{path}: source family disagrees with the library index"
+        ));
+    }
+    Ok(())
 }
 
 /// Reads a library file only when its bytes are already local and verified.

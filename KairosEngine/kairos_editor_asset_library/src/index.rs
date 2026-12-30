@@ -363,7 +363,9 @@ pub enum IndexError {
 /// with `importable == false` blocks an import plan; an entry's presence never
 /// implies its bytes are already local.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LibrarySnapshot {
+pub struct SnapshotData {
+    /// Host-validated absolute local icon path, absent for remote snapshots.
+    pub resolved_icon: Option<std::path::PathBuf>,
     /// The manifest that produced this snapshot.
     pub manifest: LibraryManifest,
     /// The snapshot's opaque revision.
@@ -385,7 +387,132 @@ pub struct LibrarySnapshot {
     pub index_state: IndexState,
 }
 
+/// The live snapshot is shared by the manager, search hits and worker jobs.
+/// An edit forks shared data and invalidates derived lookups. Neither the
+/// lookup tables nor local icon resolution are part of the wire index.
+#[derive(Clone, Debug)]
+pub struct LibrarySnapshot(std::sync::Arc<SnapshotStorage>);
+
+#[derive(Debug)]
+struct SnapshotStorage {
+    data: SnapshotData,
+    lookup: std::sync::OnceLock<SnapshotLookup>,
+}
+
+impl Clone for SnapshotStorage {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            lookup: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SnapshotLookup {
+    entries: std::collections::HashMap<AssetGuid, usize>,
+    duplicates: std::collections::HashMap<AssetGuid, Vec<LibraryPath>>,
+    /// Keep paths owned by the snapshot. The sorted permutation supports
+    /// unsorted input without allocating another copy of every path.
+    files: Vec<usize>,
+    entry_paths: Vec<usize>,
+    importable: usize,
+    /// Lowercase only the tags that have visible entries. Built once on
+    /// the producer thread and shared across queries and panels.
+    tags_lower: Vec<Box<[String]>>,
+}
+
+impl SnapshotLookup {
+    fn build(data: &SnapshotData) -> Self {
+        let mut entries = std::collections::HashMap::with_capacity(data.entries.len());
+        let mut duplicates = std::collections::HashMap::new();
+        for (index, entry) in data.entries.iter().enumerate() {
+            if let Some(previous) = entries.insert(entry.guid, index) {
+                duplicates
+                    .entry(entry.guid)
+                    .or_insert_with(|| vec![data.entries[previous].path.clone()])
+                    .push(entry.path.clone());
+            }
+        }
+        let mut files: Vec<usize> = (0..data.files.len()).collect();
+        files.sort_by(|&a, &b| data.files[a].path.cmp(&data.files[b].path));
+        let mut entry_paths: Vec<_> = (0..data.entries.len()).collect();
+        entry_paths.sort_by(|&a, &b| data.entries[a].path.cmp(&data.entries[b].path));
+        let mut tags_lower = vec![Box::<[String]>::default(); data.entries.len()];
+        let mut file_index = 0;
+        for &position in &entry_paths {
+            let path = &data.entries[position].path;
+            while file_index < files.len() && &data.files[files[file_index]].path < path {
+                file_index += 1;
+            }
+            if let Some(&index) = files.get(file_index)
+                && &data.files[index].path == path
+            {
+                tags_lower[position] = data.files[index]
+                    .tags
+                    .iter()
+                    .map(|tag| tag.to_lowercase())
+                    .collect();
+            }
+        }
+        Self {
+            entries,
+            duplicates,
+            files,
+            entry_paths,
+            tags_lower,
+            importable: data.entries.iter().filter(|entry| entry.importable).count(),
+        }
+    }
+}
+
+pub(crate) enum EntryMatch<'a> {
+    Missing,
+    Unique(&'a LibraryEntry),
+    Ambiguous(&'a [LibraryPath]),
+}
+
+impl PartialEq for LibrarySnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.shares_data_with(other) || self.0.data == other.0.data
+    }
+}
+
+impl Eq for LibrarySnapshot {}
+
+impl std::ops::Deref for LibrarySnapshot {
+    type Target = SnapshotData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.data
+    }
+}
+
+impl std::ops::DerefMut for LibrarySnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let storage = std::sync::Arc::make_mut(&mut self.0);
+        storage.lookup.take();
+        &mut storage.data
+    }
+}
+
 impl LibrarySnapshot {
+    /// Build the lookup tables on the producer's thread before publishing.
+    pub fn new(data: SnapshotData) -> Self {
+        let lookup = SnapshotLookup::build(&data).into();
+        Self(std::sync::Arc::new(SnapshotStorage { data, lookup }))
+    }
+
+    /// Identity comparison for view caches, including scans that have the
+    /// same revision but different diagnostics or index freshness.
+    pub fn shares_data_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn lookup(&self) -> &SnapshotLookup {
+        self.0.lookup.get_or_init(|| SnapshotLookup::build(self))
+    }
+
     /// The library identity (always the manifest's).
     pub fn library_id(&self) -> LibraryId {
         self.manifest.id
@@ -409,7 +536,7 @@ impl LibrarySnapshot {
         if self.index_state == IndexState::Stale {
             0
         } else {
-            self.entries.iter().filter(|entry| entry.importable).count()
+            self.lookup().importable
         }
     }
 
@@ -418,21 +545,57 @@ impl LibrarySnapshot {
     /// A duplicated GUID makes every copy invalid (see `DuplicateGuid`), so
     /// this returns `None` rather than picking "the first one".
     pub fn entry(&self, guid: AssetGuid) -> Option<&LibraryEntry> {
-        let mut matches = self.entries.iter().filter(|entry| entry.guid == guid);
-        let first = matches.next()?;
-        if matches.next().is_some() {
-            None
-        } else {
-            Some(first)
+        match self.lookup_entry(guid) {
+            EntryMatch::Unique(entry) => Some(entry),
+            _ => None,
         }
+    }
+
+    pub(crate) fn lookup_entry(&self, guid: AssetGuid) -> EntryMatch<'_> {
+        let index = self.lookup();
+        if let Some(paths) = index.duplicates.get(&guid) {
+            EntryMatch::Ambiguous(paths)
+        } else if let Some(position) = index.entries.get(&guid) {
+            EntryMatch::Unique(&self.entries[*position])
+        } else {
+            EntryMatch::Missing
+        }
+    }
+
+    /// Resolve a browser path only when it denotes one entry.
+    pub fn entry_by_path(&self, path: &str) -> Option<&LibraryEntry> {
+        let positions = &self.lookup().entry_paths;
+        let i = positions.partition_point(|&index| self.entries[index].path.as_str() < path);
+        let entry = &self.entries[*positions.get(i)?];
+        if entry.path.as_str() != path
+            || positions
+                .get(i + 1)
+                .is_some_and(|&next| self.entries[next].path == entry.path)
+        {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// Search terms are normalized by the query parser. The position is in
+    /// snapshot entry order, independent of the file table's order.
+    pub fn entry_tag_contains(&self, position: usize, needle: &str) -> bool {
+        self.lookup()
+            .tags_lower
+            .get(position)
+            .is_some_and(|tags| tags.iter().any(|tag| tag.contains(needle)))
     }
 
     /// The file record for a content-root-relative path.
     pub fn file(&self, path: &LibraryPath) -> Option<&LibraryFile> {
-        self.files.iter().find(|file| &file.path == path)
+        let files = &self.lookup().files;
+        let position = files.partition_point(|&index| self.files[index].path < *path);
+        let file = &self.files[*files.get(position)?];
+        (&file.path == path).then_some(file)
     }
 
-    /// Reconstructs the serialisable index this snapshot represents.
+    /// Rebuild the content index. Diagnostics about the previous index are
+    /// scan results only. Persisting them would make every rescan stale.
     pub fn to_index(&self) -> LibraryIndex {
         LibraryIndex {
             format_version: LIBRARY_INDEX_FORMAT_VERSION,
@@ -440,7 +603,17 @@ impl LibrarySnapshot {
             entries: self.entries.clone(),
             source_families: self.source_families.clone(),
             files: self.files.clone(),
-            diagnostics: self.diagnostics.clone(),
+            diagnostics: self
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    !matches!(
+                        d.kind,
+                        DiagnosticKind::IndexStale | DiagnosticKind::InvalidIndex
+                    )
+                })
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -539,6 +712,50 @@ content_root = "assets"
     }
 
     #[test]
+    fn shared_snapshots_isolate_edits_and_index_ambiguous_guids_and_unsorted_files() {
+        let guid = AssetGuid::new();
+        let mut snapshot = LibrarySnapshot::new(SnapshotData {
+            manifest: manifest(),
+            resolved_icon: None,
+            revision: LibraryRevision::new("rev"),
+            entries: vec![LibraryEntry {
+                guid,
+                asset_type: AssetTypeId::new("material"),
+                path: LibraryPath::parse("a.mat").unwrap(),
+                digest: None,
+                dependencies: vec![],
+                source_family: None,
+                importable: true,
+            }],
+            source_families: vec![],
+            files: vec![file("z", 9), file("a", 1)],
+            directories: vec![],
+            diagnostics: vec![],
+            index_state: IndexState::Fresh,
+        });
+        let worker = snapshot.clone();
+        assert!(snapshot.shares_data_with(&worker));
+        let second = worker.entry(guid).unwrap().clone();
+        snapshot.entries.push(second);
+        assert!(!snapshot.shares_data_with(&worker));
+        assert!(snapshot.entry(guid).is_none());
+        assert!(snapshot.entry_by_path("a.mat").is_none());
+        assert_eq!(worker.entry_by_path("a.mat").unwrap().guid, guid);
+        assert_eq!(worker.importable_count(), 1);
+        snapshot.entries[0].importable = false;
+        snapshot.entries[1].importable = false;
+        assert_eq!(snapshot.importable_count(), 0);
+        assert!(worker.entry(guid).is_some());
+        snapshot.entries.pop();
+        assert!(snapshot.entry(guid).is_some());
+        let a = LibraryPath::parse("a").unwrap();
+        assert_eq!(worker.file(&a), Some(&file("a", 1)));
+        snapshot.files.pop();
+        assert_eq!(snapshot.file(&a), None);
+        assert_eq!(worker.file(&a), Some(&file("a", 1)));
+    }
+
+    #[test]
     fn stale_index_blocks_importability_without_hiding_entries() {
         let manifest = manifest();
         let entry = LibraryEntry {
@@ -550,7 +767,8 @@ content_root = "assets"
             source_family: None,
             importable: true,
         };
-        let snapshot = LibrarySnapshot {
+        let snapshot = LibrarySnapshot::new(crate::index::SnapshotData {
+            resolved_icon: None,
             manifest,
             revision: LibraryRevision::new("rev"),
             entries: vec![entry],
@@ -559,7 +777,7 @@ content_root = "assets"
             directories: vec![],
             diagnostics: vec![],
             index_state: IndexState::Stale,
-        };
+        });
         assert_eq!(snapshot.importable_count(), 0);
         assert!(!snapshot.entry_is_importable(&snapshot.entries[0]));
         assert!(snapshot.entry(snapshot.entries[0].guid).is_some());

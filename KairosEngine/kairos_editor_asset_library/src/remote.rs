@@ -409,7 +409,8 @@ pub fn snapshot_from_index(
         }
     }
 
-    Ok(LibrarySnapshot {
+    Ok(LibrarySnapshot::new(crate::index::SnapshotData {
+        resolved_icon: None,
         manifest,
         revision,
         entries,
@@ -418,7 +419,7 @@ pub fn snapshot_from_index(
         directories: directories.into_iter().collect(),
         diagnostics,
         index_state: IndexState::Fresh,
-    })
+    }))
 }
 
 #[cfg(test)]

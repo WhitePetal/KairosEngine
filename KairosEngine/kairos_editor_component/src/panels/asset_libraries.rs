@@ -43,12 +43,12 @@
 
 mod browser;
 pub mod import_dialog;
+mod initialize;
 pub mod publish_dialog;
 mod style;
 pub mod update_dialog;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 
 use egui::{
     Align, Color32, CornerRadius, Id, Key, Layout, Margin, Rect, Response, Sense, Stroke, Ui,
@@ -96,9 +96,17 @@ fn refresh_button_id(library: LibraryId) -> Id {
     Id::unique(("kairos.asset-libraries.refresh", library))
 }
 
+fn recover_origins_button_id(library: LibraryId) -> Id {
+    Id::unique(("kairos.asset-libraries.recover-origins", library))
+}
+
 /// Stable id of one library's index-repair button.
 fn repair_index_button_id(library: LibraryId) -> Id {
     Id::unique(("kairos.asset-libraries.repair-index", library))
+}
+
+fn publish_selection_button_id(library: LibraryId) -> Id {
+    Id::unique(("kairos.asset-libraries.publish-selection", library))
 }
 
 /// Stable id of one library's Check for Updates button.
@@ -179,6 +187,7 @@ struct Commands {
     add_local: bool,
     add_git: bool,
     create_local: bool,
+    initialize: bool,
     refresh: Option<LibraryId>,
     check_updates: Option<LibraryId>,
     repair_index: Option<LibraryId>,
@@ -389,6 +398,7 @@ impl Panel for AssetLibrariesPanel {
 
         self.apply_commands(state, commands, out);
 
+        initialize::show(ui, frame, out);
         if self.create_local.is_some() {
             self.create_local_dialog(ui, frame, out);
         }
@@ -496,6 +506,11 @@ impl AssetLibrariesPanel {
             out.push(Action::AssetLibraries(
                 AssetLibrariesAction::AddLocalFolderRequested,
             ));
+        }
+        if commands.initialize {
+            out.push(Action::AssetLibraries(AssetLibrariesAction::Initialize(
+                kairos_editor_core::asset_libraries::InitializeAction::Choose,
+            )));
         }
         if commands.create_local {
             self.create_local = Some(CreateLocalDialog {
@@ -1060,7 +1075,6 @@ fn list_section(
     let field_style = frame.field_style();
     let menu_style = field_style.menu.clone();
     let chrome = frame.list_style().tokens(&field_style);
-    let project_root = &frame.state.project.root;
     let selected_real = if selected_pending.is_some() {
         None
     } else {
@@ -1110,8 +1124,7 @@ fn list_section(
                                 for row in libraries {
                                     let selected_here = selected_pending.is_none()
                                         && Some(row.binding.id) == selected;
-                                    let response =
-                                        library_row(ui, style, row, selected_here, project_root);
+                                    let response = library_row(ui, style, row, selected_here);
                                     if response.clicked() {
                                         commands.select = Some(row.binding.id);
                                     }
@@ -1196,6 +1209,9 @@ fn list_controls(
             menu::menu_separator(ui);
             if menu::menu_item(ui, "Create Local Library…").clicked() {
                 commands.create_local = true;
+            }
+            if menu::menu_item(ui, "Initialize as Library…").clicked() {
+                commands.initialize = true;
             }
         },
     );
@@ -1466,7 +1482,6 @@ fn library_row(
     style: &AssetLibrariesPanelStyle,
     row: &LibraryBindingState,
     selected: bool,
-    project_root: &Path,
 ) -> Response {
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), style.row_height), Sense::hover());
@@ -1506,7 +1521,7 @@ fn library_row(
         ),
         vec2(style.icon_size, style.icon_size),
     );
-    paint_library_icon(ui, icon_rect, style, row, project_root);
+    paint_library_icon(ui, icon_rect, style, row);
 
     let (meta, warning) = row_meta(row);
     let meta_style = if warning {
@@ -1638,23 +1653,10 @@ fn pending_git_row(
     response
 }
 
-/// The icon of a local library inside its configured file, if one is set and
-/// the file still resolves inside the library root. A missing file, a broken
-/// symlink or another library source falls back to the editor icon at the
-/// call site.
-fn library_icon_path(row: &LibraryBindingState, project_root: &Path) -> Option<PathBuf> {
-    let icon = row.snapshot.as_ref()?.manifest.icon.as_ref()?;
-    let LibrarySource::Local { path } = &row.binding.source else {
-        return None;
-    };
-    let library_root = if path.is_absolute() {
-        path.clone()
-    } else {
-        project_root.join(path)
-    };
-    let root = std::fs::canonicalize(library_root).ok()?;
-    let icon = std::fs::canonicalize(root.join(icon.as_path())).ok()?;
-    (icon.is_file() && icon.starts_with(&root)).then_some(icon)
+/// Use only the host decision. Drawing a list and its details must not
+/// probe an unavailable disk or re-resolve a symlink on each frame.
+fn library_icon_path(row: &LibraryBindingState) -> Option<&str> {
+    row.snapshot.as_ref()?.resolved_icon.as_deref()?.to_str()
 }
 
 /// Paint a library's configured icon, or the engine icon when there is no
@@ -1666,13 +1668,8 @@ fn paint_library_icon(
     rect: Rect,
     style: &AssetLibrariesPanelStyle,
     row: &LibraryBindingState,
-    project_root: &Path,
 ) {
-    let configured = library_icon_path(row, project_root);
-    let path = configured
-        .as_deref()
-        .and_then(Path::to_str)
-        .unwrap_or(style.default_icon.as_str());
+    let path = library_icon_path(row).unwrap_or(style.default_icon.as_str());
     ui_image::paint(ui, rect, path, Color32::WHITE);
 }
 
@@ -1706,12 +1703,11 @@ fn detail_section(
     commands: &mut Commands,
     out: &mut UiOut,
 ) {
-    let project_root = frame.state.project.root.as_path();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = style.icon_gap;
         let (icon_rect, _) =
             ui.allocate_exact_size(vec2(style.icon_size, style.icon_size), Sense::hover());
-        paint_library_icon(ui, icon_rect, style, row, project_root);
+        paint_library_icon(ui, icon_rect, style, row);
         ui.label(style.title().strong().rich(row.display_name()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let refresh = ui.add(
@@ -1757,7 +1753,61 @@ fn detail_section(
     });
     ui.add_space(style.section_gap);
 
+    // Keep project selection independent of the embedded library browser.
+    let selection = &frame.state.project.view.selection;
+    let reason = if selection.is_empty() || selection.iter().all(|path| path.is_root()) {
+        Some("Select project assets or folders to publish.")
+    } else {
+        frame
+            .state
+            .asset_libraries
+            .publish_selection_blocker(row.binding.id)
+    };
+    ui.horizontal_wrapped(|ui| {
+        let publish = ui.add(
+            Button::new("Publish Selection…", &style.button_style())
+                .id(publish_selection_button_id(row.binding.id))
+                .height(style.button_height)
+                .enabled(reason.is_none())
+                .tooltip(
+                    reason.unwrap_or("Review publishing the Project selection to this library."),
+                ),
+        );
+        if publish.clicked() {
+            out.push(Action::AssetLibraries(
+                AssetLibrariesAction::PublishSelectionRequested {
+                    library: row.binding.id,
+                },
+            ));
+        }
+        let label = match reason {
+            Some(message) => message.to_owned(),
+            None => format!("{} selected in Project", selection.len()),
+        };
+        ui.label(style.secondary().rich(label));
+    });
+    ui.add_space(style.detail_row_gap);
+
     if matches!(row.binding.source, LibrarySource::Git { .. }) {
+        if let Some(revision) = frame
+            .state
+            .asset_libraries
+            .pending_publishes
+            .get(&row.binding.id)
+        {
+            ui.horizontal_wrapped(|ui| {
+                let recover = ui.add(Button::new("Recover Origins", &style.button_style())
+                    .id(recover_origins_button_id(row.binding.id))
+                    .enabled(!row.scanning)
+                    .height(style.button_height)
+                    .tooltip("Resume local project origin updates without creating or pushing another commit."));
+                if recover.clicked() {
+                    out.push(Action::AssetLibraries(AssetLibrariesAction::RecoverPublishRequested { library: row.binding.id }));
+                }
+                ui.label(style.secondary().rich(format!("Pending project origins for {revision}")));
+            });
+            ui.add_space(style.detail_row_gap);
+        }
         ui.add(
             egui::Label::new(style.secondary().rich(
                 "The Library Browser is read-only for Git libraries and shows the metadata \
@@ -1991,7 +2041,8 @@ mod tests {
     impl HostView for NoHost {}
 
     fn snapshot(id: LibraryId, name: &str) -> LibrarySnapshot {
-        LibrarySnapshot {
+        LibrarySnapshot::new(kairos_editor_asset_library::SnapshotData {
+            resolved_icon: None,
             manifest: LibraryManifest {
                 format_version: 1,
                 id,
@@ -2009,7 +2060,7 @@ mod tests {
             directories: vec![],
             diagnostics: vec![],
             index_state: IndexState::Fresh,
-        }
+        })
     }
 
     fn add_library(state: &mut EditorState, name: &str, path: &str) -> LibraryId {
@@ -2055,6 +2106,7 @@ mod tests {
         error: Option<&str>,
     ) -> GitBranchProbe {
         GitBranchProbe {
+            request: 1,
             url: url.into(),
             loading,
             branches: branches.iter().map(|branch| (*branch).into()).collect(),
@@ -2830,6 +2882,107 @@ mod tests {
     }
 
     #[test]
+    fn inspector_shows_origin_checks_one_entry_and_distinguishes_cached_and_unbound() {
+        use crate::panels::inspector::InspectorPanel;
+        use kairos_editor_core::ImportedAssetLocation;
+        let (mut state, library) = state_with_library();
+        let entry = kairos_editor_asset_library::AssetGuid::new();
+        let path = "res/brick.mat";
+        state
+            .project
+            .view
+            .selection
+            .insert(RelPath::parse(path).unwrap());
+        state
+            .asset_libraries
+            .imported_assets
+            .push(ImportedAssetLocation {
+                library,
+                entry,
+                path: path.into(),
+                library_name: "Harbor Kit".into(),
+            });
+        let ctx = Context::default();
+        let styles = SharedStyles::default();
+        let mut out = UiOut::new();
+        let mut draw = |state: &EditorState, events: Vec<Event>| {
+            let frame = Frame::new(state, &NoHost, &styles);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 600.))),
+                events,
+                ..Default::default()
+            };
+            let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
+                InspectorPanel.ui(ui, &frame, &mut out)
+            });
+            (text_rects(&output), out.take())
+        };
+        let (texts, _) = draw(&state, vec![]);
+        for part in ["Harbor Kit", path, "Not checked", &entry.to_string()] {
+            assert!(
+                texts.iter().any(|(text, _)| text.contains(part)),
+                "{texts:?}"
+            );
+        }
+        let pos = texts
+            .iter()
+            .find(|(label, _)| label == "Check for Updates…")
+            .unwrap()
+            .1
+            .center();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(&state, vec![Event::PointerMoved(pos), click(true)]);
+        let (_, actions) = draw(&state, vec![click(false)]);
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::CheckAssetUpdatesRequested { library, entry }
+            )]
+        );
+        state.asset_libraries.libraries[0].error = Some("offline".into());
+        assert!(
+            draw(&state, vec![])
+                .0
+                .iter()
+                .any(|(t, _)| t.contains("cached library"))
+        );
+        state.asset_libraries.libraries.clear();
+        let (texts, _) = draw(&state, vec![]);
+        assert!(texts.iter().any(|(t, _)| t.contains("no longer bound")));
+        assert!(!texts.iter().any(|(t, _)| t.contains("Check for Updates")));
+    }
+
+    #[test]
+    fn manager_publish_button_uses_the_selected_library_and_project_selection() {
+        let (state, first, second) = state_with_two_libraries();
+        let mut harness = Harness::new(state);
+        assert!(
+            harness
+                .click_id(publish_selection_button_id(first))
+                .is_empty()
+        );
+        harness
+            .state
+            .project
+            .view
+            .selection
+            .insert(kairos_editor_core::project::RelPath::parse("res/material.mat").unwrap());
+        harness.click_id(row_id(second));
+        let _ = harness.frame(Vec::new());
+        assert_eq!(
+            harness.click_id(publish_selection_button_id(second)),
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::PublishSelectionRequested { library: second }
+            )]
+        );
+    }
+
+    #[test]
     fn refreshing_the_detail_pane_emits_the_slice_action() {
         let (state, id) = state_with_library();
         let mut harness = Harness::new(state);
@@ -2908,6 +3061,53 @@ mod tests {
             (after - before).abs() > 0.5,
             "the indeterminate segment moves with the frame time: {before} -> {after}"
         );
+    }
+
+    #[test]
+    fn initialize_menu_previews_index_and_requires_separate_confirmation() {
+        use kairos_editor_core::asset_libraries::{InitializationPlan, InitializeAction as I};
+        let (state, _) = state_with_library();
+        let mut harness = Harness::new(state);
+        harness.open_add_menu();
+        let action = |a| Action::AssetLibraries(AssetLibrariesAction::Initialize(a));
+        assert_eq!(
+            harness.click_text("Initialize as Library…"),
+            vec![action(I::Choose)]
+        );
+        let directory = std::path::PathBuf::from("/external/Existing");
+        reduce(
+            &mut harness.state,
+            action(I::Open {
+                directory: directory.clone(),
+            }),
+        );
+        harness.frame(vec![]);
+        harness.frame(vec![]);
+        assert!(harness.click_text("Initialize").is_empty());
+        assert_eq!(harness.click_text("Preview"), vec![action(I::Preview)]);
+        reduce(&mut harness.state, action(I::Preview));
+        let dialog = harness
+            .state
+            .asset_libraries
+            .initialization
+            .as_ref()
+            .unwrap();
+        let request = dialog.phase.request();
+        let mut snapshot = snapshot(dialog.id, "Existing");
+        snapshot.manifest.content_root = LibraryPath::parse("res").unwrap();
+        let result = Ok(InitializationPlan {
+            directory,
+            snapshot,
+        });
+        reduce(&mut harness.state, action(I::Reviewed { request, result }));
+        harness.frame(vec![]);
+        let texts = harness.texts();
+        assert!(
+            texts.iter().any(|s| s.contains("Index preview")),
+            "{texts:?}"
+        );
+        assert_eq!(harness.click_text("Initialize"), vec![action(I::Confirm)]);
+        assert_eq!(harness.click_text("Cancel"), vec![action(I::Cancel)]);
     }
 
     #[test]
@@ -3390,6 +3590,23 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text == "main" || text == "Default"),
             "a probe left by an earlier dialog is not shown before Fetch Branches: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn git_recovery_button_requests_only_local_origin_repair() {
+        let (mut state, id) = state_with_git_browser_library();
+        state
+            .asset_libraries
+            .pending_publishes
+            .insert(id, "abc123".into());
+        let mut harness = Harness::new(state);
+        let actions = harness.click_id(recover_origins_button_id(id));
+        assert_eq!(
+            actions,
+            vec![Action::AssetLibraries(
+                AssetLibrariesAction::RecoverPublishRequested { library: id }
+            )]
         );
     }
 
@@ -4043,63 +4260,23 @@ mod tests {
     }
 
     #[test]
-    fn a_library_icon_is_resolved_inside_its_library_root() {
-        let scratch = std::env::temp_dir().join(format!(
-            "kairos-asset-libraries-icon-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&scratch);
-        let project = scratch.join("project");
-        let library = scratch.join("library");
-        let outside = scratch.join("outside");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&library).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let icon = library.join("icon.png");
-        std::fs::write(&icon, b"not decoded by this headless test").unwrap();
-
+    fn library_icon_paint_uses_only_the_last_host_resolution() {
         let mut state = EditorState::new();
-        let id = add_library(&mut state, "Harbor Kit", library.to_str().unwrap());
+        let id = add_library(&mut state, "Harbor Kit", "/unmounted/slow/volume");
         let row = &mut state.asset_libraries.libraries[0];
         row.snapshot.as_mut().unwrap().manifest.icon =
             Some(LibraryPath::parse("icon.png").unwrap());
-
-        assert_eq!(
-            library_icon_path(row, &project),
-            Some(std::fs::canonicalize(&icon).unwrap()),
-            "a configured icon inside the library resolves to its absolute file"
-        );
-
-        row.snapshot.as_mut().unwrap().manifest.icon =
-            Some(LibraryPath::parse("missing.png").unwrap());
-        assert_eq!(library_icon_path(row, &project), None);
-
-        #[cfg(unix)]
-        {
-            let outside_icon = outside.join("outside.png");
-            std::fs::write(&outside_icon, b"outside").unwrap();
-            let escaped = library.join("escape.png");
-            std::os::unix::fs::symlink(&outside_icon, &escaped).unwrap();
-            row.snapshot.as_mut().unwrap().manifest.icon =
-                Some(LibraryPath::parse("escape.png").unwrap());
-            assert_eq!(
-                library_icon_path(row, &project),
-                None,
-                "a symlink escaping the library root cannot provide its icon"
-            );
-        }
-
-        // The resolved icon flows through both paint sites without touching
-        // the rest of the panel's layout.
-        row.snapshot.as_mut().unwrap().manifest.icon =
-            Some(LibraryPath::parse("icon.png").unwrap());
+        assert_eq!(library_icon_path(row), None);
+        let cached = "/unmounted/slow/volume/icon.png";
+        row.snapshot.as_mut().unwrap().resolved_icon = Some(cached.into());
+        assert_eq!(library_icon_path(row), Some(cached));
         let mut harness = Harness::new(state);
-        let texts = harness.texts();
-        assert!(texts.iter().any(|text| text == "Harbor Kit"), "{texts:?}");
-        assert!(texts.iter().any(|text| text == "Refresh"), "{texts:?}");
-        assert_eq!(harness.panel.selected, Some(id));
-        let _ = std::fs::remove_dir_all(&scratch);
+        for _ in 0..3 {
+            let texts = harness.texts();
+            assert!(texts.iter().any(|text| text == "Harbor Kit"), "{texts:?}");
+            assert!(texts.iter().any(|text| text == "Refresh"), "{texts:?}");
+            assert_eq!(harness.panel.selected, Some(id));
+        }
     }
 
     #[test]
@@ -5149,9 +5326,8 @@ mod tests {
         let actions = harness.click_text("Folder");
         let _ = reduce(&mut harness.state, actions.into_iter().next().unwrap());
 
-        // Land the rescan the create asked for, then make the new row vanish
-        // under the editor: the next snapshot has the same generation but no
-        // `New Folder` entry.
+        // Land the create rescan. Only a subsequent refresh may drop the row
+        // under the editor. A duplicate terminal event must leave it alone.
         let generation = harness.state.asset_libraries.libraries[0].generation;
         let mut snapshot = harness.state.asset_libraries.libraries[0]
             .snapshot
@@ -5185,6 +5361,25 @@ mod tests {
             Action::AssetLibraries(AssetLibrariesAction::Scanned {
                 library: id,
                 generation,
+                result: Ok(gone.clone()),
+            }),
+        );
+        let _ = harness.frame(Vec::new());
+        assert_eq!(
+            harness.panel.browser.test_rename_buffer(),
+            Some("New Folder")
+        );
+        let _ = reduce(
+            &mut harness.state,
+            Action::AssetLibraries(AssetLibrariesAction::RefreshRequested { library: id }),
+        );
+        let next = harness.state.asset_libraries.libraries[0].generation;
+        assert_ne!(generation, next);
+        let _ = reduce(
+            &mut harness.state,
+            Action::AssetLibraries(AssetLibrariesAction::Scanned {
+                library: id,
+                generation: next,
                 result: Ok(gone),
             }),
         );

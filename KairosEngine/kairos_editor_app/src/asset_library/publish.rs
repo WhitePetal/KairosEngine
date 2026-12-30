@@ -14,23 +14,24 @@ use std::fs;
 use std::path::Path;
 
 use kairos_editor_asset_library::{
-    AssetGuid, AssetTypeRegistry, DiagnosticKind, FileDigest, ImportDestination, ImportFileRole,
+    AssetGuid, AssetTypeRegistry, DependencySpec, FileDigest, ImportDestination, ImportFileRole,
     LIBRARY_INDEX_FILE, LIBRARY_INDEX_FORMAT_VERSION, LibraryBinding, LibraryEntry, LibraryFile,
     LibraryIndex, LibraryPath, LibraryRevision, LibrarySnapshot, LibrarySource, PublishAssetFacts,
-    PublishDisposition, PublishFamilyFacts, PublishFilePlan, PublishPlan, PublishProjectFacts,
-    SourceFamily, SourceFamilyDigest, default_publish_message, plan_publish, snapshot_from_index,
+    PublishDisposition, PublishFamilyFacts, PublishPlan, PublishProjectFacts, SourceFamily,
+    SourceFamilyDigest, default_publish_message, plan_publish, snapshot_from_index,
 };
 use kairos_editor_core::project::RelPath;
 use kairos_editor_core::{ImportedAssetLocation, PublishFailure, PublishOutcome};
 use kairos_engine::asset::meta::AssetMetaMinimal;
-use kairos_engine::asset::project::{AssetCatalog, LibraryProvenance, project_record_path};
+use kairos_engine::asset::project::ProjectRecords;
 
 use super::access;
 use super::git::{self, GitCli};
 use super::imports;
 use super::provenance;
+use super::recovery;
 use super::scan;
-use super::write::WriteTransaction;
+use super::write::{BatchError, WriteBatch, WriteTransaction};
 
 /// Resolves a binding to the branch a publish may write, if this is a Git
 /// library. Local folders have no branch and return `Ok(None)`.
@@ -53,7 +54,8 @@ pub(crate) fn writable_git_branch(
     }
 }
 
-/// Plans a publish for explicit project paths (a file or a folder's assets).
+/// Resolve the selection against paths first. Content IO starts only once the
+/// selected GUIDs are known.
 pub(crate) fn plan_publish_for_paths(
     root: &Path,
     snapshot: &LibrarySnapshot,
@@ -61,32 +63,26 @@ pub(crate) fn plan_publish_for_paths(
     destination: &ImportDestination,
     contracts: &AssetTypeRegistry,
 ) -> Result<PublishPlan, String> {
-    let facts = publish_facts(root, contracts)?;
-    let mut selection = Vec::new();
-    for path in paths {
-        let text = path.as_str().trim_matches('/');
-        for asset in &facts.assets {
-            let asset_path = asset.path.as_str();
-            let is_selected = if text.is_empty() {
-                true
-            } else {
-                asset_path == text
-                    || asset_path
-                        .strip_prefix(text)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            };
-            if is_selected {
-                selection.push(asset.guid);
-            }
-        }
-    }
-    selection.sort();
-    selection.dedup();
-    Ok(plan_publish(snapshot, &selection, destination, &facts))
+    let catalog = project_catalog(root)?;
+    let selection: Vec<_> = catalog
+        .assets()
+        .filter(|asset| {
+            paths.iter().any(|path| {
+                let prefix = path.as_str().trim_matches('/');
+                prefix.is_empty() || asset.path.starts_with(prefix)
+            })
+        })
+        .map(|asset| asset.guid)
+        .collect();
+    let inputs = publish_inputs(root, &catalog, &selection, contracts, |path| fs::read(path))?;
+    Ok(plan_publish(
+        snapshot,
+        &selection,
+        destination,
+        &inputs.facts,
+    ))
 }
 
-/// Recomputes a publish plan from its exact GUID selection. Used by execution
-/// so a confirmed plan is checked against the same selection.
 pub(crate) fn plan_publish_for_guids(
     root: &Path,
     snapshot: &LibrarySnapshot,
@@ -94,43 +90,100 @@ pub(crate) fn plan_publish_for_guids(
     destination: &ImportDestination,
     contracts: &AssetTypeRegistry,
 ) -> Result<PublishPlan, String> {
-    let facts = publish_facts(root, contracts)?;
-    Ok(plan_publish(snapshot, selection, destination, &facts))
+    let inputs = publish_inputs(
+        root,
+        &project_catalog(root)?,
+        selection,
+        contracts,
+        |path| fs::read(path),
+    )?;
+    Ok(plan_publish(
+        snapshot,
+        selection,
+        destination,
+        &inputs.facts,
+    ))
 }
 
-fn publish_facts(
-    root: &Path,
-    contracts: &AssetTypeRegistry,
-) -> Result<PublishProjectFacts, String> {
-    let catalog = AssetCatalog::load(root)
-        .map_err(|error| format!("cannot read the project asset catalog: {error}"))?;
-    let (_, existing_files) = imports::collect_project_paths(root)?;
-    let existing_file_set: BTreeSet<&str> =
-        existing_files.iter().map(LibraryPath::as_str).collect();
+fn project_catalog(root: &Path) -> Result<ProjectRecords, String> {
+    ProjectRecords::load(root)
+        .map_err(|error| format!("cannot read the project asset catalog: {error}"))
+}
 
+/// Keep the file fingerprints from the same reads that supplied the plan.
+/// The host uses them to guard both staging and advancing project sidecars.
+struct PublishInputs {
+    facts: PublishProjectFacts,
+    digests: BTreeMap<LibraryPath, FileDigest>,
+}
+
+fn publish_inputs(
+    root: &Path,
+    catalog: &ProjectRecords,
+    selection: &[AssetGuid],
+    contracts: &AssetTypeRegistry,
+    mut read_content: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<PublishInputs, String> {
+    let (_, existing_files) = imports::collect_project_paths(root)?;
+    let mut records = Vec::new();
+    let mut by_member = BTreeMap::<AssetGuid, Vec<usize>>::new();
+    // Share the validated ledger scan with identity discovery. Only reread
+    // the source sidecars reached from the selected closure for write guards.
+    for (relative_meta, record) in catalog.import_records() {
+        let meta_path = imports::project_relative_path(root, relative_meta)?;
+        let source = meta_path
+            .as_str()
+            .strip_suffix(".meta")
+            .ok_or_else(|| format!("invalid source record {meta_path}"))?;
+        let source = LibraryPath::parse(source).map_err(|error| error.to_string())?;
+        for entry in &record.entries {
+            by_member.entry(entry.guid).or_default().push(records.len());
+        }
+        records.push((source, record));
+    }
     let mut assets = Vec::new();
-    for asset in catalog.assets() {
+    let mut families = Vec::new();
+    let mut digests = BTreeMap::new();
+    let mut pending = selection.to_vec();
+    let mut visited = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
+    // Load just enough facts for the domain planner to decide all closure,
+    // collision and role rules, including missing and ambiguous members.
+    while let Some(guid) = pending.pop() {
+        if !visited.insert(guid) {
+            continue;
+        }
+        let Some(asset) = catalog.get(guid) else {
+            continue;
+        };
         let path = imports::project_relative_path(root, &asset.path)?;
+        if catalog.is_missing(guid) {
+            return Err(format!(
+                "cannot publish missing project asset {path} ({guid})"
+            ));
+        }
         let (digest, dependencies) = match contracts.get(&asset.asset_type) {
             None => (None, Vec::new()),
             Some(contract) => {
-                let asset_path = root.join(&asset.path);
-                let meta_path = project_record_path(&asset_path);
-                let value = fs::read(&asset_path).map_err(|error| {
-                    format!(
-                        "cannot read project asset {}: {error}",
-                        asset_path.display()
-                    )
-                })?;
-                let meta = fs::read(&meta_path).map_err(|error| {
-                    format!(
-                        "cannot read project record {}: {error}",
-                        meta_path.display()
-                    )
-                })?;
+                let meta_path = path.with_suffix(".meta");
+                let value = read_content(&root.join(&asset.path))
+                    .map_err(|error| format!("cannot read project asset {path}: {error}"))?;
+                let meta = fs::read(root.join(meta_path.as_path()))
+                    .map_err(|error| format!("cannot read project record {meta_path}: {error}"))?;
+                imports::check_local_record(asset, &meta)?;
+                let raw = FileDigest::from_bytes(&value);
+                digests.insert(path.clone(), raw);
+                digests.insert(meta_path, FileDigest::from_bytes(&meta));
                 match contract.dependencies(&value, &meta) {
                     Ok(dependencies) => {
-                        let digest = imports::local_entry_digest(root, asset, contracts).ok();
+                        let digest =
+                            super::contracts::entry_digest(contract.as_ref(), &value, &meta, raw)
+                                .ok();
+                        for dependency in &dependencies {
+                            if let DependencySpec::Asset { guid, .. } = dependency {
+                                pending.push(*guid);
+                            }
+                        }
                         (digest, dependencies)
                     }
                     Err(_) => (None, Vec::new()),
@@ -138,58 +191,60 @@ fn publish_facts(
             }
         };
         assets.push(PublishAssetFacts {
-            guid: asset.guid,
+            project_origin: asset.library.clone(),
+            guid,
             asset_type: asset.asset_type.clone(),
             path,
             digest,
             dependencies,
         });
-    }
-
-    let mut families = Vec::new();
-    for meta_path in &existing_files {
-        let Some(text) = meta_path.as_str().strip_suffix(".meta") else {
-            continue;
-        };
-        let meta_abs = root.join(meta_path.as_path());
-        let Ok(meta_bytes) = fs::read(&meta_abs) else {
-            continue;
-        };
-        let Ok(minimal) = AssetMetaMinimal::deserialize(&meta_bytes) else {
-            continue;
-        };
-        let Some(import_record) = minimal.project.and_then(|project| project.import_record) else {
-            continue;
-        };
-        if !existing_file_set.contains(text) {
-            continue;
+        for &index in by_member.get(&guid).into_iter().flatten() {
+            if !expanded.insert(index) {
+                continue;
+            }
+            let (source, record) = &records[index];
+            let meta_path = source.with_suffix(".meta");
+            let bytes = fs::read(root.join(meta_path.as_path()))
+                .map_err(|error| format!("cannot read {meta_path}: {error}"))?;
+            let minimal = AssetMetaMinimal::deserialize(&bytes)
+                .map_err(|error| format!("cannot parse {meta_path}: {error}"))?;
+            if minimal.project.and_then(|p| p.import_record).as_ref() != Some(*record) {
+                return Err(format!(
+                    "{meta_path} changed while reading the project catalog"
+                ));
+            }
+            let source_digest = if let Some(digest) = digests.get(source) {
+                *digest
+            } else {
+                let value = read_content(&root.join(source.as_path()))
+                    .map_err(|error| format!("cannot read project source {source}: {error}"))?;
+                FileDigest::from_bytes(&value)
+            };
+            digests.insert(source.clone(), source_digest);
+            digests.insert(meta_path, FileDigest::from_bytes(&bytes));
+            let members: Vec<_> = record
+                .entries
+                .iter()
+                .map(|entry| entry.guid)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            pending.extend(members.iter().copied());
+            families.push(PublishFamilyFacts {
+                source: source.clone(),
+                digest: SourceFamilyDigest::v1(&source_digest, record),
+                members,
+            });
         }
-        let Ok(source_path) = LibraryPath::parse(text) else {
-            continue;
-        };
-        let Ok(source_bytes) = fs::read(root.join(source_path.as_path())) else {
-            continue;
-        };
-        let source_digest = FileDigest::from_bytes(&source_bytes);
-        let mut members: Vec<AssetGuid> = import_record
-            .entries
-            .iter()
-            .map(|entry| entry.guid)
-            .collect();
-        members.sort();
-        members.dedup();
-        families.push(PublishFamilyFacts {
-            source: source_path,
-            digest: SourceFamilyDigest::v1(&source_digest, &import_record),
-            members,
-        });
     }
-
-    Ok(PublishProjectFacts {
-        assets,
-        families,
-        existing_files,
-        case_insensitive: cfg!(any(windows, target_os = "macos")),
+    Ok(PublishInputs {
+        facts: PublishProjectFacts {
+            assets,
+            families,
+            existing_files,
+            case_insensitive: cfg!(any(windows, target_os = "macos")),
+        },
+        digests,
     })
 }
 
@@ -207,9 +262,16 @@ pub(crate) fn execute_publish(
         LibrarySource::Local { .. } => {
             execute_publish_local(root, binding, snapshot, confirmed, contracts, git)
         }
-        LibrarySource::Git { .. } => {
-            execute_publish_git(root, binding, snapshot, confirmed, contracts, message, git)
-        }
+        LibrarySource::Git { .. } => execute_publish_git(
+            root,
+            binding,
+            snapshot,
+            confirmed,
+            contracts,
+            message,
+            git,
+            git::push_publish_commit,
+        ),
     }
 }
 
@@ -222,7 +284,7 @@ fn verified_publish_plan(
     confirmed: &PublishPlan,
     contracts: &AssetTypeRegistry,
     git: Option<&GitCli>,
-) -> Result<(LibrarySnapshot, PublishPlan), PublishFailure> {
+) -> Result<(LibrarySnapshot, PublishPlan, PublishInputs), PublishFailure> {
     if binding.id != snapshot.manifest.id || confirmed.library != snapshot.manifest.id {
         return Err(PublishFailure::Failed(format!(
             "the publish plan belongs to library {}, not the binding's {}",
@@ -230,14 +292,17 @@ fn verified_publish_plan(
         )));
     }
     let fresh = access::snapshot(root, binding, contracts, git).map_err(PublishFailure::Failed)?;
-    let current = plan_publish_for_guids(
-        root,
+    let catalog = project_catalog(root).map_err(PublishFailure::Failed)?;
+    let inputs = publish_inputs(root, &catalog, &confirmed.selection, contracts, |path| {
+        fs::read(path)
+    })
+    .map_err(PublishFailure::Failed)?;
+    let current = plan_publish(
         &fresh,
         &confirmed.selection,
         &confirmed.destination,
-        contracts,
-    )
-    .map_err(PublishFailure::Failed)?;
+        &inputs.facts,
+    );
     if fresh.revision != confirmed.revision || &current != confirmed {
         return Err(PublishFailure::PlanChanged {
             plan: Box::new(current),
@@ -249,103 +314,115 @@ fn verified_publish_plan(
             "the publish plan has blockers or nothing to publish",
         )));
     }
-    Ok((fresh, current))
+    Ok((fresh, current, inputs))
 }
 
-/// Reads the project files a plan will publish, stripping project provenance
-/// from every `.meta` copy. The library copy is never a project copy.
+/// Read exactly the project bytes used to compute the entry and source-family
+/// facts. Strip provenance only after comparing the original project sidecar.
 fn read_publish_files(
     root: &Path,
     current: &PublishPlan,
-) -> Result<Vec<(PublishFilePlan, Vec<u8>)>, String> {
-    let mut files = Vec::with_capacity(current.files.len());
+    inputs: &PublishInputs,
+) -> Result<BTreeMap<LibraryPath, Vec<u8>>, BatchError> {
+    let mut files = BTreeMap::new();
     for file in &current.files {
         let source = root.join(file.project_path.as_path());
         let mut bytes = fs::read(&source)
             .map_err(|error| format!("cannot read project file {}: {error}", source.display()))?;
+        if inputs.digests.get(&file.project_path) != Some(&FileDigest::from_bytes(&bytes)) {
+            return Err(BatchError::Changed(source));
+        }
         if matches!(file.role, ImportFileRole::Meta | ImportFileRole::SourceMeta) {
             bytes = provenance::without_library_provenance(&bytes)
                 .map_err(|error| format!("{}: {error}", file.project_path))?;
         }
-        files.push((file.clone(), bytes));
+        files.insert(file.target.clone(), bytes);
     }
     Ok(files)
 }
 
-enum ProjectCheckError {
-    Changed(String),
-    Failed(String),
-}
-
-/// Checks that the project still contains exactly the planned assets at their
-/// planned paths with their planned digests.
-fn verify_project_unchanged(
-    root: &Path,
-    plan: &PublishPlan,
-    contracts: &AssetTypeRegistry,
-) -> Result<(), ProjectCheckError> {
-    let catalog = AssetCatalog::load(root).map_err(|error| {
-        ProjectCheckError::Failed(format!("cannot read the project asset catalog: {error}"))
-    })?;
-    for entry in &plan.entries {
-        let Some(asset) = catalog.get(entry.guid) else {
-            return Err(ProjectCheckError::Changed(format!(
-                "project asset {} disappeared during publish",
-                entry.guid
-            )));
-        };
-        let path =
-            imports::project_relative_path(root, &asset.path).map_err(ProjectCheckError::Failed)?;
-        if path != entry.project_path {
-            return Err(ProjectCheckError::Changed(format!(
-                "project asset {} moved during publish; nothing was advanced",
-                entry.guid
-            )));
-        }
-        let digest = imports::local_entry_digest(root, asset, contracts)
-            .map_err(ProjectCheckError::Failed)?;
-        if digest != entry.digest {
-            return Err(ProjectCheckError::Changed(format!(
-                "project asset {} changed during publish; nothing was published",
-                entry.guid
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Advances every published project asset's `.meta` provenance to the new
-/// snapshot revision. The caller owns the rollback journal for local targets.
-fn advance_project_provenance(
-    transaction: &mut WriteTransaction,
-    root: &Path,
+/// Guard every input, including values whose relationship stays with another
+/// library. Only the reviewed origins participate in project writes.
+fn stage_project_provenance<'a>(
+    root: &'a Path,
     plan: &PublishPlan,
     published: &LibrarySnapshot,
-) -> Result<(), String> {
+    inputs: &PublishInputs,
+) -> Result<WriteBatch<'a>, BatchError> {
+    let mut batch = WriteBatch::new(root)?;
+    let mut staged = BTreeSet::new();
     for entry in &plan.entries {
-        let meta_path = root.join(entry.project_path.with_suffix(".meta").as_path());
+        if !entry.origin.writes_project() {
+            continue;
+        }
+        let path = entry.project_path.with_suffix(".meta");
+        let meta_path = root.join(path.as_path());
         let bytes = fs::read(&meta_path)
             .map_err(|error| format!("cannot read {}: {error}", meta_path.display()))?;
-        let library_provenance = LibraryProvenance {
-            library: published.manifest.id.to_string(),
-            library_name: published.manifest.name.clone(),
-            entry: entry.guid,
-            base: entry.digest.to_string(),
-            revision: published.revision.as_str().to_owned(),
-            source_base: entry.source_family.map(|digest| digest.to_string()),
-        };
+        let expected = FileDigest::from_bytes(&bytes);
+        if inputs.digests.get(&path) != Some(&expected) {
+            return Err(BatchError::Changed(meta_path));
+        }
+        let library_provenance = recovery::published_origin(entry, published);
         let updated = provenance::with_library_provenance(&bytes, &library_provenance)
             .map_err(|error| format!("{}: {error}", entry.project_path))?;
-        transaction.replace_existing(&meta_path, &updated)?;
+        batch.stage(meta_path, Some(expected), &updated)?;
+        staged.insert(path);
     }
-    Ok(())
+    for (path, digest) in &inputs.digests {
+        if !staged.contains(path) {
+            batch.watch(root.join(path.as_path()), *digest);
+        }
+    }
+    Ok(batch)
 }
 
-fn publish_outcome(root: &Path, plan: &PublishPlan, published: LibrarySnapshot) -> PublishOutcome {
-    let locations: Vec<ImportedAssetLocation> = imports::load_imported_locations(root)
-        .into_iter()
-        .filter(|location| location.library == published.manifest.id)
-        .collect();
+fn publish_error(
+    error: BatchError,
+    root: &Path,
+    binding: &LibraryBinding,
+    snapshot: &LibrarySnapshot,
+    plan: &PublishPlan,
+    contracts: &AssetTypeRegistry,
+) -> PublishFailure {
+    if let BatchError::Failed(message) = error {
+        return PublishFailure::Failed(message);
+    }
+    // A local target may have moved too. The transaction has already rolled
+    // back our own writes, so the new preview reflects the surviving files.
+    let fresh = match binding.source {
+        LibrarySource::Local { .. } => match access::snapshot(root, binding, contracts, None) {
+            Ok(snapshot) => snapshot,
+            Err(message) => return PublishFailure::Failed(format!("{error}: {message}")),
+        },
+        LibrarySource::Git { .. } => snapshot.clone(),
+    };
+    match plan_publish_for_guids(root, &fresh, &plan.selection, &plan.destination, contracts) {
+        Ok(plan) => PublishFailure::PlanChanged {
+            plan: Box::new(plan),
+            snapshot: Box::new(fresh),
+        },
+        Err(message) => PublishFailure::Failed(format!("{error}: {message}")),
+    }
+}
+
+fn publish_outcome(plan: &PublishPlan, published: LibrarySnapshot) -> PublishOutcome {
+    let mut locations = Vec::new();
+    let mut project_changed = false;
+    for entry in &plan.entries {
+        if entry.origin.writes_project() {
+            project_changed = true;
+            locations.push(ImportedAssetLocation {
+                library: published.manifest.id,
+                library_name: published.manifest.name.clone(),
+                entry: entry.guid,
+                path: entry.project_path.as_str().to_owned(),
+            });
+        } else if let Some(origin) = entry.origin.previous() {
+            locations.extend(imports::imported_location(&entry.project_path, origin));
+        }
+    }
+    locations.sort_by_key(|location| (location.library, location.entry));
     PublishOutcome {
         library: published.manifest.id,
         library_name: published.manifest.name.clone(),
@@ -356,7 +433,7 @@ fn publish_outcome(root: &Path, plan: &PublishPlan, published: LibrarySnapshot) 
         files_written: plan.files.len(),
         snapshot: Box::new(published),
         locations,
-        project_changed: true,
+        project_changed,
     }
 }
 
@@ -368,7 +445,7 @@ fn execute_publish_local(
     contracts: &AssetTypeRegistry,
     git: Option<&GitCli>,
 ) -> Result<PublishOutcome, PublishFailure> {
-    let (fresh, current) =
+    let (fresh, current, inputs) =
         verified_publish_plan(root, binding, snapshot, confirmed, contracts, git)?;
     let LibrarySource::Local { path: library_path } = &binding.source else {
         unreachable!("execute_publish_local is only called for local bindings");
@@ -387,83 +464,62 @@ fn execute_publish_local(
             content_root.display()
         ))
     })?;
-    let files = read_publish_files(root, &current).map_err(PublishFailure::Failed)?;
-
-    let mut transaction = WriteTransaction::new();
-    let mut project_changed_during_publish = false;
-    let result = (|| -> Result<LibrarySnapshot, String> {
-        for (file, bytes) in &files {
-            let target = canonical_content.join(file.target.as_path());
-            transaction.write_or_replace(&canonical_content, &target, bytes)?;
-        }
-
-        let mut indexed =
-            scan::scan_local_library(root, &canonical_library, Some(binding.id), contracts)?;
-        indexed.diagnostics.retain(|diagnostic| {
-            !matches!(
-                diagnostic.kind,
-                DiagnosticKind::IndexStale | DiagnosticKind::InvalidIndex
-            )
-        });
-        indexed.index_state = kairos_editor_asset_library::IndexState::Fresh;
+    let released = WriteTransaction::run(|journal| {
         let index_path = canonical_library.join(LIBRARY_INDEX_FILE);
-        transaction.write_or_replace(
-            &canonical_library,
-            &index_path,
+        let expected_index = match fs::read(&index_path) {
+            Ok(bytes)
+                if LibraryIndex::parse(&bytes, binding.id).ok().as_ref()
+                    == Some(&fresh.to_index()) =>
+            {
+                Some(FileDigest::from_bytes(&bytes))
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && fresh.index_state == kairos_editor_asset_library::IndexState::NotPresent =>
+            {
+                None
+            }
+            _ => return Err(BatchError::Changed(index_path)),
+        };
+        let files = read_publish_files(root, &current, &inputs)?;
+        let mut content = WriteBatch::library(&canonical_library);
+        for (path, bytes) in files {
+            let expected = fresh.file(&path).map(|file| file.digest);
+            content.stage(canonical_content.join(path.as_path()), expected, &bytes)?;
+        }
+        content.install(journal)?;
+        let indexed =
+            scan::scan_local_library(root, &canonical_library, Some(binding.id), contracts)?;
+        let mut index = WriteBatch::library(&canonical_library);
+        index.stage(
+            index_path,
+            expected_index,
             indexed.to_index().serialize().as_bytes(),
         )?;
+        index.install(journal)?;
         let released =
             scan::scan_local_library(root, &canonical_library, Some(binding.id), contracts)?;
         if released.index_state != kairos_editor_asset_library::IndexState::Fresh {
-            return Err(String::from(
-                "the library index written by publish did not validate as fresh",
+            return Err(BatchError::Failed(
+                "the library index written by publish did not validate as fresh".into(),
             ));
         }
-
-        // The assets in the project must still be the ones the plan published.
-        // Verify before advancing any baseline; otherwise roll everything back.
-        match verify_project_unchanged(root, &current, contracts) {
-            Ok(()) => {}
-            Err(ProjectCheckError::Changed(message)) => {
-                project_changed_during_publish = true;
-                return Err(message);
+        for entry in &current.entries {
+            if released.entry(entry.guid).is_none_or(|actual| {
+                actual.digest != Some(entry.digest)
+                    || actual.asset_type != entry.asset_type
+                    || actual.path != entry.target_path
+            }) {
+                return Err(BatchError::Changed(
+                    canonical_content.join(entry.target_path.as_path()),
+                ));
             }
-            Err(ProjectCheckError::Failed(message)) => return Err(message),
         }
-        advance_project_provenance(&mut transaction, root, &current, &released)?;
+        stage_project_provenance(root, &current, &released, &inputs)?.install(journal)?;
         Ok(released)
-    })();
-
-    let released = match result {
-        Ok(released) => released,
-        Err(message) => {
-            let rollback = transaction.rollback();
-            if let Err(rollback) = rollback {
-                return Err(PublishFailure::Failed(format!(
-                    "{message}; rollback also failed: {rollback}"
-                )));
-            }
-            if project_changed_during_publish {
-                // A project change during publish is a plan change, not a
-                // generic failure: give the dialog the fresh plan to review.
-                if let Ok(plan) = plan_publish_for_guids(
-                    root,
-                    &fresh,
-                    &confirmed.selection,
-                    &confirmed.destination,
-                    contracts,
-                ) {
-                    return Err(PublishFailure::PlanChanged {
-                        plan: Box::new(plan),
-                        snapshot: Box::new(fresh),
-                    });
-                }
-            }
-            return Err(PublishFailure::Failed(message));
-        }
-    };
-
-    Ok(publish_outcome(root, &current, released))
+    })
+    .map_err(|error| publish_error(error, root, binding, &fresh, &current, contracts))?;
+    Ok(publish_outcome(&current, released))
 }
 
 /// Rebuilds the Git library's checked-in index from the base index plus the
@@ -638,15 +694,17 @@ fn build_git_publish_index(
     };
     // Validate before creating a commit: a malformed rebuilt index must never
     // become reachable as a publish candidate.
-    snapshot_from_index(
+    let validated = snapshot_from_index(
         base.manifest.clone(),
         LibraryRevision::new("pending-publish"),
-        index.clone(),
+        index,
         contracts,
     )?;
-    Ok(index)
+    // Persist the same canonical order used by the local scanner.
+    Ok(validated.to_index())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_publish_git(
     root: &Path,
     binding: &LibraryBinding,
@@ -655,12 +713,25 @@ fn execute_publish_git(
     contracts: &AssetTypeRegistry,
     message: &str,
     git: Option<&GitCli>,
+    push: impl FnOnce(
+        &Path,
+        kairos_editor_asset_library::LibraryId,
+        &str,
+        &str,
+        &GitCli,
+    ) -> Result<(), String>,
 ) -> Result<PublishOutcome, PublishFailure> {
     let Some(git) = git else {
         return Err(PublishFailure::Failed(String::from(
             "Git was not found; install Git, add it to PATH, or set KAIROS_GIT to the git executable",
         )));
     };
+    let _guard = recovery::lock(root, binding.id).map_err(PublishFailure::Failed)?;
+    if let Some(revision) = recovery::pending(root, binding.id).map_err(PublishFailure::Failed)? {
+        return Err(PublishFailure::Failed(format!(
+            "Use Recover Origins for {revision} before publishing again."
+        )));
+    }
     let branch = writable_git_branch(binding, Some(git))
         .map_err(PublishFailure::Failed)?
         .ok_or_else(|| {
@@ -668,33 +739,11 @@ fn execute_publish_git(
                 "publishing to a Git Asset Library requires a branch binding",
             ))
         })?;
-    let (fresh, current) =
+    let (fresh, current, inputs) =
         verified_publish_plan(root, binding, snapshot, confirmed, contracts, Some(git))?;
-    let files = read_publish_files(root, &current).map_err(PublishFailure::Failed)?;
-    match verify_project_unchanged(root, &current, contracts) {
-        Ok(()) => {}
-        Err(ProjectCheckError::Changed(_)) => {
-            let plan = plan_publish_for_guids(
-                root,
-                &fresh,
-                &confirmed.selection,
-                &confirmed.destination,
-                contracts,
-            )
-            .map_err(PublishFailure::Failed)?;
-            return Err(PublishFailure::PlanChanged {
-                plan: Box::new(plan),
-                snapshot: Box::new(fresh),
-            });
-        }
-        Err(ProjectCheckError::Failed(message)) => return Err(PublishFailure::Failed(message)),
-    }
-    let facts = publish_facts(root, contracts).map_err(PublishFailure::Failed)?;
-    let written: BTreeMap<LibraryPath, Vec<u8>> = files
-        .iter()
-        .map(|(file, bytes)| (file.target.clone(), bytes.clone()))
-        .collect();
-    let index = build_git_publish_index(&fresh, &current, &facts, &written, contracts)
+    let changed = |error| publish_error(error, root, binding, &fresh, &current, contracts);
+    let written = read_publish_files(root, &current, &inputs).map_err(changed)?;
+    let index = build_git_publish_index(&fresh, &current, &inputs.facts, &written, contracts)
         .map_err(PublishFailure::Failed)?;
     let commit_files: Vec<(LibraryPath, Vec<u8>)> = written.into_iter().collect();
     let commit_message = if message.trim().is_empty() {
@@ -721,28 +770,45 @@ fn execute_publish_git(
     )
     .map_err(PublishFailure::Failed)?;
 
-    git::push_publish_commit(root, binding.id, &branch, &commit, git).map_err(|error| {
-        PublishFailure::Failed(format!("the library commit was not published: {error}"))
-    })?;
+    // Prepare all local changes before the irreversible remote operation.
+    let project = stage_project_provenance(root, &current, &released, &inputs).map_err(changed)?;
+    project.check().map_err(changed)?;
+    let mut receipt =
+        recovery::Receipt::prepare(root, &current, &released).map_err(PublishFailure::Failed)?;
+    if let Err(error) = push(root, binding.id, &branch, &commit, git) {
+        let unconfirmed = |message| PublishFailure::Unconfirmed {
+            library: binding.id,
+            revision: commit.clone(),
+            message,
+        };
+        match git::published_tip(root, binding.id, &branch, git) {
+            Some(tip) if tip == commit => {} // The server accepted it despite the lost reply.
+            Some(_) => {
+                receipt.clear(root).map_err(unconfirmed)?;
+                return Err(PublishFailure::Failed(format!(
+                    "the library commit was not published: {error}"
+                )));
+            }
+            None => return Err(unconfirmed(error)),
+        }
+    }
+    let confirmed = receipt.confirm(root);
     if let Err(error) = git::save_cached_snapshot(&git::cache_dir(root, binding.id), &released) {
         kairos_log::warn!(
             target: "kairos_editor",
             "asset libraries: cannot cache the published Git snapshot: {error}"
         );
     }
-    let mut transaction = WriteTransaction::new();
-    if let Err(error) = advance_project_provenance(&mut transaction, root, &current, &released) {
-        let rollback = transaction.rollback();
-        let suffix = match rollback {
-            Ok(()) => String::new(),
-            Err(rollback) => format!("; rollback also failed: {rollback}"),
-        };
-        return Err(PublishFailure::Failed(format!(
-            "the library commit {commit} was pushed, but updating project .meta records failed: \
-             {error}{suffix}"
-        )));
+    let local = confirmed
+        .and_then(|_| project.commit().map_err(|error| error.to_string()))
+        .and_then(|_| receipt.clear(root));
+    if let Err(message) = local {
+        return Err(PublishFailure::Pushed {
+            snapshot: Box::new(released),
+            message,
+        });
     }
-    Ok(publish_outcome(root, &current, released))
+    Ok(publish_outcome(&current, released))
 }
 
 #[cfg(test)]
@@ -753,9 +819,11 @@ mod tests {
     use kairos_editor_asset_library::{
         LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE, LibraryId, PublishDisposition,
     };
-    use kairos_engine::asset::project::AssetCatalog;
+    use kairos_engine::asset::project::{AssetCatalog, project_record_path};
     use std::path::PathBuf;
     use std::process::Command;
+
+    mod round_trip;
 
     struct PublishFixture {
         fixture: Fixture,
@@ -896,6 +964,386 @@ mod tests {
         )
         .unwrap();
         assert!(!rescanned.is_stale(), "{:?}", rescanned.diagnostics);
+    }
+
+    fn publish_material(f: &PublishFixture, snapshot: &LibrarySnapshot) -> PublishPlan {
+        plan_publish_for_guids(
+            &f.fixture.project,
+            snapshot,
+            &[f.fixture.material_guid],
+            &ImportDestination::parse("").unwrap(),
+            &f.contracts,
+        )
+        .unwrap()
+    }
+
+    fn first_publish(f: &PublishFixture) -> PublishOutcome {
+        let plan = publish_material(f, &f.snapshot);
+        execute_publish(
+            &f.fixture.project,
+            &f.binding(),
+            &f.snapshot,
+            &plan,
+            &f.contracts,
+            "",
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn publishing_preserves_foreign_origins_and_leaves_unchanged_unowned_dependencies_alone() {
+        let f = publish_fixture();
+        let root = &f.fixture.project;
+        let texture = root.join("res/env/textures/brick.png.meta");
+        let unowned = fs::read(&texture).unwrap();
+        let first = first_publish(&f);
+        fs::write(&texture, &unowned).unwrap();
+        let shader = root.join("res/env/shaders/light.wgsl.meta");
+        let foreign = fs::read_to_string(&shader)
+            .unwrap()
+            .replace(
+                &f.target_id.to_string(),
+                &f.fixture.snapshot.manifest.id.to_string(),
+            )
+            .replace("Publish Target", "Other library");
+        fs::write(&shader, &foreign).unwrap();
+        change_project_material(&f.fixture);
+        let plan = publish_material(&f, &first.snapshot);
+        assert_eq!(plan.unchanged_count(), 2);
+        let outcome = execute_publish(
+            root,
+            &f.binding(),
+            &first.snapshot,
+            &plan,
+            &f.contracts,
+            "",
+            None,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&shader).unwrap(), foreign);
+        assert_eq!(fs::read(&texture).unwrap(), unowned);
+        assert_eq!(outcome.locations, imports::load_imported_locations(root));
+        assert_eq!(outcome.locations.len(), 2);
+        // Even an explicit content update to another library is not a request to switch origin.
+        let shader_value = root.join("res/env/shaders/light.wgsl");
+        let value = fs::read_to_string(&shader_value).unwrap();
+        fs::write(&shader_value, format!("{value}\n// changed")).unwrap();
+        let plan = plan_publish_for_guids(
+            root,
+            &outcome.snapshot,
+            &[f.fixture.shader_guid],
+            &ImportDestination::parse("").unwrap(),
+            &f.contracts,
+        )
+        .unwrap();
+        let updated = execute_publish(
+            root,
+            &f.binding(),
+            &outcome.snapshot,
+            &plan,
+            &f.contracts,
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(!updated.project_changed);
+        assert_eq!(fs::read_to_string(&shader).unwrap(), foreign);
+    }
+
+    #[test]
+    fn preserved_source_entry_matches_the_sidecar_even_when_project_identity_differs() {
+        let f = publish_fixture();
+        let root = &f.fixture.project;
+        let first = first_publish(&f);
+        let shader = root.join("res/env/shaders/light.wgsl.meta");
+        let bytes = fs::read(&shader).unwrap();
+        let mut origin = AssetMetaMinimal::deserialize(&bytes)
+            .unwrap()
+            .project
+            .unwrap()
+            .library
+            .unwrap();
+        origin.entry = AssetGuid::new();
+        fs::write(
+            &shader,
+            provenance::with_library_provenance(&bytes, &origin).unwrap(),
+        )
+        .unwrap();
+        change_project_material(&f.fixture);
+        let plan = publish_material(&f, &first.snapshot);
+        let outcome = execute_publish(
+            root,
+            &f.binding(),
+            &first.snapshot,
+            &plan,
+            &f.contracts,
+            "",
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome.locations, imports::load_imported_locations(root));
+    }
+
+    #[test]
+    fn changing_only_the_project_origin_invalidates_publish_review() {
+        let f = publish_fixture();
+        let root = &f.fixture.project;
+        let first = first_publish(&f);
+        change_project_material(&f.fixture);
+        let plan = publish_material(&f, &first.snapshot);
+        let shader = root.join("res/env/shaders/light.wgsl.meta");
+        let bytes = provenance::without_library_provenance(&fs::read(&shader).unwrap()).unwrap();
+        fs::write(&shader, &bytes).unwrap();
+        let result = execute_publish(
+            root,
+            &f.binding(),
+            &first.snapshot,
+            &plan,
+            &f.contracts,
+            "",
+            None,
+        );
+        assert!(matches!(result, Err(PublishFailure::PlanChanged { .. })));
+        assert_eq!(fs::read(&shader).unwrap(), bytes);
+    }
+
+    #[test]
+    fn git_index_after_updating_an_early_path_is_fresh_on_local_rescan() {
+        let f = publish_fixture();
+        let root = &f.fixture.project;
+        let first = first_publish(&f);
+        change_project_material(&f.fixture);
+        let plan = publish_material(&f, &first.snapshot);
+        let inputs = publish_inputs(
+            root,
+            &project_catalog(root).unwrap(),
+            &plan.selection,
+            &f.contracts,
+            |path| fs::read(path),
+        )
+        .unwrap();
+        let files = read_publish_files(root, &plan, &inputs).unwrap();
+        let index =
+            build_git_publish_index(&first.snapshot, &plan, &inputs.facts, &files, &f.contracts)
+                .unwrap();
+        for (path, bytes) in files {
+            fs::write(f.target.join("res").join(path.as_path()), bytes).unwrap();
+        }
+        fs::write(f.target.join(LIBRARY_INDEX_FILE), index.serialize()).unwrap();
+        let local =
+            scan::scan_local_library(root, &f.target, Some(f.target_id), &f.contracts).unwrap();
+        assert_eq!(
+            local.index_state,
+            kairos_editor_asset_library::IndexState::Fresh
+        );
+    }
+
+    #[test]
+    fn publishing_one_shader_skips_unrelated_project_content() {
+        let f = publish_fixture();
+        let project = &f.fixture.project;
+        let template = fs::read_to_string(project.join("res/env/shaders/light.wgsl.meta")).unwrap();
+        for n in 0..64 {
+            let file = project.join(format!("unrelated-{n}.wgsl"));
+            fs::write(&file, [b' '; 65536]).unwrap();
+            fs::write(
+                project_record_path(file),
+                template.replace(
+                    &f.fixture.shader_guid.to_string(),
+                    &AssetGuid::new().to_string(),
+                ),
+            )
+            .unwrap();
+        }
+        let mut reads = Vec::new();
+        let catalog = project_catalog(project).unwrap();
+        let facts = publish_inputs(
+            project,
+            &catalog,
+            &[f.fixture.shader_guid],
+            &f.contracts,
+            |path| {
+                let bytes = fs::read(path)?;
+                reads.push((path.to_path_buf(), bytes.len()));
+                Ok(bytes)
+            },
+        )
+        .unwrap()
+        .facts;
+        assert_eq!(catalog.assets().count(), 67);
+        assert_eq!(
+            reads,
+            vec![(
+                project.join("res/env/shaders/light.wgsl"),
+                b"// light".len()
+            )]
+        );
+        assert_eq!(facts.assets.len(), 1);
+        assert_eq!(facts.assets[0].guid, f.fixture.shader_guid);
+    }
+
+    #[test]
+    fn publishing_one_material_reads_each_value_in_its_closure_once() {
+        let f = publish_fixture();
+        let root = &f.fixture.project;
+        let extra = std::env::var("KAIROS_PUBLISH_BENCH_ASSETS")
+            .ok()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(32);
+        let shader = root.join("res/env/shaders/light.wgsl");
+        let template = fs::read_to_string(project_record_path(&shader)).unwrap();
+        let old = f.fixture.shader_guid.to_string();
+        for n in 0..extra {
+            let path = root.join(format!("res/other-{n}.wgsl"));
+            fs::write(&path, [b' '; 4096]).unwrap();
+            fs::write(
+                project_record_path(&path),
+                template.replace(&old, &AssetGuid::new().to_string()),
+            )
+            .unwrap();
+        }
+        let expected = BTreeSet::from([
+            root.join("res/env/materials/brick.mat"),
+            root.join("res/env/textures/brick.png"),
+            shader,
+        ]);
+        let selection = [f.fixture.material_guid];
+        let destination = ImportDestination::parse("").unwrap();
+        let mut paths = BTreeSet::new();
+        let mut bytes = 0;
+        let start = std::time::Instant::now();
+        let catalog = project_catalog(root).unwrap();
+        let scan = start.elapsed();
+        let inputs = publish_inputs(root, &catalog, &selection, &f.contracts, |path| {
+            assert!(
+                paths.insert(path.to_path_buf()),
+                "read twice: {}",
+                path.display()
+            );
+            let value = fs::read(path)?;
+            bytes += value.len();
+            Ok(value)
+        })
+        .unwrap();
+        let plan = plan_publish(&f.snapshot, &selection, &destination, &inputs.facts);
+        let elapsed = start.elapsed();
+        assert_eq!(catalog.assets().count(), extra + 3);
+        assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+        assert_eq!(plan.entries.len(), 3);
+        assert_eq!(paths, expected);
+        eprintln!(
+            "publish assets={} values={} bytes={bytes} catalog={scan:?} total={elapsed:?}",
+            extra + 3,
+            paths.len()
+        );
+    }
+
+    #[test]
+    fn local_publish_rolls_back_content_index_and_prior_sidecars_after_a_late_failure() {
+        let f = publish_fixture();
+        let root = &f.fixture.project;
+        let first = first_publish(&f);
+        let original_index = fs::read(f.target.join(LIBRARY_INDEX_FILE)).unwrap();
+        let material = f.target.join("res/materials/brick.mat");
+        let shader = f.target.join("res/shaders/light.wgsl");
+        let original_material = fs::read(&material).unwrap();
+        let original_shader = fs::read(&shader).unwrap();
+        let project_material = change_project_material(&f.fixture);
+        let project_shader = root.join("res/env/shaders/light.wgsl");
+        fs::write(&project_shader, b"// changed again").unwrap();
+        let material_meta = project_record_path(&project_material);
+        let shader_meta = project_record_path(&project_shader);
+        let before = fs::read(&material_meta).unwrap();
+        let permissions = fs::metadata(&shader_meta).unwrap().permissions();
+        let mut locked = permissions.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&shader_meta, locked).unwrap();
+        let plan = publish_material(&f, &first.snapshot);
+        assert_eq!(plan.update_count(), 2);
+        let result = execute_publish(
+            root,
+            &f.binding(),
+            &first.snapshot,
+            &plan,
+            &f.contracts,
+            "",
+            None,
+        );
+        fs::set_permissions(&shader_meta, permissions).unwrap();
+        assert!(
+            matches!(&result, Err(PublishFailure::Failed(message)) if message.contains("read-only")),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&material_meta).unwrap(), before);
+        assert_eq!(fs::read(&material).unwrap(), original_material);
+        assert_eq!(fs::read(&shader).unwrap(), original_shader);
+        assert_eq!(
+            fs::read(f.target.join(LIBRARY_INDEX_FILE)).unwrap(),
+            original_index
+        );
+        let restored =
+            scan::scan_local_library(root, &f.target, Some(f.target_id), &f.contracts).unwrap();
+        assert_eq!(restored.revision, first.snapshot.revision);
+    }
+
+    #[test]
+    fn project_sidecar_changed_after_staging_is_preserved() {
+        let f = publish_fixture();
+        let root = &f.fixture.project;
+        let plan = publish_material(&f, &f.snapshot);
+        let inputs = publish_inputs(
+            root,
+            &project_catalog(root).unwrap(),
+            &plan.selection,
+            &f.contracts,
+            |path| fs::read(path),
+        )
+        .unwrap();
+        let batch = stage_project_provenance(root, &plan, &f.snapshot, &inputs).unwrap();
+        let meta = root.join("res/env/materials/brick.mat.meta");
+        let edited = format!("{}\n// local edit", fs::read_to_string(&meta).unwrap());
+        fs::write(&meta, &edited).unwrap();
+        assert!(matches!(batch.commit(), Err(BatchError::Changed(path)) if path == meta));
+        assert_eq!(fs::read_to_string(meta).unwrap(), edited);
+        assert!(imports::load_imported_locations(root).is_empty());
+    }
+
+    #[test]
+    fn publishing_ignores_non_project_metadata_in_hidden_build_directories() {
+        let f = publish_fixture();
+        for directory in [".cache", "res/target"] {
+            let path = f.fixture.project.join(directory);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("intermediate.meta"), b"unrelated build tool data").unwrap();
+        }
+        assert!(publish_material(&f, &f.snapshot).can_publish());
+    }
+
+    #[test]
+    fn read_only_sidecar_is_detected_by_the_pre_push_check() {
+        let f = publish_fixture();
+        let root = &f.fixture.project;
+        let plan = publish_material(&f, &f.snapshot);
+        let inputs = publish_inputs(
+            root,
+            &project_catalog(root).unwrap(),
+            &plan.selection,
+            &f.contracts,
+            |path| fs::read(path),
+        )
+        .unwrap();
+        let batch = stage_project_provenance(root, &plan, &f.snapshot, &inputs).unwrap();
+        let meta = root.join("res/env/materials/brick.mat.meta");
+        let original = fs::metadata(&meta).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&meta, locked).unwrap();
+        let result = batch.check();
+        fs::set_permissions(&meta, original).unwrap();
+        assert!(
+            matches!(result, Err(BatchError::Failed(message)) if message.contains("read-only"))
+        );
     }
 
     #[test]
@@ -1128,6 +1576,14 @@ mod tests {
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::copy(&source, &target).unwrap();
         }
+        git_library(fixture, contracts, git)
+    }
+
+    fn git_library(
+        fixture: &Fixture,
+        contracts: &AssetTypeRegistry,
+        git: &GitCli,
+    ) -> GitPublishFixture {
         let temp = tempfile::tempdir().unwrap();
         let seed = temp.path().join("seed");
         copy_directory(&fixture.library, &seed);
@@ -1180,6 +1636,215 @@ mod tests {
         let original = fs::read_to_string(&path).unwrap();
         fs::write(&path, format!("{original}\n# changed in project\n")).unwrap();
         path
+    }
+
+    #[test]
+    fn an_unacknowledged_push_must_be_verified_before_advancing_any_baseline() {
+        let Some(git) = GitCli::discover().ok() else {
+            return;
+        };
+        for sent in [false, true] {
+            let fixture = Fixture::new();
+            let root = &fixture.project;
+            let contracts = builtin_contracts();
+            let target = git_publish_fixture(&fixture, &contracts, &git);
+            let binding = &target.binding;
+            let local = change_project_material(&fixture);
+            let meta = project_record_path(&local);
+            let original = fs::read(&meta).unwrap();
+            let plan = plan_publish_for_paths(
+                root,
+                &target.snapshot,
+                &[RelPath::parse("res/env/materials/brick.mat").unwrap()],
+                &ImportDestination::parse("").unwrap(),
+                &contracts,
+            )
+            .unwrap();
+            let offline = target.remote.with_extension("offline");
+            let result = execute_publish_git(
+                root,
+                binding,
+                &target.snapshot,
+                &plan,
+                &contracts,
+                "interrupted",
+                Some(&git),
+                |root, library, branch, commit, git| {
+                    if sent {
+                        git::push_publish_commit(root, library, branch, commit, git)?;
+                    }
+                    fs::rename(&target.remote, &offline).unwrap();
+                    Err("lost connection".into())
+                },
+            );
+            let Err(PublishFailure::Unconfirmed { revision, .. }) = result else {
+                panic!("expected an unknown outcome: {result:?}")
+            };
+            assert!(recovery::recover(root, binding, &revision, &contracts, None).is_err());
+            assert_eq!(fs::read(&meta).unwrap(), original);
+            assert_eq!(
+                recovery::pending(root, binding.id).unwrap().as_ref(),
+                Some(&revision)
+            );
+            fs::rename(offline, &target.remote).unwrap();
+            recovery::recover(root, binding, &revision, &contracts, Some(&git)).unwrap();
+            assert_eq!(recovery::pending(root, binding.id).unwrap(), None);
+            let head = git_dir_ok(&git, &target.remote, &["rev-parse", "refs/heads/main"]);
+            if sent {
+                assert_eq!(head, revision);
+                let catalog = AssetCatalog::load(root).unwrap();
+                assert_eq!(
+                    catalog
+                        .get(fixture.material_guid)
+                        .unwrap()
+                        .library
+                        .as_ref()
+                        .unwrap()
+                        .revision,
+                    revision
+                );
+            } else {
+                assert_eq!(head, target.snapshot.revision.as_str());
+                assert_eq!(fs::read(&meta).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pushed_commit_recovers_after_restart_without_republishing_or_losing_edits() {
+        use crate::asset_library::{AssetLibrariesService, bindings};
+        use kairos_editor_core::{Action, AssetLibrariesAction};
+        let Some(git) = GitCli::discover().ok() else {
+            return;
+        };
+        let fixture = Fixture::new();
+        let root = &fixture.project;
+        let contracts = builtin_contracts();
+        let target = git_publish_fixture(&fixture, &contracts, &git);
+        let binding = &target.binding;
+        bindings::add_shared_binding(root, binding.clone()).unwrap();
+        let local = change_project_material(&fixture);
+        let meta = project_record_path(&local);
+        let plan = plan_publish_for_paths(
+            root,
+            &target.snapshot,
+            &[RelPath::parse("res/env/materials/brick.mat").unwrap()],
+            &ImportDestination::parse("").unwrap(),
+            &contracts,
+        )
+        .unwrap();
+        let result = execute_publish_git(
+            root,
+            binding,
+            &target.snapshot,
+            &plan,
+            &contracts,
+            "publish once",
+            Some(&git),
+            |root, library, branch, commit, git| {
+                git::push_publish_commit(root, library, branch, commit, git)?;
+                let text = fs::read_to_string(&meta).unwrap();
+                fs::write(
+                    &meta,
+                    text.replacen(
+                        "meta_format_version:",
+                        "tags: [\"local edit\"], meta_format_version:",
+                        1,
+                    ),
+                )
+                .unwrap();
+                // Git reports a broken connection, but ls-remote proves the pushed tip.
+                Err("lost push reply".into())
+            },
+        );
+        let Err(PublishFailure::Pushed { snapshot, .. }) = result else {
+            panic!("expected remote success: {result:?}")
+        };
+        let head = || git_dir_ok(&git, &target.remote, &["rev-parse", "refs/heads/main"]);
+        let revision = head();
+        assert_eq!(snapshot.revision.as_str(), revision);
+        assert_ne!(revision, target.snapshot.revision.as_str());
+        assert_eq!(
+            recovery::pending(root, binding.id).unwrap().as_deref(),
+            Some(revision.as_str())
+        );
+        let second = execute_publish(
+            root,
+            binding,
+            &target.snapshot,
+            &plan,
+            &contracts,
+            "do not push",
+            Some(&git),
+        );
+        assert!(
+            matches!(second, Err(PublishFailure::Failed(ref reason)) if reason.contains("Recover Origins"))
+        );
+        // No Git cache and no Git executable are needed for a confirmed push.
+        fs::remove_dir_all(git::cache_dir(root, binding.id)).unwrap();
+        let (_, actions) = AssetLibrariesService::boot(root.clone());
+        assert!(actions.iter().any(|action| matches!(action,
+            Action::AssetLibraries(AssetLibrariesAction::PendingPublishesLoaded { revisions })
+                if revisions.get(&binding.id) == Some(&revision))));
+        let recover = |rev: &str| recovery::recover(root, binding, rev, &contracts, None);
+        assert!(recover("other-revision").is_err());
+        let edited = fs::read(&meta).unwrap();
+        let mut other = recovery::published_origin(
+            plan.entries
+                .iter()
+                .find(|e| e.guid == fixture.material_guid)
+                .unwrap(),
+            &snapshot,
+        );
+        other.library = kairos_editor_asset_library::LibraryId::new().to_string();
+        let foreign = provenance::with_library_provenance(&edited, &other).unwrap();
+        fs::write(&meta, &foreign).unwrap();
+        assert!(recover(&revision).unwrap_err().contains("different origin"));
+        assert_eq!(fs::read(&meta).unwrap(), foreign);
+        fs::write(&meta, edited).unwrap();
+        let renamed = local.with_file_name("renamed.mat");
+        fs::rename(&local, &renamed).unwrap();
+        fs::rename(&meta, project_record_path(&renamed)).unwrap();
+        let value = format!(
+            "{}\n# saved after push\n",
+            fs::read_to_string(&renamed).unwrap()
+        );
+        fs::write(&renamed, &value).unwrap();
+        let receipt = root
+            .join("Library/asset_libraries/publish")
+            .join(format!("{}.ron", binding.id));
+        let pending = fs::read(&receipt).unwrap();
+        let locations = recover(&revision).unwrap();
+        assert!(
+            locations
+                .iter()
+                .any(|loc| loc.entry == fixture.material_guid && loc.path.ends_with("renamed.mat"))
+        );
+        let installed = fs::read(project_record_path(&renamed)).unwrap();
+        assert_eq!(
+            AssetMetaMinimal::deserialize(&installed).unwrap().tags,
+            ["local edit"]
+        );
+        let catalog = AssetCatalog::load(root).unwrap();
+        let origin = catalog
+            .get(fixture.material_guid)
+            .unwrap()
+            .library
+            .as_ref()
+            .unwrap();
+        assert_eq!(origin.revision, revision);
+        assert_eq!(origin.library, binding.id.to_string());
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), value);
+        // Simulate an exit between sidecar installation and receipt cleanup.
+        fs::write(&receipt, pending).unwrap();
+        assert_eq!(recover(&revision).unwrap(), locations);
+        assert_eq!(fs::read(project_record_path(&renamed)).unwrap(), installed);
+        assert_eq!(recovery::pending(root, binding.id).unwrap(), None);
+        assert_eq!(head(), revision);
+        assert_eq!(
+            git_dir_ok(&git, &target.remote, &["rev-list", "--count", "main"]),
+            "2"
+        );
     }
 
     #[test]

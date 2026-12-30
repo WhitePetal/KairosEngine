@@ -3,59 +3,47 @@
 //! Planning reads only metadata and project facts. Execution recomputes the
 //! plan first, so a stale dialog can never write against a changed project or
 //! `.meta` provenance; it then fetches each closure file at the snapshot
-//! revision, verifies its exact-byte digest, stages all bytes below `Library/`
-//! with their Library origin, installs them with create-new writes and updates
-//! the provenance of already-present same-library assets. Any failure restores
-//! modified files and removes files and directories this operation created.
+//! revision, verifies the bytes and stages copies and baseline changes together.
+//! The shared write batch guards reused assets and refuses new collisions.
 
-use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use kairos_editor_asset_library::{
-    AssetGuid, AssetTypeContract, AssetTypeRegistry, ContentDigest, EntryDigest, FileDigest,
-    ImportDestination, ImportDisposition, ImportFileRole, ImportPlan, LibraryBinding, LibraryFile,
-    LibraryId, LibraryOrigin, LibraryPath, LibraryRevision, LibrarySnapshot, LibrarySource,
-    ProjectAssetFacts, ProjectImportFacts, SourceFamilyDigest, plan_import,
+    AssetGuid, AssetTypeRegistry, EntryDigest, FileDigest, ImportDestination, ImportDisposition,
+    ImportFileRole, ImportMode, ImportPlan, LibraryBinding, LibraryId, LibraryOrigin, LibraryPath,
+    LibraryRevision, LibrarySnapshot, ProjectAssetFacts, ProjectImportFacts, SourceFamily,
+    SourceFamilyDigest, plan_import, plan_import_with_mode,
 };
 use kairos_editor_core::{ImportFailure, ImportOutcome, ImportedAssetLocation};
 use kairos_engine::asset::project::{
-    AssetCatalog, LibraryProvenance, ProjectAsset, project_record_path,
+    LibraryProvenance, ProjectAsset, ProjectRecords, project_record_path,
 };
 
-use super::git::{self, GitCli};
+use super::access;
+use super::git::GitCli;
 use super::provenance;
 
-const IMPORT_STAGING_DIR: &str = "Library/asset_libraries/import-staging";
+use super::write::{BatchError, WriteBatch};
 
 /// Reads the Library origins stored in project `.meta` records into the rows
 /// used by the Project panel to show an imported asset's source and to replace
 /// its duplicate Library search hit. A missing or invalid catalog is treated as
 /// "nothing known" rather than failing boot or hiding the project's own assets.
 pub(crate) fn load_imported_locations(root: &Path) -> Vec<ImportedAssetLocation> {
-    let Ok(catalog) = AssetCatalog::load(root) else {
+    let Ok(catalog) = ProjectRecords::load(root) else {
         return Vec::new();
     };
     let mut locations = Vec::new();
-    for asset in catalog.assets() {
+    for asset in catalog.assets().filter(|a| !catalog.is_missing(a.guid)) {
         let Some(origin) = asset.library.as_ref() else {
-            continue;
-        };
-        let Ok(library) = origin.library.parse::<LibraryId>() else {
             continue;
         };
         let Ok(path) = project_relative_path(root, &asset.path) else {
             continue;
         };
-        locations.push(ImportedAssetLocation {
-            library,
-            library_name: origin.library_name.clone(),
-            entry: origin.entry,
-            path: path.as_str().to_owned(),
-        });
+        locations.extend(imported_location(&path, origin));
     }
 
     locations.sort_by_key(|location| (location.library, location.entry));
@@ -63,6 +51,41 @@ pub(crate) fn load_imported_locations(root: &Path) -> Vec<ImportedAssetLocation>
     locations
 }
 
+/// Use the persisted source GUID for both boot and incremental projections.
+pub(super) fn imported_location(
+    path: &LibraryPath,
+    origin: &LibraryProvenance,
+) -> Option<ImportedAssetLocation> {
+    Some(ImportedAssetLocation {
+        library: origin.library.parse().ok()?,
+        library_name: origin.library_name.clone(),
+        entry: origin.entry,
+        path: path.as_str().to_owned(),
+    })
+}
+
+pub(super) fn plan_for_mode(
+    root: &Path,
+    snapshot: &LibrarySnapshot,
+    selection: &[AssetGuid],
+    destination: &ImportDestination,
+    include_source_families: bool,
+    mode: &ImportMode,
+    contracts: &AssetTypeRegistry,
+) -> Result<ImportPlan, String> {
+    Ok(review_import(
+        root,
+        snapshot,
+        selection,
+        destination,
+        include_source_families,
+        mode,
+        contracts,
+    )?
+    .plan)
+}
+
+#[cfg(test)]
 /// Plans one import from `snapshot` against the project at `root`.
 pub(crate) fn plan_import_for_project(
     root: &Path,
@@ -72,39 +95,188 @@ pub(crate) fn plan_import_for_project(
     include_source_families: bool,
     contracts: &AssetTypeRegistry,
 ) -> Result<ImportPlan, String> {
-    let catalog = AssetCatalog::load(root)
+    plan_for_mode(
+        root,
+        snapshot,
+        selection,
+        destination,
+        include_source_families,
+        &ImportMode::Import,
+        contracts,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn plan_reimport_for_project(
+    root: &Path,
+    snapshot: &LibrarySnapshot,
+    origin: &LibraryOrigin,
+    destination: &ImportDestination,
+    contracts: &AssetTypeRegistry,
+) -> Result<ImportPlan, String> {
+    plan_for_mode(
+        root,
+        snapshot,
+        &[origin.asset],
+        destination,
+        true,
+        &ImportMode::Reimport(Box::new(origin.clone())),
+        contracts,
+    )
+}
+
+/// Read only the source ledgers reached from the selected family. A ledger
+/// identifies a moved source independently of its library-relative spelling.
+fn read_reimport_sources(
+    root: &Path,
+    catalog: &ProjectRecords,
+    snapshot: &LibrarySnapshot,
+    origin: &LibraryOrigin,
+    facts: &mut ProjectImportFacts,
+    needed: &mut BTreeSet<AssetGuid>,
+) -> Result<BTreeMap<LibraryPath, Vec<u8>>, String> {
+    let mut ledgers = BTreeMap::new();
+    let mut members = BTreeSet::from([origin.asset]);
+    if let Some(digest) = snapshot.entry(origin.asset).and_then(|e| e.source_family)
+        && let Some(family) = snapshot.source_families.iter().find(|f| f.digest == digest)
+    {
+        members.extend(family.members.iter().copied());
+    }
+    for (relative, record) in catalog.import_records() {
+        if !record.entries.iter().any(|e| members.contains(&e.guid)) {
+            continue;
+        }
+        let meta = project_relative_path(root, relative)?;
+        let name = meta
+            .as_str()
+            .strip_suffix(".meta")
+            .ok_or_else(|| format!("invalid source ledger {meta}"))?;
+        let source = LibraryPath::parse(name).map_err(|e| e.to_string())?;
+        let bytes =
+            fs::read(root.join(meta.as_path())).map_err(|e| format!("cannot read {meta}: {e}"))?;
+        let project = kairos_engine::asset::meta::AssetMetaMinimal::deserialize(&bytes)
+            .map_err(|e| format!("cannot read {meta}: {e}"))?
+            .project
+            .ok_or_else(|| format!("missing source ledger {meta}"))?;
+        if project.asset.is_some()
+            || project.library.is_some()
+            || project.import_record.as_ref() != Some(record)
+        {
+            return Err(format!("{meta} is not an unambiguous source ledger"));
+        }
+        let value = fs::read(root.join(source.as_path()))
+            .map_err(|e| format!("cannot read {source}: {e}"))?;
+        let raw = FileDigest::from_bytes(&value);
+        facts.local_files.insert(source.clone(), raw);
+        facts
+            .local_files
+            .insert(meta.clone(), FileDigest::from_bytes(&bytes));
+        ledgers.insert(meta, bytes);
+        let mut old: Vec<_> = record.entries.iter().map(|e| e.guid).collect();
+        old.sort();
+        old.dedup();
+        needed.extend(old.iter().copied());
+        facts.source_families.push(SourceFamily {
+            source,
+            digest: SourceFamilyDigest::v1(&raw, record),
+            members: old,
+        });
+    }
+    Ok(ledgers)
+}
+
+struct ImportReview {
+    ledgers: BTreeMap<LibraryPath, Vec<u8>>,
+    plan: ImportPlan,
+    reused: BTreeMap<AssetGuid, LocalEntry>,
+}
+
+struct LocalEntry {
+    path: PathBuf,
+    digest: EntryDigest,
+    value_digest: FileDigest,
+    meta: Vec<u8>,
+}
+
+fn review_import(
+    root: &Path,
+    snapshot: &LibrarySnapshot,
+    selection: &[AssetGuid],
+    destination: &ImportDestination,
+    include_source_families: bool,
+    mode: &ImportMode,
+    contracts: &AssetTypeRegistry,
+) -> Result<ImportReview, String> {
+    let catalog = ProjectRecords::load(root)
         .map_err(|error| format!("cannot read the project asset catalog: {error}"))?;
-    let snapshot_guids: BTreeSet<AssetGuid> =
-        snapshot.entries.iter().map(|entry| entry.guid).collect();
+    // The domain owns family expansion and hard dependency traversal. Resolve
+    // those against an empty destination before reading any local asset bytes.
+    let closure = plan_import(
+        snapshot,
+        selection,
+        destination,
+        include_source_families,
+        &ProjectImportFacts::default(),
+    );
+    let mut needed: BTreeSet<_> = closure.entries.iter().map(|entry| entry.guid).collect();
+    let mut facts = ProjectImportFacts::default();
+    let ledgers = match mode {
+        ImportMode::Import | ImportMode::Resolve(_) => BTreeMap::new(),
+        ImportMode::Reimport(origin) => {
+            read_reimport_sources(root, &catalog, snapshot, origin, &mut facts, &mut needed)?
+        }
+    };
+    let mut reused = BTreeMap::new();
     let mut assets = Vec::new();
     for asset in catalog.assets() {
-        let digest = if snapshot_guids.contains(&asset.guid) {
-            Some(local_entry_digest(root, asset, contracts)?)
+        let path = project_relative_path(root, &asset.path)?;
+        let digest = if needed.contains(&asset.guid) && !catalog.is_missing(asset.guid) {
+            let local = read_local_entry(root, asset, contracts)?;
+            let digest = local.digest;
+            if asset.library.is_some()
+                && library_origin(asset).is_none_or(|o| o.source != asset.guid)
+            {
+                return Err(format!(
+                    "{} has an invalid library origin. Repair it before importing",
+                    path
+                ));
+            }
+            if !matches!(mode, ImportMode::Import) {
+                facts.local_files.insert(path.clone(), local.value_digest);
+                facts.local_files.insert(
+                    path.with_suffix(".meta"),
+                    FileDigest::from_bytes(&local.meta),
+                );
+            }
+            reused.insert(asset.guid, local);
+            Some(digest)
         } else {
             None
         };
         assets.push(ProjectAssetFacts {
             guid: asset.guid,
             asset_type: asset.asset_type.clone(),
-            path: project_relative_path(root, &asset.path)?,
+            path,
             digest,
             origin: library_origin(asset),
         });
     }
-    let (existing_paths, existing_file_paths) = collect_project_paths(root)?;
-    let facts = ProjectImportFacts {
-        assets,
-        existing_paths,
-        existing_file_paths,
-        case_insensitive: cfg!(any(windows, target_os = "macos")),
-    };
-    Ok(plan_import(
+    (facts.existing_paths, facts.existing_file_paths) = collect_project_paths(root)?;
+    facts.case_insensitive = cfg!(any(windows, target_os = "macos"));
+    facts.assets = assets;
+    let plan = plan_import_with_mode(
         snapshot,
         selection,
         destination,
         include_source_families,
         &facts,
-    ))
+        mode,
+    );
+    Ok(ImportReview {
+        plan,
+        reused,
+        ledgers,
+    })
 }
 
 /// Converts the provenance stored in an asset's `.meta` into the plan's origin
@@ -174,17 +346,19 @@ pub(crate) fn execute_import_reporting(
     git: Option<&GitCli>,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<ImportOutcome, ImportFailure> {
-    let current = plan_import_for_project(
+    let review = review_import(
         root,
         snapshot,
         &confirmed.selection,
         &confirmed.destination,
         confirmed.include_source_families,
+        &confirmed.mode,
         contracts,
     )
     .map_err(ImportFailure::Failed)?;
-    if &current != confirmed {
-        return Err(ImportFailure::PlanChanged(Box::new(current)));
+    let current = &review.plan;
+    if current != confirmed {
+        return Err(ImportFailure::PlanChanged(Box::new(review.plan)));
     }
     if !current.can_import() {
         return Err(ImportFailure::Failed(String::from(
@@ -198,46 +372,49 @@ pub(crate) fn execute_import_reporting(
         )));
     }
 
-    let staging = root.join(IMPORT_STAGING_DIR).join(unique_suffix("import"));
-    if let Err(error) = fs::create_dir_all(&staging) {
-        return Err(ImportFailure::Failed(format!(
-            "cannot create the import staging directory {}: {error}",
-            staging.display()
-        )));
-    }
+    let mut batch = WriteBatch::new(root).map_err(ImportFailure::Failed)?;
+    stage_existing(root, &mut batch, current, &review.reused).map_err(ImportFailure::Failed)?;
+    stage_files(
+        root, &mut batch, binding, snapshot, &review, contracts, git, progress,
+    )
+    .map_err(ImportFailure::Failed)?;
 
-    let staged = match stage_files(root, &staging, binding, snapshot, &current, git, progress) {
-        Ok(staged) => staged,
-        Err(message) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(ImportFailure::Failed(message));
-        }
+    let replan = || {
+        review_import(
+            root,
+            snapshot,
+            &current.selection,
+            &current.destination,
+            current.include_source_families,
+            &current.mode,
+            contracts,
+        )
+        .map(|review| review.plan)
+        .map_err(ImportFailure::Failed)
     };
-
-    let mut transaction = InstallTransaction::default();
-    if let Err(message) = install_staged(root, &staged, &mut transaction) {
-        let rollback = transaction.rollback();
-        let _ = fs::remove_dir_all(&staging);
-        return Err(ImportFailure::Failed(match rollback {
-            Ok(()) => message,
-            Err(rollback) => format!("{message}; rollback also failed: {rollback}"),
-        }));
+    if !matches!(current.mode, ImportMode::Import) {
+        // A second ledger could claim the same members during a remote read.
+        let fresh = replan()?;
+        if &fresh != current {
+            return Err(ImportFailure::PlanChanged(Box::new(fresh)));
+        }
+    } else {
+        // A GUID could have appeared at a different path during the downloads.
+        // A path-only create-new guard cannot detect that kind of collision.
+        let catalog = ProjectRecords::load(root).map_err(|error| {
+            ImportFailure::Failed(format!("cannot recheck the project catalog: {error}"))
+        })?;
+        let added = current.entries.iter().any(|entry| {
+            entry.disposition == ImportDisposition::Copy && catalog.get(entry.guid).is_some()
+        });
+        if added {
+            return Err(ImportFailure::PlanChanged(Box::new(replan()?)));
+        }
     }
-
-    if let Err(message) = update_existing_provenance(root, &current, &mut transaction) {
-        let rollback = transaction.rollback();
-        let _ = fs::remove_dir_all(&staging);
-        return Err(ImportFailure::Failed(match rollback {
-            Ok(()) => message,
-            Err(rollback) => format!("{message}; rollback also failed: {rollback}"),
-        }));
-    }
-    if let Err(error) = fs::remove_dir_all(&staging) {
-        kairos_log::warn!(
-            target: "kairos_editor",
-            "asset libraries: cannot remove import staging {}: {error}",
-            staging.display()
-        );
+    match batch.commit() {
+        Ok(()) => {}
+        Err(BatchError::Changed(_)) => return Err(ImportFailure::PlanChanged(Box::new(replan()?))),
+        Err(BatchError::Failed(message)) => return Err(ImportFailure::Failed(message)),
     }
     Ok(ImportOutcome {
         library: current.library,
@@ -250,7 +427,10 @@ pub(crate) fn execute_import_reporting(
         locations: current
             .entries
             .iter()
-            .filter(|entry| entry.disposition == ImportDisposition::Copy)
+            .filter(|entry| {
+                entry.disposition.copies_bytes()
+                    || entry.disposition == ImportDisposition::SetOrigin
+            })
             .map(|entry| ImportedAssetLocation {
                 library: current.library,
                 library_name: current.library_name.clone(),
@@ -261,13 +441,30 @@ pub(crate) fn execute_import_reporting(
     })
 }
 
-/// Local EntryDigest of one project asset, using the same contract and framing
-/// the library scanner uses.
-pub(crate) fn local_entry_digest(
+pub(super) fn check_local_record(asset: &ProjectAsset, meta_bytes: &[u8]) -> Result<(), String> {
+    let meta_path = project_record_path(&asset.path);
+    let record = kairos_engine::asset::meta::AssetMetaMinimal::deserialize(meta_bytes)
+        .map_err(|error| format!("{}: {error}", meta_path.display()))?
+        .project
+        .ok_or_else(|| format!("{}: missing project record", meta_path.display()))?;
+    if record.library != asset.library
+        || !record
+            .asset
+            .is_some_and(|id| id.guid == asset.guid && id.asset_type == asset.asset_type)
+    {
+        return Err(format!(
+            "{} changed while reading the project catalog",
+            meta_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn read_local_entry(
     root: &Path,
     asset: &ProjectAsset,
     contracts: &AssetTypeRegistry,
-) -> Result<EntryDigest, String> {
+) -> Result<LocalEntry, String> {
     let contract = contracts.get(&asset.asset_type).ok_or_else(|| {
         format!(
             "existing project asset {} has type {}, which has no Library contract; \
@@ -290,24 +487,17 @@ pub(crate) fn local_entry_digest(
             meta_path.display()
         )
     })?;
-    let definition = contract
-        .definition(&meta_bytes)
-        .map_err(|error| format!("{}: {error}", meta_path.display()))?;
-    let content = content_digest(contract.as_ref(), &value_bytes)?;
-    Ok(EntryDigest::v1(&asset.asset_type, content, &definition))
-}
-
-pub(crate) fn content_digest(
-    contract: &dyn AssetTypeContract,
-    value_bytes: &[u8],
-) -> Result<ContentDigest, String> {
-    match contract.semantic_content_digest(value_bytes) {
-        Ok(Some(digest)) => Ok(ContentDigest::Semantic(digest)),
-        Ok(None) => Ok(ContentDigest::Bytes(
-            *FileDigest::from_bytes(value_bytes).as_bytes(),
-        )),
-        Err(error) => Err(error.to_string()),
-    }
+    check_local_record(asset, &meta_bytes)?;
+    let value_digest = FileDigest::from_bytes(&value_bytes);
+    let digest =
+        super::contracts::entry_digest(contract.as_ref(), &value_bytes, &meta_bytes, value_digest)
+            .map_err(|error| format!("{}: {error}", meta_path.display()))?;
+    Ok(LocalEntry {
+        path: asset_path,
+        digest,
+        value_digest,
+        meta: meta_bytes,
+    })
 }
 
 pub(crate) fn project_relative_path(root: &Path, path: &Path) -> Result<LibraryPath, String> {
@@ -380,311 +570,163 @@ pub(crate) fn collect_project_paths(
     Ok((paths, files))
 }
 
-/// One file staged below `Library/asset_libraries/import-staging`.
-struct StagedFile {
-    target: LibraryPath,
-    staged: PathBuf,
+/// Baseline-only updates and reused dependencies must be guarded even
+/// though they do not contribute to the library download count.
+fn stage_existing(
+    root: &Path,
+    batch: &mut WriteBatch<'_>,
+    plan: &ImportPlan,
+    reused: &BTreeMap<AssetGuid, LocalEntry>,
+) -> Result<(), String> {
+    for entry in &plan.entries {
+        if let Some(copy_path) = plan.local_copies.get(&entry.guid) {
+            let local = reused
+                .get(&entry.guid)
+                .ok_or_else(|| format!("missing local copy source {}", entry.guid))?;
+            let bytes =
+                fs::read(&local.path).map_err(|e| format!("{}: {e}", local.path.display()))?;
+            if FileDigest::from_bytes(&bytes) != local.value_digest {
+                return Err(format!("{} changed before backup", local.path.display()));
+            }
+            let meta = provenance::local_copy_with_new_guid(&local.meta, AssetGuid::new())?;
+            let copy = root.join(copy_path.as_path());
+            batch.stage(project_record_path(&copy), None, &meta)?;
+            batch.stage(copy, None, &bytes)?;
+        }
+        if entry.disposition.copies_bytes() {
+            continue;
+        }
+        let local = reused
+            .get(&entry.guid)
+            .ok_or_else(|| format!("{} disappeared from the project", entry.guid))?;
+        let path = project_record_path(&local.path);
+        let expected = FileDigest::from_bytes(&local.meta);
+        batch.watch(local.path.clone(), local.value_digest);
+        if matches!(
+            entry.disposition,
+            ImportDisposition::AlreadyPresentFromLibrary | ImportDisposition::SetOrigin
+        ) {
+            let origin = plan
+                .origins
+                .iter()
+                .find(|origin| origin.asset == entry.guid)
+                .ok_or_else(|| format!("{} has no reviewed origin", entry.guid))?;
+            let next = library_provenance(plan, origin);
+            let record = kairos_engine::asset::meta::AssetMetaMinimal::deserialize(&local.meta)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            if record.project.and_then(|record| record.library).as_ref() != Some(&next) {
+                let updated = provenance::with_library_provenance(&local.meta, &next)?;
+                batch.stage(path, Some(expected), &updated)?;
+                continue;
+            }
+        }
+        batch.watch(path, expected);
+    }
+    Ok(())
 }
 
 fn stage_files(
     root: &Path,
-    staging: &Path,
+    batch: &mut WriteBatch<'_>,
     binding: &LibraryBinding,
     snapshot: &LibrarySnapshot,
-    plan: &ImportPlan,
+    review: &ImportReview,
+    contracts: &AssetTypeRegistry,
     git: Option<&GitCli>,
     progress: &mut dyn FnMut(usize, usize),
-) -> Result<Vec<StagedFile>, String> {
-    let mut staged = Vec::with_capacity(plan.files.len());
+) -> Result<(), String> {
+    let ImportReview {
+        plan,
+        reused,
+        ledgers,
+    } = review;
     let total = plan.files.len();
+    let mut completed = 0;
     progress(0, total);
-    for file in &plan.files {
-        let mut bytes = fetch_content(
-            root,
-            binding,
-            snapshot,
-            file.source.clone(),
-            file.digest,
-            git,
+    let mut stage = |target: &LibraryPath, bytes: &[u8]| -> Result<(), String> {
+        batch.stage(
+            root.join(target.as_path()),
+            plan.overwrites.get(target).copied(),
+            bytes,
         )?;
-        if file.role == ImportFileRole::Meta
-            && let Some(entry_guid) = file.entry
-        {
-            let origin = plan
-                .origins
-                .iter()
-                .find(|origin| origin.asset == entry_guid)
-                .ok_or_else(|| {
-                    format!(
-                        "the metadata target {} belongs to no origin in the import plan",
-                        file.target
-                    )
-                })?;
-            bytes = provenance::with_library_provenance(&bytes, &library_provenance(plan, origin))
-                .map_err(|error| format!("{}: {error}", file.source))?;
-        }
-        let staged_path = staging.join(file.target.as_str());
-        if let Some(parent) = staged_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-        fs::write(&staged_path, &bytes)
-            .map_err(|error| format!("cannot write {}: {error}", staged_path.display()))?;
-        staged.push(StagedFile {
-            target: file.target.clone(),
-            staged: staged_path,
-        });
-        progress(staged.len(), total);
-    }
-    Ok(staged)
-}
-
-pub(crate) fn fetch_content(
-    root: &Path,
-    binding: &LibraryBinding,
-    snapshot: &LibrarySnapshot,
-    source: LibraryPath,
-    digest: FileDigest,
-    git: Option<&GitCli>,
-) -> Result<Vec<u8>, String> {
-    let bytes = match &binding.source {
-        LibrarySource::Local { path } => {
-            let library_root = if path.is_absolute() {
-                path.clone()
-            } else {
-                root.join(path)
-            };
-            let content_root = library_root.join(snapshot.manifest.content_root.as_path());
-            let file_path = content_root.join(source.as_path());
-            fs::read(&file_path).map_err(|error| {
-                format!("cannot read library file {}: {error}", file_path.display())
-            })?
-        }
-        LibrarySource::Git { .. } => {
-            let git = git.ok_or_else(|| {
-                String::from(
-                    "Git was not found; install Git, add it to PATH, or set KAIROS_GIT to the git \
-                     executable",
-                )
-            })?;
-            let file = LibraryFile {
-                path: source.clone(),
-                digest,
-                tags: Vec::new(),
-            };
-            git::fetch_file(
-                root,
-                binding.id,
-                &snapshot.revision,
-                &snapshot.manifest.content_root,
-                &file,
-                git,
-            )?
-        }
+        completed += 1;
+        progress(completed, total);
+        Ok(())
     };
-    let actual = FileDigest::from_bytes(&bytes);
-    if actual != digest {
-        return Err(format!(
-            "library content for {source} does not match the snapshot digest: expected {digest}, got {actual}"
-        ));
-    }
-    Ok(bytes)
-}
 
-#[derive(Default)]
-struct InstallTransaction {
-    created_files: Vec<PathBuf>,
-    created_dirs: Vec<PathBuf>,
-    modified_files: Vec<(PathBuf, Vec<u8>)>,
-}
-
-impl InstallTransaction {
-    fn rollback(&mut self) -> Result<(), String> {
-        let mut failures = Vec::new();
-        for (path, original) in self.modified_files.iter().rev() {
-            if let Err(error) = fs::write(path, original) {
-                failures.push(format!("cannot restore {}: {error}", path.display()));
-            }
-        }
-        for path in self.created_files.iter().rev() {
-            if let Err(error) = fs::remove_file(path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                failures.push(format!("cannot remove {}: {error}", path.display()));
-            }
-        }
-        for path in self.created_dirs.iter().rev() {
-            if let Err(error) = fs::remove_dir(path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                failures.push(format!("cannot remove {}: {error}", path.display()));
-            }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(failures.join("; "))
-        }
-    }
-
-    fn modify_existing(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let metadata = fs::symlink_metadata(path)
-            .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-        if metadata.file_type().is_symlink() {
-            return Err(format!(
-                "import target {} is a symbolic link; refusing to rewrite it",
-                path.display()
-            ));
-        }
-        let original =
-            fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        if original == bytes {
-            return Ok(());
-        }
-        self.modified_files.push((path.to_path_buf(), original));
-        fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
-    }
-}
-
-fn install_staged(
-    root: &Path,
-    staged: &[StagedFile],
-    transaction: &mut InstallTransaction,
-) -> Result<(), String> {
-    for file in staged {
-        let target = root.join(file.target.as_str());
-        if let Some(parent) = target.parent() {
-            create_dirs_tracking(root, parent, transaction)?;
-        }
-        if fs::symlink_metadata(&target).is_ok() {
-            return Err(format!(
-                "import target {} appeared after the preview; nothing was overwritten",
-                file.target
-            ));
-        }
-        let bytes = fs::read(&file.staged)
-            .map_err(|error| format!("cannot read staged {}: {error}", file.staged.display()))?;
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
-        transaction.created_files.push(target.clone());
-        output
-            .write_all(&bytes)
-            .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
-    }
-    Ok(())
-}
-
-fn create_dirs_tracking(
-    root: &Path,
-    directory: &Path,
-    transaction: &mut InstallTransaction,
-) -> Result<(), String> {
-    let relative = directory.strip_prefix(root).map_err(|_| {
-        format!(
-            "import target directory {} is outside the project root {}",
-            directory.display(),
-            root.display()
-        )
-    })?;
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        let Component::Normal(segment) = component else {
-            return Err(format!(
-                "import target directory {} is not a simple relative path",
-                directory.display()
-            ));
-        };
-        current.push(segment);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!(
-                    "import target directory {} is a symbolic link; refusing to write through it",
-                    current.display()
-                ));
-            }
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => {
-                return Err(format!(
-                    "import target parent {} is not a directory",
-                    current.display()
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current)
-                    .map_err(|error| format!("cannot create {}: {error}", current.display()))?;
-                transaction.created_dirs.push(current.clone());
-            }
-            Err(error) => {
-                return Err(format!("cannot inspect {}: {error}", current.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn update_existing_provenance(
-    root: &Path,
-    plan: &ImportPlan,
-    transaction: &mut InstallTransaction,
-) -> Result<(), String> {
-    let catalog = AssetCatalog::load(root)
-        .map_err(|error| format!("cannot read the project asset catalog: {error}"))?;
+    // File plans are sorted by destination, so companions need not be adjacent.
+    // Validate each pair before editing the sidecar or installing any file.
     for entry in &plan.entries {
-        if entry.disposition != ImportDisposition::AlreadyPresentFromLibrary {
+        if entry.disposition == ImportDisposition::SetOrigin {
+            // A matching index digest alone must never grant an update relationship.
+            access::read_entry(root, binding, snapshot, entry.guid, contracts, git)?;
             continue;
         }
+        if !entry.disposition.copies_bytes() {
+            continue;
+        }
+        let (value, meta) =
+            access::read_entry(root, binding, snapshot, entry.guid, contracts, git)?;
         let origin = plan
             .origins
             .iter()
             .find(|origin| origin.asset == entry.guid)
-            .ok_or_else(|| {
-                format!(
-                    "the already-present asset {} has no origin in the import plan",
-                    entry.guid
-                )
-            })?;
-        let asset = catalog.get(entry.guid).ok_or_else(|| {
-            format!(
-                "the already-present asset {} is no longer in the project catalog",
-                entry.guid
-            )
-        })?;
-        let meta_path = project_record_path(root.join(&asset.path));
-        let bytes = fs::read(&meta_path)
-            .map_err(|error| format!("cannot read {}: {error}", meta_path.display()))?;
-        let updated =
-            provenance::with_library_provenance(&bytes, &library_provenance(plan, origin))
-                .map_err(|error| format!("{}: {error}", meta_path.display()))?;
-        transaction.modify_existing(&meta_path, &updated)?;
+            .ok_or_else(|| format!("{} has no planned origin", entry.target_path))?;
+        let next = library_provenance(plan, origin);
+        let updated = if matches!(
+            entry.disposition,
+            ImportDisposition::Reimport | ImportDisposition::Replace
+        ) {
+            let local = reused
+                .get(&entry.guid)
+                .ok_or_else(|| format!("missing reviewed member {}", entry.guid))?;
+            provenance::take_library_definition(&local.meta, &meta, &next)
+        } else {
+            provenance::with_library_provenance(&meta, &next)
+        }
+        .map_err(|error| format!("{}.meta: {error}", entry.source_path))?;
+        stage(&entry.target_path, &value)?;
+        stage(&entry.target_path.with_suffix(".meta"), &updated)?;
+    }
+    for file in &plan.files {
+        if matches!(
+            file.role,
+            ImportFileRole::Source | ImportFileRole::SourceMeta
+        ) {
+            let mut bytes = access::read_file(root, binding, snapshot, &file.source, git)?;
+            if file.role == ImportFileRole::SourceMeta {
+                let digest = file
+                    .family
+                    .ok_or_else(|| format!("{}: missing source family", file.source))?;
+                access::verify_source_meta(snapshot, &file.source, &bytes, digest)?;
+                if plan.overwrites.contains_key(&file.target) {
+                    let previous = ledgers
+                        .get(&file.target)
+                        .ok_or_else(|| format!("missing reviewed ledger {}", file.target))?;
+                    bytes = provenance::take_source_ledger(previous, &bytes)?;
+                }
+            }
+            stage(&file.target, &bytes)?;
+        }
+    }
+    if completed != total {
+        return Err(format!(
+            "staged {completed} files for an import plan with {total} files"
+        ));
     }
     Ok(())
-}
-
-fn unique_suffix(prefix: &str) -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    format!(
-        "{prefix}-{}-{nanos}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    )
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::asset_library::contracts::builtin_contracts;
-    use crate::asset_library::scan;
+    use crate::asset_library::{git, scan};
     use kairos_editor_asset_library::{
         ImportDisposition, ImportFileRole, LIBRARY_INDEX_FILE, LIBRARY_MANIFEST_FILE, LibraryId,
     };
     use kairos_engine::asset::import::AssetGuid;
+    use kairos_engine::asset::project::AssetCatalog;
 
     pub(crate) struct Fixture {
         pub(crate) _temp: tempfile::TempDir,
@@ -787,6 +829,186 @@ pub(crate) mod tests {
         }
     }
 
+    /// A moved shader with local tags but no provenance.
+    fn local_shader(f: &Fixture, bytes: &[u8]) -> std::path::PathBuf {
+        let value = f.project.join("res/edit.wgsl");
+        fs::write(&value, bytes).unwrap();
+        let meta = fs::read_to_string(f.library.join("content/shaders/light.wgsl.meta")).unwrap();
+        let tagged = meta.replacen(
+            "project: Some",
+            r#"tags: ["Project/Local"], project: Some"#,
+            1,
+        );
+        fs::write(project_record_path(&value), tagged).unwrap();
+        value
+    }
+
+    fn choose_shader(f: &Fixture, choice: kairos_editor_asset_library::ImportChoice) -> ImportPlan {
+        let review = |mode| {
+            plan_for_mode(
+                &f.project,
+                &f.snapshot,
+                &[f.shader_guid],
+                &ImportDestination::parse("res").unwrap(),
+                true,
+                &mode,
+                &builtin_contracts(),
+            )
+            .unwrap()
+        };
+        let initial = review(ImportMode::Import);
+        assert!(!initial.can_import());
+        let plan = review(initial.choose(f.shader_guid, Some(choice)).unwrap());
+        assert!(plan.can_import(), "{:?}", plan.blockers);
+        plan
+    }
+
+    #[test]
+    fn attach_and_switch_verify_content_and_only_change_the_reviewed_sidecar() {
+        use kairos_editor_asset_library::ImportChoice;
+        let f = Fixture::new();
+        let shader = local_shader(&f, b"// light");
+        let sidecar = project_record_path(&shader);
+        let before = fs::read(&sidecar).unwrap();
+        let plan = choose_shader(&f, ImportChoice::Attach);
+        assert_eq!(before, fs::read(&sidecar).unwrap());
+        let run = |plan| {
+            execute_import(
+                &f.project,
+                &f.binding(),
+                &f.snapshot,
+                plan,
+                &builtin_contracts(),
+                None,
+            )
+        };
+        let remote = f.library.join("content/shaders/light.wgsl");
+        fs::write(&remote, b"// changed after scan").unwrap();
+        assert!(run(&plan).is_err());
+        assert_eq!(before, fs::read(&sidecar).unwrap());
+        fs::write(&remote, b"// light").unwrap();
+        let result = run(&plan).unwrap();
+        assert_eq!(result.locations[0].path, "res/edit.wgsl");
+        assert_eq!(result.copied_files, 0);
+        let next = library_provenance(&plan, &plan.origins[0]);
+        let other = LibraryProvenance {
+            library: LibraryId::new().to_string(),
+            ..next.clone()
+        };
+        let old = provenance::with_library_provenance(&before, &other).unwrap();
+        fs::write(&sidecar, &old).unwrap();
+        let switch = choose_shader(&f, ImportChoice::Switch);
+        assert_eq!(fs::read(&sidecar).unwrap(), old);
+        let keep = plan_for_mode(
+            &f.project,
+            &f.snapshot,
+            &[f.material_guid],
+            &switch.destination,
+            true,
+            &switch
+                .choose(f.shader_guid, Some(ImportChoice::Keep))
+                .unwrap(),
+            &builtin_contracts(),
+        )
+        .unwrap();
+        run(&keep).unwrap();
+        assert_eq!(fs::read(&sidecar).unwrap(), old);
+        let result = run(&switch).unwrap();
+        assert_eq!(result.copied_entries, 0);
+        assert_eq!(result.locations[0].library, plan.library);
+        assert_eq!(fs::read(&shader).unwrap(), b"// light");
+        assert_eq!(
+            fs::read(&sidecar).unwrap(),
+            provenance::with_library_provenance(&before, &next).unwrap()
+        );
+        assert!(
+            fs::read_to_string(sidecar)
+                .unwrap()
+                .contains("Project/Local")
+        );
+    }
+
+    #[test]
+    fn replace_backs_up_a_new_unattached_guid_before_overwriting_and_preserves_tags() {
+        let f = Fixture::new();
+        let shader = local_shader(&f, b"// original");
+        let plan = choose_shader(&f, kairos_editor_asset_library::ImportChoice::Replace);
+        let copy = &plan.local_copies[&f.shader_guid];
+        let path = f.project.join(copy.as_path());
+        assert!(!path.exists());
+        execute_import(
+            &f.project,
+            &f.binding(),
+            &f.snapshot,
+            &plan,
+            &builtin_contracts(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&shader).unwrap(), b"// light");
+        assert_eq!(fs::read(&path).unwrap(), b"// original");
+        let catalog = AssetCatalog::load(&f.project).unwrap();
+        let original = catalog.get(f.shader_guid).unwrap();
+        assert_eq!(
+            original.library.as_ref().unwrap().library,
+            plan.library.to_string()
+        );
+        let saved = catalog.assets().find(|a| a.path == copy.as_path()).unwrap();
+        assert_ne!(saved.guid, f.shader_guid);
+        assert!(saved.library.is_none());
+        for p in [shader, path] {
+            assert!(
+                fs::read_to_string(project_record_path(&p))
+                    .unwrap()
+                    .contains("Project/Local")
+            );
+        }
+    }
+
+    #[test]
+    fn replacement_aborts_if_backup_is_taken_or_local_content_changes_during_download() {
+        let f = Fixture::new();
+        let shader = local_shader(&f, b"// local");
+        let sidecar = project_record_path(&shader);
+        let before = fs::read(&sidecar).unwrap();
+        let plan = choose_shader(&f, kairos_editor_asset_library::ImportChoice::Replace);
+        let copy = f.project.join(plan.local_copies[&f.shader_guid].as_path());
+        fs::write(&copy, b"other").unwrap();
+        assert!(matches!(
+            execute_import(
+                &f.project,
+                &f.binding(),
+                &f.snapshot,
+                &plan,
+                &builtin_contracts(),
+                None
+            ),
+            Err(ImportFailure::PlanChanged(_))
+        ));
+        assert_eq!(fs::read(&copy).unwrap(), b"other");
+        fs::remove_file(&copy).unwrap();
+        let result = execute_import_reporting(
+            &f.project,
+            &f.binding(),
+            &f.snapshot,
+            &plan,
+            &builtin_contracts(),
+            None,
+            &mut |done, total| {
+                if done == total {
+                    fs::write(&shader, b"// edited").unwrap()
+                }
+            },
+        );
+        assert!(
+            matches!(result, Err(ImportFailure::PlanChanged(_))),
+            "{result:?}"
+        );
+        assert!(!copy.exists() && !project_record_path(&copy).exists());
+        assert_eq!(fs::read(&shader).unwrap(), b"// edited");
+        assert_eq!(fs::read(&sidecar).unwrap(), before);
+    }
+
     #[test]
     fn plan_and_execute_copy_closure_write_meta_provenance_and_survive_library_removal() {
         let fixture = Fixture::new();
@@ -878,12 +1100,16 @@ pub(crate) mod tests {
             assert_eq!(origin.entry, guid);
         }
         assert!(
-            !fixture.project.join(IMPORT_STAGING_DIR).exists() || {
-                fs::read_dir(fixture.project.join(IMPORT_STAGING_DIR))
-                    .unwrap()
-                    .next()
-                    .is_none()
-            }
+            !fixture
+                .project
+                .join("Library/asset_libraries/staging")
+                .exists()
+                || {
+                    fs::read_dir(fixture.project.join("Library/asset_libraries/staging"))
+                        .unwrap()
+                        .next()
+                        .is_none()
+                }
         );
 
         fs::remove_dir_all(&fixture.library).unwrap();
@@ -897,6 +1123,105 @@ pub(crate) mod tests {
         assert!(catalog.get(fixture.material_guid).is_some());
         assert!(catalog.get(fixture.shader_guid).is_some());
         assert!(catalog.get(fixture.texture_guid).is_some());
+    }
+
+    #[test]
+    fn import_rejects_incorrect_entry_digest_even_when_all_file_digests_match() {
+        let mut fixture = Fixture::new();
+        let contracts = builtin_contracts();
+        let other = fixture.snapshot.entry(fixture.shader_guid).unwrap().digest;
+        fixture
+            .snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.guid == fixture.material_guid)
+            .unwrap()
+            .digest = other;
+        let plan = plan_import_for_project(
+            &fixture.project,
+            &fixture.snapshot,
+            &[fixture.material_guid],
+            &ImportDestination::parse("res/env").unwrap(),
+            true,
+            &contracts,
+        )
+        .unwrap();
+        let result = execute_import(
+            &fixture.project,
+            &fixture.binding(),
+            &fixture.snapshot,
+            &plan,
+            &contracts,
+            None,
+        );
+        assert!(
+            matches!(&result, Err(ImportFailure::Failed(message))
+            if message.contains("EntryDigest")),
+            "{result:?}"
+        );
+        assert!(!fixture.project.join("res/env").exists());
+    }
+
+    #[test]
+    fn source_family_is_verified_before_any_member_is_installed() {
+        let project = tempfile::tempdir().unwrap();
+        let library = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../asset-libraries/harbor-kit")
+            .canonicalize()
+            .unwrap();
+        let contracts = builtin_contracts();
+        let snapshot =
+            scan::scan_local_library(project.path(), &library, None, &contracts).unwrap();
+        let binding = LibraryBinding::local(snapshot.manifest.id, &library);
+        let mesh = snapshot
+            .entries
+            .iter()
+            .find(|e| e.path.as_str() == "models/crate.mesh")
+            .unwrap();
+        let digest = mesh.source_family.unwrap();
+        let mut stale = snapshot.clone();
+        let wrong = format!("kairos.source-family-digest.v1:{}", "00".repeat(32))
+            .parse()
+            .unwrap();
+        stale
+            .source_families
+            .iter_mut()
+            .find(|f| f.digest == digest)
+            .unwrap()
+            .digest = wrong;
+        for entry in &mut stale.entries {
+            if entry.source_family == Some(digest) {
+                entry.source_family = Some(wrong);
+            }
+        }
+        let import = |snapshot: &LibrarySnapshot| {
+            let plan = plan_import_for_project(
+                project.path(),
+                snapshot,
+                &[mesh.guid],
+                &ImportDestination::parse("res").unwrap(),
+                true,
+                &contracts,
+            )
+            .unwrap();
+            assert!(plan.can_import(), "{:?}", plan.blockers);
+            execute_import(project.path(), &binding, snapshot, &plan, &contracts, None)
+        };
+        let result = import(&stale);
+        assert!(
+            matches!(&result, Err(ImportFailure::Failed(message))
+            if message.contains("source family")),
+            "{result:?}"
+        );
+        assert!(!project.path().join("res").exists());
+        import(&snapshot).unwrap();
+        assert!(project.path().join("res/models/crate.glb").is_file());
+        assert!(
+            AssetCatalog::load(project.path())
+                .unwrap()
+                .get(mesh.guid)
+                .is_some()
+        );
     }
 
     #[test]
@@ -999,29 +1324,139 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn importing_a_closure_preserves_a_concurrent_change_to_a_reused_dependency() {
+        let fixture = Fixture::new();
+        let root = &fixture.project;
+        let contracts = builtin_contracts();
+        let destination = ImportDestination::parse("res/env").unwrap();
+        let preview = |guid| {
+            plan_import_for_project(
+                root,
+                &fixture.snapshot,
+                &[guid],
+                &destination,
+                true,
+                &contracts,
+            )
+            .unwrap()
+        };
+        let shader = preview(fixture.shader_guid);
+        execute_import(
+            root,
+            &fixture.binding(),
+            &fixture.snapshot,
+            &shader,
+            &contracts,
+            None,
+        )
+        .unwrap();
+        let plan = preview(fixture.material_guid);
+        let sidecar = root.join("res/env/shaders/light.wgsl.meta");
+        let external =
+            provenance::without_library_provenance(&fs::read(&sidecar).unwrap()).unwrap();
+        let result = execute_import_reporting(
+            root,
+            &fixture.binding(),
+            &fixture.snapshot,
+            &plan,
+            &contracts,
+            None,
+            &mut |completed, total| {
+                if completed == total {
+                    fs::write(&sidecar, &external).unwrap();
+                }
+            },
+        );
+        assert_eq!(fs::read(&sidecar).unwrap(), external);
+        assert!(
+            matches!(result, Err(ImportFailure::PlanChanged(_))),
+            "{result:?}"
+        );
+        assert!(!root.join("res/env/materials/brick.mat").exists());
+        assert!(!root.join("res/env/textures/brick.png").exists());
+    }
+
+    #[test]
+    fn a_guid_added_elsewhere_while_downloading_requires_another_import_review() {
+        let fixture = Fixture::new();
+        let root = &fixture.project;
+        let contracts = builtin_contracts();
+        let plan = plan_import_for_project(
+            root,
+            &fixture.snapshot,
+            &[fixture.material_guid],
+            &ImportDestination::parse("res/env").unwrap(),
+            true,
+            &contracts,
+        )
+        .unwrap();
+        let result = execute_import_reporting(
+            root,
+            &fixture.binding(),
+            &fixture.snapshot,
+            &plan,
+            &contracts,
+            None,
+            &mut |completed, total| {
+                if completed == total {
+                    for name in ["light.wgsl", "light.wgsl.meta"] {
+                        fs::copy(
+                            fixture.library.join("content/shaders").join(name),
+                            root.join(name),
+                        )
+                        .unwrap();
+                    }
+                }
+            },
+        );
+        assert!(
+            matches!(result, Err(ImportFailure::PlanChanged(_))),
+            "{result:?}"
+        );
+        assert!(!root.join("res/env").exists());
+        assert!(root.join("light.wgsl").is_file());
+    }
+
+    #[test]
+    fn importing_one_entry_does_not_digest_an_unrelated_broken_local_definition() {
+        let fixture = Fixture::new();
+        let contracts = builtin_contracts();
+        let root = &fixture.project;
+        let source = fixture.library.join("content/materials/brick.mat");
+        fs::copy(&source, root.join("broken.mat")).unwrap();
+        let meta = fs::read_to_string(project_record_path(source))
+            .unwrap()
+            .replace("kairos_graphics::material::MaterialLoader", "WrongLoader");
+        fs::write(root.join("broken.mat.meta"), meta).unwrap();
+        let plan = plan_import_for_project(
+            root,
+            &fixture.snapshot,
+            &[fixture.shader_guid],
+            &ImportDestination::parse("res/env").unwrap(),
+            true,
+            &contracts,
+        )
+        .unwrap();
+        assert!(plan.can_import());
+        assert_eq!(plan.copy_entry_count(), 1);
+    }
+
+    #[test]
     fn a_failed_install_rolls_back_every_installed_file() {
         let fixture = Fixture::new();
-        let staging = fixture.project.join("Library/staging-test");
-        fs::create_dir_all(&staging).unwrap();
         fs::create_dir_all(fixture.project.join("res/env")).unwrap();
         fs::write(fixture.project.join("res/env/textures"), b"not a directory").unwrap();
-        let mut staged = Vec::new();
-        for (name, target) in [
-            ("a.mat", "res/env/materials/a.mat"),
-            ("b.wgsl", "res/env/shaders/b.wgsl"),
-            ("c.png", "res/env/textures/c.png"),
+        let mut batch = WriteBatch::new(&fixture.project).unwrap();
+        for target in [
+            "res/env/materials/a.mat",
+            "res/env/shaders/b.wgsl",
+            "res/env/textures/c.png",
         ] {
-            let file = staging.join(name);
-            fs::write(&file, name.as_bytes()).unwrap();
-            staged.push(StagedFile {
-                target: LibraryPath::parse(target).unwrap(),
-                staged: file,
-            });
+            batch
+                .stage(fixture.project.join(target), None, target.as_bytes())
+                .unwrap();
         }
-        let mut transaction = InstallTransaction::default();
-        let error = install_staged(&fixture.project, &staged, &mut transaction).unwrap_err();
-        assert!(error.contains("not a directory"), "{error}");
-        transaction.rollback().unwrap();
+        assert!(matches!(batch.commit(), Err(BatchError::Failed(_))));
         for relative in ["res/env/materials/a.mat", "res/env/shaders/b.wgsl"] {
             assert!(
                 !fixture.project.join(relative).exists(),

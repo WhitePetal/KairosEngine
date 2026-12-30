@@ -15,7 +15,9 @@
 //! creating one normal commit on the bound branch and pushing it without force.
 
 use std::env;
-use std::ffi::{OsStr, OsString};
+#[cfg(any(test, windows))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -201,6 +203,68 @@ pub(crate) fn cache_base(project_root: &Path) -> PathBuf {
     project_root.join(GIT_CACHE_DIR)
 }
 
+/// Git can silently downgrade a filtered fetch to a full fetch. ls-remote
+/// negotiates capabilities without requesting a pack. Check every refresh:
+/// the server configuration may have changed since the last successful bind.
+fn require_blob_filter(git: &GitCli, repo: &Path, url: &str) -> Result<(), GitSnapshotError> {
+    let output = git_command(git, repo)
+        .args([
+            "-c",
+            "protocol.version=2",
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=20",
+            "ls-remote",
+            "--",
+            url,
+            "HEAD",
+        ])
+        .env("GIT_TRACE_PACKET", "1")
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|error| GitSnapshotError::Unavailable(format!("cannot run Git: {error}")))?;
+    // Keep negotiation traces private. Do not forward them to diagnostics or logs.
+    if !output.status.success() {
+        return Err(GitSnapshotError::Unavailable(
+            "Cannot contact the Git library to check partial fetch support. Check the repository URL, access and network connection.".into(),
+        ));
+    }
+    if !advertises_filter(&String::from_utf8_lossy(&output.stderr)) {
+        return Err(GitSnapshotError::Unavailable(
+            "Git did not advertise the 'filter' capability. Fetch stopped to avoid downloading every asset. Use a Git server with partial clone support (uploadpack.allowFilter).".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn advertises_filter(trace: &str) -> bool {
+    trace.lines().any(|line| {
+        let Some((_, packet)) = line.split_once("packet:") else {
+            return false;
+        };
+        let Some((client, payload)) = packet.trim_start().split_once("< ") else {
+            return false;
+        };
+        if client.is_empty() || client.contains(char::is_whitespace) {
+            return false;
+        }
+        // v2 advertises fetch options. With a v0/v1 fallback the first
+        // advertised ref carries the options after a traced NUL separator.
+        let options = payload.strip_prefix("fetch=").or_else(|| {
+            let (first_ref, options) = payload.split_once(r"\0")?;
+            let (id, _) = first_ref.split_once(' ')?;
+            (matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then_some(options)
+        });
+        options.is_some_and(|options| {
+            options
+                .split_ascii_whitespace()
+                .any(|word| word == "filter")
+        })
+    })
+}
+
 /// Fetches the manifest and index for `url` at `reference` into `cache_dir`
 /// and returns the validated metadata snapshot. The index is not trusted
 /// verbatim: [`snapshot_from_index`] recomputes importability and closure facts.
@@ -241,11 +305,14 @@ pub(crate) fn fetch_snapshot_at(
         run_checked(init, "cannot initialise the Git Asset Library cache")?;
     }
 
+    require_blob_filter(git, &repo, url)?;
     configure_remote(git, &repo, url)?;
     let fetch_target = reference.unwrap_or("HEAD");
     let mut fetch = git_command(git, &repo);
     fetch
         .args([
+            "-c",
+            "protocol.version=2",
             "-c",
             "http.lowSpeedLimit=1000",
             "-c",
@@ -579,6 +646,39 @@ pub(crate) fn create_publish_commit(
         return Err(String::from("Git returned an empty publish commit id"));
     }
     Ok(commit)
+}
+
+/// Git can lose the server response after a successful push. Probe the
+/// exact branch without advancing the cache or downloading any blobs.
+pub(crate) fn published_tip(
+    root: &Path,
+    library: LibraryId,
+    branch: &str,
+    git: &GitCli,
+) -> Option<String> {
+    validate_git_reference(branch).ok()?;
+    let reference = format!("refs/heads/{branch}");
+    let output = git_command(git, &repo_dir(&cache_dir(root, library)))
+        .args([
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=20",
+            "ls-remote",
+            "--refs",
+            "origin",
+            &reference,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    text.lines().find_map(|line| {
+        let (id, name) = line.split_once('\t')?;
+        (name == reference && !id.is_empty()).then(|| id.to_owned())
+    })
 }
 
 /// Pushes a publish commit to the bound branch. This is never forced: a moved
@@ -1113,6 +1213,111 @@ mod tests {
         assert!(validate_git_reference("bad ref").is_err());
         assert!(validate_git_reference("main..other").is_err());
         assert!(validate_git_reference("refs/heads/main.lock").is_err());
+    }
+
+    #[test]
+    fn filter_capability_requires_an_exact_incoming_fetch_option() {
+        assert!(advertises_filter(
+            "pkt-line.c:85 packet: ls-remote< fetch=shallow filter wait-for-done"
+        ));
+        assert!(advertises_filter(&format!(
+            r"packet: git< {} HEAD\0multi_ack filter",
+            "1".repeat(40)
+        )));
+        for text in [
+            "packet: ls-remote> fetch=shallow filter",
+            "packet: ls-remote< fetch=shallow filter-other",
+            "packet: ls-remote< agent=filter",
+            "packet: ls-remote< 1111 refs/heads/filter",
+            "packet: ls-remote< fetch=shallow",
+            "cannot connect",
+        ] {
+            assert!(!advertises_filter(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_binding_and_refresh_refuse_unfiltered_transfers_before_downloading_any_assets() {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        let git = test_git().unwrap();
+        let contracts = builtin_contracts();
+        let remote = fixture.remote.to_string_lossy().replace('\\', "/");
+        let url = format!("file:///{}", remote.trim_start_matches('/'));
+        let cache = cache_dir(&fixture.project, fixture.id);
+        let repo = repo_dir(&cache);
+        let objects = || {
+            if !repo.join("HEAD").exists() {
+                return String::new();
+            }
+            git_dir_ok(
+                &repo,
+                &[
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--batch-check=%(objectname)",
+                ],
+            )
+        };
+        let fetch = || {
+            fetch_snapshot_at(
+                &cache,
+                Some(fixture.id),
+                &url,
+                Some("main"),
+                &contracts,
+                &git,
+            )
+        };
+        git_in_ok(
+            &fixture.remote,
+            &["config", "uploadpack.allowFilter", "false"],
+        );
+        let rejected = fetch();
+        assert!(
+            objects().is_empty(),
+            "even the initial bind downloaded objects before confirming filter support"
+        );
+        assert!(
+            matches!(rejected, Err(GitSnapshotError::Unavailable(reason)) if reason.contains("filter"))
+        );
+        assert!(!cache.join(SNAPSHOT_CACHE_FILE).exists());
+
+        git_in_ok(
+            &fixture.remote,
+            &["config", "uploadpack.allowFilter", "true"],
+        );
+        let previous = fetch().unwrap();
+        let before = objects();
+        assert!(!before.is_empty());
+        assert!(!before.lines().any(|hash| hash == fixture.secret_blob));
+        git_in_ok(
+            &fixture.remote,
+            &["config", "uploadpack.allowFilter", "false"],
+        );
+        fs::write(
+            fixture.remote.join("assets/models/not-fetched.bin"),
+            vec![7; 1024],
+        )
+        .unwrap();
+        fixture.rewrite_index();
+        fixture.commit_all("server configuration changed");
+        let rejected = fetch();
+        assert_eq!(
+            objects(),
+            before,
+            "a refused refresh must leave the Git object store unchanged"
+        );
+        assert!(
+            matches!(rejected, Err(GitSnapshotError::Unavailable(reason)) if reason.contains("filter"))
+        );
+        assert_eq!(
+            load_cached_snapshot(&cache, fixture.id, &contracts)
+                .unwrap()
+                .revision,
+            previous.revision
+        );
     }
 
     #[test]

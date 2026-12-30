@@ -3077,6 +3077,7 @@ dependencies = [
  "egui_extras",
  "epaint",
  "image",
+ "kairos_ecs",
  "kairos_editor_asset_library",
  "kairos_editor_component",
  "kairos_editor_core",
