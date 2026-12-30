@@ -17,9 +17,8 @@
 //! Panels never mutate state: they read [`Frame`] and push [`Action`]s into
 //! [`UiOut`]. The app drains that buffer after the last UI pass and applies the
 //! actions through `kairos_editor_core::reduce` -- the only writer of the state
-//! tree. Closing a tab goes through the same path: the dock removes the tab,
-//! the viewer emits `LayoutAction::ClosePanel`, and the reducer closes the
-//! layout (the next `PanelHost::sync` then drops the instance).
+//! tree. The viewer defers removal until the reducer accepts
+//! `LayoutAction::CloseInstance` and the host reconciles the dock.
 //!
 //! # Pieces
 //!
@@ -112,6 +111,12 @@ pub trait Panel: PanelRegister {
 
     /// Draw the panel body. Only the active tab of a leaf is drawn.
     fn ui(&mut self, ui: &mut Ui, frame: &Frame, out: &mut UiOut);
+
+    /// Optional controls at the end of the active tab bar.
+    fn bar_width(&self) -> f32 {
+        0.
+    }
+    fn bar_ui(&mut self, _ui: &mut Ui, _frame: &Frame, _out: &mut UiOut) {}
 
     /// Extra context-menu entries for this panel (drawn by the dock). Keep this
     /// side-effect free as well: push actions into `out`.
@@ -206,7 +211,7 @@ pub trait Panel: PanelRegister {
         true
     }
 
-    /// Close veto, called before the viewer emits `LayoutAction::ClosePanel`.
+    /// Close veto, called before the viewer emits `LayoutAction::CloseInstance`.
     ///
     /// Returning `false` keeps the panel open (the view should then explain why
     /// through normal UI/state, not by blocking the reducer). The panel may push

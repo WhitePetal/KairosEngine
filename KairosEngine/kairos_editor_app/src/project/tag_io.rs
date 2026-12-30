@@ -10,7 +10,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kairos_editor_core::project::{FileTags, RelPath, TagPath};
+use kairos_editor_core::project::{FileTags, RelPath, TagPath, references::AssetKey};
 use kairos_engine::asset::meta::{AssetMetaMinimal, META_FORMAT_VERSION};
 use ron::value::RawValue;
 use serde::{Deserialize, Serialize};
@@ -123,10 +123,50 @@ pub(crate) fn write_tags(
     tag: &TagPath,
     attach: bool,
 ) -> (Vec<FileTags>, Option<String>) {
+    write_checked(root, files, tag, attach, &ExpectedAssets::new())
+}
+
+pub(super) type ExpectedAssets = std::collections::BTreeMap<RelPath, Option<AssetKey>>;
+
+/// Re-check identity in the exact document we are about to merge. Do not
+/// recreate the sidecar of a deleted asset or tag the replacement at its path.
+pub(super) fn write_checked(
+    root: &Path,
+    files: &[RelPath],
+    tag: &TagPath,
+    attach: bool,
+    expected: &ExpectedAssets,
+) -> (Vec<FileTags>, Option<String>) {
     let mut updates = Vec::new();
     for file in files {
         let path = meta_path(root, file);
-        let (mut document, existed) = match fs::read(&path) {
+        let old = fs::read(&path);
+        if let Some(key) = expected.get(file) {
+            let identity = match &old {
+                Ok(bytes) => AssetMetaMinimal::deserialize(bytes)
+                    .map(|meta| {
+                        meta.project.and_then(|r| r.asset).map(|asset| AssetKey {
+                            guid: asset.guid,
+                            kind: asset.asset_type.as_str().into(),
+                        })
+                    })
+                    .ok(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                Err(_) => None,
+            };
+            if identity.as_ref() != Some(key)
+                || !root.join(file.as_str()).is_file()
+                || path.is_symlink()
+            {
+                return (
+                    updates,
+                    Some(format!(
+                        "{file}: asset changed, refresh before editing tags"
+                    )),
+                );
+            }
+        }
+        let (mut document, existed) = match old {
             Ok(bytes) => match parse_document(&bytes, file) {
                 Ok(document) => (document, true),
                 Err(error) => return (updates, Some(error)),

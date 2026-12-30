@@ -87,6 +87,8 @@ impl Watcher {
                     }
                 }
                 Err(errors) => {
+                    // Events may have been lost. Request an unfiltered rebuild.
+                    let _ = sender.send(Vec::new());
                     for error in errors {
                         kairos_log::warn!(target: "kairos_editor", "project watcher: {error}");
                     }

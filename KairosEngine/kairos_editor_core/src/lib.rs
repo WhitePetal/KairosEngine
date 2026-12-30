@@ -41,6 +41,7 @@ pub mod asset_libraries;
 pub mod effect;
 pub mod external_launchers;
 pub mod game;
+pub mod inspector;
 pub mod panel;
 pub mod project;
 pub mod reduce;

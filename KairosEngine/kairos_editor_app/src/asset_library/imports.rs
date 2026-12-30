@@ -52,7 +52,7 @@ pub(crate) fn load_imported_locations(root: &Path) -> Vec<ImportedAssetLocation>
 }
 
 /// Use the persisted source GUID for both boot and incremental projections.
-pub(super) fn imported_location(
+pub(crate) fn imported_location(
     path: &LibraryPath,
     origin: &LibraryProvenance,
 ) -> Option<ImportedAssetLocation> {

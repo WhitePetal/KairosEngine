@@ -7,34 +7,32 @@
 use crate::{EditorState, Effect, LayoutAction, LayoutEffect};
 
 pub(super) fn reduce(state: &mut EditorState, action: LayoutAction) -> Vec<Effect> {
-    match action {
-        // Opening always asks the app for a placement; the app never invents a
-        // tab for an open panel. Toggle keeps its historical "open docked"
-        // behavior by using the Focus effect.
-        LayoutAction::TogglePanel { panel } => {
-            let opening = !state.layout.is_open(panel);
-            state.layout.toggle(panel);
-            if opening {
-                vec![Effect::Layout(LayoutEffect::FocusPanel { panel })]
-            } else {
-                Vec::new()
-            }
+    let layout = &mut state.layout;
+    let effect = match action {
+        LayoutAction::TogglePanel { panel } if !layout.is_open(panel) => LayoutEffect::FocusPanel {
+            id: layout.open(panel),
+        },
+        LayoutAction::FocusPanel { panel } => LayoutEffect::FocusPanel {
+            id: layout.open(panel),
+        },
+        LayoutAction::ShowPanel { panel } => LayoutEffect::ShowPanel {
+            id: layout.open(panel),
+        },
+        LayoutAction::NewInspector => LayoutEffect::ShowPanel {
+            id: layout.create(crate::PanelId::INSPECTOR),
+        },
+        LayoutAction::FocusInstance { id } if layout.contains(id) => {
+            LayoutEffect::FocusPanel { id }
         }
-        LayoutAction::ShowPanel { panel } => {
-            state.layout.open(panel);
-            vec![Effect::Layout(LayoutEffect::ShowPanel { panel })]
+        LayoutAction::FocusInstance { .. } => return vec![],
+        LayoutAction::CloseInstance { id } => {
+            layout.close_instance(id);
+            return vec![];
         }
-        LayoutAction::ClosePanel { panel } => {
-            state.layout.close(panel);
-            Vec::new()
+        LayoutAction::ClosePanel { panel } | LayoutAction::TogglePanel { panel } => {
+            layout.close(panel);
+            return vec![];
         }
-        LayoutAction::FocusPanel { panel } => {
-            // Focus is instance-keyed (`LayoutState::set_focus`): the app mirrors
-            // the dock's focused instance into the state after every committed UI
-            // pass. The effect carries the kind to the app, which resolves it to
-            // the live instance and focuses its dock tab.
-            state.layout.open(panel);
-            vec![Effect::Layout(LayoutEffect::FocusPanel { panel })]
-        }
-    }
+    };
+    vec![Effect::Layout(effect)]
 }

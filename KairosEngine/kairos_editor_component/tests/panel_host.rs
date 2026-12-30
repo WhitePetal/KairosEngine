@@ -421,3 +421,245 @@ fn the_ask_chooser_is_reachable_from_outside_the_crate() {
 }
 
 use kairos_engine as _;
+
+#[test]
+fn close_intent_is_deferred_and_does_not_remove_another_inspector() {
+    use kairos_editor_core::{Action, LayoutAction, reduce};
+    use kairos_editor_docking::viewer::CloseResponse;
+    struct Empty;
+    impl HostView for Empty {}
+    let mut state = EditorState::new();
+    let first = state.layout.open(panels::INSPECTOR);
+    reduce(&mut state, Action::Layout(LayoutAction::NewInspector));
+    let second = state.layout.instances().find(|id| *id != first).unwrap();
+    let mut host = default_host();
+    let ctx = Context::default();
+    host.sync(&state.layout, &ctx);
+    let styles = SharedStyles::default();
+    let mut out = UiOut::new();
+    let frame = Frame::new(&state, &Empty, &styles);
+    assert_eq!(
+        host.viewer(&mut out, frame).on_close(second),
+        CloseResponse::Ignore
+    );
+    assert_eq!(host.ids().count(), 2);
+    assert_eq!(
+        out.as_slice(),
+        &[Action::Layout(LayoutAction::CloseInstance { id: second })]
+    );
+    reduce(&mut state, out.take().pop().unwrap());
+    host.sync(&state.layout, &ctx);
+    assert_eq!(host.ids().collect::<Vec<_>>(), vec![first]);
+}
+
+#[test]
+fn two_docked_inspectors_lock_only_the_clicked_selection() {
+    use egui::{Event, Modifiers, PointerButton, Shape};
+    use kairos_editor_core::{
+        Action, LayoutAction, ProjectAction,
+        project::{
+            NodeKind, RelPath, ScanEntry, ScanReason, SelectMode,
+            references::{AssetKey, FileFacts},
+        },
+        reduce,
+    };
+    use kairos_editor_docking::{
+        docker::{DockState, Docker},
+        split::Fraction,
+        tree::NodeIndex,
+    };
+    struct Empty;
+    impl HostView for Empty {}
+    let ctx = Context::default();
+    let mut host = default_host();
+    let mut state = EditorState::new();
+    let first = state.layout.open(panels::INSPECTOR);
+    reduce(&mut state, Action::Layout(LayoutAction::NewInspector));
+    let second = state.layout.instances().find(|id| *id != first).unwrap();
+    let mut dock = DockState::new();
+    dock.append_tab(first);
+    dock.main_surface_mut()
+        .split_right(NodeIndex::root(), Fraction::new(0.5), vec![second]);
+    host.sync(&state.layout, &ctx);
+    let styles = SharedStyles::default();
+    let a = RelPath::parse("a.mat").unwrap();
+    let b = RelPath::parse("b.png").unwrap();
+    let dir = RelPath::parse("folder").unwrap();
+    let entries = [
+        (&a, NodeKind::File),
+        (&b, NodeKind::File),
+        (&dir, NodeKind::Folder),
+    ]
+    .into_iter()
+    .map(|(path, kind)| ScanEntry {
+        path: path.clone(),
+        kind,
+    })
+    .collect();
+    reduce(
+        &mut state,
+        Action::Project(ProjectAction::ScanRequested {
+            reason: ScanReason::Startup,
+            focus: None,
+        }),
+    );
+    reduce(
+        &mut state,
+        Action::Project(ProjectAction::Scanned {
+            generation: 1,
+            elapsed_ms: 0,
+            truncated: false,
+            library_nodes: 0,
+            errors: vec![],
+            entries,
+        }),
+    );
+    let asset = |kind: &str| AssetKey {
+        guid: kairos_editor_asset_library::AssetGuid::new(),
+        kind: kind.to_owned(),
+    };
+    let texture = asset("texture");
+    reduce(
+        &mut state,
+        Action::Project(ProjectAction::RecordsLoaded {
+            generation: 1,
+            result: Ok(vec![
+                (
+                    a.clone(),
+                    FileFacts {
+                        asset: Some(asset("material")),
+                        dependencies: [texture.clone()].into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    b.clone(),
+                    FileFacts {
+                        asset: Some(texture),
+                        ..Default::default()
+                    },
+                ),
+                (dir.clone(), FileFacts::default()),
+            ]),
+        }),
+    );
+    state.project.tags.ready = true;
+    let select = |paths| {
+        Action::Project(ProjectAction::SelectContent {
+            paths,
+            mode: SelectMode::Replace,
+        })
+    };
+    reduce(&mut state, select(vec![a.clone()]));
+    let mut draw = |state: &mut EditorState, events: Vec<Event>| {
+        let mut out = UiOut::new();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(620., 430.))),
+            events,
+            ..Default::default()
+        };
+        let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
+            let frame = Frame::new(state, &Empty, &styles);
+            Docker::new("test", &mut dock).show(ui, &mut host.viewer(&mut out, frame));
+        });
+        for action in out.take() {
+            reduce(state, action);
+        }
+        fn walk(shape: &Shape, runs: &mut Vec<(String, Pos2)>) {
+            match shape {
+                Shape::Text(t) => runs.push((
+                    t.galley.text().to_owned(),
+                    Rect::from_min_size(t.pos, t.galley.size()).center(),
+                )),
+                Shape::Vec(parts) => parts.iter().for_each(|p| walk(p, runs)),
+                _ => {}
+            }
+        }
+        let mut runs = vec![];
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut runs);
+        }
+        runs
+    };
+    draw(&mut state, vec![]);
+    draw(&mut state, vec![]);
+    let lock = |id| {
+        ctx.read_response(egui::Id::unique(("inspector-lock", id)))
+            .unwrap()
+            .rect
+    };
+    let pos = lock(first).center();
+    assert!(pos.x < 310. && lock(second).center().x > 310.);
+    let click = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    draw(&mut state, vec![Event::PointerMoved(pos), click(pos, true)]);
+    draw(&mut state, vec![click(pos, false)]);
+    assert!(state.inspector.locked(first));
+    assert!(!state.inspector.locked(second));
+    let runs = draw(&mut state, vec![]);
+    let pos = runs
+        .iter()
+        .find(|(label, pos)| label == "b (Texture)" && pos.x < 310.)
+        .unwrap()
+        .1;
+    let selection = state.project.view.selection.clone();
+    draw(&mut state, vec![Event::PointerMoved(pos), click(pos, true)]);
+    draw(&mut state, vec![click(pos, false)]);
+    assert_eq!(
+        state.inspector.reveal.as_ref().map(|(_, path)| path),
+        Some(&b)
+    );
+    assert_eq!(state.project.view.selection, selection);
+    assert!(state.inspector.locked(first));
+    assert!(!egui::Popup::is_any_open(&ctx));
+
+    // Referenced By has a passive lock glyph. The full row still reveals
+    // its source without changing either Inspector or opening a picker.
+    reduce(&mut state, select(vec![b.clone()]));
+    let runs = draw(&mut state, vec![]);
+    let pos = runs
+        .iter()
+        .find(|(label, pos)| label == "a (Material)" && pos.x > 310.)
+        .unwrap()
+        .1;
+    let selection = state.project.view.selection.clone();
+    draw(&mut state, vec![Event::PointerMoved(pos), click(pos, true)]);
+    draw(&mut state, vec![click(pos, false)]);
+    assert_eq!(
+        state.inspector.reveal.as_ref().map(|(_, path)| path),
+        Some(&a)
+    );
+    assert_eq!(state.project.view.selection, selection);
+    assert!(!state.inspector.locked(second));
+    assert!(!egui::Popup::is_any_open(&ctx));
+
+    reduce(&mut state, select(vec![b, dir]));
+    let runs = draw(&mut state, vec![]);
+    assert!(
+        runs.iter()
+            .any(|(label, pos)| label == "a.mat" && pos.x < 310.),
+        "{runs:?}"
+    );
+    assert!(
+        runs.iter()
+            .any(|(label, pos)| label == "2 selected" && pos.x > 310.),
+        "{runs:?}"
+    );
+    assert_eq!(runs.iter().filter(|(label, _)| label == "Tags").count(), 2);
+    let pos = runs
+        .iter()
+        .find(|(label, pos)| label == "Tags" && pos.x > 310.)
+        .unwrap()
+        .1;
+    draw(&mut state, vec![Event::PointerMoved(pos), click(pos, true)]);
+    draw(&mut state, vec![click(pos, false)]);
+    let runs = draw(&mut state, vec![]);
+    assert!(
+        runs.iter().any(|(name, _)| name == "Create Tag…"),
+        "{runs:?}"
+    );
+}

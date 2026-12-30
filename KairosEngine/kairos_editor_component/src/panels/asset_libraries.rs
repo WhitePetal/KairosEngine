@@ -2888,11 +2888,81 @@ mod tests {
         let (mut state, library) = state_with_library();
         let entry = kairos_editor_asset_library::AssetGuid::new();
         let path = "res/brick.mat";
-        state
-            .project
-            .view
-            .selection
-            .insert(RelPath::parse(path).unwrap());
+        use kairos_editor_core::project::{
+            NodeKind, ScanEntry, ScanReason, SelectMode,
+            references::{AssetKey, FileFacts},
+        };
+        use kairos_editor_core::{ProjectAction, inspector::InspectorAction, reduce};
+        let id = state.layout.open(crate::panels::INSPECTOR);
+        let picked = RelPath::parse(path).unwrap();
+        let dir = RelPath::parse("res").unwrap();
+        reduce(
+            &mut state,
+            Action::Project(ProjectAction::ScanRequested {
+                reason: ScanReason::Startup,
+                focus: None,
+            }),
+        );
+        let generation = state.project.scan.generation;
+        reduce(
+            &mut state,
+            Action::Project(ProjectAction::Scanned {
+                generation,
+                entries: vec![
+                    ScanEntry {
+                        path: dir.clone(),
+                        kind: NodeKind::Folder,
+                    },
+                    ScanEntry {
+                        path: picked.clone(),
+                        kind: NodeKind::File,
+                    },
+                ],
+                elapsed_ms: 0,
+                truncated: false,
+                library_nodes: 0,
+                errors: vec![],
+            }),
+        );
+        reduce(
+            &mut state,
+            Action::Project(ProjectAction::RecordsLoaded {
+                generation,
+                result: Ok(vec![
+                    (dir, FileFacts::default()),
+                    (
+                        picked.clone(),
+                        FileFacts {
+                            asset: Some(AssetKey {
+                                guid: entry,
+                                kind: "material".into(),
+                            }),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+            }),
+        );
+        reduce(
+            &mut state,
+            Action::Project(ProjectAction::Select {
+                paths: vec![picked],
+                mode: SelectMode::Replace,
+            }),
+        );
+        let binding = state.inspector.binding(id, &state.project);
+        reduce(
+            &mut state,
+            Action::Inspector(InspectorAction::ToggleLock(binding)),
+        );
+        reduce(
+            &mut state,
+            Action::Project(ProjectAction::Select {
+                paths: vec![],
+                mode: SelectMode::Replace,
+            }),
+        );
+        assert!(state.inspector.locked(id));
         state
             .asset_libraries
             .imported_assets
@@ -2905,15 +2975,16 @@ mod tests {
         let ctx = Context::default();
         let styles = SharedStyles::default();
         let mut out = UiOut::new();
+        let mut panel = InspectorPanel::default();
         let mut draw = |state: &EditorState, events: Vec<Event>| {
-            let frame = Frame::new(state, &NoHost, &styles);
+            let frame = Frame::new(state, &NoHost, &styles).for_instance(id);
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 600.))),
                 events,
                 ..Default::default()
             };
             let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
-                InspectorPanel.ui(ui, &frame, &mut out)
+                panel.ui(ui, &frame, &mut out)
             });
             (text_rects(&output), out.take())
         };

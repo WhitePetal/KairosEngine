@@ -18,6 +18,7 @@
 
 pub(crate) mod fs;
 pub(crate) mod ignore;
+mod references;
 pub(crate) mod scanner;
 pub(crate) mod tag_io;
 pub(crate) mod thumbnail;
@@ -79,6 +80,7 @@ pub(crate) struct ProjectService {
     mode: Mode,
     watcher: Option<watcher::Watcher>,
     scan: Option<ScanJob>,
+    records: Option<references::Job>,
     tag_load: Option<TagLoadJob>,
     tag_write: Option<TagWriteJob>,
     /// Deletes in flight, oldest first.
@@ -149,6 +151,7 @@ impl ProjectService {
             mode: Mode::Background,
             watcher,
             scan: None,
+            records: None,
             tag_load: None,
             tag_write: None,
             trash: Vec::new(),
@@ -171,6 +174,7 @@ impl ProjectService {
             mode: Mode::Inline,
             watcher: None,
             scan: None,
+            records: None,
             tag_load: None,
             tag_write: None,
             trash: Vec::new(),
@@ -208,6 +212,12 @@ impl ProjectService {
             }
         }
 
+        if let Some(job) = self.records.take() {
+            match job.poll() {
+                Ok(action) => actions.push(action),
+                Err(pending) => self.records = Some(pending),
+            }
+        }
         if let Some(job) = self.tag_load.take() {
             match job.result.try_recv() {
                 Ok((files, errors)) => actions.push(Action::Project(ProjectAction::TagsLoaded {
@@ -271,6 +281,9 @@ impl ProjectService {
                 .filter_map(|path| path.as_str().strip_suffix(".meta"))
                 .filter_map(|path| RelPath::parse(path).ok())
                 .collect::<Vec<_>>();
+            actions.push(Action::Project(ProjectAction::RecordsChanged(
+                changed.clone(),
+            )));
             changed_paths = changed;
             actions.push(Action::Project(ProjectAction::ScanRequested {
                 reason: ScanReason::ExternalChange,
@@ -296,11 +309,29 @@ impl ProjectService {
     /// keeps the request → effect → completion protocol testable without timing.
     pub(crate) fn execute(&mut self, effect: ProjectEffect, _now: Instant) -> Vec<Action> {
         match effect {
+            ProjectEffect::LoadRecords {
+                root,
+                generation,
+                paths,
+            } => {
+                #[cfg(test)]
+                if self.mode == Mode::Inline {
+                    return vec![references::inline(&root, generation, paths)];
+                }
+                match references::Job::start(root, generation, paths) {
+                    Ok(job) => {
+                        self.records = Some(job);
+                        vec![]
+                    }
+                    Err(action) => vec![action],
+                }
+            }
             ProjectEffect::Scan {
                 root,
                 policy,
                 generation,
             } => {
+                self.records = None;
                 // A newer request supersedes the old walk: let it stop early.
                 if let Some(previous) = self.scan.take() {
                     previous.cancel.store(true, Ordering::Relaxed);
@@ -401,11 +432,12 @@ impl ProjectService {
             } => self.execute_tag_load(root, generation, files),
             ProjectEffect::WriteTags {
                 root,
+                expected,
                 generation,
                 files,
                 tag,
                 attach,
-            } => self.execute_tag_write(root, generation, files, tag, attach),
+            } => self.execute_tag_write(root, generation, files, tag, attach, expected),
             // The drag-out is started by the app's EffectExecutor, which owns
             // the window handle the OS drag session needs; this service is
             // never handed it.
@@ -462,11 +494,13 @@ impl ProjectService {
         files: Vec<RelPath>,
         tag: TagPath,
         attach: bool,
+        expected: tag_io::ExpectedAssets,
     ) -> Vec<Action> {
         match self.mode {
             #[cfg(test)]
             Mode::Inline => {
-                let (updates, error) = tag_io::write_tags(&root, &files, &tag, attach);
+                let (updates, error) =
+                    tag_io::write_checked(&root, &files, &tag, attach, &expected);
                 vec![Action::Project(ProjectAction::TagWriteCompleted {
                     generation,
                     updates,
@@ -478,7 +512,8 @@ impl ProjectService {
                 let spawned = std::thread::Builder::new()
                     .name(String::from("project-tag-write"))
                     .spawn(move || {
-                        let (updates, error) = tag_io::write_tags(&root, &files, &tag, attach);
+                        let (updates, error) =
+                            tag_io::write_checked(&root, &files, &tag, attach, &expected);
                         let _ = sender.send((updates, error));
                     });
                 match spawned {
@@ -606,6 +641,7 @@ mod tag_service_tests {
             ProjectEffect::WriteTags {
                 root,
                 generation: 10,
+                expected: Default::default(),
                 files: vec![path],
                 tag: TagPath::parse("CombatSystem/Cooldown").unwrap(),
                 attach: true,

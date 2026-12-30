@@ -1,0 +1,42 @@
+# Editor layout written by Kairos. Delete this file to reset the layout.
+version = 1
+focus = "project"
+
+[[main.nodes]]
+kind = "horizontal"
+fraction = 0.78
+
+[[main.nodes]]
+kind = "vertical"
+fraction = 0.3972585
+
+[[main.nodes]]
+kind = "horizontal"
+fraction = 0.23395722
+
+[[main.nodes]]
+kind = "leaf"
+tabs = ["hierarchy"]
+
+[[main.nodes]]
+kind = "leaf"
+tabs = [
+    "scene",
+    "game",
+]
+active = 1
+
+[[main.nodes]]
+kind = "leaf"
+tabs = [
+    "project",
+    "console",
+    "profiler",
+]
+
+[[main.nodes]]
+kind = "leaf"
+tabs = ["inspector"]
+
+[panels.project]
+tree_split = 0.28

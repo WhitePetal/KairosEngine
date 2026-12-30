@@ -29,7 +29,6 @@ pub struct PanelHost {
     /// input for panels (`EditorInfo` today).
     context: PanelContext,
     instances: BTreeMap<PanelInstanceId, Box<dyn Panel>>,
-    next_serial: u32,
 }
 
 impl PanelHost {
@@ -38,7 +37,6 @@ impl PanelHost {
             catalog,
             context,
             instances: BTreeMap::new(),
-            next_serial: 0,
         }
     }
 
@@ -51,29 +49,20 @@ impl PanelHost {
     /// [`Panel::init`] hook here, with the egui context they will draw into, so
     /// a panel can load its own UI resources on open.
     pub fn sync(&mut self, layout: &LayoutState, ctx: &egui::Context) {
-        self.instances.retain(|id, _| layout.is_open(id.kind));
-
-        // A copy, so the loop does not hold a borrow of `self` while instances
-        // are inserted.
-        let catalog = self.catalog;
-        for kind in catalog.kinds() {
-            if !layout.is_open(kind) {
+        self.instances.retain(|id, _| layout.contains(*id));
+        for id in layout.instances() {
+            if self.instances.contains_key(&id) {
                 continue;
             }
-            if self.instances.keys().any(|id| id.kind == kind) {
-                continue;
-            }
-            let Some(mut panel) = catalog.create(kind, &self.context) else {
+            let kind = id.kind;
+            let Some(mut panel) = self.catalog.create(kind, &self.context) else {
                 continue;
             };
-            debug_assert_eq!(
-                panel.kind(),
-                kind,
-                "a panel definition builds a panel of another kind"
-            );
+            debug_assert_eq!(panel.kind(), kind);
             panel.init(ctx);
-            let id = PanelInstanceId::new(kind, self.next_serial);
-            self.next_serial = self.next_serial.wrapping_add(1);
+            if let Some(skin) = self.page(kind) {
+                panel.replace_skin(skin.into_any());
+            }
             self.instances.insert(id, panel);
         }
     }
@@ -121,8 +110,10 @@ impl PanelHost {
         impl HostView for NoHost {}
 
         let frame = Frame::new(state, &NoHost, shared_styles);
+        let mut seen = std::collections::BTreeSet::new();
         self.instances
             .values()
+            .filter(|panel| seen.insert(panel.kind()))
             .filter_map(|panel| panel.skin_meta(&frame))
             .collect()
     }
@@ -170,10 +161,22 @@ impl PanelHost {
     /// Replace one live panel's skin with the page's whole typed copy.
     /// `false` when the panel is not open or the type does not match.
     pub fn replace_skin(&mut self, panel: PanelId, skin: Box<dyn std::any::Any>) -> bool {
-        self.instances
+        let mut matching = self
+            .instances
             .values_mut()
-            .find(|instance| instance.kind() == panel)
-            .is_some_and(|instance| instance.replace_skin(skin))
+            .filter(|instance| instance.kind() == panel);
+        let Some(first) = matching.next() else {
+            return false;
+        };
+        if !first.replace_skin(skin) {
+            return false;
+        }
+        for instance in matching {
+            if let Some(value) = first.skin_value() {
+                instance.replace_skin(value.clone_blob().into_any());
+            }
+        }
+        true
     }
 
     /// Replace one live panel's skin with its code defaults. `false` when the
@@ -181,8 +184,10 @@ impl PanelHost {
     pub fn reset_skin(&mut self, panel: PanelId, ctx: &egui::Context) -> bool {
         self.instances
             .values_mut()
-            .find(|instance| instance.kind() == panel)
-            .is_some_and(|instance| instance.reset_skin(ctx))
+            .filter(|instance| instance.kind() == panel)
+            .fold(false, |changed, instance| {
+                instance.reset_skin(ctx) || changed
+            })
     }
 
     /// Persist one live panel's skin to its RON file.

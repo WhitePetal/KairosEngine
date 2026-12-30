@@ -184,6 +184,10 @@ impl AssetTypeContract for SimpleContract {
         (self.loader_kind)(meta_bytes)
     }
 
+    fn needs_dependency_value(&self) -> bool {
+        false
+    }
+
     fn dependencies(
         &self,
         _value_bytes: &[u8],
@@ -302,5 +306,69 @@ mod tests {
             contract.definition(meta.as_bytes()).unwrap(),
             contract.definition(changed.as_bytes()).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod texture_baseline {
+    use super::*;
+    use kairos_engine::asset::meta::AssetAction;
+    use kairos_engine::graphics::texture::TextureSettings;
+
+    const SIDE: &[u8] = include_bytes!("../../../res/textures/demo_floor.png.meta");
+
+    #[test]
+    fn legacy_texture_definition_digest_and_product() {
+        let registry = builtin_contracts();
+        let contract = registry.get(&AssetTypeId::new("texture")).unwrap();
+        let source = include_bytes!("../../../res/textures/demo_floor.png");
+        let definition = contract.definition(SIDE).unwrap();
+        let digest = entry_digest(
+            contract.as_ref(),
+            source,
+            SIDE,
+            FileDigest::from_bytes(source),
+        )
+        .unwrap();
+        let meta = AssetMeta::<TextureAssetLoader, ()>::deserialize(SIDE).unwrap();
+        let AssetAction::Load { settings, .. } = meta.asset else {
+            panic!()
+        };
+        let (resolved, chain) = TextureSettings::convert_source(source, &settings).unwrap();
+        let product = TextureSettings::serialize_pixel_datas(&chain);
+        assert_eq!(
+            (resolved.width, resolved.height, chain.len(), product.len()),
+            (1024, 1024, 11, 5592404)
+        );
+        let restored =
+            TextureSettings::deserialize_pixel_datas(&product, 1024, 1024, 10., settings.format)
+                .unwrap();
+        assert_eq!(TextureSettings::serialize_pixel_datas(&restored), product);
+        assert_eq!(definition, br#"Load(loader:"kairos_graphics::texture::TextureAssetLoader",settings:(width:1024,height:1024,format:Rgba8Unorm,sampler:(filter_mode:Linear,address_mode_u:Repeat,address_mode_v:Repeat,address_mode_w:Repeat,mipmap:Some((filter:Linear,anisotropy_clamp:4,lod_min_clamp:0.0,lod_max_clamp:10.0)),compare:None,border_color:None)))"#);
+        assert_eq!(
+            digest.to_string(),
+            "kairos.entry-digest.v1:cd6949a459a21f2e4b063c633542bb540d8ffc87acc55f738e1e211717f0e4df"
+        );
+        assert_eq!(
+            blake3::hash(&product).to_hex().as_str(),
+            "41d064a2d2bae24b6464e6352b2d68e5da9b063bcc548bbe913fa9c79bc60167"
+        );
+    }
+
+    #[test]
+    fn legacy_one_zero_axis_and_high_precision_gradient() {
+        use image::{ImageBuffer, ImageFormat, Luma};
+        let gradient = ImageBuffer::from_fn(37, 13, |x, y| Luma([((x + 37 * y) * 127) as u16]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        gradient.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        let mut settings = TextureSettings::default();
+        settings.height = 9;
+        let (resolved, chain) =
+            TextureSettings::convert_source(bytes.get_ref(), &settings).unwrap();
+        assert_eq!((resolved.width, resolved.height), (37, 9));
+        assert_eq!(chain[0].byte_len(), 37 * 9 * 4);
+        let registry = builtin_contracts();
+        let contract = registry.get(&AssetTypeId::new("texture")).unwrap();
+        assert!(contract.definition(b"(asset:Load(settings:(").is_err());
     }
 }

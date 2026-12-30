@@ -44,17 +44,15 @@ pub enum Effect {
 
 /// Placement/focus work owned by the layout slice.
 ///
-/// Only the app knows how a `PanelId` maps to a live instance and where that
-/// instance's tab lives; the layout reducer therefore asks for the work instead
-/// of touching the dock.
+/// The reducer chooses a stable instance. The host chooses its dock position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutEffect {
     /// Focus the panel's dock tab. When the dock has no tab for it, open the
     /// panel as a floating window instead of splitting an arbitrary leaf.
-    ShowPanel { panel: PanelId },
+    ShowPanel { id: crate::PanelInstanceId },
     /// Focus the panel. When the dock has no tab for it, open it docked in the
     /// dock's focused leaf.
-    FocusPanel { panel: PanelId },
+    FocusPanel { id: crate::PanelInstanceId },
 }
 
 /// Lifecycle work the app executes against the window backend.

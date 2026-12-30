@@ -17,8 +17,7 @@ use kairos_editor_component::{PageSkin, PanelHost, PanelInstanceId, shared_style
 use kairos_editor_core::project::RelPath;
 use kairos_editor_core::{
     Action, AppEffect, AssetLibrariesAction, AssetLibrariesEffect, Effect, ExternalLaunchersEffect,
-    LayoutEffect, PanelId, ProjectAction, ProjectEffect, SharedStyleEffect, SourceSyncEffect,
-    StyleEffect,
+    LayoutEffect, ProjectAction, ProjectEffect, SharedStyleEffect, SourceSyncEffect, StyleEffect,
 };
 use kairos_editor_docking::docker::DockState;
 use winit::window::Window;
@@ -354,15 +353,15 @@ impl<'a> EffectExecutor<'a> {
 
     fn apply_layout(&mut self, effect: LayoutEffect, ctx: &Context) {
         match effect {
-            LayoutEffect::ShowPanel { panel } => self.show_panel(panel, ctx),
-            LayoutEffect::FocusPanel { panel } => self.focus_panel(panel),
+            LayoutEffect::ShowPanel { id } => self.show_panel(id, ctx),
+            LayoutEffect::FocusPanel { id } => self.focus_panel(id),
         }
     }
 
     /// Show: focus an existing tab; otherwise float the panel in a new window
     /// (unless the panel forbids floating, in which case dock it).
-    fn show_panel(&mut self, panel: PanelId, ctx: &Context) {
-        let Some(id) = self.host.id_of(panel) else {
+    fn show_panel(&mut self, id: PanelInstanceId, ctx: &Context) {
+        if !self.host.ids().any(|live| live == id) {
             return;
         };
         if self.dock.focus_tab(id) {
@@ -379,8 +378,8 @@ impl<'a> EffectExecutor<'a> {
 
     /// Focus: focus an existing tab; otherwise dock the panel in the focused
     /// leaf. Callers that mean "bring it to me" do not get a new window.
-    fn focus_panel(&mut self, panel: PanelId) {
-        let Some(id) = self.host.id_of(panel) else {
+    fn focus_panel(&mut self, id: PanelInstanceId) {
+        if !self.host.ids().any(|live| live == id) {
             return;
         };
         if self.dock.focus_tab(id) {

@@ -57,6 +57,14 @@ pub trait TabViewer {
     /// Title shown in the tab bar and in floating-window title bars.
     fn title(&mut self, id: Self::Id) -> WidgetText;
 
+    /// Space at the end of the active leaf's bar, outside the scrolling tabs.
+    fn bar_width(&self, _id: Self::Id) -> f32 {
+        0.0
+    }
+
+    /// Optional controls in that space. Called only for the active tab.
+    fn bar_ui(&mut self, _ui: &mut Ui, _id: Self::Id) {}
+
     /// Draw the tab body into `ui`.
     fn ui(&mut self, ui: &mut Ui, id: Self::Id);
 

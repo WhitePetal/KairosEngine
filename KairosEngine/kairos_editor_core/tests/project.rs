@@ -327,12 +327,24 @@ fn the_current_completion_assembles_the_tree_and_stops_the_scan() {
 
     assert_eq!(
         effects,
-        vec![Effect::Project(ProjectEffect::LoadTags {
-            root: state.project.root.clone(),
-            generation: 1,
-            files: vec![rel("res/a.png")],
-        })],
-        "the first scan schedules the single full Tag-index load"
+        vec![
+            Effect::Project(ProjectEffect::LoadTags {
+                root: state.project.root.clone(),
+                generation: 1,
+                files: vec![rel("res/a.png")],
+            }),
+            Effect::Project(ProjectEffect::LoadRecords {
+                root: state.project.root.clone(),
+                generation: 1,
+                paths: vec![
+                    (rel("Library"), false),
+                    (rel("res"), false),
+                    (rel("res/a.png"), true),
+                    (rel("res/a.png.meta"), false)
+                ],
+            })
+        ],
+        "the first scan schedules the Tag index and project records"
     );
     assert!(state.project.tags.loading);
     assert!(!state.project.tags.ready);
@@ -2779,6 +2791,7 @@ fn the_tag_index_loads_with_the_first_scan_and_patches_only_a_changed_meta() {
             Effect::Project(ProjectEffect::LoadTags {
                 generation, files, ..
             }),
+            Effect::Project(ProjectEffect::LoadRecords { .. }),
         ] => (*generation, files.clone()),
         other => panic!("the first scan should ask for one full Tag load: {other:?}"),
     };
@@ -2810,7 +2823,10 @@ fn the_tag_index_loads_with_the_first_scan_and_patches_only_a_changed_meta() {
 
     let effects = scan_with(&mut state, entries);
     assert!(
-        effects.is_empty(),
+        matches!(
+            effects.as_slice(),
+            [Effect::Project(ProjectEffect::LoadRecords { .. })]
+        ),
         "an ordinary rescan does not rebuild the Tag index"
     );
 

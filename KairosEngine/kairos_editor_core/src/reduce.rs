@@ -33,7 +33,12 @@ pub(crate) use project::open_file_request;
 
 pub fn reduce(state: &mut EditorState, action: Action) -> Vec<Effect> {
     match action {
-        Action::Layout(action) => layout::reduce(state, action),
+        Action::Layout(action) => {
+            let effects = layout::reduce(state, action);
+            state.inspector.retain_open(&state.layout);
+            effects
+        }
+        Action::Inspector(action) => crate::inspector::reduce(state, action),
         Action::App(action) => app::reduce(state, action),
         Action::Project(action) => project::reduce(state, action),
         Action::ExternalLaunchers(action) => external_launchers::reduce(state, action),

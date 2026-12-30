@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract the Project panel's row icons from a local Unity/Tuanjie editor install.
+"""Extract Project or Inspector icons from a local Unity/Tuanjie editor install.
 
 The engine ships no art for these: Unity's Project browser draws its folder and
 asset icons from the editor resources bundle, and the Kairos Project panel is
@@ -13,15 +13,17 @@ Usage (from the workspace root):
     python scripts/extract_tuanjie_icons.py
     python scripts/extract_tuanjie_icons.py --editor "D:/UnityInstalls/2022.3.62t6"
 
-The script discovers an editor install under the usual Windows locations, reads
-the named Texture2D entries out of the editor resources bundle, and writes each
-one downscaled to its target size: 64x64 for the 18 px row icons and 32x32 for
+    python scripts/extract_tuanjie_icons.py --inspector-only
+
+The script discovers an editor install under the usual Windows and macOS
+locations. Inspector mode extracts the original pixels from the Tuanjie
+2022.3.62t6 bundle. Project mode downscales each image to its target size: 64x64 for the 18 px row icons and 32x32 for
 the 16 px toolbar eye (its @2x source is already 2x). The full-size editor
 textures are 256-2048 px and would cost megabytes of texture memory per icon.
 
-Outputs are committed under Preferences/Textures/project/ so the editor needs no
+Outputs are committed under Preferences/Textures/ so the editor needs no
 Python at runtime. Provenance: the extracted artwork is Unity/Tuanjie editor
-artwork (see Preferences/Textures/project/README.md).
+artwork (see Preferences/Textures/{project,inspector}/README.md).
 """
 
 from __future__ import annotations
@@ -151,6 +153,8 @@ ICONS = [
 BUNDLES = ("tuanjie editor resources", "unity editor resources")
 
 SEARCH_ROOTS = (
+    "/Applications/Tuanjie/Hub/Editor",
+    "/Applications/Unity/Hub/Editor",
     r"D:\UnityInstalls",
     r"C:\Program Files\Unity\Hub\Editor",
     r"C:\Program Files\Tuanjie\Hub\Editor",
@@ -160,40 +164,71 @@ SEARCH_ROOTS = (
 
 
 def find_editor(explicit: str | None) -> Path:
-    """The editor install root (the folder holding Editor/Data/Resources)."""
+    """The version folder of a Windows or macOS editor install."""
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
     for root in SEARCH_ROOTS:
         base = Path(root)
         if base.is_dir():
-            candidates.extend(sorted(p for p in base.iterdir() if p.is_dir()))
+            candidates.extend(sorted((p for p in base.iterdir() if p.is_dir()), reverse=True))
     for editor in candidates:
-        resources = editor / "Editor" / "Data" / "Resources"
-        if any((resources / name).is_file() for name in BUNDLES):
+        if bundle_path(editor) is not None:
             return editor
     raise SystemExit(
         "no Unity/Tuanjie editor found; pass --editor <install root> "
-        "(the folder containing Editor/Data/Resources)"
+        "(the version folder containing Editor, Unity.app or Tuanjie.app)"
     )
 
 
-def bundle_path(editor: Path) -> Path:
-    resources = editor / "Editor" / "Data" / "Resources"
-    for name in BUNDLES:
-        path = resources / name
-        if path.is_file():
-            return path
-    raise SystemExit(f"no editor resources bundle under {resources}")
+def bundle_path(editor: Path) -> Path | None:
+    for resources in (
+        editor / "Editor" / "Data" / "Resources",
+        editor / "Tuanjie.app" / "Contents" / "Resources",
+        editor / "Unity.app" / "Contents" / "Resources",
+    ):
+        for name in BUNDLES:
+            path = resources / name
+            if path.is_file():
+                return path
+    return None
 
 
-def extract(editor: Path, textures: Path) -> int:
+def inspector_icons(env, textures: Path) -> int:
+    # The skins have identical Texture2D names. Only the container paths
+    # distinguish the dark and light versions of IN LockButton.
+    sources = {"copy.png": "tuanjieai/assistant/resources/icons/icon-copy.png"}
+    for folder, skin, prefix in [("", "dark", "d_"), ("light/", "light", "")]:
+        root = f"builtin skins/{skin}skin/images/"
+        sources.update({
+            folder + "locked.png": root + "in lockbutton on@2x.png",
+            folder + "unlocked.png": root + "in lockbutton@2x.png",
+            folder + "tag.png": root + "assetlabelicon@2x.png",
+            folder + "locate.png": f"stylesheets/northstar/images/{prefix}pick@2x.png",
+        })
+    missing = set(sources.values()).difference(env.container)
+    if missing:
+        raise SystemExit(f"Inspector requires Tuanjie 2022.3.62t6, missing: {sorted(missing)}")
+    for name, source in sources.items():
+        out = textures / "inspector" / name
+        out.parent.mkdir(parents=True, exist_ok=True)
+        env.container[source].read().image.save(out, optimize=True)
+        print(f"  {source} -> {out}")
+    return len(sources)
+
+
+def extract(editor: Path, textures: Path, inspector_only: bool = False) -> int:
     import UnityPy  # noqa: PLC0415 - optional, only needed by this tool
     from PIL import Image
 
     bundle = bundle_path(editor)
+    if bundle is None:
+        raise SystemExit(f"no editor resources bundle under {editor}")
     print(f"reading {bundle}")
     env = UnityPy.load(str(bundle))
+
+    if inspector_only:
+        return inspector_icons(env, textures)
 
     wanted: dict[str, tuple[Path, str, int]] = {}
     for dark_name, light_name, dark_out, light_out, size in ICONS:
@@ -240,7 +275,8 @@ def extract(editor: Path, textures: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--editor", help="editor install root (contains Editor/Data)")
+    parser.add_argument("--editor", help="editor version folder")
+    parser.add_argument("--inspector-only", action="store_true", help="extract only Inspector icons from Tuanjie")
     parser.add_argument(
         "--textures",
         default=str(Path(__file__).resolve().parent.parent / "Preferences" / "Textures"),
@@ -248,7 +284,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     editor = find_editor(args.editor)
-    count = extract(editor, Path(args.textures))
+    count = extract(editor, Path(args.textures), args.inspector_only)
     print(f"{count} icons written from {editor}")
     return 0
 

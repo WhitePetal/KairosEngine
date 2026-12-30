@@ -20,11 +20,8 @@ fn known_panels() -> Vec<PanelId> {
     vec![SCENE, INSPECTOR, PROJECT, CONSOLE]
 }
 
-fn resolve(name: &str) -> Option<PanelInstanceId> {
-    known_panels()
-        .into_iter()
-        .find(|kind| kind.0 == name)
-        .map(instance)
+fn resolve(id: PanelInstanceId) -> Option<PanelInstanceId> {
+    known_panels().contains(&id.kind).then_some(id)
 }
 
 /// A layout with a split main surface, two tabs in the left leaf, one in the
@@ -69,7 +66,7 @@ fn capture_and_restore_round_trip_the_dock() {
     let captured = LayoutFile::capture(&dock, 0.33).expect("the sample dock is capturable");
 
     assert_eq!(captured.version, VERSION);
-    assert_eq!(captured.focus.as_deref(), Some("scene"));
+    assert_eq!(captured.focus, Some(instance(SCENE).into()));
     assert_eq!(captured.panels.project.tree_split, 0.33);
     assert_eq!(captured.main.nodes.len(), 3, "split + two leaves");
     assert_eq!(captured.windows.len(), 1);
@@ -112,10 +109,13 @@ fn capture_keeps_tab_order_and_active_tab() {
     let captured = LayoutFile::capture(&dock, 0.28).expect("capture");
     let left = &captured.main.nodes[1];
     assert_eq!(left.kind, NodeKind::Leaf);
-    assert_eq!(left.tabs, vec!["scene", "inspector"]);
+    assert_eq!(
+        left.tabs,
+        vec![TabFile::from(instance(SCENE)), instance(INSPECTOR).into()]
+    );
     assert_eq!(left.active, 0, "focus_tab(scene) made scene active");
     let right = &captured.main.nodes[2];
-    assert_eq!(right.tabs, vec!["project"]);
+    assert_eq!(right.tabs, vec![TabFile::from(instance(PROJECT))]);
     assert_eq!(right.active, 0);
 }
 
@@ -255,7 +255,7 @@ fn the_file_round_trips_through_disk_atomically() {
 
     let text = std::fs::read_to_string(&path).expect("read");
     assert!(text.starts_with("# Editor layout"), "{text}");
-    assert!(text.contains("version = 1"), "{text}");
+    assert!(text.contains("version = 2"), "{text}");
     let loaded = load(dir.path()).expect("saved file loads");
     assert_eq!(loaded, captured);
 
@@ -285,7 +285,7 @@ fn a_missing_or_corrupt_file_is_ignored() {
     std::fs::write(&path, "not toml at all").expect("write garbage");
     assert!(load(dir.path()).is_none());
 
-    std::fs::write(&path, "version = 2\n").expect("write future version");
+    std::fs::write(&path, "version = 3\n").expect("write future version");
     assert!(load(dir.path()).is_none());
 
     std::fs::write(&path, vec![b'#'; (MAX_FILE_BYTES + 1) as usize]).expect("write oversized");
@@ -306,7 +306,7 @@ fn the_writer_debounces_coalesces_and_flushes() {
     assert!(!path.exists());
 
     let mut changed = baseline.clone();
-    changed.focus = Some(String::from("console"));
+    changed.focus = Some(instance(CONSOLE).into());
     persist.observe(Some(changed.clone()), start);
     assert!(persist.has_pending());
 
@@ -315,7 +315,7 @@ fn the_writer_debounces_coalesces_and_flushes() {
 
     // A newer change restarts the window; the last value wins.
     let mut newest = changed.clone();
-    newest.focus = Some(String::from("project"));
+    newest.focus = Some(instance(PROJECT).into());
     persist.observe(Some(newest.clone()), start + Duration::from_millis(300));
     persist.poll(start + Duration::from_millis(700));
     assert!(!path.exists(), "the newer change restarted the debounce");
@@ -327,16 +327,16 @@ fn the_writer_debounces_coalesces_and_flushes() {
     );
     assert!(!persist.has_pending());
     let loaded = load(dir.path()).expect("written file loads");
-    assert_eq!(loaded.focus.as_deref(), Some("project"));
+    assert_eq!(loaded.focus, Some(instance(PROJECT).into()));
 
     // A change right before exit is flushed, not lost.
     let mut last = newest;
-    last.focus = Some(String::from("scene"));
+    last.focus = Some(instance(SCENE).into());
     persist.observe(Some(last), start + Duration::from_millis(900));
     assert!(persist.has_pending());
     persist.flush(start + Duration::from_millis(901));
     let loaded = load(dir.path()).expect("flushed file loads");
-    assert_eq!(loaded.focus.as_deref(), Some("scene"));
+    assert_eq!(loaded.focus, Some(instance(SCENE).into()));
 }
 
 #[test]
@@ -351,4 +351,55 @@ fn a_disabled_writer_never_touches_the_disk() {
     persist.poll(Instant::now() + Duration::from_secs(5));
     persist.flush(Instant::now());
     assert!(!path.exists());
+}
+
+#[test]
+fn legacy_upgrade_preserves_backup_and_distinct_floating_inspector() {
+    let root = tempfile::tempdir().unwrap();
+    let path = layout_path(root.path());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let v1 = r#"version = 1
+focus = "inspector"
+[[main.nodes]]
+kind = "leaf"
+tabs = ["scene","inspector"]
+active = 1
+[panels.project]
+tree_split = 0.37
+"#;
+    fs::write(&path, v1).unwrap();
+    let old = load(root.path()).unwrap().restore(&known_panels()).unwrap();
+    let mut dock = old.dock_with(&resolve).unwrap();
+    assert_eq!(dock.focused_tab(), Some(instance(INSPECTOR)));
+    assert_eq!(old.tree_split(), 0.37);
+    let second = PanelInstanceId::new(INSPECTOR, 17);
+    dock.open_in_window(
+        second,
+        Rect::from_min_size(pos2(120., 60.), vec2(410., 320.)),
+    );
+    dock.focus_tab(second);
+    let captured = LayoutFile::capture(&dock, old.tree_split()).unwrap();
+    save(&path, &captured).unwrap();
+    assert_eq!(
+        fs::read_to_string(path.with_extension("v1.toml")).unwrap(),
+        v1
+    );
+    let file = load(root.path()).unwrap();
+    let rebuilt = file
+        .restore(&known_panels())
+        .unwrap()
+        .dock_with(&resolve)
+        .unwrap();
+    assert_eq!(rebuilt.tabs(), dock.tabs());
+    assert_eq!(rebuilt.focused_tab(), Some(second));
+    assert_eq!(LayoutFile::capture(&rebuilt, 0.37), Some(captured));
+    for invalid in [instance(INSPECTOR), PanelInstanceId::new(SCENE, 7)] {
+        let mut broken = file.clone();
+        broken.windows[0].nodes[0].tabs[0] = invalid.into();
+        broken.focus = None;
+        assert!(broken.restore(&known_panels()).is_err());
+    }
+    let mut broken = file;
+    broken.focus = Some(instance(PROJECT).into());
+    assert!(broken.restore(&known_panels()).is_err());
 }

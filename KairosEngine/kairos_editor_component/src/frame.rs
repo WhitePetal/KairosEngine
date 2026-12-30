@@ -155,6 +155,7 @@ pub trait HostView {
 /// Panels never mutate either: every intent goes into [`UiOut`].
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
+    pub instance: Option<kairos_editor_core::PanelInstanceId>,
     pub state: &'a EditorState,
     /// Host-owned display resources (textures, log lines, ...).
     pub host: &'a dyn HostView,
@@ -182,9 +183,15 @@ impl<'a> Frame<'a> {
         Self {
             state,
             host,
+            instance: None,
             page_skins: &[],
             shared_styles,
         }
+    }
+
+    pub fn for_instance(mut self, id: kairos_editor_core::PanelInstanceId) -> Self {
+        self.instance = Some(id);
+        self
     }
 
     pub fn with_pages(mut self, page_skins: &'a [crate::skin::PageSkin]) -> Self {

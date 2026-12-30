@@ -132,6 +132,9 @@ impl ToolBar {
                     menu::menu_button(ui, &menu_style, &button, "Window", |ui| {
                         menu::submenu(ui, "General", |ui| {
                             window_item(ui, out, "Inspector", panels::INSPECTOR);
+                            if menu::menu_item(ui, "New Inspector").clicked() {
+                                out.push(Action::Layout(LayoutAction::NewInspector));
+                            }
                             window_item(ui, out, "Hierarchy", panels::HIERARCHY);
                             window_item(ui, out, "Project", panels::PROJECT);
                             window_item(ui, out, "Console", panels::CONSOLE);

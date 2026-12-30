@@ -15,6 +15,7 @@
 //! * `edit`: the inline text editor, with Unity's selected-text wash;
 //! * `number`: [NumberField], over any [Number] primitive;
 //! * `text`: [TextField];
+//! * `reference`: [ReferenceField], a read-only object with optional navigation;
 //! * `toggle`: [ToggleField];
 //! * `enum_field`: [EnumField], a popup field over an enum, and [VariantMenu]
 //!   for a style token's static variant table;
@@ -55,6 +56,7 @@ mod label;
 mod list;
 mod number;
 mod paint;
+mod reference;
 mod style;
 mod text;
 mod toggle;
@@ -71,6 +73,7 @@ pub use list::{
     list_handle_id, list_header_id, list_item_id, list_remove_id,
 };
 pub use number::{Number, NumberEdit, NumberField};
+pub use reference::{ReferenceField, ReferenceIndicator};
 pub use style::FieldStyle;
 pub use text::TextField;
 pub use toggle::ToggleField;

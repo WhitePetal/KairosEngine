@@ -709,10 +709,10 @@ fn install_progress_row(
                 Some(total) => format!(
                     "Downloading {}% · {} / {}",
                     (ratio * 100.0).floor() as u32,
-                    format_bytes(task.downloaded),
-                    format_bytes(total)
+                    super::format_bytes(task.downloaded),
+                    super::format_bytes(total)
                 ),
-                None => format!("Downloading… · {}", format_bytes(task.downloaded)),
+                None => format!("Downloading… · {}", super::format_bytes(task.downloaded)),
             };
             (text, Some(ratio))
         }
@@ -925,7 +925,7 @@ fn install_setup_dialog(
                         "Download size: {}",
                         release
                             .size
-                            .map(format_bytes)
+                            .map(super::format_bytes)
                             .unwrap_or_else(|| String::from("reported when the download starts"))
                     ),
                 );
@@ -1158,24 +1158,6 @@ fn install_completed_dialog(
         out.push(Action::ExternalLaunchers(
             ExternalLaunchersAction::InstallDismissed { generation },
         ));
-    }
-}
-
-/// `447.0 MB`, `59.8 MB`, `500 KB` — decimal units, matching the download
-/// pages. Zero is a valid first frame of a task, so it says `0 B`.
-fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1_000.0;
-    const MB: f64 = 1_000_000.0;
-    const GB: f64 = 1_000_000_000.0;
-    let value = bytes as f64;
-    if value >= GB {
-        format!("{:.1} GB", value / GB)
-    } else if value >= MB {
-        format!("{:.1} MB", value / MB)
-    } else if value >= KB {
-        format!("{:.0} KB", value / KB)
-    } else {
-        format!("{bytes} B")
     }
 }
 

@@ -28,28 +28,73 @@ use crate::source_sync::SourceSyncState;
 /// converges without special-case code in the UI.
 #[derive(Debug, Default)]
 pub struct LayoutState {
-    open: BTreeSet<PanelId>,
+    open: BTreeSet<PanelInstanceId>,
     focus: Option<PanelInstanceId>,
+    recent: Vec<PanelInstanceId>,
+    next_serial: u32,
 }
 
 impl LayoutState {
-    pub fn is_open(&self, kind: PanelId) -> bool {
-        self.open.contains(&kind)
+    pub fn contains(&self, id: PanelInstanceId) -> bool {
+        self.open.contains(&id)
     }
 
-    /// Mark a panel open.
-    ///
-    /// Runtime opens must go through `LayoutAction` so the layout reducer can
-    /// return a placement effect. Only bootstrapping code (which builds the
-    /// matching dock tabs itself) should call this directly.
-    pub fn open(&mut self, kind: PanelId) {
-        self.open.insert(kind);
+    pub fn instances(&self) -> impl Iterator<Item = PanelInstanceId> + '_ {
+        self.open.iter().copied()
+    }
+
+    pub fn preferred(&self, kind: PanelId) -> Option<PanelInstanceId> {
+        self.recent
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| id.kind == kind)
+            .or_else(|| self.instances().find(|id| id.kind == kind))
+    }
+
+    pub fn is_open(&self, kind: PanelId) -> bool {
+        self.preferred(kind).is_some()
+    }
+
+    /// Restore validated layout identities before the host creates panels.
+    pub fn restore_instance(&mut self, id: PanelInstanceId) -> bool {
+        if !id.kind.allows_multiple() && self.is_open(id.kind) {
+            return false;
+        }
+        self.next_serial = self.next_serial.max(id.serial.saturating_add(1));
+        self.open.insert(id)
+    }
+
+    pub fn open(&mut self, kind: PanelId) -> PanelInstanceId {
+        self.preferred(kind).unwrap_or_else(|| self.create(kind))
+    }
+
+    pub(crate) fn create(&mut self, kind: PanelId) -> PanelInstanceId {
+        if !kind.allows_multiple()
+            && let Some(id) = self.preferred(kind)
+        {
+            return id;
+        }
+        loop {
+            let id = PanelInstanceId::new(kind, self.next_serial);
+            self.next_serial = self.next_serial.wrapping_add(1);
+            if self.open.insert(id) {
+                return id;
+            }
+        }
+    }
+
+    pub fn close_instance(&mut self, id: PanelInstanceId) {
+        self.open.remove(&id);
+        self.recent.retain(|other| *other != id);
+        if self.focus == Some(id) {
+            self.focus = None;
+        }
     }
 
     pub fn close(&mut self, kind: PanelId) {
-        self.open.remove(&kind);
-        if self.focus.is_some_and(|focus| focus.kind == kind) {
-            self.focus = None;
+        if let Some(id) = self.preferred(kind) {
+            self.close_instance(id);
         }
     }
 
@@ -66,7 +111,13 @@ impl LayoutState {
     }
 
     pub fn set_focus(&mut self, focus: Option<PanelInstanceId>) {
-        self.focus = focus;
+        self.focus = focus.filter(|id| self.open.contains(id));
+        if let Some(id) = self.focus
+            && self.recent.last() != Some(&id)
+        {
+            self.recent.retain(|other| *other != id);
+            self.recent.push(id);
+        }
     }
 }
 
@@ -79,6 +130,7 @@ impl LayoutState {
 #[derive(Debug, Default)]
 pub struct EditorState {
     pub layout: LayoutState,
+    pub inspector: crate::inspector::InspectorState,
     pub project: ProjectState,
     /// Machine-level opening policy: which program opens each file family, plus
     /// the sniffed applications and a pending chooser choice.

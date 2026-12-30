@@ -243,6 +243,44 @@ impl FormStyle {
         }
     }
 
+    /// Full-width disclosure band shared by forms and read-only inspectors.
+    /// The caller owns the collapsed state and toggles it on click.
+    pub fn foldout(
+        &self,
+        ui: &mut Ui,
+        id: Id,
+        width: f32,
+        depth: usize,
+        name: &str,
+        folded: bool,
+    ) -> egui::Response {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, self.group_height), Sense::hover());
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let fill = if response.hovered() {
+            self.group_hover
+        } else {
+            self.group_fill
+        };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+        let arrow = pos2(
+            rect.left() + self.row_inset + depth as f32 * self.group_indent + 4.0,
+            rect.center().y,
+        );
+        paint_foldout_arrow(ui.painter(), arrow, folded, self.group_text.text_color());
+        let text_left = rect.left() + self.row_inset + 16.0 + depth as f32 * self.group_indent;
+        let text = self.group_text.clone();
+        let galley = text.layout(ui, name);
+        ui.painter().with_clip_rect(rect).galley(
+            pos2(text_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            self.group_text.text_color(),
+        );
+        crate::paint::labelled_widget_info(&response, egui::Role::Button, name, Some(!folded));
+        response
+    }
+
     /// The band fill for a zero-based row index: two greys, alternating.
     pub fn row_fill(&self, row: usize) -> Color32 {
         if row.is_multiple_of(2) {
@@ -713,40 +751,10 @@ impl RowSink for FormRows<'_> {
         }
         let path = self.child(name);
         let folded = self.state.collapsed.contains(&path);
-        let (rect, _) = self
-            .ui
-            .allocate_exact_size(vec2(self.width, self.style.group_height), Sense::hover());
-        let response = self
-            .ui
-            .interact(rect, self.group_id(&path), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let fill = if response.hovered() {
-            self.style.group_hover
-        } else {
-            self.style.group_fill
-        };
-        self.ui
-            .painter()
-            .rect_filled(rect, CornerRadius::ZERO, fill);
-        let arrow = pos2(
-            rect.left() + self.style.row_inset + self.depth as f32 * self.style.group_indent + 4.0,
-            rect.center().y,
-        );
-        paint_foldout_arrow(
-            self.ui.painter(),
-            arrow,
-            folded,
-            self.style.group_text.text_color(),
-        );
-        let text_left =
-            rect.left() + self.style.row_inset + 16.0 + self.depth as f32 * self.style.group_indent;
-        let text = self.style.group_text.clone();
-        let galley = text.layout(self.ui, humanize(name));
-        self.ui.painter().with_clip_rect(rect).galley(
-            pos2(text_left, rect.center().y - galley.size().y * 0.5),
-            galley,
-            self.style.group_text.text_color(),
-        );
+        let id = self.group_id(&path);
+        let response =
+            self.style
+                .foldout(self.ui, id, self.width, self.depth, &humanize(name), folded);
         if response.clicked() {
             if folded {
                 self.state.collapsed.remove(&path);
@@ -1255,8 +1263,7 @@ mod tests {
                 seed,
             } = self;
             crate::test_util::run_ui(&ctx, input, |ui| {
-                let mut rows =
-                    FormRows::new(ui, *seed, form, field, chrome, picker, state, 360.0);
+                let mut rows = FormRows::new(ui, *seed, form, field, chrome, picker, state, 360.0);
                 StyleRow::row(style, "", &mut rows);
             })
         }

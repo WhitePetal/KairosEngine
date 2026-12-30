@@ -1228,9 +1228,7 @@ impl<T: TabId> Docker<'_, T> {
 
         let tabbar_outer_rect = tabbar_outer_rect - style.tab_bar.inner_margin;
 
-        let available_width = tabbar_outer_rect.width();
-        let scroll_bar_width = available_width;
-        if available_width == 0.0 {
+        if tabbar_outer_rect.width() <= 0.0 {
             return tabbar_outer_rect;
         }
 
@@ -1238,10 +1236,32 @@ impl<T: TabId> Docker<'_, T> {
             return tabbar_outer_rect;
         };
 
+        let mut tabs_rect = tabbar_outer_rect;
+        if let Some(id) = leaf.tabs.get(leaf.active.0).copied() {
+            let width = viewer.bar_width(id).min((tabs_rect.width() - 20.).max(0.));
+            if width > 0. {
+                tabs_rect.max.x -= width;
+                let mut controls_rect = tabbar_outer_rect;
+                controls_rect.min.x = tabs_rect.max.x;
+                let mut controls = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("bar-actions", id))
+                        .max_rect(controls_rect)
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                controls.shrink_clip_rect(controls_rect);
+                // Small glyphs must contrast with the strip even if the
+                // panel body has a different theme.
+                controls.visuals_mut().panel_fill = style.tab_bar.bg_fill;
+                viewer.bar_ui(&mut controls, id);
+            }
+        }
+        let available_width = tabs_rect.width();
+        let scroll_bar_width = available_width;
         let (actual_width, tab_hovered) = {
             let tabbar_inner_rect = Rect::from_min_size(
                 (tabbar_outer_rect.min - pos2(-leaf.scroll, 0.0)).to_pos2(),
-                vec2(tabbar_outer_rect.width(), tabbar_outer_rect.height()),
+                tabs_rect.size(),
             );
 
             let tabs_ui = &mut ui.new_child(

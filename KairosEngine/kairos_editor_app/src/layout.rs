@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const LAYOUT_FILE: &str = "Library/editor_layout.toml";
 
 /// Bumped when the file format changes in a way an older reader cannot absorb.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// A layout is written after the last change; a drag/frame storm coalesces.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Defensive read cap: a layout is a few KB. Anything larger is not this file.
@@ -116,7 +116,7 @@ pub(crate) fn load(root: &Path) -> Option<LayoutFile> {
             return None;
         }
     };
-    if file.version != VERSION {
+    if !matches!(file.version, 1 | VERSION) {
         kairos_log::warn!(
             target: "kairos_editor",
             "editor layout: {} has version {} (this build reads {VERSION}); using the default layout",
@@ -136,6 +136,17 @@ pub(crate) fn save(path: &Path, file: &LayoutFile) -> Result<(), String> {
     text.push_str(FILE_HEADER);
     text.push_str(&body);
 
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err("layout exceeds the file size limit".into());
+    }
+    if let Ok(old) = fs::read_to_string(path)
+        && toml::from_str::<LayoutFile>(&old).is_ok_and(|layout| layout.version == 1)
+    {
+        let backup = path.with_extension("v1.toml");
+        if !backup.exists() {
+            fs::write(&backup, old).map_err(|e| format!("{}: {e}", backup.display()))?;
+        }
+    }
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
@@ -154,6 +165,38 @@ pub(crate) fn save(path: &Path, file: &LayoutFile) -> Result<(), String> {
 
 /// One parsed layout file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum TabFile {
+    Legacy(String),
+    Instance { kind: String, serial: u32 },
+}
+
+impl From<PanelInstanceId> for TabFile {
+    fn from(id: PanelInstanceId) -> Self {
+        Self::Instance {
+            kind: id.kind.0.to_owned(),
+            serial: id.serial,
+        }
+    }
+}
+
+impl TabFile {
+    fn resolve(&self, version: u32, known: &[PanelId]) -> Result<PanelInstanceId, String> {
+        let (name, serial) = match (version, self) {
+            (1, Self::Legacy(name)) => (name, 0),
+            (VERSION, Self::Instance { kind, serial }) => (kind, *serial),
+            _ => return Err("tab does not match layout version".into()),
+        };
+        let kind = known
+            .iter()
+            .copied()
+            .find(|kind| kind.0 == name)
+            .ok_or_else(|| format!("unknown panel {name}"))?;
+        Ok(PanelInstanceId::new(kind, serial))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LayoutFile {
     pub version: u32,
     /// The main dock surface's tree (empty = no tab in the main surface).
@@ -164,7 +207,7 @@ pub(crate) struct LayoutFile {
     pub windows: Vec<WindowFile>,
     /// The focused tab, by panel kind. None means no keyboard focus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus: Option<String>,
+    pub focus: Option<TabFile>,
     /// Panel-level layout values that are not dock structure.
     #[serde(default)]
     pub panels: PanelsFile,
@@ -185,7 +228,7 @@ pub(crate) struct SurfaceFile {
 pub(crate) struct NodeFile {
     pub kind: NodeKind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tabs: Vec<String>,
+    pub tabs: Vec<TabFile>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub active: usize,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
@@ -204,10 +247,13 @@ pub(crate) enum NodeKind {
 
 impl NodeFile {
     #[cfg(test)]
-    fn leaf(tabs: &[&str], active: usize) -> Self {
+    fn leaf(tabs: &[&'static str], active: usize) -> Self {
         Self {
             kind: NodeKind::Leaf,
-            tabs: tabs.iter().map(|tab| (*tab).to_owned()).collect(),
+            tabs: tabs
+                .iter()
+                .map(|tab| PanelInstanceId::new(PanelId(tab), 0).into())
+                .collect(),
             active,
             fraction: 0.0,
         }
@@ -345,7 +391,7 @@ impl LayoutFile {
             version: VERSION,
             main,
             windows,
-            focus: dock.focused_tab().map(|id| id.kind.0.to_owned()),
+            focus: dock.focused_tab().map(TabFile::from),
             panels: PanelsFile {
                 project: ProjectPanelFile {
                     tree_split: clamp_tree_split(tree_split),
@@ -361,7 +407,7 @@ impl LayoutFile {
     /// rewrite the tree around a dropped tab (that would silently change the
     /// layout); the caller falls back to default_dock instead.
     pub(crate) fn restore(&self, known: &[PanelId]) -> Result<RestoredLayout, String> {
-        if self.version != VERSION {
+        if !matches!(self.version, 1 | VERSION) {
             return Err(format!(
                 "unsupported layout version {} (this build writes {VERSION})",
                 self.version
@@ -383,9 +429,8 @@ impl LayoutFile {
             return Err(String::from("the main surface's node list is not a tree"));
         }
 
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut open: BTreeSet<PanelId> = BTreeSet::new();
-        collect_panels(&self.main.nodes, known, &mut seen, &mut open)?;
+        let mut open = BTreeSet::new();
+        collect_panels(&self.main.nodes, known, self.version, &mut open)?;
         for window in &self.windows {
             if window.nodes.is_empty() {
                 return Err(String::from("a floating window has no tab"));
@@ -405,9 +450,14 @@ impl LayoutFile {
             {
                 return Err(String::from("a floating window has invalid geometry"));
             }
-            collect_panels(&window.nodes, known, &mut seen, &mut open)?;
+            collect_panels(&window.nodes, known, self.version, &mut open)?;
         }
 
+        if let Some(tab) = &self.focus
+            && !open.contains(&tab.resolve(self.version, known)?)
+        {
+            return Err("focused tab is absent".into());
+        }
         Ok(RestoredLayout {
             file: self.clone(),
             open: open.into_iter().collect(),
@@ -420,14 +470,14 @@ impl LayoutFile {
 #[derive(Debug)]
 pub(crate) struct RestoredLayout {
     file: LayoutFile,
-    open: Vec<PanelId>,
+    open: Vec<PanelInstanceId>,
     tree_split: f32,
 }
 
 impl RestoredLayout {
     /// The panels to open, derived from the file's tabs (the dock tree is the
     /// only truth; no separate open list is stored).
-    pub(crate) fn open(&self) -> &[PanelId] {
+    pub(crate) fn open(&self) -> &[PanelInstanceId] {
         &self.open
     }
 
@@ -440,16 +490,15 @@ impl RestoredLayout {
     /// Returns None when a tab of a known kind has no live instance (the host
     /// could not build that panel); the caller falls back to the default layout.
     pub(crate) fn dock(&self, host: &PanelHost) -> Option<DockState<PanelInstanceId>> {
-        self.dock_with(&|name: &str| {
-            let kind = host.kinds().find(|kind| kind.0 == name)?;
-            host.id_of(kind)
-        })
+        self.dock_with(&|id| host.ids().any(|live| live == id).then_some(id))
     }
 
     fn dock_with(
         &self,
-        resolve: &dyn Fn(&str) -> Option<PanelInstanceId>,
+        live: &dyn Fn(PanelInstanceId) -> Option<PanelInstanceId>,
     ) -> Option<DockState<PanelInstanceId>> {
+        let known: Vec<_> = self.open.iter().map(|id| id.kind).collect();
+        let resolve = &|tab: &TabFile| live(tab.resolve(self.file.version, &known).ok()?);
         let mut surfaces = Vec::with_capacity(1 + self.file.windows.len());
         surfaces.push(Surface::Main(build_tree(&self.file.main.nodes, resolve)?));
         for window in &self.file.windows {
@@ -492,7 +541,7 @@ fn capture_tree(tree: &Tree<PanelInstanceId>) -> Option<Vec<NodeFile>> {
                 }
                 out.push(NodeFile {
                     kind: NodeKind::Leaf,
-                    tabs: leaf.tabs.iter().map(|id| id.kind.0.to_owned()).collect(),
+                    tabs: leaf.tabs.iter().copied().map(TabFile::from).collect(),
                     active: leaf.active.0,
                     fraction: 0.0,
                 });
@@ -528,7 +577,7 @@ fn capture_tree(tree: &Tree<PanelInstanceId>) -> Option<Vec<NodeFile>> {
 /// Decode the file's preorder node list into the dock's heap storage.
 fn build_tree(
     nodes: &[NodeFile],
-    resolve: &dyn Fn(&str) -> Option<PanelInstanceId>,
+    resolve: &dyn Fn(&TabFile) -> Option<PanelInstanceId>,
 ) -> Option<Tree<PanelInstanceId>> {
     if nodes.is_empty() {
         return Tree::from_nodes(Vec::new());
@@ -538,11 +587,14 @@ fn build_tree(
         nodes: &[NodeFile],
         cursor: &mut usize,
         storage: &mut Vec<Node<PanelInstanceId>>,
-        resolve: &dyn Fn(&str) -> Option<PanelInstanceId>,
+        resolve: &dyn Fn(&TabFile) -> Option<PanelInstanceId>,
         index: usize,
     ) -> Option<()> {
         let spec = nodes.get(*cursor)?;
         *cursor += 1;
+        if index >= MAX_NODES * 16 {
+            return None;
+        }
         while storage.len() <= index {
             storage.push(Node::Empty);
         }
@@ -594,7 +646,7 @@ fn is_preorder_tree(nodes: &[NodeFile]) -> bool {
                 Some(cursor + 1)
             }
             NodeKind::Horizontal | NodeKind::Vertical => {
-                if !node.fraction.is_finite() {
+                if !node.tabs.is_empty() || !node.fraction.is_finite() {
                     return None;
                 }
                 let after_left = check(nodes, cursor + 1)?;
@@ -609,20 +661,15 @@ fn is_preorder_tree(nodes: &[NodeFile]) -> bool {
 fn collect_panels(
     nodes: &[NodeFile],
     known: &[PanelId],
-    seen: &mut BTreeSet<String>,
-    open: &mut BTreeSet<PanelId>,
+    version: u32,
+    open: &mut BTreeSet<PanelInstanceId>,
 ) -> Result<(), String> {
-    for node in nodes {
-        for tab in &node.tabs {
-            if !seen.insert(tab.clone()) {
-                return Err(format!("\"{tab}\" appears more than once in the layout"));
-            }
-            let kind = known
-                .iter()
-                .copied()
-                .find(|kind| kind.0 == tab)
-                .ok_or_else(|| format!("unknown panel \"{tab}\""));
-            open.insert(kind?);
+    for tab in nodes.iter().flat_map(|node| &node.tabs) {
+        let id = tab.resolve(version, known)?;
+        if (!id.kind.allows_multiple() && open.iter().any(|other| other.kind == id.kind))
+            || !open.insert(id)
+        {
+            return Err(format!("{id:?} appears more than once in the layout"));
         }
     }
     Ok(())

@@ -75,6 +75,24 @@ pub fn catalog() -> PanelCatalog {
     PanelCatalog::builtin()
 }
 
+/// `447.0 MB`, `59.8 MB`, `500 KB` — decimal units, matching the download
+/// pages. Zero is a valid first frame of a task, so it says `0 B`.
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;

@@ -29,6 +29,7 @@ mod fs;
 mod ignore;
 mod move_plan;
 mod name;
+pub mod references;
 mod scan;
 pub mod search;
 mod selection;
@@ -49,6 +50,7 @@ pub use search::{
     LibraryHit, LibrarySearchIndex, LibrarySearchIssue, SearchCandidate, SearchQuery,
     SearchResults, SearchScope, search, search_with_libraries, search_with_tags,
 };
+pub use selection::SelectionGesture;
 pub use tag::{FileTags, TagIndex, TagPath, TagPathError, TagState};
 pub use tree::{AssembleReport, Node, NodeId, NodeKind, ProjectTree, RelPath, RelPathError};
 pub use view::{
@@ -102,6 +104,7 @@ pub struct ProjectState {
     /// The index is rebuilt from `.meta` sidecars and patched incrementally;
     /// it is a cache, never a second Tag table. See [`tag`] for the lifecycle.
     pub tags: TagState,
+    pub references: references::ReferenceIndex,
     /// Id of the next file operation this slice will ask for.
     ///
     /// The reducer assigns it (the request names never come from the UI), the
@@ -190,6 +193,12 @@ impl std::fmt::Display for ProjectError {
 /// Intents the project panel and the app's host work produce.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProjectAction {
+    /// Paths in the watcher batch immediately preceding a scan.
+    RecordsChanged(Vec<RelPath>),
+    RecordsLoaded {
+        generation: u64,
+        result: Result<Vec<(RelPath, references::FileFacts)>, String>,
+    },
     /// The app read the project root's `.kairosignore` (and seeded it when it
     /// was missing). Must be applied before the first [`Self::ScanRequested`].
     PolicyLoaded { policy: ScanPolicy },
@@ -401,6 +410,11 @@ pub enum ProjectAction {
 /// Host work for the project slice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectEffect {
+    LoadRecords {
+        root: PathBuf,
+        generation: u64,
+        paths: Vec<(RelPath, bool)>,
+    },
     /// Walk `root` with `policy` and answer with [`ProjectAction::Scanned`]. The
     /// effect carries the root and the policy because the executor has no access
     /// to the state tree.
@@ -454,6 +468,7 @@ pub enum ProjectEffect {
     /// metadata-only sidecar when the file has none). The completion is
     /// [`ProjectAction::TagWriteCompleted`].
     WriteTags {
+        expected: std::collections::BTreeMap<RelPath, Option<references::AssetKey>>,
         root: PathBuf,
         generation: u64,
         files: Vec<RelPath>,

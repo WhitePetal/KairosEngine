@@ -20,7 +20,7 @@ impl ProjectState {
     /// active directory — see [`Self::select_content`] for the gesture that
     /// must not.
     pub fn select(&mut self, paths: &[RelPath], mode: SelectMode) {
-        self.select_with(paths, mode, true);
+        self.view = self.candidate(SelectionGesture::Tree(paths, mode));
     }
 
     /// Apply a selection gesture from the content pane (grid/list or search
@@ -34,11 +34,7 @@ impl ProjectState {
     /// content never navigates — the search scope `SelectedFolder` reads
     /// `active` and must not drift when the user picks a hit.
     pub fn select_content(&mut self, paths: &[RelPath], mode: SelectMode) {
-        let mode = match mode {
-            SelectMode::Range => SelectMode::Replace,
-            mode => mode,
-        };
-        self.select_with(paths, mode, false);
+        self.view = self.candidate(SelectionGesture::Content(paths, mode));
     }
 
     /// Toggle a folder's expansion; a file or missing path is a no-op.
@@ -49,29 +45,31 @@ impl ProjectState {
         }
     }
 
-    /// Make `path` the active directory, select it, and expand it and its
-    /// ancestors. A file, or a path that is not in the tree, is ignored.
     pub fn navigate(&mut self, path: &RelPath) {
-        if self.tree.get(path).is_some_and(Node::is_folder) {
-            // Navigating into a folder shows its contents, so the path itself
-            // is expanded too; its ancestors are expanded so the row is
-            // actually visible. The root is the window, not a row, and never
-            // belongs in `expanded` (the same rule `settle` keeps).
-            let mut cursor = Some(path.clone());
-            while let Some(ancestor) = cursor {
-                if ancestor.is_root() {
-                    break;
-                }
-                if self.tree.get(&ancestor).is_some_and(Node::is_folder) {
-                    self.view.expanded.insert(ancestor.clone());
-                }
-                cursor = ancestor.parent();
-            }
-            self.view.active = Some(path.clone());
-            self.view.selection.clear();
-            self.view.selection.insert(path.clone());
-            self.view.anchor = Some(path.clone());
+        self.view = self.candidate(SelectionGesture::Navigate(path));
+    }
+
+    /// Compute the whole gesture without mutating the committed selection,
+    /// anchor or expanded folders. The project tree remains borrowed.
+    pub fn candidate(&self, gesture: SelectionGesture<'_>) -> super::ProjectView {
+        let mut next = SelectionPlan {
+            tree: &self.tree,
+            file_types: self.file_types,
+            view: self.view.clone(),
+        };
+        match gesture {
+            SelectionGesture::Tree(paths, mode) => next.select_with(paths, mode, true),
+            SelectionGesture::Content(paths, mode) => next.select_with(
+                paths,
+                match mode {
+                    SelectMode::Range => SelectMode::Replace,
+                    other => other,
+                },
+                false,
+            ),
+            SelectionGesture::Navigate(path) => next.navigate(path),
         }
+        next.view
     }
 
     /// Bring `path` into view in both panes without changing the selection.
@@ -122,6 +120,44 @@ impl ProjectState {
                     .find(|path| self.tree.find(path).is_some())
                     .cloned()
             })
+    }
+}
+
+pub enum SelectionGesture<'a> {
+    Tree(&'a [RelPath], SelectMode),
+    Content(&'a [RelPath], SelectMode),
+    Navigate(&'a RelPath),
+}
+
+struct SelectionPlan<'a> {
+    tree: &'a super::ProjectTree,
+    file_types: super::FileTypeRegistry,
+    view: super::ProjectView,
+}
+impl SelectionPlan<'_> {
+    /// Make `path` the active directory, select it, and expand it and its
+    /// ancestors. A file, or a path that is not in the tree, is ignored.
+    pub fn navigate(&mut self, path: &RelPath) {
+        if self.tree.get(path).is_some_and(Node::is_folder) {
+            // Navigating into a folder shows its contents, so the path itself
+            // is expanded too; its ancestors are expanded so the row is
+            // actually visible. The root is the window, not a row, and never
+            // belongs in `expanded` (the same rule `settle` keeps).
+            let mut cursor = Some(path.clone());
+            while let Some(ancestor) = cursor {
+                if ancestor.is_root() {
+                    break;
+                }
+                if self.tree.get(&ancestor).is_some_and(Node::is_folder) {
+                    self.view.expanded.insert(ancestor.clone());
+                }
+                cursor = ancestor.parent();
+            }
+            self.view.active = Some(path.clone());
+            self.view.selection.clear();
+            self.view.selection.insert(path.clone());
+            self.view.anchor = Some(path.clone());
+        }
     }
 
     /// The shared selection rules; `move_active` is what separates a tree

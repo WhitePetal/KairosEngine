@@ -42,6 +42,18 @@ use super::external_launchers::enqueue_pending_ask;
 
 pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effect> {
     match action {
+        ProjectAction::RecordsChanged(paths) => {
+            state.project.references.invalidate(paths);
+            vec![]
+        }
+        ProjectAction::RecordsLoaded { generation, result } => {
+            let project = &mut state.project;
+            if generation == project.scan.generation && !project.scan.running {
+                project.references.publish(generation, result);
+                project.references.sync_origins(&mut state.asset_libraries);
+            }
+            vec![]
+        }
         ProjectAction::PolicyLoaded { policy } => {
             state.project.policy = policy;
             Vec::new()
@@ -100,14 +112,35 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 Some(error) => Some(error),
                 None => project.error.take().filter(|error| !error.clears_on_scan),
             };
-            drive_tag_load(project)
+            let mut effects = drive_tag_load(project);
+            let paths = project.references.plan(
+                &project.tree,
+                truncated || !errors.is_empty() || report.skipped != 0,
+            );
+            if paths.is_empty() {
+                project.references.publish(generation, Ok(vec![]));
+                project.references.sync_origins(&mut state.asset_libraries);
+            } else {
+                effects.push(Effect::Project(ProjectEffect::LoadRecords {
+                    root: project.root.clone(),
+                    generation,
+                    paths,
+                }));
+            }
+            effects
         }
         ProjectAction::Select { paths, mode } => {
-            state.project.select(&paths, mode);
+            let next = state
+                .project
+                .candidate(crate::project::SelectionGesture::Tree(&paths, mode));
+            state.inspector.commit(&mut state.project, next);
             Vec::new()
         }
         ProjectAction::SelectContent { paths, mode } => {
-            state.project.select_content(&paths, mode);
+            let next = state
+                .project
+                .candidate(crate::project::SelectionGesture::Content(&paths, mode));
+            state.inspector.commit(&mut state.project, next);
             Vec::new()
         }
         ProjectAction::Locate { path } => {
@@ -119,7 +152,10 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             Vec::new()
         }
         ProjectAction::Navigate { path } => {
-            state.project.navigate(&path);
+            let next = state
+                .project
+                .candidate(crate::project::SelectionGesture::Navigate(&path));
+            state.inspector.commit(&mut state.project, next);
             Vec::new()
         }
         ProjectAction::OpenRequested { path } => {
@@ -223,6 +259,7 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
         ProjectAction::DeleteRequested { paths } => delete_requested(&mut state.project, &paths),
         ProjectAction::FsCompleted { op, result } => {
             if let Ok(outcome) = &result {
+                state.inspector.moved(outcome.moved_pairs());
                 rewrite_imported_locations(&mut state.asset_libraries, outcome);
             }
             fs_completed(&mut state.project, op, result)
@@ -400,11 +437,14 @@ pub(super) fn open_effect(state: &EditorState, path: RelPath, target: ResolvedTa
 /// can branch on it.
 fn request_scan(
     project: &mut ProjectState,
-    _reason: ScanReason,
+    reason: ScanReason,
     focus: Option<RelPath>,
 ) -> Vec<Effect> {
     project.scan.generation = project.scan.generation.wrapping_add(1);
     project.scan.running = true;
+    project
+        .references
+        .begin_scan(reason != ScanReason::ExternalChange);
     // `None` keeps a reveal that is still pending: a watcher rescan must not
     // cancel the path a rename just asked to show. The completion that lands on
     // it reveals the path and clears it.
@@ -565,6 +605,15 @@ fn set_tag_requested(
     project.tags.write_generation = project.tags.write_generation.wrapping_add(1);
     project.tags.writing = true;
     vec![Effect::Project(ProjectEffect::WriteTags {
+        expected: files
+            .iter()
+            .filter_map(|path| {
+                project
+                    .references
+                    .facts(path)
+                    .map(|facts| (path.clone(), facts.asset.clone()))
+            })
+            .collect(),
         root: project.root.clone(),
         generation: project.tags.write_generation,
         files: files.into_iter().collect(),

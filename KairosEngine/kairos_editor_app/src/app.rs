@@ -165,13 +165,17 @@ const BOOT_PANELS: [PanelId; 7] = [
 /// data: core never calls `current_dir` (D9 in `docs/plan/project-panel`), so
 /// pointing the editor at another project later means replacing this value,
 /// not the tree.
-fn boot_state(root: PathBuf, open: Option<&[PanelId]>, tree_split: Option<f32>) -> EditorState {
+fn boot_state(
+    root: PathBuf,
+    open: Option<&[PanelInstanceId]>,
+    tree_split: Option<f32>,
+) -> EditorState {
     let mut state = EditorState::new();
     state.project = ProjectState::at(root);
     match open {
-        Some(kinds) => {
-            for kind in kinds {
-                state.layout.open(*kind);
+        Some(instances) => {
+            for id in instances {
+                state.layout.restore_instance(*id);
             }
         }
         None => {
@@ -394,6 +398,7 @@ impl EditorApp {
             None => default_dock(&host),
         };
         reconcile_dock(&mut dock, &host);
+        state.layout.set_focus(dock.focused_tab());
         // Baseline = what is actually on screen now: a missing or invalid file
         // must not make the first frame rewrite a default file.
         let baseline = LayoutFile::capture(&dock, state.project.view.tree_split);
@@ -597,6 +602,8 @@ impl EditorApp {
         let records_changed = batch.iter().any(library_records_changed);
         self.apply_actions(batch);
         if imported || records_changed {
+            self.inbox
+                .push_back(Action::Project(ProjectAction::RecordsChanged(Vec::new())));
             // The project watcher may also report these files, but the import
             // completion explicitly asks for a rescan so the new rows and the
             // refreshed asset catalog appear without waiting for the debounce.
@@ -778,7 +785,11 @@ impl EditorApp {
 /// Human-readable form of an action, for the editor log (`kairos_log`).
 fn describe(action: &Action) -> String {
     match action {
+        Action::Inspector(action) => format!("inspector {action:?}"),
         Action::Layout(action) => match action {
+            LayoutAction::NewInspector => "new inspector".into(),
+            LayoutAction::CloseInstance { id } => format!("close {id:?}"),
+            LayoutAction::FocusInstance { id } => format!("focus {id:?}"),
             LayoutAction::TogglePanel { panel } => format!("toggle panel: {panel}"),
             LayoutAction::ShowPanel { panel } => format!("show panel: {panel}"),
             LayoutAction::ClosePanel { panel } => format!("close panel: {panel}"),
@@ -799,6 +810,10 @@ fn describe(action: &Action) -> String {
                     .map(|path| format!(" -> {path}"))
                     .unwrap_or_default();
                 format!("project scan requested ({reason:?}){focus}")
+            }
+            ProjectAction::RecordsChanged(paths) => format!("changed files {}", paths.len()),
+            ProjectAction::RecordsLoaded { generation, .. } => {
+                format!("indexed project {generation}")
             }
             ProjectAction::Scanned {
                 generation,
@@ -2994,7 +3009,9 @@ mod tests {
     /// every later async feature lands on (scan results first).
     #[test]
     fn an_effects_completion_is_applied_on_the_next_frame() {
-        let mut app = build();
+        let root = fresh_root("frame-index");
+        std::fs::write(root.join("hello.txt"), "hello").unwrap();
+        let mut app = build_with_root(root);
         let ctx = egui::Context::default();
         assert_eq!(app.state.project.tree.revision(), 0);
 
@@ -3028,9 +3045,24 @@ mod tests {
             "the completion landed on the next frame"
         );
         assert_eq!(app.state.project.tree.revision(), 1);
-        assert!(
-            app.inbox.is_empty(),
-            "nothing is left over after the completion was applied"
+        // Accepting the tree schedules the independent reference read.
+        // Its answer must observe the same one-frame boundary.
+        assert!(app.state.project.references.loading);
+        assert_eq!(app.inbox.len(), 1);
+        assert!(matches!(
+            app.inbox.front(),
+            Some(Action::Project(ProjectAction::RecordsLoaded {
+                generation: 1,
+                ..
+            }))
+        ));
+        app.begin_frame(&ctx);
+        assert!(app.inbox.is_empty());
+        assert!(app.state.project.references.ready());
+        let path = RelPath::parse("hello.txt").unwrap();
+        assert_eq!(
+            app.state.project.references.facts(&path).unwrap().bytes,
+            Some(5)
         );
     }
 
@@ -3078,6 +3110,45 @@ mod tests {
         let project_id = app.host.id_of(panels::PROJECT).expect("project instance");
         assert_eq!(app.dock.tabs(), vec![console_id, project_id]);
         assert_eq!(app.dock.focused_tab(), Some(console_id));
+    }
+
+    #[test]
+    fn two_inspector_instances_restore_the_exact_floating_tab_then_close_independently() {
+        scratch_style_root();
+        let root = fresh_root("two-inspectors");
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::with_root(&ctx, root.clone());
+        let first = app.host.id_of(panels::INSPECTOR).unwrap();
+        apply(&mut app, Action::Layout(LayoutAction::NewInspector), &ctx);
+        let second = app.dock.focused_tab().unwrap();
+        assert_eq!(second.kind, panels::INSPECTOR);
+        assert_ne!(second, first);
+        let layout = LayoutFile::capture(&app.dock, app.state.project.view.tree_split).unwrap();
+        app.on_exit();
+        drop(app);
+        let mut restored = EditorApp::with_root(&ctx, root);
+        assert_eq!(
+            LayoutFile::capture(&restored.dock, restored.state.project.view.tree_split),
+            Some(layout)
+        );
+        assert_eq!(restored.state.layout.focus(), Some(second));
+        assert_eq!(restored.dock.valid_surface_indices().len(), 2);
+        apply(
+            &mut restored,
+            Action::Layout(LayoutAction::CloseInstance { id: second }),
+            &ctx,
+        );
+        assert_eq!(restored.dock.valid_surface_indices().len(), 1);
+        assert!(restored.dock.contains_tab(first));
+        assert!(!restored.dock.contains_tab(second));
+        apply(
+            &mut restored,
+            Action::Layout(LayoutAction::NewInspector),
+            &ctx,
+        );
+        let third = restored.dock.focused_tab().unwrap();
+        assert_ne!(third, second);
+        assert_ne!(third, first);
     }
 
     #[test]

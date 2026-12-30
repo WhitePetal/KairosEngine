@@ -55,7 +55,10 @@ pub(crate) enum TagMenuAction {
 
 /// The Tag checkbox state for the current selection, keyed by the
 /// case-insensitive Tag key.
-pub(crate) fn selected_counts(index: &TagIndex, selected: &[RelPath]) -> BTreeMap<String, usize> {
+pub(crate) fn selected_counts<'a>(
+    index: &TagIndex,
+    selected: impl IntoIterator<Item = &'a RelPath>,
+) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for path in selected {
         for tag in index.tags_for(path) {

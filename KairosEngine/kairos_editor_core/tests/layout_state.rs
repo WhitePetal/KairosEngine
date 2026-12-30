@@ -3,7 +3,7 @@
 // Link the crates whose file-family declarations the builtin view collects.
 use kairos_engine as _;
 
-use kairos_editor_core::{LayoutState, PanelId, PanelInstanceId};
+use kairos_editor_core::{LayoutState, PanelId};
 
 const SCENE: PanelId = PanelId("scene");
 const INSPECTOR: PanelId = PanelId("inspector");
@@ -29,12 +29,12 @@ fn open_close_toggle_track_the_open_set() {
 fn closing_the_focused_panel_clears_focus() {
     let mut layout = LayoutState::default();
     layout.open(SCENE);
-    layout.open(INSPECTOR);
-    layout.set_focus(Some(PanelInstanceId::new(INSPECTOR, 3)));
+    let inspector = layout.open(INSPECTOR);
+    layout.set_focus(Some(inspector));
 
     // Closing another kind keeps the focus.
     layout.close(SCENE);
-    assert_eq!(layout.focus(), Some(PanelInstanceId::new(INSPECTOR, 3)));
+    assert_eq!(layout.focus(), Some(inspector));
 
     layout.close(INSPECTOR);
     assert_eq!(layout.focus(), None);

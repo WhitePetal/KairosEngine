@@ -155,6 +155,8 @@ pub(crate) struct ProjectPanel {
     /// into view. Closing the tab drops the panel (and its scroll position), not
     /// the state; reopening must land where the user left off.
     reveal_selection: bool,
+    inspector_reveal: Option<(u64, f64)>,
+    suspended_search: Option<SearchSession>,
     /// The row context menu, while one is open.
     menu: Option<RowMenu>,
     /// The cross-library search-hit context menu, while one is open.
@@ -198,6 +200,8 @@ impl Default for ProjectPanel {
             split: None,
             tree_focused: false,
             reveal_selection: true,
+            inspector_reveal: None,
+            suspended_search: None,
             menu: None,
             library_menu: None,
             rename: None,
@@ -267,6 +271,8 @@ impl Panel for ProjectPanel {
             split,
             tree_focused,
             reveal_selection,
+            inspector_reveal,
+            suspended_search,
             menu,
             library_menu,
             rename,
@@ -315,6 +321,31 @@ impl Panel for ProjectPanel {
 
         // Ctrl/Cmd+F focus, the field itself, Escape and the dismissal→locate
         // handoff all live in the shared SearchSession used by both browsers.
+        let now = ui.input(|input| input.time);
+        let mut flash = None;
+        if let Some((serial, path)) = &frame.state.inspector.reveal {
+            if inspector_reveal.is_none_or(|(shown, _)| shown != *serial) {
+                if search.is_active() {
+                    *suspended_search = Some(std::mem::take(search));
+                }
+                search.reveal_now(path.clone());
+                *inspector_reveal = Some((*serial, now + 1.6));
+            }
+            if inspector_reveal.is_some_and(|(_, until)| until > now) {
+                flash = project.tree.find(path);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        } else {
+            *inspector_reveal = None;
+        }
+        if suspended_search.is_some() {
+            if search.is_active() {
+                *suspended_search = None;
+            } else if ui.small_button("Restore search").clicked() {
+                *search = suspended_search.take().unwrap();
+            }
+        }
         search.begin_frame(ui, search_id, modal_owner);
 
         // The Create menu is drawn with the toolbar; its command is applied
@@ -568,6 +599,8 @@ impl Panel for ProjectPanel {
                 // The row wash says what is under the pointer; the region box
                 // says which folder owns that row (its whole visible subtree).
                 view = view.highlight(id).highlight_region(id);
+            } else if let Some(id) = flash {
+                view = view.highlight(id);
             }
             if let Some(id) = editing_id
                 && let Some(edit) = rename.as_mut()
@@ -624,7 +657,7 @@ impl Panel for ProjectPanel {
                 reset_scroll,
                 rename,
                 content_drag_active,
-                content_highlight_id,
+                content_highlight_id.or(flash),
                 true,
             );
         });
@@ -1021,7 +1054,7 @@ fn row_actions(
 /// Selecting it merely writes the same path to the project file's `.meta`; it
 /// never edits the Library. The Library Browser uses its own single-library
 /// index instead.
-fn project_tag_choices(
+pub(super) fn project_tag_choices(
     project: &ProjectState,
     libraries: &kairos_editor_core::AssetLibrariesState,
 ) -> Vec<TagPath> {
@@ -7300,6 +7333,24 @@ mod tests {
             harness.state.project.view.selection.is_empty(),
             "the selection is cleared after the second Esc"
         );
+    }
+
+    #[test]
+    fn reference_reveal_suspends_the_filter_and_can_restore_it() {
+        let mut harness = ProjectHarness::content_fixture();
+        harness.type_search("red");
+        let actions = harness.click_content_text("red");
+        harness.apply(&actions);
+        let before = harness.state.project.view.selection.clone();
+        let path = rel("res/models/Suzanne.png");
+        harness.state.project.locate(&path);
+        harness.state.inspector.reveal = Some((1, path));
+        let texts = harness.texts();
+        assert!(texts.iter().any(|s| s.contains("Suzanne")), "{texts:?}");
+        assert!(!harness.panel.search.is_active());
+        harness.click_text("Restore search");
+        assert!(harness.panel.search.is_active());
+        assert_eq!(harness.state.project.view.selection, before);
     }
 
     #[test]

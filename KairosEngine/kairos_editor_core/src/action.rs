@@ -21,6 +21,7 @@ use crate::style::{SharedStyleId, Skin};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Layout(LayoutAction),
+    Inspector(crate::inspector::InspectorAction),
     /// The application as a whole, not one panel or document.
     App(AppAction),
     /// The project panel's own intents: scans (M0), view changes (M2), file
@@ -46,18 +47,32 @@ pub enum Action {
 /// Intents produced by panel chrome: tab close buttons, toolbar toggles, ...
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayoutAction {
+    NewInspector,
+    CloseInstance {
+        id: crate::PanelInstanceId,
+    },
+    FocusInstance {
+        id: crate::PanelInstanceId,
+    },
     /// Show/hide the panel. Opening docks it in the focused leaf and focuses it.
-    TogglePanel { panel: PanelId },
+    TogglePanel {
+        panel: PanelId,
+    },
     /// Show and focus the panel. If the dock already has its tab, that tab is
     /// activated and focused; otherwise the panel opens as a floating window.
     /// Idempotent: a second Show only focuses again.
-    ShowPanel { panel: PanelId },
-    /// Explicit close, used by the tab close button. Unlike `TogglePanel` it is
-    /// idempotent and never opens a panel by accident.
-    ClosePanel { panel: PanelId },
+    ShowPanel {
+        panel: PanelId,
+    },
+    /// Close the preferred instance of this kind. Tab buttons use CloseInstance.
+    ClosePanel {
+        panel: PanelId,
+    },
     /// Bring the panel to the front / focus it. Opens it docked when the dock
     /// has no tab for it.
-    FocusPanel { panel: PanelId },
+    FocusPanel {
+        panel: PanelId,
+    },
 }
 
 /// Intents that outlive every panel: the editor's own lifecycle.

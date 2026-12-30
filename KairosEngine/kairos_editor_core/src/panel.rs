@@ -27,3 +27,10 @@ impl PanelInstanceId {
         Self { kind, serial }
     }
 }
+
+impl PanelId {
+    pub const INSPECTOR: Self = Self("inspector");
+    pub fn allows_multiple(self) -> bool {
+        self == Self::INSPECTOR
+    }
+}

@@ -10,6 +10,7 @@ description = "kairos editor's panel components"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)"] }
 
 [dependencies]
+time = "0.3"
 egui = { version = "0.38.1", features = ["default_fonts"] }
 # Panels submit their PanelDef to a link-section table and the host collects
 # them once; the same mechanism Bevy 0.17 uses for Reflect auto-registration.

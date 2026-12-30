@@ -3134,6 +3134,7 @@ dependencies = [
  "kairos_profile",
  "serde",
  "strum 0.28.0",
+ "time",
 ]
 
 [[package]]
