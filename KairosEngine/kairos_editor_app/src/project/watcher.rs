@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use kairos_editor_core::project::{IgnoreRules, RelPath, ScanPolicy};
 use notify_debouncer_full::{
-    DebounceEventResult, Debouncer, RecommendedCache, new_debouncer,
+    DebounceEventResult, Debouncer, NoCache, new_debouncer_opt,
     notify::{RecommendedWatcher, RecursiveMode},
 };
 
@@ -34,7 +34,7 @@ const DEBOUNCE_WAIT: Duration = Duration::from_millis(300);
 /// Dropping the watcher stops the watching; the notifications arrive on the
 /// bundled channel and are drained by [`Watcher::take_changes`].
 pub(crate) struct Watcher {
-    _backend: Debouncer<RecommendedWatcher, RecommendedCache>,
+    _backend: Debouncer<RecommendedWatcher, NoCache>,
     changed: Receiver<Vec<RelPath>>,
 }
 
@@ -52,7 +52,9 @@ impl Watcher {
         let filter_root = watched_root.clone();
         let ignore = policy.ignore.clone();
         let system_dirs = policy.system_dirs.clone();
-        let mut backend = new_debouncer(
+        // A rescan needs changed paths, not rename pairing. FileIdMap
+        // would walk even ignored build directories before the first frame.
+        let mut backend = new_debouncer_opt(
             DEBOUNCE_WAIT,
             // `None` lets the backend pick its own tick rate (the debounce
             // window divided by four), as the asset watcher does.
@@ -90,6 +92,8 @@ impl Watcher {
                     }
                 }
             },
+            NoCache,
+            Default::default(),
         )
         .map_err(|error| error.to_string())?;
         backend

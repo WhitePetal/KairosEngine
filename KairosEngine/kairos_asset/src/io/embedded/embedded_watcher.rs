@@ -22,11 +22,10 @@ use std::{
 
 use async_channel::Sender;
 use kairos_collections::FixedHashMap as HashMap;
-use notify_debouncer_full::{Debouncer, RecommendedCache, notify::RecommendedWatcher};
 use tracing::warn;
 
 use crate::io::file::file_watcher::{
-    FilesystemEventHandler, get_asset_path, new_asset_event_debouncer,
+    AssetDebouncer, FilesystemEventHandler, get_asset_path, new_asset_event_debouncer,
 };
 use crate::io::file::get_base_path;
 use crate::io::memory::Dir;
@@ -40,7 +39,7 @@ use crate::io::{AssetSourceEvent, AssetWatcher};
 /// and overwrites the initial static bytes embedded in the binary with the new
 /// dynamically loaded bytes.
 pub struct EmbeddedWatcher {
-    _watcher: Debouncer<RecommendedWatcher, RecommendedCache>,
+    _watcher: AssetDebouncer,
 }
 
 impl EmbeddedWatcher {

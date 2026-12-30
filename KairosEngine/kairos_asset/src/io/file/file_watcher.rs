@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use async_channel::Sender;
 use notify_debouncer_full::{
-    DebounceEventResult, Debouncer, RecommendedCache, new_debouncer,
+    DebounceEventResult, Debouncer, new_debouncer_opt,
     notify::{
         self, RecommendedWatcher, RecursiveMode,
         event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind, RenameMode},
@@ -26,6 +26,22 @@ use tracing::warn;
 use crate::io::{AssetSourceEvent, AssetWatcher};
 use crate::path::normalize_path;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod cache;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use cache::AssetFileIds;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+use notify_debouncer_full::RecommendedCache as AssetFileIds;
+
+pub(crate) type AssetDebouncer = Debouncer<RecommendedWatcher, AssetFileIds>;
+
+fn watch_cache(_root: &Path) -> AssetFileIds {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    return AssetFileIds::new(_root);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    AssetFileIds::new()
+}
+
 /// An [`AssetWatcher`] that watches the filesystem for changes to asset files
 /// under a given root and emits an [`AssetSourceEvent`] for each relevant change.
 ///
@@ -34,7 +50,7 @@ use crate::path::normalize_path;
 /// inside it. That introduces a small delay, but it reduces event duplicates and
 /// avoids processing a change event before the change has actually landed.
 pub struct FileWatcher {
-    _watcher: Debouncer<RecommendedWatcher, RecommendedCache>,
+    _watcher: AssetDebouncer,
 }
 
 impl FileWatcher {
@@ -130,9 +146,9 @@ pub(crate) fn new_asset_event_debouncer(
     root: PathBuf,
     debounce_wait_time: Duration,
     mut handler: impl FilesystemEventHandler,
-) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>, notify::Error> {
+) -> Result<AssetDebouncer, notify::Error> {
     let root = super::get_base_path().join(root);
-    let mut debouncer = new_debouncer(
+    let mut debouncer = new_debouncer_opt(
         debounce_wait_time,
         // `None` lets the backend pick its tick rate, which is the debounce
         // window divided by four.
@@ -295,6 +311,8 @@ pub(crate) fn new_asset_event_debouncer(
                 .iter()
                 .for_each(|error| warn!("Encountered a filesystem watcher error {error:?}")),
         },
+        watch_cache(&root),
+        notify::Config::default(),
     )?;
     debouncer.watch(&root, RecursiveMode::Recursive)?;
     Ok(debouncer)
@@ -338,4 +356,34 @@ pub(crate) trait FilesystemEventHandler: Send + Sync + 'static {
     fn get_path(&self, absolute_path: &Path) -> Option<(PathBuf, bool)>;
     /// Handles one `event`.
     fn handle(&mut self, absolute_paths: &[PathBuf], event: AssetSourceEvent);
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn watcher_tracks_rename_ids_for_assets_without_indexing_build_output() {
+    use notify_debouncer_full::FileIdCache;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let asset = root.join("res/hero.wgsl");
+    let output = root.join("target/debug/deps/hero");
+    for path in [&asset, &output] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "data").unwrap();
+    }
+    let mut cache = watch_cache(root);
+    cache.add_path(root, RecursiveMode::Recursive);
+    assert!(cache.cached_file_id(&asset).is_some());
+    assert!(cache.cached_file_id(&output).is_none());
+    // Later notifications for nested build products must not repopulate it.
+    cache.add_path(output.parent().unwrap(), RecursiveMode::Recursive);
+    assert!(cache.cached_file_id(&output).is_none());
+
+    let renamed = root.join("res/new.wgsl");
+    let before = *cache.cached_file_id(&asset).unwrap().as_ref();
+    std::fs::rename(&asset, &renamed).unwrap();
+    cache.remove_path(&asset);
+    cache.add_path(&renamed, RecursiveMode::Recursive);
+    assert_eq!(*cache.cached_file_id(&renamed).unwrap().as_ref(), before);
+    assert!(cache.cached_file_id(&asset).is_none());
 }
