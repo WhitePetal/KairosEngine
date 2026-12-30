@@ -68,6 +68,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSBezierPath",
     "NSGraphics",
     "NSGraphicsContext",
+    "objc2-core-graphics", # NSGraphicsContext::CGContext
     "NSTrackingArea",
     "NSAttributedString",
     "NSStringDrawing",
@@ -78,10 +79,12 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSString",
     "NSArray",
+    "NSEnumerator", # NSArray::iter
     "NSURL",
     "NSDictionary",
     "NSAttributedString",
     "NSData",
+    "block2", # NSData::from_vec
     "NSError",
     "NSGeometry",
 ] }

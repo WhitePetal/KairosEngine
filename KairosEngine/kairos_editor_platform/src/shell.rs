@@ -64,11 +64,10 @@ fn windows_reveal_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
     use std::path::PathBuf;
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_reveal_keeps_the_select_switch_and_quoted_path_as_one_raw_argument() {
         let path = PathBuf::from(r"D:\Projects\My Game\res\materials\brick.mat");
@@ -83,7 +82,6 @@ mod tests {
         assert_eq!(argument.matches('"').count(), 2);
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_reveal_normalises_project_paths_to_native_separators() {
         let mixed = PathBuf::from(r"D:\Projects").join("res/textures/white.png");

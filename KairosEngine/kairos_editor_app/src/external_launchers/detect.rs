@@ -39,7 +39,7 @@ use kairos_editor_core::{
 
 #[cfg(target_os = "windows")]
 use kairos_editor_platform::external_apps::RegisteredApp;
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 use kairos_editor_platform::external_apps::is_app_bundle;
 pub(crate) use kairos_editor_platform::external_apps::{SearchPaths, is_program_path};
 

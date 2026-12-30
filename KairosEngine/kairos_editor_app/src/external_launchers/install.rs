@@ -36,9 +36,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+#[cfg(any(test, target_os = "windows"))]
+use kairos_editor_core::external_launchers::installable_path;
+#[cfg(target_os = "windows")]
+use kairos_editor_core::external_launchers::installable_root;
 use kairos_editor_core::external_launchers::{
-    ExternalLaunchersAction, InstallPhase, InstallRelease, InstallableApp, installable_path,
-    installable_root,
+    ExternalLaunchersAction, InstallPhase, InstallRelease, InstallableApp,
 };
 #[cfg(target_os = "windows")]
 use kairos_editor_platform::external_apps::run_installer;
