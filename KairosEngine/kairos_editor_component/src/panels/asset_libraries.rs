@@ -2888,11 +2888,13 @@ mod tests {
         let (mut state, library) = state_with_library();
         let entry = kairos_editor_asset_library::AssetGuid::new();
         let path = "res/brick.mat";
-        use kairos_editor_core::project::{
-            NodeKind, ScanEntry, ScanReason, SelectMode,
-            references::{AssetKey, FileFacts},
+        use kairos_editor_core::project::{NodeKind, ScanEntry, ScanReason, SelectMode};
+        use kairos_editor_core::{
+            ProjectAction,
+            asset_database::{AssetAction, AssetIdentity, FileFacts, RecordUpdate},
+            inspector::InspectorAction,
+            reduce,
         };
-        use kairos_editor_core::{ProjectAction, inspector::InspectorAction, reduce};
         let id = state.layout.open(crate::panels::INSPECTOR);
         let picked = RelPath::parse(path).unwrap();
         let dir = RelPath::parse("res").unwrap();
@@ -2926,17 +2928,20 @@ mod tests {
         );
         reduce(
             &mut state,
-            Action::Project(ProjectAction::RecordsLoaded {
+            Action::Assets(AssetAction::RecordsLoaded {
                 generation,
                 result: Ok(vec![
-                    (dir, FileFacts::default()),
+                    (dir, RecordUpdate::default()),
                     (
                         picked.clone(),
-                        FileFacts {
-                            asset: Some(AssetKey {
-                                guid: entry,
-                                kind: "material".into(),
-                            }),
+                        RecordUpdate {
+                            facts: FileFacts {
+                                asset: Some(AssetIdentity {
+                                    guid: entry,
+                                    asset_type: "material".into(),
+                                }),
+                                ..Default::default()
+                            },
                             ..Default::default()
                         },
                     ),
@@ -2950,7 +2955,7 @@ mod tests {
                 mode: SelectMode::Replace,
             }),
         );
-        let binding = state.inspector.binding(id, &state.project);
+        let binding = state.inspector.binding(id, &state);
         reduce(
             &mut state,
             Action::Inspector(InspectorAction::ToggleLock(binding)),
@@ -3011,9 +3016,29 @@ mod tests {
         let (_, actions) = draw(&state, vec![click(false)]);
         assert_eq!(
             actions,
-            vec![Action::AssetLibraries(
-                AssetLibrariesAction::CheckAssetUpdatesRequested { library, entry }
-            )]
+            vec![Action::Inspector(InspectorAction::CheckForUpdates(
+                state.inspector.binding(id, &state)
+            ))]
+        );
+        let stale = actions[0].clone();
+        let previous = state.inspector.binding(id, &state);
+        reduce(
+            &mut state,
+            Action::Inspector(InspectorAction::ToggleLock(previous)),
+        );
+        assert!(reduce(&mut state, stale).is_empty());
+        assert!(state.asset_libraries.update_dialog.is_none());
+        reduce(
+            &mut state,
+            Action::Project(ProjectAction::Select {
+                paths: vec![RelPath::parse(path).unwrap()],
+                mode: SelectMode::Replace,
+            }),
+        );
+        let current = state.inspector.binding(id, &state);
+        reduce(
+            &mut state,
+            Action::Inspector(InspectorAction::ToggleLock(current)),
         );
         state.asset_libraries.libraries[0].error = Some("offline".into());
         assert!(

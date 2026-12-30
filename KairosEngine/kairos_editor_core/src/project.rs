@@ -29,7 +29,7 @@ mod fs;
 mod ignore;
 mod move_plan;
 mod name;
-pub mod references;
+use crate::asset_database;
 mod scan;
 pub mod search;
 mod selection;
@@ -99,18 +99,12 @@ pub struct ProjectState {
     pub view: ProjectView,
     /// Progress of the scan request/completion protocol.
     pub scan: ScanState,
-    /// The derived file-Tag index and its load/edit protocol.
-    ///
-    /// The index is rebuilt from `.meta` sidecars and patched incrementally;
-    /// it is a cache, never a second Tag table. See [`tag`] for the lifecycle.
-    pub tags: TagState,
-    pub references: references::ReferenceIndex,
-    /// Id of the next file operation this slice will ask for.
-    ///
-    /// The reducer assigns it (the request names never come from the UI), the
-    /// app echoes it back on completion, and it is what makes a log line
-    /// attributable when the user rattles off several operations.
-    pub next_fs_op: FsOpId,
+    /// A one-shot navigation request for any caller. Never a selection.
+    pub ping: Option<(u64, RelPath)>,
+    pub ping_serial: u64,
+    /// The row to re-resolve after an external rename, while the tree uses a
+    /// temporary visible fallback for range gestures.
+    pub pending_anchor: Option<RelPath>,
     /// The most recent visible failure. A failure is state, not a log line: the
     /// status bar renders it, so it cannot disappear the way the legacy tree's
     /// `read_dir` errors did. Written by [`ProjectAction::Scanned`] (scan
@@ -193,12 +187,6 @@ impl std::fmt::Display for ProjectError {
 /// Intents the project panel and the app's host work produce.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProjectAction {
-    /// Paths in the watcher batch immediately preceding a scan.
-    RecordsChanged(Vec<RelPath>),
-    RecordsLoaded {
-        generation: u64,
-        result: Result<Vec<(RelPath, references::FileFacts)>, String>,
-    },
     /// The app read the project root's `.kairosignore` (and seeded it when it
     /// was missing). Must be applied before the first [`Self::ScanRequested`].
     PolicyLoaded { policy: ScanPolicy },
@@ -267,6 +255,8 @@ pub enum ProjectAction {
         paths: Vec<RelPath>,
         mode: SelectMode,
     },
+    /// Focus the Project panel and highlight a path without selecting it.
+    Ping { path: RelPath },
     /// Bring an existing path into view without changing the selection.
     ///
     /// This is the "frame selected" gesture the Project panel uses when a
@@ -312,31 +302,6 @@ pub enum ProjectAction {
     /// the bound Asset Libraries. Stored on [`ProjectView::include_libraries`]
     /// (the same lifetime as [`Self::SetShowHidden`]).
     SetIncludeLibraries(bool),
-    /// Tag metadata that the project watcher saw change. Paths are files (not
-    /// their `.meta` companions) whose tags must be read again.
-    TagFilesChanged { files: Vec<RelPath> },
-    /// Add one Tag to, or remove it from, every listed file. The reducer checks
-    /// the paths against the current tree, then asks the host to edit their
-    /// `.meta` sidecars; completion is [`Self::TagWriteCompleted`].
-    SetTagRequested {
-        paths: Vec<RelPath>,
-        tag: TagPath,
-        attach: bool,
-    },
-    /// A batch of `.meta` reads from the initial or incremental Tag index load.
-    TagsLoaded {
-        generation: u64,
-        files: Vec<FileTags>,
-        errors: Vec<String>,
-    },
-    /// A tag write finished. `updates` lists the files whose sidecars were
-    /// changed (including unchanged-but-read files); a partial failure keeps
-    /// those updates and reports the error separately.
-    TagWriteCompleted {
-        generation: u64,
-        updates: Vec<FileTags>,
-        error: Option<String>,
-    },
     /// Collapse every folder (the toolbar's "collapse all"). `active` and
     /// `selection` survive: the user collapsed rows, not their place in the
     /// project.
@@ -357,41 +322,6 @@ pub enum ProjectAction {
     /// failed). Writes [`ProjectState::error`]; the status bar renders it.
     Failed { message: String },
 
-    // --- File operations: request -> effect -> completion (M3) ---
-    /// Create one entry below `parent` (M3). `name` is the user's text without
-    /// the template's extension; the reducer validates, appends the extension,
-    /// and answers with [`ProjectEffect::Fs`]. A request that fails validation
-    /// answers with [`ProjectState::error`] and no host work.
-    CreateRequested {
-        parent: RelPath,
-        name: String,
-        kind: CreateKind,
-    },
-    /// Rename one entry in place (M3). Only the name changes: moving is
-    /// [`Self::MoveRequested`].
-    RenameRequested { path: RelPath, name: String },
-    /// Move entries below another directory (M3). The reducer de-duplicates the
-    /// selection, rejects moving a folder into its own subtree, and leaves a
-    /// same-name target to [`Self::Failed`]-style validation: nothing moves.
-    MoveRequested {
-        paths: Vec<RelPath>,
-        target: RelPath,
-    },
-    /// Move entries to the recycle bin (M3, D5).
-    ///
-    /// The panel asks for this only after its confirmation dialog said yes (the
-    /// dialog is panel state, T7). The reducer repeats the entry checks every
-    /// mutation runs — de-duplicating a selection that names a folder and
-    /// something inside it, dropping paths the tree no longer has — and never
-    /// asks the host to delete the root, which is the project itself.
-    DeleteRequested { paths: Vec<RelPath> },
-    /// A file operation finished. The outcome says what changed, so the reducer
-    /// can reveal the result and rewrite the view's prefixes; a failure is a
-    /// visible error, and either way a rescan follows.
-    FsCompleted {
-        op: FsOpId,
-        result: Result<FsOutcome, String>,
-    },
     /// Show `path` in the OS file manager (M3).
     RevealRequested { path: RelPath },
     /// The user dragged project entries out of the editor window: hand them to
@@ -413,7 +343,7 @@ pub enum ProjectEffect {
     LoadRecords {
         root: PathBuf,
         generation: u64,
-        paths: Vec<(RelPath, bool)>,
+        paths: Vec<asset_database::RecordRead>,
     },
     /// Walk `root` with `policy` and answer with [`ProjectAction::Scanned`]. The
     /// effect carries the root and the policy because the executor has no access
@@ -440,7 +370,7 @@ pub enum ProjectEffect {
         intent: OpenIntent,
     },
     /// Execute one file operation (M3); the answer is
-    /// [`ProjectAction::FsCompleted`]. The effect carries the root for the same
+    /// [`crate::asset_database::AssetAction::FsCompleted`]. The effect carries the root for the same
     /// reason `Open` does.
     Fs(FsOp),
     /// Show `path` in the OS file manager (M3).
@@ -456,22 +386,13 @@ pub enum ProjectEffect {
         paths: Vec<RelPath>,
         preview_icon: Option<PathBuf>,
     },
-    /// Read the tags in the `.meta` sidecars of `files`. The completion is
-    /// [`ProjectAction::TagsLoaded`]; `generation` protects the index from a
-    /// late answer after the tree or another load superseded it.
-    LoadTags {
-        root: PathBuf,
-        generation: u64,
-        files: Vec<RelPath>,
-    },
     /// Apply one tag attach/detach to each named file's `.meta` (creating a
     /// metadata-only sidecar when the file has none). The completion is
-    /// [`ProjectAction::TagWriteCompleted`].
+    /// [`crate::asset_database::AssetAction::TagWriteCompleted`].
     WriteTags {
-        expected: std::collections::BTreeMap<RelPath, Option<references::AssetKey>>,
+        targets: asset_database::TagTargets,
         root: PathBuf,
         generation: u64,
-        files: Vec<RelPath>,
         tag: TagPath,
         attach: bool,
     },

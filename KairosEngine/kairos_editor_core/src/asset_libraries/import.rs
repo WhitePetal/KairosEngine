@@ -528,6 +528,12 @@ pub(super) fn completed(
     let reimport = matches!(dialog.mode, ImportMode::Reimport(_));
     match result {
         Ok(outcome) => {
+            libraries.project_change.record(
+                outcome
+                    .locations
+                    .first()
+                    .and_then(|row| crate::project::RelPath::parse(&row.path).ok()),
+            );
             let incoming: BTreeSet<_> = outcome
                 .locations
                 .iter()

@@ -419,7 +419,10 @@ fn publish_outcome(plan: &PublishPlan, published: LibrarySnapshot) -> PublishOut
                 path: entry.project_path.as_str().to_owned(),
             });
         } else if let Some(origin) = entry.origin.previous() {
-            locations.extend(imports::imported_location(&entry.project_path, origin));
+            locations.extend(crate::asset_database::imported_location(
+                entry.project_path.as_str(),
+                origin,
+            ));
         }
     }
     locations.sort_by_key(|location| (location.library, location.entry));

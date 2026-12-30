@@ -10,7 +10,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kairos_editor_core::project::{FileTags, RelPath, TagPath, references::AssetKey};
+use kairos_editor_core::{
+    asset_database::AssetIdentity,
+    project::{FileTags, RelPath, TagPath},
+};
 use kairos_engine::asset::meta::{AssetMetaMinimal, META_FORMAT_VERSION};
 use ron::value::RawValue;
 use serde::{Deserialize, Serialize};
@@ -79,39 +82,6 @@ fn valid_paths(tags: &[String]) -> Vec<TagPath> {
         .collect()
 }
 
-/// Read the Tag lists for `files`, mapping a missing/unreadable `.meta` to an
-/// empty list. Per-file failures are returned separately so the reducer can
-/// leave the previously indexed value pending and still apply the good files.
-pub(crate) fn read_tags(root: &Path, files: &[RelPath]) -> (Vec<FileTags>, Vec<String>) {
-    let mut updates = Vec::new();
-    let mut errors = Vec::new();
-    for file in files {
-        let path = meta_path(root, file);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                updates.push(FileTags {
-                    path: file.clone(),
-                    tags: Vec::new(),
-                });
-                continue;
-            }
-            Err(error) => {
-                errors.push(format!("{file}.meta: cannot read: {error}"));
-                continue;
-            }
-        };
-        match AssetMetaMinimal::deserialize(&bytes) {
-            Ok(meta) => updates.push(FileTags {
-                path: file.clone(),
-                tags: valid_paths(&meta.tags),
-            }),
-            Err(error) => errors.push(format!("{file}.meta: invalid `.meta`: {error}")),
-        }
-    }
-    (updates, errors)
-}
-
 /// Apply one attach/detach to every file's `.meta`.
 ///
 /// The returned updates describe what is now on disk. On the first failure the
@@ -123,48 +93,58 @@ pub(crate) fn write_tags(
     tag: &TagPath,
     attach: bool,
 ) -> (Vec<FileTags>, Option<String>) {
-    write_checked(root, files, tag, attach, &ExpectedAssets::new())
+    write_to_sidecars(
+        root,
+        files.iter().map(|p| (p, WriteScope::Library)),
+        tag,
+        attach,
+    )
 }
 
-pub(super) type ExpectedAssets = std::collections::BTreeMap<RelPath, Option<AssetKey>>;
+pub(super) fn write_checked(
+    root: &Path,
+    targets: &kairos_editor_core::asset_database::TagTargets,
+    tag: &TagPath,
+    attach: bool,
+) -> (Vec<FileTags>, Option<String>) {
+    write_to_sidecars(
+        root,
+        targets
+            .iter()
+            .map(|(p, key)| (p, WriteScope::Project(key.as_ref()))),
+        tag,
+        attach,
+    )
+}
+
+enum WriteScope<'a> {
+    Library,
+    Project(Option<&'a AssetIdentity>),
+}
 
 /// Re-check identity in the exact document we are about to merge. Do not
 /// recreate the sidecar of a deleted asset or tag the replacement at its path.
-pub(super) fn write_checked(
+fn write_to_sidecars<'a>(
     root: &Path,
-    files: &[RelPath],
+    files: impl Iterator<Item = (&'a RelPath, WriteScope<'a>)>,
     tag: &TagPath,
     attach: bool,
-    expected: &ExpectedAssets,
 ) -> (Vec<FileTags>, Option<String>) {
     let mut updates = Vec::new();
-    for file in files {
+    for (file, expected) in files {
         let path = meta_path(root, file);
         let old = fs::read(&path);
-        if let Some(key) = expected.get(file) {
-            let identity = match &old {
-                Ok(bytes) => AssetMetaMinimal::deserialize(bytes)
-                    .map(|meta| {
-                        meta.project.and_then(|r| r.asset).map(|asset| AssetKey {
-                            guid: asset.guid,
-                            kind: asset.asset_type.as_str().into(),
-                        })
-                    })
-                    .ok(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-                Err(_) => None,
-            };
-            if identity.as_ref() != Some(key)
-                || !root.join(file.as_str()).is_file()
-                || path.is_symlink()
-            {
-                return (
-                    updates,
-                    Some(format!(
-                        "{file}: asset changed, refresh before editing tags"
-                    )),
-                );
-            }
+        if let WriteScope::Project(key) = expected
+            && (!crate::asset_database::matches_identity(&old, key)
+                || !fs::symlink_metadata(root.join(file.as_str())).is_ok_and(|info| info.is_file())
+                || path.is_symlink())
+        {
+            return (
+                updates,
+                Some(format!(
+                    "{file}: asset changed, refresh before editing tags"
+                )),
+            );
         }
         let (mut document, existed) = match old {
             Ok(bytes) => match parse_document(&bytes, file) {
@@ -330,15 +310,5 @@ mod tests {
                 .tags,
             vec!["CombatSystem/Buffer".to_string()]
         );
-    }
-
-    #[test]
-    fn reading_a_missing_sidecar_clears_old_tags() {
-        let (_dir, root) = temp();
-        fs::write(root.join("a.rs.meta"), "(tags: [\"A\"])").unwrap();
-        let (updates, errors) = read_tags(&root, &[file("a.rs"), file("b.rs")]);
-        assert!(errors.is_empty());
-        assert_eq!(updates[0].tags, vec![tag("A")]);
-        assert!(updates[1].tags.is_empty());
     }
 }

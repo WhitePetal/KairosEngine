@@ -13,6 +13,7 @@
 //! Profiler panel — there is no second recorder in this process.
 
 mod app;
+mod asset_database;
 mod asset_library;
 mod consts;
 mod effects;

@@ -1,7 +1,6 @@
 use super::*;
-use kairos_editor_core::AssetLibrariesAction;
 
-pub(super) fn show(ui: &mut Ui, frame: &Frame, out: &mut UiOut, path: &RelPath) {
+pub(super) fn show(ui: &mut Ui, frame: &Frame, out: &mut UiOut, path: &RelPath, binding: Binding) {
     let project = &frame.state.project;
     let libraries = &frame.state.asset_libraries;
     let Some(origin) = libraries.provenance_for_path(path.as_str()) else {
@@ -31,12 +30,7 @@ pub(super) fn show(ui: &mut Ui, frame: &Frame, out: &mut UiOut, path: &RelPath) 
     if let Some(entry) = snapshot.entry(origin.entry) {
         rows.value(ui, "Library path", &entry.path.to_string(), true);
     }
-    rows.value(
-        ui,
-        "Snapshot",
-        &snapshot.revision.short().to_string(),
-        false,
-    );
+    rows.value(ui, "Snapshot", snapshot.revision.short(), false);
     ui.add_space(5.);
     if let Some(error) = &row.error {
         ui.label("Refresh failed. Showing cached library data.");
@@ -73,11 +67,6 @@ pub(super) fn show(ui: &mut Ui, frame: &Frame, out: &mut UiOut, path: &RelPath) 
         )
         .clicked()
     {
-        out.push(Action::AssetLibraries(
-            AssetLibrariesAction::CheckAssetUpdatesRequested {
-                library: origin.library,
-                entry: origin.entry,
-            },
-        ));
+        out.push(Action::Inspector(InspectorAction::CheckForUpdates(binding)));
     }
 }

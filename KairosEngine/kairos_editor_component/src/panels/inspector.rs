@@ -3,11 +3,14 @@
 mod information;
 mod library;
 
-use super::project::{project_tag_choices, style::ProjectStyle, tag_menu};
+use super::{
+    project::style::ProjectStyle,
+    tag_menu::{self, project_tag_choices},
+};
 use crate::frame::{Frame, UiOut};
 use crate::panel::Panel;
 use egui::{Color32, Context, Rect, Ui, vec2};
-use kairos_editor_core::inspector::{Binding, InspectorAction, InspectorState};
+use kairos_editor_core::inspector::{Binding, InspectorAction};
 use kairos_editor_core::project::RelPath;
 use kairos_editor_core::{Action, LayoutAction, ProjectState};
 use kairos_editor_widgets::{
@@ -50,6 +53,30 @@ fn icons(ui: &Ui) -> &'static Icons {
 pub(crate) struct InspectorPanel {
     picker: tag_menu::TagMenuState,
     previous: Option<egui::Id>,
+    follow_validity: Option<(Binding, u64, bool)>,
+}
+
+impl InspectorPanel {
+    /// The tab and body share validation even across repeated egui passes.
+    fn follow_valid(&mut self, frame: &Frame, binding: Binding) -> bool {
+        let records = &frame.state.assets.records;
+        if !records.ready() {
+            self.follow_validity = None;
+            return false;
+        }
+        if let Some((cached, revision, valid)) = self.follow_validity
+            && cached == binding
+            && revision == records.revision
+        {
+            return valid;
+        }
+        let valid = frame
+            .state
+            .selection
+            .all_resolved(&frame.state.project.tree, records);
+        self.follow_validity = Some((binding, records.revision, valid));
+        valid
+    }
 }
 
 #[crate::panel(INSPECTOR = "inspector")]
@@ -79,14 +106,13 @@ impl Panel for InspectorPanel {
         let Some(id) = frame.instance else {
             return;
         };
-        let project = &frame.state.project;
-        let binding = frame.state.inspector.binding(id, project);
+        let binding = frame.state.inspector.binding(id, frame.state);
         let bg = ui.visuals().panel_fill;
         let strip = if bg.intensity() < 0.5 { &DARK } else { &LIGHT };
         let (icon, tip) = if binding.locked {
             (
                 strip.locked,
-                "Unlock Inspector and follow the Project selection",
+                "Unlock Inspector and follow the current selection",
             )
         } else {
             (strip.unlocked, "Lock Inspector to this selection")
@@ -106,10 +132,7 @@ impl Panel for InspectorPanel {
             .selected(binding.locked)
             .tooltip(tip);
         if ui
-            .add_enabled(
-                binding.locked || frame.state.inspector.can_lock(project),
-                button,
-            )
+            .add_enabled(binding.locked || self.follow_valid(frame, binding), button)
             .on_disabled_hover_text("Select a valid target and wait for indexing")
             .clicked()
         {
@@ -128,14 +151,23 @@ impl Panel for InspectorPanel {
         };
         let project = &frame.state.project;
         let inspector = &frame.state.inspector;
-        let binding = inspector.binding(id, project);
-        let targets = inspector.paths(id, project);
+        let binding = inspector.binding(id, frame.state);
+        let targets = inspector.paths(id, frame.state);
         let paths: Vec<_> = targets
             .iter()
             .filter_map(|p| p.as_ref().ok().copied())
             .collect();
-        let index = &project.references;
-        let valid = paths.len() == targets.len() && paths.iter().all(|path| index.valid(path));
+        let index = &frame.state.assets.records;
+        let valid = if binding.locked {
+            // Locked targets have already been resolved by InspectorState::paths.
+            index.ready()
+                && paths.len() == targets.len()
+                && paths
+                    .iter()
+                    .all(|p| index.facts(p).is_some_and(|facts| facts.error.is_none()))
+        } else {
+            self.follow_valid(frame, binding)
+        };
         let scope = egui::Id::unique(("inspector", id, &paths));
         if self.previous != Some(scope) {
             self.picker.reset();
@@ -155,7 +187,13 @@ impl Panel for InspectorPanel {
             let files: Vec<_> = paths
                 .iter()
                 .copied()
-                .filter(|path| InspectorState::taggable(project, path))
+                .filter(|path| {
+                    kairos_editor_core::asset_database::taggable(
+                        &project.tree,
+                        project.file_types,
+                        path,
+                    )
+                })
                 .collect();
             ui.spacing_mut().item_spacing.y = 0.;
             let footer = if files.is_empty() { 0. } else { FOOTER };
@@ -192,7 +230,7 @@ impl Panel for InspectorPanel {
                     if paths.is_empty() {
                         return;
                     }
-                    header(ui, project, &paths, targets.len(), &form);
+                    header(ui, frame.state, &paths, targets.len(), &form);
                     section(ui, &form, "Asset Information", |ui| {
                         information::show(ui, frame, &paths)
                     });
@@ -221,7 +259,9 @@ impl Panel for InspectorPanel {
                             .is_some()
                         {
                             section(ui, &form, "Asset Library", |ui| {
-                                ui.add_enabled_ui(valid, |ui| library::show(ui, frame, out, path));
+                                ui.add_enabled_ui(valid, |ui| {
+                                    library::show(ui, frame, out, path, binding)
+                                });
                             });
                         }
                     }
@@ -245,12 +285,11 @@ impl InspectorPanel {
         binding: Binding,
         files: &[&RelPath],
     ) {
-        let project = &frame.state.project;
-        let tags = &project.tags;
+        let tags = &frame.state.assets.tags;
         let counts = tag_menu::selected_counts(&tags.index, files.iter().copied());
         let summary = if !tags.ready || tags.loading {
             "Loading…".into()
-        } else if tags.writing {
+        } else if tags.writing() {
             "Updating…".into()
         } else if counts.values().any(|count| *count != files.len()) {
             "Mixed".into()
@@ -321,7 +360,7 @@ impl InspectorPanel {
         if egui::Popup::from_toggle_button_response(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                let choices = project_tag_choices(project, &frame.state.asset_libraries);
+                let choices = project_tag_choices(&tags.index, &frame.state.asset_libraries);
                 if let Some(tag_menu::TagMenuAction::Set { tag, attach }) = tag_menu::contents(
                     ui,
                     &mut self.picker,
@@ -329,7 +368,7 @@ impl InspectorPanel {
                     &counts,
                     files.len(),
                     tags.ready && !tags.loading,
-                    tags.writing,
+                    tags.writing(),
                 ) {
                     out.push(Action::Inspector(InspectorAction::SetTag {
                         binding,
@@ -345,16 +384,18 @@ impl InspectorPanel {
     }
 }
 
-fn kind<'a>(project: &'a ProjectState, path: &RelPath) -> &'a str {
+fn kind<'a>(state: &'a kairos_editor_core::EditorState, path: &RelPath) -> &'a str {
+    let project = &state.project;
     if project.tree.get(path).is_some_and(|n| n.is_folder()) {
         return "Folder";
     }
-    if let Some(asset) = project
-        .references
+    if let Some(asset) = state
+        .assets
+        .records
         .facts(path)
         .and_then(|f| f.asset.as_ref())
     {
-        return &asset.kind;
+        return asset.asset_type.as_str();
     }
     project
         .file_types
@@ -403,16 +444,20 @@ fn secondary(bg: Color32, text: Color32) -> Color32 {
     bg.lerp_to_gamma(text, 0.78)
 }
 
-fn header(ui: &mut Ui, project: &ProjectState, paths: &[&RelPath], count: usize, form: &FormStyle) {
+fn header(
+    ui: &mut Ui,
+    state: &kairos_editor_core::EditorState,
+    paths: &[&RelPath],
+    count: usize,
+    form: &FormStyle,
+) {
+    let project = &state.project;
     let (title, detail) = if count == 1 {
-        (
-            paths[0].name().to_owned(),
-            humanize(kind(project, paths[0])),
-        )
+        (paths[0].name().to_owned(), humanize(kind(state, paths[0])))
     } else {
         let mut counts = std::collections::BTreeMap::new();
         for path in paths {
-            *counts.entry(kind(project, path)).or_insert(0) += 1;
+            *counts.entry(kind(state, path)).or_insert(0) += 1;
         }
         let summary = counts
             .iter()

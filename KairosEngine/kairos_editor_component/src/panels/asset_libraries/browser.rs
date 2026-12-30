@@ -45,11 +45,11 @@ use crate::panels::project::content::{self, ContentOutput, SearchScopeTab};
 use crate::panels::project::rows::{self, Icons, ProjectRows};
 use crate::panels::project::selection::{SelectGesture, active_directory};
 use crate::panels::project::style::ProjectStyle;
-use crate::panels::project::tag_menu::{self, TagMenuState};
 use crate::panels::project::toolbar;
 use crate::panels::project::{
     ContentState, DeleteDialog, LocateSink, Pane, PendingCreate, RenameEdit, SearchSession,
 };
+use crate::panels::tag_menu::{self, TagMenuState};
 
 use super::style::AssetLibrariesPanelStyle;
 
@@ -215,6 +215,7 @@ pub(crate) struct LibraryBrowser {
     /// A synthetic ProjectState so the Project panel's pure tree/search/row
     /// projections can be reused without exposing any project action or tree.
     model: ProjectState,
+    tags: TagIndex,
     projected: Option<LibrarySnapshot>,
     rows: ProjectRows,
     content: ContentState,
@@ -242,6 +243,7 @@ impl Default for LibraryBrowser {
             active: None,
             read_only: false,
             model: ProjectState::default(),
+            tags: TagIndex::default(),
             projected: None,
             rows: ProjectRows::default(),
             content: ContentState::default(),
@@ -348,8 +350,8 @@ impl LibraryBrowser {
             // which invalidates the row/content caches even when a new
             // snapshot has the same number of nodes.
             self.model.tree.assemble(&entries, &[], false);
-            self.model.tags.index = snapshot_tag_index(snapshot);
-            self.model.tags.ready = true;
+            self.tags = snapshot_tag_index(snapshot);
+
             self.prune_view();
             self.projected = Some(snapshot.clone());
         }
@@ -607,7 +609,8 @@ impl LibraryBrowser {
         // The content cache is rebuilt only when its ProjectPanel key changes.
         // Search dismissal/locate has already updated the local model above, so
         // the target's containing folder and both reveal targets are current.
-        let (content_items, reset_scroll, entries) = self.content.update(&self.model, &self.search);
+        let (content_items, reset_scroll, entries) =
+            self.content.update(&self.model, &self.tags, &self.search);
         let content_len = content_items.len();
         let row_ids = self
             .rows
@@ -709,7 +712,7 @@ impl LibraryBrowser {
                         &root_string,
                         icons,
                         id,
-                        &self.model.tags.index,
+                        &self.tags,
                         Some(library_name.as_str()),
                     )
                     .unwrap_or_else(rows::missing_row)
@@ -816,6 +819,7 @@ impl LibraryBrowser {
                 ui,
                 style,
                 &self.model,
+                &self.tags,
                 &self.search,
                 content::ContentLibraries {
                     entries,
@@ -1481,8 +1485,8 @@ impl LibraryBrowser {
                     if read_only || tag_targets.is_empty() {
                         return;
                     }
-                    let all_tags = self.model.tags.index.all_tags();
-                    let counts = tag_menu::selected_counts(&self.model.tags.index, &tag_targets);
+                    let all_tags = self.tags.all_tags();
+                    let counts = tag_menu::selected_counts(&self.tags, &tag_targets);
                     let mut tag_action = None;
                     menu::submenu(ui, "Tag", |ui| {
                         tag_action = tag_menu::contents(

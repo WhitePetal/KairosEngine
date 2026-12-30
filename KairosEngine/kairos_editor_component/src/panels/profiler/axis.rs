@@ -74,6 +74,10 @@ pub(crate) struct ModuleAxis {
     axis: TimelineAxis,
     /// Clock time of the capture origin, ns since local midnight.
     wall_origin_ns: Option<f64>,
+    // Late worker streams can overlap frames that the host already committed.
+    // Only those captures need to fall back from binary search.
+    frame_revision: Option<(u64, usize)>,
+    overlapping_bounds: Option<(u64, u64)>,
 }
 
 impl Default for ModuleAxis {
@@ -85,6 +89,8 @@ impl Default for ModuleAxis {
                 ..AxisConfig::default()
             }),
             wall_origin_ns: None,
+            frame_revision: None,
+            overlapping_bounds: None,
         }
     }
 }
@@ -111,7 +117,22 @@ impl ModuleAxis {
     /// imports still chart.
     pub(crate) fn sync(&mut self, session: &ProfileSession) {
         let frames = &session.frames;
-        let last_end = frames.last().map_or(0.0, |frame| frame.end_ns as f64);
+        let key = (session.revision, frames.len());
+        if self.frame_revision != Some(key) {
+            self.frame_revision = Some(key);
+            self.overlapping_bounds = frames
+                .windows(2)
+                .any(|pair| pair[0].end_ns > pair[1].start_ns)
+                .then(|| {
+                    frames.iter().fold((u64::MAX, 0u64), |(start, end), frame| {
+                        (start.min(frame.start_ns), end.max(frame.end_ns))
+                    })
+                });
+        }
+        let last_end = self.overlapping_bounds.map_or_else(
+            || frames.last().map_or(0.0, |frame| frame.end_ns as f64),
+            |(_, end)| end as f64,
+        );
         let mut segments: Vec<TimeSegment> = session
             .segments
             .iter()
@@ -125,16 +146,22 @@ impl ModuleAxis {
             })
             .collect();
         if segments.is_empty() {
-            if let (Some(first), Some(last)) = (frames.first(), frames.last()) {
-                let start = first.start_ns as f64;
+            if let Some(first) = frames.first() {
+                let start = self
+                    .overlapping_bounds
+                    .map_or(first.start_ns, |(start, _)| start) as f64;
                 segments.push(TimeSegment {
                     start,
-                    end: (last.end_ns as f64).max(start),
+                    end: last_end.max(start),
                 });
             }
         }
         self.wall_origin_ns = session.wall_clock.map(|clock| clock.time_of_day_ns as f64);
         self.axis.set_segments(segments);
+    }
+
+    pub(super) fn frames_overlap(&self) -> bool {
+        self.overlapping_bounds.is_some()
     }
 
     /// Show the most recent count frames, the module area's default window.

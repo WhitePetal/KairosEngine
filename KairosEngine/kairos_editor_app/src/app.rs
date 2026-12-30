@@ -1,3 +1,4 @@
+use kairos_editor_core::asset_database::AssetAction;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +9,9 @@ use kairos_editor_component::{
     PanelInstanceId, UiOut, panels, play_toolbar::PlayToolBar, shared_style::SharedStyles,
     shared_style::StyleCatalog, toolbar::ToolBar,
 };
-use kairos_editor_core::project::{RelPath, ScanReason, SelectMode};
+#[cfg(test)]
+use kairos_editor_core::project::RelPath;
+use kairos_editor_core::project::{ScanReason, SelectMode};
 use kairos_editor_core::{
     Action, AppAction, AssetLibrariesAction, EditorState, Effect, ExternalLaunchersAction,
     GameAction, LayoutAction, LayoutState, PanelId, PlayMode, ProjectAction, ProjectState,
@@ -541,7 +544,18 @@ impl EditorApp {
 
         // 2. Apply everything queued; the reducer returns this frame's effects.
         let batch: Vec<Action> = self.inbox.drain(..).collect();
-        if batch.iter().any(may_change_project_records) {
+        let tree_revision = self.state.project.tree.revision();
+        let library_revision = self.state.asset_libraries.project_change.revision;
+        if batch.iter().any(|action| {
+            matches!(
+                action,
+                Action::SourceSync(
+                    SourceSyncAction::ReimportRequested
+                        | SourceSyncAction::ExportRequested
+                        | SourceSyncAction::Decided { .. }
+                )
+            )
+        }) {
             self.catalog_dirty = true;
         }
         // A successful file operation reports where its entries went before
@@ -551,7 +565,7 @@ impl EditorApp {
         // same paths then refreshes the new path in the background.
         let root = self.state.project.root.to_string_lossy().into_owned();
         for action in &batch {
-            if let Action::Project(ProjectAction::FsCompleted {
+            if let Action::Assets(AssetAction::FsCompleted {
                 result: Ok(outcome),
                 ..
             }) = action
@@ -564,25 +578,6 @@ impl EditorApp {
         if !changed_paths.is_empty() {
             self.host_view.thumbnails.invalidate(&root, &changed_paths);
         }
-        let scanned = batch
-            .iter()
-            .any(|action| matches!(action, Action::Project(ProjectAction::Scanned { .. })));
-        let imported = batch.iter().any(|action| {
-            matches!(
-                action,
-                Action::AssetLibraries(AssetLibrariesAction::ImportCompleted { result: Ok(_), .. })
-            )
-        });
-        let imported_focus = batch.iter().find_map(|action| match action {
-            Action::AssetLibraries(AssetLibrariesAction::ImportCompleted {
-                result: Ok(outcome),
-                ..
-            }) => outcome
-                .locations
-                .first()
-                .and_then(|location| RelPath::parse(&location.path).ok()),
-            _ => None,
-        });
         // A refreshed icon may have different pixels at the same path.
         // Evict it once at scan completion, never while drawing either pane.
         for action in &batch {
@@ -599,21 +594,24 @@ impl EditorApp {
                 ctx.forget_image(&kairos_editor_widgets::ui_image::file_uri(path));
             }
         }
-        let records_changed = batch.iter().any(library_records_changed);
         self.apply_actions(batch);
-        if imported || records_changed {
+        let change = &self.state.asset_libraries.project_change;
+        if change.revision != library_revision {
             self.inbox
-                .push_back(Action::Project(ProjectAction::RecordsChanged(Vec::new())));
+                .push_back(Action::Assets(AssetAction::RecordsChanged(Vec::new())));
             // The project watcher may also report these files, but the import
             // completion explicitly asks for a rescan so the new rows and the
             // refreshed asset catalog appear without waiting for the debounce.
             self.inbox
                 .push_back(Action::Project(ProjectAction::ScanRequested {
                     reason: ScanReason::ExternalChange,
-                    focus: imported_focus,
+                    focus: change.focus.clone(),
                 }));
         }
-        if scanned && !self.state.project.scan.running {
+        // One strict runtime rebuild per accepted tree. Neither a stale
+        // completion nor an operation followed by its own rescan counts twice.
+        if self.state.project.tree.revision() != tree_revision && !self.state.project.scan.running {
+            self.catalog_dirty = true;
             // The tree now names only paths that exist: release the old-path
             // aliases a completed rename kept alive for the preceding frames.
             // A stale scan (superseded by a newer request in the same batch)
@@ -785,6 +783,46 @@ impl EditorApp {
 /// Human-readable form of an action, for the editor log (`kairos_log`).
 fn describe(action: &Action) -> String {
     match action {
+        Action::Assets(action) => match action {
+            AssetAction::RecordsChanged(paths) => format!("changed files {}", paths.len()),
+            AssetAction::RecordsLoaded { generation, .. } => {
+                format!("indexed project {generation}")
+            }
+            AssetAction::SetTagRequested { paths, tag, attach } => format!(
+                "project tag {} `{tag}` on {} files",
+                if *attach { "attach" } else { "detach" },
+                paths.len()
+            ),
+            AssetAction::TagWriteCompleted {
+                generation,
+                updates,
+                error,
+            } => format!(
+                "project tag write #{generation}: {} files{}",
+                updates.len(),
+                error
+                    .as_ref()
+                    .map(|error| format!(", failed: {error}"))
+                    .unwrap_or_default()
+            ),
+            AssetAction::CreateRequested { parent, name, kind } => {
+                format!("project create {kind:?}: {parent}/{name}")
+            }
+            AssetAction::RenameRequested { path, name } => {
+                format!("project rename: {path} -> {name}")
+            }
+            AssetAction::MoveRequested { paths, target } => {
+                format!("project move: {} entries -> {target}", paths.len())
+            }
+            AssetAction::DeleteRequested { paths } => {
+                format!("project delete: {} entries", paths.len())
+            }
+            AssetAction::FsCompleted { op, result } => match result {
+                Ok(outcome) => format!("project {op} done: {outcome:?}"),
+                Err(error) => format!("project {op} failed: {error}"),
+            },
+        },
+        Action::Selection(action) => format!("selection {action:?}"),
         Action::Inspector(action) => format!("inspector {action:?}"),
         Action::Layout(action) => match action {
             LayoutAction::NewInspector => "new inspector".into(),
@@ -810,10 +848,6 @@ fn describe(action: &Action) -> String {
                     .map(|path| format!(" -> {path}"))
                     .unwrap_or_default();
                 format!("project scan requested ({reason:?}){focus}")
-            }
-            ProjectAction::RecordsChanged(paths) => format!("changed files {}", paths.len()),
-            ProjectAction::RecordsLoaded { generation, .. } => {
-                format!("indexed project {generation}")
             }
             ProjectAction::Scanned {
                 generation,
@@ -851,6 +885,7 @@ fn describe(action: &Action) -> String {
                 (_, 1) => format!("project content select: {}", paths[0]),
                 (_, count) => format!("project content select: {count} paths"),
             },
+            ProjectAction::Ping { path } => format!("project ping: {path}"),
             ProjectAction::Locate { path } => format!("project locate: {path}"),
             ProjectAction::ToggleFolder { path } => format!("project toggle folder: {path}"),
             ProjectAction::Navigate { path } => format!("project navigate: {path}"),
@@ -867,55 +902,10 @@ fn describe(action: &Action) -> String {
             ProjectAction::SetIncludeLibraries(include_libraries) => {
                 format!("project include asset libraries: {include_libraries}")
             }
-            ProjectAction::TagFilesChanged { files } => {
-                format!("project tag metadata changed: {} files", files.len())
-            }
-            ProjectAction::SetTagRequested { paths, tag, attach } => format!(
-                "project tag {} `{tag}` on {} files",
-                if *attach { "attach" } else { "detach" },
-                paths.len()
-            ),
-            ProjectAction::TagsLoaded {
-                generation,
-                files,
-                errors,
-            } => format!(
-                "project tag index #{generation}: {} files, {} errors",
-                files.len(),
-                errors.len()
-            ),
-            ProjectAction::TagWriteCompleted {
-                generation,
-                updates,
-                error,
-            } => format!(
-                "project tag write #{generation}: {} files{}",
-                updates.len(),
-                error
-                    .as_ref()
-                    .map(|error| format!(", failed: {error}"))
-                    .unwrap_or_default()
-            ),
             ProjectAction::CollapseAll => "project collapse all".to_owned(),
             ProjectAction::SetTreeSplit(tree_split) => format!("project tree split: {tree_split}"),
             ProjectAction::SetContentIconSize(size) => format!("project content icon size: {size}"),
             ProjectAction::Failed { message } => format!("project failed: {message}"),
-            ProjectAction::CreateRequested { parent, name, kind } => {
-                format!("project create {kind:?}: {parent}/{name}")
-            }
-            ProjectAction::RenameRequested { path, name } => {
-                format!("project rename: {path} -> {name}")
-            }
-            ProjectAction::MoveRequested { paths, target } => {
-                format!("project move: {} entries -> {target}", paths.len())
-            }
-            ProjectAction::DeleteRequested { paths } => {
-                format!("project delete: {} entries", paths.len())
-            }
-            ProjectAction::FsCompleted { op, result } => match result {
-                Ok(outcome) => format!("project {op} done: {outcome:?}"),
-                Err(error) => format!("project {op} failed: {error}"),
-            },
             ProjectAction::RevealRequested { path } => format!("project reveal: {path}"),
             ProjectAction::DragOutRequested { paths, .. } => {
                 format!("project drag out: {} entries", paths.len())
@@ -1357,48 +1347,6 @@ fn describe(action: &Action) -> String {
             SourceSyncAction::Failed(message) => format!("source sync failed: {message}"),
         },
     }
-}
-
-/// A publish to another library may leave every project origin untouched.
-fn library_records_changed(action: &Action) -> bool {
-    match action {
-        Action::AssetLibraries(AssetLibrariesAction::PublishRecoveryCompleted {
-            result: Ok(_),
-            ..
-        }) => true,
-        Action::AssetLibraries(AssetLibrariesAction::UpdateCompleted {
-            result: Ok(outcome),
-            ..
-        }) => outcome.project_changed,
-        Action::AssetLibraries(AssetLibrariesAction::PublishCompleted {
-            result: Ok(outcome),
-            ..
-        }) => outcome.project_changed,
-        _ => false,
-    }
-}
-
-/// Whether handling this action may have changed files that carry project
-/// records (or completed a filesystem operation that did).
-///
-/// The catalog is rebuilt before the next UI pass, never inside this predicate:
-/// file effects run after the reducer, so the refresh must happen after them.
-fn may_change_project_records(action: &Action) -> bool {
-    library_records_changed(action)
-        || matches!(
-            action,
-            Action::Project(ProjectAction::FsCompleted { result: Ok(_), .. })
-                | Action::Project(ProjectAction::Scanned { .. })
-                | Action::AssetLibraries(AssetLibrariesAction::ImportCompleted {
-                    result: Ok(_),
-                    ..
-                })
-                | Action::SourceSync(
-                    SourceSyncAction::ReimportRequested
-                        | SourceSyncAction::ExportRequested
-                        | SourceSyncAction::Decided { .. }
-                )
-        )
 }
 
 /// Whether an action is too frequent to log.
@@ -1900,7 +1848,7 @@ mod tests {
 
         std::fs::rename(&old_path, &new_path).expect("rename the fixture");
         app.inbox
-            .push_back(Action::Project(ProjectAction::FsCompleted {
+            .push_back(Action::Assets(AssetAction::FsCompleted {
                 op: FsOpId::default(),
                 result: Ok(FsOutcome::Moved(vec![(
                     old_relative.clone(),
@@ -3047,21 +2995,21 @@ mod tests {
         assert_eq!(app.state.project.tree.revision(), 1);
         // Accepting the tree schedules the independent reference read.
         // Its answer must observe the same one-frame boundary.
-        assert!(app.state.project.references.loading);
+        assert!(app.state.assets.records.loading);
         assert_eq!(app.inbox.len(), 1);
         assert!(matches!(
             app.inbox.front(),
-            Some(Action::Project(ProjectAction::RecordsLoaded {
+            Some(Action::Assets(AssetAction::RecordsLoaded {
                 generation: 1,
                 ..
             }))
         ));
         app.begin_frame(&ctx);
         assert!(app.inbox.is_empty());
-        assert!(app.state.project.references.ready());
+        assert!(app.state.assets.records.ready());
         let path = RelPath::parse("hello.txt").unwrap();
         assert_eq!(
-            app.state.project.references.facts(&path).unwrap().bytes,
+            app.state.assets.records.facts(&path).unwrap().bytes,
             Some(5)
         );
     }
@@ -3640,8 +3588,27 @@ mod tests {
                     project_changed,
                 }),
             });
-            assert_eq!(library_records_changed(&action), project_changed);
-            assert_eq!(may_change_project_records(&action), project_changed);
+            use kairos_editor_core::asset_libraries::{DialogPhase, PublishDialog};
+            let mut state = EditorState::new();
+            reduce(&mut state, action.clone());
+            assert_eq!(
+                state.asset_libraries.project_change.revision, 0,
+                "stale publish"
+            );
+            state.asset_libraries.publish_dialog = Some(PublishDialog {
+                phase: DialogPhase::Executing(1),
+                paths: vec![],
+                library: Some(id),
+                destination: String::new(),
+                plan: None,
+                commit_message: String::new(),
+                error: None,
+            });
+            reduce(&mut state, action);
+            assert_eq!(
+                state.asset_libraries.project_change.revision,
+                u64::from(project_changed)
+            );
         }
     }
 

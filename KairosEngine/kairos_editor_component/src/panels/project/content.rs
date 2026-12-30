@@ -227,9 +227,10 @@ impl ContentState {
     pub(crate) fn update(
         &mut self,
         project: &ProjectState,
+        tags: &kairos_editor_core::project::TagIndex,
         search: &SearchSession,
     ) -> (&[NodeId], bool, &[ContentEntry]) {
-        self.rebuild(project, search, None);
+        self.rebuild(project, tags, search, None);
         (&self.items, self.reset_scroll, &self.grid)
     }
 
@@ -238,10 +239,11 @@ impl ContentState {
     pub(crate) fn update_project<'a>(
         &'a mut self,
         project: &ProjectState,
+        tags: &kairos_editor_core::project::TagIndex,
         search: &SearchSession,
         libraries: &AssetLibrariesState,
     ) -> ContentUpdate<'a> {
-        self.rebuild(project, search, Some(libraries));
+        self.rebuild(project, tags, search, Some(libraries));
         ContentUpdate {
             items: &self.items,
             library_hits: &self.library_hits,
@@ -257,6 +259,7 @@ impl ContentState {
     fn rebuild(
         &mut self,
         project: &ProjectState,
+        tags: &kairos_editor_core::project::TagIndex,
         search: &SearchSession,
         libraries: Option<&AssetLibrariesState>,
     ) {
@@ -284,7 +287,7 @@ impl ContentState {
                 show_hidden,
                 query: search.query().clone(),
                 scope: search.scope(),
-                tags: project.tags.index.revision(),
+                tags: tags.revision(),
                 active,
                 imported: active_libraries.map(|state| state.imported_assets.revision()),
             };
@@ -299,7 +302,7 @@ impl ContentState {
                     &project.file_types,
                     search.query(),
                     search.scope(),
-                    &project.tags.index,
+                    tags,
                     self.library_mode.then_some(&self.library_index),
                 );
                 let mut items = results.project;
@@ -412,6 +415,7 @@ pub(crate) fn content(
     ui: &mut Ui,
     style: &ProjectStyle,
     project: &ProjectState,
+    tags: &kairos_editor_core::project::TagIndex,
     search: &SearchSession,
     libraries: ContentLibraries<'_>,
     scopes: &[SearchScopeTab],
@@ -596,14 +600,7 @@ pub(crate) fn content(
                         .filter(|name| !name.is_empty());
                     let library = origin.or(project_library);
                     let mut item = rows::content_item_with_tags_and_library(
-                        tree,
-                        view,
-                        types,
-                        root,
-                        icons,
-                        id,
-                        &project.tags.index,
-                        library,
+                        tree, view, types, root, icons, id, tags, library,
                     )
                     .unwrap_or(ContentGridItem {
                         label: "",
@@ -1031,14 +1028,14 @@ mod tests {
         let mut search = SearchSession::default();
         let mut content = ContentState::new();
 
-        let (items, reset, _) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &Default::default(), &search);
         assert!(reset, "the first pass builds the list");
         assert_eq!(names(&project, items), vec!["res", "Library"]);
-        let (_, reset, _) = content.update(&project, &search);
+        let (_, reset, _) = content.update(&project, &Default::default(), &search);
         assert!(!reset, "an unchanged key reuses the cached list");
 
         project.view.active = Some(rel("res"));
-        let (items, reset, _) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &Default::default(), &search);
         assert!(reset, "moving the active directory rebuilds");
         assert_eq!(
             names(&project, items),
@@ -1047,7 +1044,7 @@ mod tests {
         );
 
         project.view.show_hidden = true;
-        let (items, reset, _) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &Default::default(), &search);
         assert!(reset);
         assert_eq!(
             names(&project, items),
@@ -1055,12 +1052,12 @@ mod tests {
         );
 
         search.set_text("hidden");
-        let (items, reset, _) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &Default::default(), &search);
         assert!(reset, "a query change switches to the search list");
         assert_eq!(names(&project, items), vec!["res/.hidden.png"]);
 
         search.set_text("logs");
-        let (items, reset, _) = content.update(&project, &search);
+        let (items, reset, _) = content.update(&project, &Default::default(), &search);
         assert!(reset);
         assert!(
             names(&project, items).is_empty(),
@@ -1068,7 +1065,7 @@ mod tests {
         );
 
         search.set_scope(SearchScope::Library);
-        let (items, _, _) = content.update(&project, &search);
+        let (items, _, _) = content.update(&project, &Default::default(), &search);
         assert_eq!(names(&project, items), vec!["Library/Logs"]);
     }
 }

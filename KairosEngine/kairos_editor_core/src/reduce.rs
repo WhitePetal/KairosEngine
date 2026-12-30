@@ -14,6 +14,7 @@
 //! lands.
 
 mod app;
+mod assets;
 mod external_launchers;
 mod game;
 mod layout;
@@ -40,6 +41,13 @@ pub fn reduce(state: &mut EditorState, action: Action) -> Vec<Effect> {
         }
         Action::Inspector(action) => crate::inspector::reduce(state, action),
         Action::App(action) => app::reduce(state, action),
+        Action::Selection(action) => {
+            state
+                .selection
+                .command(action, &mut state.project, &state.assets.records);
+            vec![]
+        }
+        Action::Assets(action) => assets::reduce(state, action),
         Action::Project(action) => project::reduce(state, action),
         Action::ExternalLaunchers(action) => external_launchers::reduce(state, action),
         Action::Style(action) => style::reduce(state, action),

@@ -190,6 +190,11 @@ impl RelPath {
         }
     }
 
+    /// Remap this entry or a descendant after a confirmed file operation.
+    pub fn remapped(&self, from: &Self, to: &Self) -> Option<Self> {
+        self.strip_prefix(from).map(|suffix| to.join(&suffix))
+    }
+
     /// The part below `ancestor`, or `None` when this path is not under it.
     ///
     /// Unlike [`RelPath::is_under`], the root strips from everything: it is the

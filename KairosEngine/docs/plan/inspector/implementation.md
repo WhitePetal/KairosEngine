@@ -40,6 +40,39 @@ M4 仅依赖 M0，可先于 M3 验证。M5 与 M6 使用内存草稿和临时样
 
 **退出条件**：在没有专用 Material Inspector 时也能从材质的公共区找到 Texture 和 Shader，从纹理定位材质。重命名、删除和恢复后结果正确，定位不改变待编辑对象。
 
+### M3 前的边界重构
+
+范围见[职责边界](inspector.md#m3-前的职责边界)。保留 M0～M2 的布局、锁定、标签、多选与只读引用栏行为。
+
+- [x] A　提取全局 Selection。覆盖命令、Project 手势、锁定快照、待解析文件、移动与同路径替换。
+- [x] B　让 Project 处理浏览和定位。Ping 可重复触发，保持选区和范围锚点，搜索可以恢复。
+- [x] C　按职责组合 Asset Database。复用运行时身份与类型规则，隔离资产库准入和摘要策略，合并标签与引用读取。
+- [x] D　用统一资产命令处理文件与标签操作。Inspector 检查绑定，Project 和 Inspector 共用标签选择器和写入协议。
+- [x] E　补充[临时项目回归](../../../kairos_editor_app/src/asset_database/tests.rs)、[核心协议测试](../../../kairos_editor_core/tests/project.rs)和[多实例交互检查](../../../kairos_editor_component/tests/panel_host.rs)，独立核查代码和架构。
+
+独立评审和修复记录见[代码质量与架构评审](review.md)。本轮自动验证共 1,326 项通过，7 项忽略。
+
+| 验证命令 | 结果 |
+|---|---|
+| `cargo test-crate kairos_editor_core` | 336 项通过 |
+| `cargo test-crate kairos_editor_asset_library` | 86 项通过 |
+| `cargo test-crate kairos_editor_component` | 修复 Profiler 后默认并行运行，550 项通过 |
+| `cargo test -p kairos_editor_app --bins` | 354 项通过，7 项忽略 |
+| `cargo check --workspace --all-targets` | 通过 |
+| `cargo clippy -p kairos_editor_core -p kairos_editor_component -p kairos_editor_app -p kairos_editor_asset_library --all-targets --no-deps --message-format short` | 完成。仍有既有警告，对照基线和迁移前的标签菜单，改动行未发现新增警告。 |
+
+原生窗口交互和帧耗时未做人工验证。
+
+#### Profiler 并行测试复查
+
+`timeline_draws_thread_tracks_with_sample_bars` 与 Preferences 并行时，Puffin 会收集其他线程的 egui 采样，根采样块可能窄于标签绘制门槛。与 Project 并行时，实际调度也会改变三个采样块的相对长度，导致 `zoomed_blocks_are_clipped_to_the_track_column` 的缩放窗口横跨两个块。[布局测试](../../../kairos_editor_component/src/panels/profiler.rs)改用固定时间戳的帧快照，保留实际绘制断言和宿主录制测试。
+
+[录制器](../../../kairos_profile/src/profiler.rs)还修正了跨录制起点的采样偏移。清空或恢复录制时，帧起点、采样偏移与分类耗时统一按当前录制段裁剪。原生 Puffin 导出保留原始流。
+
+后续对照真实录制和固定快照，另有五个失败场景先复现再修复。[录制器测试](../../../kairos_profile/src/tests.rs)覆盖启动期间停止、丢弃首帧后再次使用同一标记。[面板测试](../../../kairos_editor_component/src/panels/profiler.rs)检查宿主清空后 Hierarchy 不再访问旧行，以及切帧当次显示新标记。[图表测试](../../../kairos_editor_component/src/panels/profiler/modules.rs)覆盖工作线程迟交时两个帧区间重叠的情况。保留采样时间，优先命中先提交的帧。
+
+本次复查单独运行 `cargo test-crate kairos_profile` 和 `cargo test-crate kairos_editor_component`，分别通过 29 项和 552 项。前文 1,326 项是边界重构时的历史结果。测试数据选择见[测试约定](../../agents/testing.md)。
+
 ### M3　共享编辑机制、离开保护与 Widget
 
 涉及 core、component、widgets、app 及 `kairos_engine` 的通用关闭协商。
@@ -105,7 +138,7 @@ M4 仅依赖 M0，可先于 M3 验证。M5 与 M6 使用内存草稿和临时样
 ### 基线与夹具
 
 - [旧纹理基线](../../../kairos_editor_app/src/asset_library/contracts.rs) 固定 demo_floor 的规范 RON 字节、EntryDigest 和旧产物 BLAKE3。1024×1024、11 级、5,592,404 字节，按旧设置重新读取后逐字节一致。另有 37×13 的 16 位梯度，单轴保留后得到 37×9，并覆盖破损配置。示例只读。
-- [临时项目](../../../kairos_editor_app/src/project/references/tests.rs) 用真实扫描、契约和标签 IO，复制 Material、Texture、Shader、Audio 与 AudioSource，包含无身份文件、目录、重复身份、来源移动和并发替换。通过 Inline 宿主扣留或调换回执，注入刷新失败，写入前替换身份触发部分失败。此处的刷新指索引刷新，纹理运行时重载测试仍归 M7。
+- [临时项目](../../../kairos_editor_app/src/asset_database/tests.rs) 用真实扫描、契约和标签 IO，复制 Material、Texture、Shader、Audio 与 AudioSource，包含无身份文件、目录、重复身份、来源移动和并发替换。通过 Inline 宿主扣留或调换回执，注入刷新失败，写入前替换身份触发部分失败。此处的刷新指索引刷新，纹理运行时重载测试仍归 M7。
 - 复用 Project 的标签选择器、文件类型图标、搜索定位和库来源检查。复用 Form 的行样式，未把只读信息塞进 Preferences 的 FormEdit。Dock 原有 Tab 回调缺少布局空间，补通用操作槽。M3 可沿用 Field 数值输入、Splitter 分隔和 Modal，Slider 仍需补整数步进、反向与双端范围。
 - 第一轮前执行 core、component、app、graphics 和 asset_library 对应测试。Graphics 89 项通过。app 在基线采集期间加入两条只读纹理测试，旧有用例 331 项通过、7 项忽略。其他基线分别为 core 335、component 544、asset_library 86 项通过。
 
@@ -115,8 +148,8 @@ M4 仅依赖 M0，可先于 M3 验证。M5 与 M6 使用内存草稿和临时样
 |---|---|---|
 | M1 / I1 | v1 保留副本，v2 结构化 Tab 与焦点，主区加浮窗重启与独立关闭，非法重复和失效焦点 | [布局测试](../../../kairos_editor_app/src/layout/test.rs)、[应用重启测试](../../../kairos_editor_app/src/app.rs) |
 | M1～M2 / I1、I3 | 两个 Dock 实例模拟点击 Lock，另一实例继续跟随混选，关闭延迟执行 | [PanelHost 测试](../../../kairos_editor_component/tests/panel_host.rs) |
-| M2 / I6 | 锁定后切换全局选择仍检查原库条目，断库和缓存提示，批量标签排除目录，过期锁定操作被丢弃 | [库面板测试](../../../kairos_editor_component/src/panels/asset_libraries.rs)、[项目测试](../../../kairos_editor_app/src/project/references/tests.rs) |
-| M2 / I7 | 正反向、增量失效、乱序、缺失、重复、错误类型、移动和恢复，定位不改选择，搜索可恢复 | [索引测试](../../../kairos_editor_app/src/project/references/tests.rs)、[Project 面板测试](../../../kairos_editor_component/src/panels/project.rs) |
+| M2 / I6 | 锁定后切换全局选择仍检查原库条目，断库和缓存提示，批量标签排除目录，过期锁定操作被丢弃 | [库面板测试](../../../kairos_editor_component/src/panels/asset_libraries.rs)、[项目测试](../../../kairos_editor_app/src/asset_database/tests.rs) |
+| M2 / I7 | 正反向、增量失效、乱序、缺失、重复、错误类型、移动和恢复，定位不改选择，搜索可恢复 | [索引测试](../../../kairos_editor_app/src/asset_database/tests.rs)、[Project 面板测试](../../../kairos_editor_component/src/panels/project.rs) |
 
 ### 自动验证与限制
 
@@ -130,7 +163,7 @@ M4 仅依赖 M0，可先于 M3 验证。M5 与 M6 使用内存草稿和临时样
 | `cargo test-crate kairos_editor_docking` | 21 | 0 |
 | `cargo test-crate kairos_editor_asset_library` | 86 | 0 |
 
-组件回归中 Profiler 的 `zoomed_blocks_are_clipped_to_the_track_column` 曾失败一次，单独复测和整组重跑均通过。未修改 Profiler，原因尚未确定。
+组件回归中 Profiler 的 `zoomed_blocks_are_clipped_to_the_track_column` 曾失败一次，单独复测和整组重跑均通过。后续排查与修复见 [Profiler 并行测试复查](#profiler-并行测试复查)。
 
 停靠、点击与重启恢复已有无头 egui 和临时项目启动测试。原生窗口拖拽、浮窗、高 DPI 显示与实际重启仍需手动复测。本轮未验证 Windows、Linux 或 GPU 预览，也未测量界面性能。
 

@@ -2,12 +2,27 @@
 
 **第一轮已落地 M0～M2。** 对应 [I1–I7](README.md)，纹理细节见 [Texture 设计](texture.md)，验证顺序见[实施计划](implementation.md)。后续章节保留完整设计目标，当前实现边界以本页第一轮说明和实施计划的勾选项为准。
 
+## M3 前的职责边界
+
+| 模块 | 持有状态 | 对外约定 |
+|---|---|---|
+| [Selection](../../../kairos_editor_core/src/selection.rs) | 已提交的目标、主项、来源与版本 | 由 Project 手势或编辑器命令更新。资产使用 `kairos_asset::project::AssetIdentity`，普通文件、文件夹使用类别和项目相对路径。目录树先到时允许等待身份，索引发布后再核对。 |
+| [Project](../../../kairos_editor_core/src/reduce/project.rs) | 目录快照、活动目录、展开、范围锚点、浏览和高亮 | 根据树或内容顺序生成候选，行选中状态是全局目标的路径投影。通用 Ping 展开、聚焦和高亮，保留选区、主项和范围锚点。系统文件管理器的 Reveal 是另一条命令。 |
+| [Asset Database](../../../kairos_editor_core/src/asset_database.rs) | 记录、索引、变更集合、标签和文件操作编号 | 组合查询和命令。面板发送 `AssetAction`。通过借用工作区的树、根目录及文件规则做检查，沿用 `ProjectEffect` 作为宿主文件任务协议。 |
+| [Inspector](../../../kairos_editor_core/src/inspector.rs) | 每实例的跟随或锁定、绑定版本 | 跟随全局 Selection 或解析独立锁定快照。只发送带绑定的意图。关闭实例清理锁定状态。无权提交另一个面板的选择。 |
+
+[协调入口](../../../kairos_editor_core/src/reduce/assets.rs) 在文件操作成功后同步目标、锁定和来源的路径提示，再由宿主重扫目录。文件夹和普通文件没有持久 GUID，只有编辑器确认的移动才能准确重映射，外部删除后原路径出现同类普通文件时无法辨别两者。资产按 GUID 和类型重新解析，原路径上的不同资产不会继承选择或锁定。重复身份保留诊断并禁止写入。锁定对象缺失时保留快照，恢复同一身份后可以继续使用。
+
+- [记录与双向引用](../../../kairos_editor_core/src/asset_database/records.rs)、[刷新计划](../../../kairos_editor_core/src/asset_database/refresh.rs)、[来源合并](../../../kairos_editor_core/src/asset_database/origins.rs)、[标签](../../../kairos_editor_core/src/asset_database/tags.rs)和[文件操作](../../../kairos_editor_core/src/asset_database/operations.rs)分别维护自己的规则。目录扫描和记录读取分两步，后者不再发起目录遍历。同一次侧车读取产生身份、来源、引用和标签更新。校验代次和完整路径集后发布，期间已经确认的标签写入优先于较早的读取。
+- [类型声明](../../../kairos_editor_app/src/asset_database/types.rs)共享加载器设置校验与持久引用提取。[资产库适配器](../../../kairos_editor_app/src/asset_library/contracts.rs)独立决定允许入库的类型、依赖契约与摘要。运行时严格目录、资产库在启动和事务中使用的全项目记录校验仍独立于可忽略、可截断的编辑器目录树，保留视图范围之外的来源。
+- 本次不增加纹理属性、预览、草稿、离开确认或撤销栈。下文出现的会话及离开保护描述后续阶段。
+
 ## 第一轮实现边界
 
 - [LayoutState](../../../kairos_editor_core/src/state.rs) 分配实例，布局 v2 按完整 ID 往返。[PanelHost](../../../kairos_editor_component/src/panel/host.rs) 依照 ID 构造、移除和同步样式。同类实例只贡献一份 Preferences 页。[Dock](../../../kairos_editor_docking/src/viewer.rs) 为活动 Tab 留出通用的尾部操作区，Lock 按钮由 Inspector 绘制。关闭在最终 UI pass 派发实例意图，下一次宿主同步移除。浮窗仍由 Dock 枚举其中的 Tab，合并离开确认留给 M3。
 - [Project 选择](../../../kairos_editor_core/src/project/selection.rs) 借用项目树，用 ProjectView 计算候选。Tree、Content 和 Navigate 共用此入口。[InspectorState](../../../kairos_editor_core/src/inspector.rs) 管理绑定，跟随实例直接读取已提交选区，锁定实例保存目标。绑定携带实例 ID、选区或锁定版本和扫描代次。项目切换边界是同一生命周期内的 EditorState 与 ProjectService，重启不跨服务投递回执。尚无运行时换项目入口，也未引入独立的 ProjectEpoch。
-- [ReferenceIndex](../../../kairos_editor_core/src/project/references.rs) 随已接受的目录扫描生成读取请求。[后台任务](../../../kairos_editor_app/src/project/references.rs) 读取文件统计和侧车，按类型契约只为需要提取边的资产读取正文。普通监听事件仅补读变化与新增项，手动刷新、库导入与更新或事件丢失触发全量读取。旧任务取消后待处理路径仍保留，直到同一代次的完整批次发布。缺失目标的入边保留，身份恢复后可重新解析。来源变化同步到已有的 ImportedAssets。
-- [公共区](../../../kairos_editor_component/src/panels/inspector.rs) 为单选展示身份、文件统计、直接引用及适用的库来源，混选展示统计和清单。引用定位会聚焦 Project、暂停搜索并短暂高亮，保留恢复搜索入口。底部标签使用现有三态选择器及 Project 写入流程。写前检查最新侧车中的身份，支持已有的部分成功回执。跨操作的暂存与事务仍归 M7。
+- [Records](../../../kairos_editor_core/src/asset_database/records.rs) 随已接受的目录扫描生成读取请求。[后台任务](../../../kairos_editor_app/src/asset_database.rs) 读取文件统计和侧车，按类型契约只为需要提取边的资产读取正文。普通监听事件仅补读变化与新增项，手动刷新、库导入与更新或事件丢失触发全量读取。旧任务取消后待处理路径仍保留，直到同一代次的完整批次发布。缺失目标的入边保留，身份恢复后可重新解析。来源变化同步到已有的 ImportedAssets。
+- [公共区](../../../kairos_editor_component/src/panels/inspector.rs) 为单选展示身份、文件统计、直接引用及适用的库来源，混选展示统计和清单。引用定位会聚焦 Project、暂停搜索并短暂高亮，保留恢复搜索入口。底部标签使用现有三态选择器及 Asset Database 写入流程。写前检查最新侧车中的身份，支持已有的部分成功回执。跨操作的暂存与事务仍归 M7。
 - [只读引用栏](../../../kairos_editor_widgets/src/field/reference.rs) 复用 Field 字体和配色，仅向面板返回点击响应。直接依赖和反向引用共用平面底色与闭锁图标。引用栏圆角最小为 3 个逻辑像素，沿用主题中更大的圆角值，键盘焦点轮廓与底色保持同一弧度。未解析的引用显示警告和原因，不提供定位。面板宽度不足 280 逻辑像素时，引用值单独占行。公共信息、来源和引用共享列宽与斑马纹，折叠标题沿用 [Form 的标题行](../../../kairos_editor_widgets/src/form.rs)。锁图标按 Dock 标题栏底色选择，标签与引用栏闭锁图标跟随正文主题。见[提取来源](../../../Preferences/Textures/inspector/README.md)。
 
 ## 1. 数据流与职责
@@ -37,7 +52,7 @@ Project 选择手势 ──→ 候选选择 ──→ 离开检查 ──→ 提
 
 ## 2. 选择与身份
 
-[ProjectView](../../../kairos_editor_core/src/project/view.rs) 的选区是相对路径集合，含活动目录和范围锚点。[ProjectTree](../../../kairos_editor_core/src/project/tree.rs) 的 NodeId 只在当前树有效。保留 Project 自己的手势语义，提供带来源和版本的已提交选择快照，未来 Hierarchy 可发布另一种目标。
+[ProjectView](../../../kairos_editor_core/src/project/view.rs) 保留相对路径投影、活动目录和范围锚点。[ProjectTree](../../../kairos_editor_core/src/project/tree.rs) 的 NodeId 只在当前树有效。保留 Project 自己的手势语义，提供带来源和版本的已提交选择快照，未来 Hierarchy 可发布另一种目标。
 
 | 键或状态 | 用途 |
 |---|---|
@@ -67,7 +82,7 @@ Project 选择手势 ──→ 候选选择 ──→ 离开检查 ──→ 提
 
 ### 2.2 建议模块落点
 
-将 core 的选择投影、会话和离开规则放入拟新增的 `inspector` 领域，布局继续由 layout 管理，项目引用查询放在 project 下。component 的 `panels/inspector.rs` 保留面板注册和外框，将公共区、类型表单和预览拆到同名目录。app 的 `effects.rs` 只路由任务；具体项目索引、侧车事务和纹理预览分别放入 project、共享写入逻辑及宿主预览模块。用真实请求和回执测试这些入口，避免为了单个类型预建插件框架。
+全局选区归 selection，实例绑定及后续编辑会话归 inspector，布局归 layout，引用查询归 asset_database。component 的 `panels/inspector.rs` 保留面板注册和外框，将公共区、类型表单和预览拆到同名目录。app 的 `effects.rs` 只路由任务；具体项目索引、侧车事务和纹理预览分别放入 asset_database、共享写入逻辑及宿主预览模块。用真实请求和回执测试这些入口，避免为了单个类型预建插件框架。
 
 ## 3. 多实例与布局迁移
 
@@ -117,11 +132,11 @@ Project 选择手势 ──→ 候选选择 ──→ 离开检查 ──→ 提
 
 按 [ADR 0021](../../adr/0021-project-asset-records-and-references.md) 的身份规则和 [ADR 0022](../../adr/0022-single-meta-and-runtime-artifacts.md) 的单文件布局，查询**已保存的项目直接引用**。运行时加载句柄、库条目来源、文件路径和加工依赖不计入。
 
-1. 在宿主共享 [builtin_contracts](../../../kairos_editor_app/src/asset_library/contracts.rs) 中已有的类型声明和持久引用提取函数。Material 指向 Shader 和可选 Texture，Audio 指向 AudioSource。Texture 等已声明无边的类型无需为查询读取完整像素。未知类型标记覆盖不足，不能将解析失败显示成零引用。
+1. 在宿主共享[类型模块](../../../kairos_editor_app/src/asset_database/types.rs)中的类型声明和持久引用提取函数。Material 指向 Shader 和可选 Texture，Audio 指向 AudioSource。Texture 等已声明无边的类型无需为查询读取完整像素。未知类型标记覆盖不足，不能将解析失败显示成零引用。
 2. 初次项目扫描完成后按项目有效文件集后台读取最小记录，建立 `GUID → 候选路径与类型`、`路径 → 身份`。对有引用的类型解析值文档，建立 `源 → (目标 GUID, 期望类型)` 和 `目标 GUID → 来源集合`。同方向显示按资产去重，保留未解析的边以便目标恢复时重新解析。重复 GUID 不任选其一。
 3. 版本使用项目代次、扫描代次及文件变更序号。监听项目文件和侧车更新、编辑器写入、移动删除、导入和库更新。改变源时撤下旧边及反向项，再加入新边。目标身份改变时重新解析入边。树版本不变的内容改写仍需更新。事件丢失或全量重扫时重建；旧结果不能覆盖新事件。
 4. 发布只读快照或增量，区分构建中、可用、不完整、失效及逐项诊断。无目标显示 GUID 和期望类型，类型错误并列显示实际类型。正反向在同一版本发布。显示名称和路径及时随重命名刷新。
-5. 定位时重查 GUID，调用 Project 的 `Locate` 并给目标短暂高亮，必要时聚焦 Project。保持选择、锁定和草稿。搜索过滤遮挡时提供可恢复的定位视图。无唯一目标时禁用定位。
+5. 定位时重查 GUID，调用 Project 的 `Ping` 并给目标短暂高亮，必要时聚焦 Project。保持选择、锁定和草稿。搜索过滤遮挡时提供可恢复的定位视图。无唯一目标时禁用定位。
 
 ## 6. 公共区和 Widget
 

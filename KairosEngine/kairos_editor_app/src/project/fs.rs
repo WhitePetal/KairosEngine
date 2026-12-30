@@ -38,7 +38,49 @@ pub(crate) fn execute(
         FsOpKind::Rename { from, name } => rename(root, companions, from, name),
         FsOpKind::Move(plan) => move_entries(root, companions, plan.from(), plan.to()),
         FsOpKind::Trash { paths } => trash(root, companions, paths),
+        FsOpKind::TrashProject { targets } => {
+            let paths = checked_trash_paths(root, targets)?;
+            trash(root, companions, &paths)
+        }
     }
+}
+
+fn checked_trash_paths(
+    root: &Path,
+    targets: &[kairos_editor_core::asset_database::DeleteTarget],
+) -> Result<Vec<RelPath>, String> {
+    use kairos_editor_core::asset_database::DeleteTarget;
+    use kairos_engine::asset::project::project_record_path;
+    targets
+        .iter()
+        .map(|target| {
+            let (path, valid) = match target {
+                DeleteTarget::Folder(path) => {
+                    let dir = root.join(path.as_str());
+                    (path, dir.is_dir() && !dir.is_symlink())
+                }
+                DeleteTarget::File(path, key) => {
+                    let file = root.join(path.as_str());
+                    let sidecar = project_record_path(&file);
+                    (
+                        path,
+                        file.is_file()
+                            && !file.is_symlink()
+                            && !sidecar.is_symlink()
+                            && crate::asset_database::matches_identity(
+                                &fs::read(sidecar),
+                                key.as_ref(),
+                            ),
+                    )
+                }
+            };
+            if valid {
+                Ok(path.clone())
+            } else {
+                Err(format!("{path}: entry changed, review before deleting"))
+            }
+        })
+        .collect()
 }
 
 /// The project-relative path as an absolute one.
@@ -295,6 +337,33 @@ mod tests {
             MovePlan::Ready(plan) => FsOpKind::Move(plan),
             other => panic!("expected a ready move, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn project_trash_rechecks_identity_before_the_first_platform_call() {
+        use kairos_editor_core::asset_database::DeleteTarget;
+        use kairos_engine::asset::meta::AssetMetaMinimal;
+        let temp = project();
+        let root = temp.path();
+        let texture = include_bytes!("../../../res/textures/demo_floor.png.meta");
+        let key = AssetMetaMinimal::deserialize(texture)
+            .unwrap()
+            .project
+            .unwrap()
+            .asset
+            .unwrap();
+        let targets = [DeleteTarget::File(rel("victim.png"), Some(key))];
+        fs::write(root.join("victim.png"), "value").unwrap();
+        fs::write(root.join("victim.png.meta"), texture).unwrap();
+        assert!(super::checked_trash_paths(root, &targets).is_ok());
+        fs::write(
+            root.join("victim.png.meta"),
+            include_bytes!("../../../res/shaders/demo.wgsl.meta"),
+        )
+        .unwrap();
+        assert!(super::checked_trash_paths(root, &targets).is_err());
+        fs::remove_file(root.join("victim.png.meta")).unwrap();
+        assert!(super::checked_trash_paths(root, &targets).is_err());
     }
 
     #[test]

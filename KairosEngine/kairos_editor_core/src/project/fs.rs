@@ -86,6 +86,10 @@ pub enum FsOpKind {
     /// one request for the same reason a multi-entry move is: the panel performs
     /// one gesture, so the protocol answers it once.
     Trash { paths: Vec<RelPath> },
+    /// Project entries carry a snapshot for the host's last identity check.
+    TrashProject {
+        targets: Vec<crate::asset_database::DeleteTarget>,
+    },
 }
 
 /// What an operation actually changed.

@@ -42,6 +42,7 @@ mod preferences;
 mod profiler;
 mod project;
 mod scene;
+mod tag_menu;
 
 pub use about::ABOUT;
 pub use asset_libraries::ASSET_LIBRARIES;

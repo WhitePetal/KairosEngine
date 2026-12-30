@@ -1,4 +1,5 @@
 use super::*;
+use crate::asset_database::AssetAction;
 use kairos_editor_asset_library::{
     DiagnosticKind, FileDigest, IndexState, LibraryDiagnostic, LibraryFile, LibraryManifest,
     LibraryPath, LibraryRevision,
@@ -1904,7 +1905,7 @@ fn a_project_move_keeps_imported_asset_paths_current() {
         });
     let _ = crate::reduce(
         &mut state,
-        crate::Action::Project(crate::ProjectAction::FsCompleted {
+        crate::Action::Assets(AssetAction::FsCompleted {
             op: crate::project::FsOpId(1),
             result: Ok(crate::project::FsOutcome::Moved(vec![(
                 RelPath::parse("res/materials").unwrap(),

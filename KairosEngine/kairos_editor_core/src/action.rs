@@ -21,12 +21,12 @@ use crate::style::{SharedStyleId, Skin};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Layout(LayoutAction),
+    Assets(crate::asset_database::AssetAction),
+    Selection(crate::selection::SelectionAction),
     Inspector(crate::inspector::InspectorAction),
     /// The application as a whole, not one panel or document.
     App(AppAction),
-    /// The project panel's own intents: scans (M0), view changes (M2), file
-    /// operations (M3). Completions produced by host work travel the same way,
-    /// so the reducer has exactly one entry point.
+    /// Browser navigation, selection gestures and directory scans.
     Project(ProjectAction),
     /// External launchers: opening-policy overrides and the host work they ask
     /// for (sniffing, the native picker, writing the user-level settings file).

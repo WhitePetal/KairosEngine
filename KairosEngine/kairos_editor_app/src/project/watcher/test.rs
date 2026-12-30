@@ -146,3 +146,12 @@ fn the_root_directory_itself_is_not_a_change() {
         &policy.system_dirs
     ));
 }
+
+#[test]
+fn lost_events_have_priority_over_named_changes() {
+    let batch = vec![super::RelPath::parse("note.unknown").unwrap()];
+    for batches in [[batch.clone(), vec![]], [vec![], batch]] {
+        assert_eq!(super::merge_changes(batches.into_iter()), Some(vec![]));
+    }
+    assert_eq!(super::merge_changes(std::iter::empty()), None);
+}

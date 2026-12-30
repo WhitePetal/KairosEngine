@@ -405,6 +405,7 @@ impl ProfilerPanel {
         };
         self.selected_frame = index;
         self.follow_latest = false;
+        self.refresh_frame_state(session);
     }
 
     /// One module title row: badge artwork, name, and the current-value chip.
@@ -478,6 +479,27 @@ fn frame_at_capture(
                 .is_some_and(|(frame_take, _)| frame_take == take)
         })
     };
+    if axis.frames_overlap() {
+        // Prefer the first committed frame covering this instant. In a gap,
+        // choose the nearest preceding start (or the first one in this take).
+        let mut before = None;
+        let mut after = None;
+        for (index, frame) in frames.iter().enumerate() {
+            if !in_take(index) {
+                continue;
+            }
+            if frame.start_ns as f64 <= capture {
+                if capture < frame.end_ns as f64 {
+                    return Some(index);
+                }
+                before = before.max(Some((frame.start_ns, index)));
+            } else {
+                let candidate = (frame.start_ns, index);
+                after = Some(after.map_or(candidate, |other| candidate.min(other)));
+            }
+        }
+        return before.or(after).map(|(_, index)| index);
+    }
     let next = frames.partition_point(|frame| (frame.start_ns as f64) <= capture);
     if let Some(index) = next.checked_sub(1) {
         if in_take(index) {
@@ -488,4 +510,40 @@ fn frame_at_capture(
         return Some(next);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kairos_profile::{Category, FrameSnapshot, RecordingSegment};
+    use std::sync::Arc;
+    use strum::EnumCount;
+
+    #[test]
+    fn a_late_worker_does_not_steal_the_preceding_frame_on_the_chart() {
+        // A worker that started at 5 ms first reported at 40 ms. The host
+        // already committed 10..20 ms before receiving that stream.
+        let frame = |index, start: u64, end: u64| {
+            Arc::new(FrameSnapshot {
+                index,
+                source_index: index,
+                start_ns: start * 1_000_000u64,
+                end_ns: end * 1_000_000u64,
+                threads: Vec::new(),
+                categories: [0; Category::COUNT],
+            })
+        };
+        let session = ProfileSession {
+            frames: vec![frame(0, 10, 20), frame(1, 5, 40)],
+            segments: vec![RecordingSegment::default()],
+            ..Default::default()
+        };
+        let mut axis = ModuleAxis::default();
+        axis.sync(&session);
+        axis.layout(800.0);
+        axis.fit();
+        assert_eq!(frame_at_capture(&axis, &session, 0, 15e6), Some(0));
+        assert_eq!(frame_at_capture(&axis, &session, 0, 25e6), Some(1));
+        assert_eq!(frame_at_capture(&axis, &session, 0, 7e6), Some(1));
+    }
 }

@@ -130,6 +130,8 @@ impl LayoutState {
 #[derive(Debug, Default)]
 pub struct EditorState {
     pub layout: LayoutState,
+    pub assets: crate::asset_database::AssetDatabase,
+    pub selection: crate::selection::SelectionState,
     pub inspector: crate::inspector::InspectorState,
     pub project: ProjectState,
     /// Machine-level opening policy: which program opens each file family, plus

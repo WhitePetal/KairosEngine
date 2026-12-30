@@ -310,7 +310,7 @@ pub struct FileTags {
     pub tags: Vec<TagPath>,
 }
 
-/// The project slice's tag-index lifecycle and in-flight edit gate.
+/// The editor asset database's tag-index lifecycle and in-flight edit gate.
 ///
 /// `index` is available for reading immediately (an empty index is the
 /// correct "none known yet" answer). `ready` lets the projection distinguish
@@ -322,15 +322,15 @@ pub struct TagState {
     pub ready: bool,
     /// A full or incremental metadata load is in flight.
     pub loading: bool,
-    /// A tag edit is in flight; the picker is disabled until it answers.
-    pub writing: bool,
-    pub load_generation: u64,
+
     pub write_generation: u64,
-    /// Base file paths whose `.meta` must be read again (or removed).
-    pub(crate) pending: std::collections::BTreeSet<RelPath>,
-    /// The next load must replace the whole index rather than patch it.
-    pub(crate) pending_full: bool,
-    pub(crate) loading_full: bool,
+    pub(crate) targets: crate::asset_database::TagTargets,
+}
+impl TagState {
+    /// Only a nonempty batch can be in flight.
+    pub fn writing(&self) -> bool {
+        !self.targets.is_empty()
+    }
 }
 
 #[cfg(test)]

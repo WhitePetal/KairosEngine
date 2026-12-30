@@ -15,6 +15,34 @@ use std::collections::{BTreeMap, BTreeSet};
 use egui::{Checkbox, Response, RichText, Sense, Ui};
 use kairos_editor_core::project::{RelPath, TagIndex, TagPath};
 
+/// All Tags that the Project panel's picker can offer.
+///
+/// The project's own index and every bound Library's snapshot are merged:
+/// searching with `Asset Libraries` enabled covers them together, so a tag
+/// used only by a Library is still a real, selectable existing Tag here.
+/// Selecting it merely writes the same path to the project file's `.meta`; it
+/// never edits the Library. The Library Browser uses its own single-library
+/// index instead.
+pub(super) fn project_tag_choices(
+    index: &TagIndex,
+    libraries: &kairos_editor_core::AssetLibrariesState,
+) -> Vec<TagPath> {
+    let mut tags = index.all_tags();
+    for library in &libraries.libraries {
+        let Some(snapshot) = library.snapshot.as_ref() else {
+            continue;
+        };
+        for file in &snapshot.files {
+            for raw in &file.tags {
+                if let Ok(tag) = TagPath::parse(raw) {
+                    tags.push(tag);
+                }
+            }
+        }
+    }
+    merge_tags(tags.iter())
+}
+
 /// Horizontal step per hierarchy level in the Tag tree.
 const TAG_INDENT: f32 = 16.0;
 /// Column reserved for the disclosure chevron; leaves keep the same empty

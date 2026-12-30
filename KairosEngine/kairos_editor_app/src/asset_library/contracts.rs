@@ -12,62 +12,29 @@
 //! `.meta` settings into their loader's typed value and serialise that action
 //! as the EntryDigest definition — the raw RON text never leaves this module.
 
+use crate::asset_database::types;
 use kairos_editor_asset_library::{
     AssetTypeContract, AssetTypeRegistry, ContentDigest, ContractError, DependencySpec,
     EntryDigest, FileDigest,
 };
-use kairos_engine::asset::project::{AssetRef, AssetTypeId, ProjectAssetType};
-use kairos_engine::asset::{AssetLoader, AssetMeta};
-use kairos_engine::audio::audio::{
-    AudioAssetLoader, AudioSource, AudioSourceLoader, SerializedAudioAsset,
-};
-use kairos_engine::graphics::material::{MaterialLoader, SerializedMaterial};
-use kairos_engine::graphics::mesh::MeshLoader;
-use kairos_engine::graphics::shader::{ShaderAsset, ShaderLoader};
-use kairos_engine::graphics::texture::TextureAssetLoader;
-use kairos_engine::kairos_ui::font::FontLoader;
+use kairos_engine::asset::project::AssetTypeId;
 
-/// The editor's built-in registry of library-safe asset types.
 pub(crate) fn builtin_contracts() -> AssetTypeRegistry {
     let mut registry = AssetTypeRegistry::new();
-
-    registry.register(SimpleContract {
-        asset_type: AssetTypeId::new("shader"),
-        definition: typed_definition::<ShaderLoader>,
-        loader_kind: typed_loader_kind::<ShaderLoader>,
-    });
-    registry.register(SimpleContract {
-        asset_type: AssetTypeId::new("mesh"),
-        definition: typed_definition::<MeshLoader>,
-        loader_kind: typed_loader_kind::<MeshLoader>,
-    });
-    registry.register(SimpleContract {
-        asset_type: AssetTypeId::new("texture"),
-        definition: typed_definition::<TextureAssetLoader>,
-        loader_kind: typed_loader_kind::<TextureAssetLoader>,
-    });
-    registry.register(SimpleContract {
-        asset_type: AssetTypeId::new("audio_source"),
-        definition: typed_definition::<AudioSourceLoader>,
-        loader_kind: typed_loader_kind::<AudioSourceLoader>,
-    });
-    registry.register(SimpleContract {
-        asset_type: AssetTypeId::new("font"),
-        definition: typed_definition::<FontLoader>,
-        loader_kind: typed_loader_kind::<FontLoader>,
-    });
-    registry.register(FnContract {
-        asset_type: AssetTypeId::new("material"),
-        definition: typed_definition::<MaterialLoader>,
-        loader_kind: typed_loader_kind::<MaterialLoader>,
-        dependencies: material_dependencies,
-    });
-    registry.register(FnContract {
-        asset_type: AssetTypeId::new("audio"),
-        definition: typed_definition::<AudioAssetLoader>,
-        loader_kind: typed_loader_kind::<AudioAssetLoader>,
-        dependencies: audio_dependencies,
-    });
+    for name in [
+        "shader",
+        "mesh",
+        "texture",
+        "audio_source",
+        "font",
+        "material",
+        "audio",
+    ] {
+        registry.register(LibraryContract {
+            asset_type: AssetTypeId::new(name),
+            rules: types::lookup(name).expect("declared library type"),
+        });
+    }
     registry
 }
 
@@ -87,142 +54,36 @@ pub(crate) fn entry_digest(
     Ok(EntryDigest::v1(contract.asset_type(), content, &definition))
 }
 
-/// Canonical definition bytes of a typed loader/processor action.
-///
-/// The `.meta` is deserialised into the loader's real settings type first, so
-/// comments, whitespace and field order cannot reach the digest and defaults
-/// are materialised by serde before the canonical RON serialisation.
-fn typed_definition<L: AssetLoader>(meta_bytes: &[u8]) -> Result<Vec<u8>, ContractError> {
-    let meta = AssetMeta::<L, ()>::deserialize(meta_bytes).map_err(|error| {
-        ContractError::new(format!(
-            "cannot parse the `.meta` settings as {}: {error}",
-            L::loader_name()
-        ))
-    })?;
-    // The runtime dispatches by the recorded loader name. Deserializing
-    // settings alone also accepts Ignore, Process and unrelated loaders.
-    if meta.asset.loader_name() != Some(L::loader_name()) {
-        return Err(ContractError::new(format!(
-            "expected a Load action for {}, found {}",
-            L::loader_name(),
-            meta.asset.loader_name().unwrap_or("a non-load action"),
-        )));
-    }
-    let action = ron::ser::to_string(&meta.asset)
-        .map_err(|error| ContractError::new(format!("cannot serialise the definition: {error}")))?;
-    Ok(action.into_bytes())
-}
-
-fn typed_loader_kind<L: AssetLoader>(meta_bytes: &[u8]) -> Result<Option<String>, ContractError> {
-    let meta = AssetMeta::<L, ()>::deserialize(meta_bytes).map_err(|error| {
-        ContractError::new(format!(
-            "cannot parse the `.meta` settings as {}: {error}",
-            L::loader_name()
-        ))
-    })?;
-    Ok(meta.asset.loader_name().map(str::to_owned))
-}
-
-fn type_id<T: ProjectAssetType>() -> AssetTypeId {
-    AssetTypeId::new(T::PROJECT_ASSET_TYPE)
-}
-
-fn asset_edge(reference: AssetRef, expected_type: AssetTypeId) -> DependencySpec {
-    DependencySpec::Asset {
-        guid: reference.guid(),
-        expected_type,
-    }
-}
-
-fn toml_value<T: serde::de::DeserializeOwned>(
-    value_bytes: &[u8],
-    asset_type: &str,
-) -> Result<T, ContractError> {
-    let text = std::str::from_utf8(value_bytes)
-        .map_err(|error| ContractError::new(format!("{asset_type} value is not UTF-8: {error}")))?;
-    toml::from_str(text).map_err(|error| {
-        ContractError::new(format!("cannot parse the {asset_type} value: {error}"))
-    })
-}
-
-fn material_dependencies(
-    value_bytes: &[u8],
-    _meta_bytes: &[u8],
-) -> Result<Vec<DependencySpec>, ContractError> {
-    let material: SerializedMaterial = toml_value(value_bytes, "material")?;
-    let mut dependencies = vec![asset_edge(material.shader, type_id::<ShaderAsset>())];
-    if let Some(texture) = material.texture {
-        dependencies.push(asset_edge(texture, AssetTypeId::new("texture")));
-    }
-    Ok(dependencies)
-}
-
-fn audio_dependencies(
-    value_bytes: &[u8],
-    _meta_bytes: &[u8],
-) -> Result<Vec<DependencySpec>, ContractError> {
-    let audio: SerializedAudioAsset = toml_value(value_bytes, "audio")?;
-    Ok(vec![asset_edge(audio.source, type_id::<AudioSource>())])
-}
-
-struct SimpleContract {
+struct LibraryContract {
     asset_type: AssetTypeId,
-    definition: fn(&[u8]) -> Result<Vec<u8>, ContractError>,
-    loader_kind: fn(&[u8]) -> Result<Option<String>, ContractError>,
+    rules: types::AssetType,
 }
-
-impl AssetTypeContract for SimpleContract {
+impl AssetTypeContract for LibraryContract {
     fn asset_type(&self) -> &AssetTypeId {
         &self.asset_type
     }
-
-    fn definition(&self, meta_bytes: &[u8]) -> Result<Vec<u8>, ContractError> {
-        (self.definition)(meta_bytes)
+    fn definition(&self, bytes: &[u8]) -> Result<Vec<u8>, ContractError> {
+        (self.rules.definition)(bytes).map_err(ContractError::new)
     }
-
-    fn loader_kind(&self, meta_bytes: &[u8]) -> Result<Option<String>, ContractError> {
-        (self.loader_kind)(meta_bytes)
+    fn loader_kind(&self, bytes: &[u8]) -> Result<Option<String>, ContractError> {
+        (self.rules.loader_kind)(bytes).map_err(ContractError::new)
     }
-
-    fn needs_dependency_value(&self) -> bool {
-        false
-    }
-
     fn dependencies(
         &self,
-        _value_bytes: &[u8],
-        _meta_bytes: &[u8],
+        value: &[u8],
+        _meta: &[u8],
     ) -> Result<Vec<DependencySpec>, ContractError> {
-        Ok(Vec::new())
-    }
-}
-
-struct FnContract {
-    asset_type: AssetTypeId,
-    definition: fn(&[u8]) -> Result<Vec<u8>, ContractError>,
-    loader_kind: fn(&[u8]) -> Result<Option<String>, ContractError>,
-    dependencies: fn(&[u8], &[u8]) -> Result<Vec<DependencySpec>, ContractError>,
-}
-
-impl AssetTypeContract for FnContract {
-    fn asset_type(&self) -> &AssetTypeId {
-        &self.asset_type
-    }
-
-    fn definition(&self, meta_bytes: &[u8]) -> Result<Vec<u8>, ContractError> {
-        (self.definition)(meta_bytes)
-    }
-
-    fn loader_kind(&self, meta_bytes: &[u8]) -> Result<Option<String>, ContractError> {
-        (self.loader_kind)(meta_bytes)
-    }
-
-    fn dependencies(
-        &self,
-        value_bytes: &[u8],
-        meta_bytes: &[u8],
-    ) -> Result<Vec<DependencySpec>, ContractError> {
-        (self.dependencies)(value_bytes, meta_bytes)
+        let Some(edges) = self.rules.edges else {
+            return Ok(Vec::new());
+        };
+        Ok(edges(value)
+            .map_err(ContractError::new)?
+            .into_iter()
+            .map(|key| DependencySpec::Asset {
+                guid: key.guid,
+                expected_type: key.asset_type,
+            })
+            .collect())
     }
 }
 
@@ -319,6 +180,7 @@ mod texture_baseline {
 
     #[test]
     fn legacy_texture_definition_digest_and_product() {
+        use kairos_engine::{asset::AssetMeta, graphics::texture::TextureAssetLoader};
         let registry = builtin_contracts();
         let contract = registry.get(&AssetTypeId::new("texture")).unwrap();
         let source = include_bytes!("../../../res/textures/demo_floor.png");

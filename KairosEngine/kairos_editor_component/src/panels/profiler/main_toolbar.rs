@@ -23,12 +23,15 @@ impl ProfilerPanel {
     /// * after Clear, pushed right — `Clear on Play`, `Deep Profile`,
     ///   `Call Stacks` with a caret, then the save / help / overflow icon
     ///   cluster.
+    ///
+    /// Returns true when Clear invalidated the snapshot for this pass.
     pub(super) fn main_toolbar(
         &mut self,
         ui: &mut Ui,
         profiler: &Profiler,
         session: &ProfileSession,
-    ) {
+    ) -> bool {
+        let mut cleared = false;
         let fill = if self.recording {
             self.style.recording_bg.to_egui()
         } else {
@@ -146,6 +149,7 @@ impl ProfilerPanel {
                 if clear.clicked() {
                     profiler.clear();
                     self.reset_view();
+                    cleared = true;
                 }
                 self.toolbar_vseparator(ui, separator_color, row_height);
 
@@ -210,6 +214,7 @@ impl ProfilerPanel {
                     .color(separator_color),
             );
         });
+        cleared
     }
 
     /// Close one toolbar segment with 1 px vertical separator.

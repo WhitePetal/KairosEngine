@@ -153,10 +153,7 @@ pub(crate) fn row_with_tags_and_library<'a>(
         detail: if is_folder {
             None
         } else {
-            file_tooltip_detail(
-                crate::panels::project::tag_menu::tooltip_detail(tags, path),
-                library,
-            )
+            file_tooltip_detail(crate::panels::tag_menu::tooltip_detail(tags, path), library)
         },
         suffix: if is_folder { None } else { suffix(name) },
         icon,
@@ -240,10 +237,7 @@ pub(crate) fn content_item_with_tags_and_library<'a>(
         detail: if is_folder {
             None
         } else {
-            file_tooltip_detail(
-                crate::panels::project::tag_menu::tooltip_detail(tags, path),
-                library,
-            )
+            file_tooltip_detail(crate::panels::tag_menu::tooltip_detail(tags, path), library)
         },
         suffix: if is_folder { None } else { suffix(name) },
         icon,
@@ -272,7 +266,7 @@ pub(crate) fn library_content_item<'a>(
         .and_then(|kind| icons.type_icon(kind.id))
         .unwrap_or(icons.file);
     let mut detail = format!("Library: {}", hit.library_name());
-    if let Some(tags) = crate::panels::project::tag_menu::tooltip_detail_from_tags(hit.tags()) {
+    if let Some(tags) = crate::panels::tag_menu::tooltip_detail_from_tags(hit.tags()) {
         detail.push_str("\n\n");
         detail.push_str(&tags);
     }

@@ -54,6 +54,7 @@ pub(super) fn recovery_completed(
     };
     match result {
         Ok(imports) => {
+            libraries.project_change.record(None);
             libraries.imported_assets.replace(imports);
             libraries.pending_publishes.remove(&library);
             libraries.notice = None;
@@ -491,6 +492,9 @@ pub(super) fn completed(
     }
     match result {
         Ok(outcome) => {
+            if outcome.project_changed {
+                libraries.project_change.record(None);
+            }
             if let Some(row) = libraries
                 .libraries
                 .iter_mut()

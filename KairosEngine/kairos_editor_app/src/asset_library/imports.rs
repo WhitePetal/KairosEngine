@@ -43,25 +43,15 @@ pub(crate) fn load_imported_locations(root: &Path) -> Vec<ImportedAssetLocation>
         let Ok(path) = project_relative_path(root, &asset.path) else {
             continue;
         };
-        locations.extend(imported_location(&path, origin));
+        locations.extend(crate::asset_database::imported_location(
+            path.as_str(),
+            origin,
+        ));
     }
 
     locations.sort_by_key(|location| (location.library, location.entry));
     locations.dedup_by_key(|location| (location.library, location.entry));
     locations
-}
-
-/// Use the persisted source GUID for both boot and incremental projections.
-pub(crate) fn imported_location(
-    path: &LibraryPath,
-    origin: &LibraryProvenance,
-) -> Option<ImportedAssetLocation> {
-    Some(ImportedAssetLocation {
-        library: origin.library.parse().ok()?,
-        library_name: origin.library_name.clone(),
-        entry: origin.entry,
-        path: path.as_str().to_owned(),
-    })
 }
 
 pub(super) fn plan_for_mode(

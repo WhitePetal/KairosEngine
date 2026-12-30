@@ -217,6 +217,50 @@ fn recording_is_off_by_default() {
 }
 
 #[test]
+fn stop_during_lane_discovery_cancels_the_pending_capture() {
+    use std::sync::Barrier;
+    static RENDEZVOUS: Barrier = Barrier::new(2);
+    let test = TestSession::new();
+    let profiler = test.profiler();
+    profiler.set_thread_lane_provider(|| {
+        RENDEZVOUS.wait();
+        RENDEZVOUS.wait();
+        vec!["worker".into()]
+    });
+    profiler.set_recording(true);
+    std::thread::scope(|scope| {
+        scope.spawn(|| profiler.begin_frame());
+        RENDEZVOUS.wait();
+        profiler.set_recording(false);
+        RENDEZVOUS.wait();
+    });
+    assert!(!profiler.is_recording());
+    assert!(!profiling::puffin::are_scopes_on());
+    assert!(profiler.session().segments.is_empty());
+}
+
+#[test]
+fn committed_sample_keeps_metadata_registered_in_a_discarded_pass() {
+    fn draw() {
+        crate::scope!(Category::Editor, "test.draw.twice");
+    }
+
+    let test = TestSession::new();
+    test.start();
+    draw();
+    test.profiler().end_frame(false);
+    test.profiler().begin_frame();
+    draw();
+    test.commit();
+    let session = test.profiler().session();
+    assert_eq!(session.len(), 1);
+    let sample = &session.frames[0].threads[0].samples[0];
+    let scope = session.scope(sample.scope).expect("committed marker");
+    assert_eq!(scope.name, "test.draw.twice");
+    assert_eq!(scope.category, Category::Editor);
+}
+
+#[test]
 fn discarded_passes_are_counted_and_not_stored() {
     let test = TestSession::new();
     test.start();
@@ -316,6 +360,42 @@ fn clear_resets_the_recording_segments() {
     );
     assert!(session.wall_clock.is_some());
     assert!(session.frames.is_empty());
+}
+
+/// Puffin reports the whole thread stream when its outermost scope closes.
+/// Clearing from inside that scope must keep the new frame and its samples
+/// on the same clock, including nested scopes on both sides of the reset.
+#[test]
+fn clearing_inside_a_scope_keeps_samples_within_the_new_frame() {
+    let test = TestSession::new();
+    test.start();
+    {
+        crate::scope!(Category::Editor, "across clear");
+        {
+            crate::scope!(Category::Physics, "before clear");
+        }
+        test.profiler().clear();
+        {
+            crate::scope!(Category::Scripts, "after clear");
+        }
+    }
+    test.commit();
+
+    let session = test.profiler().session();
+    let frame = session.frame(0).expect("the part after clear");
+    let samples = &frame.threads[0].samples;
+    assert_eq!(frame.start_ns, 0);
+    assert_eq!(samples[0].start_ns, 0);
+    assert_eq!(samples[0].duration_ns, frame.duration_ns());
+    assert_eq!(samples.len(), 2);
+    assert_eq!(session.scope_name(samples[1].scope), "after clear");
+    assert_eq!(samples[1].parent, Some(0));
+    assert!(samples[1].start_ns + samples[1].duration_ns <= frame.duration_ns());
+    assert_eq!(frame.category_ns(Category::Physics), 0);
+    assert_eq!(
+        frame.category_ns(Category::Editor) + frame.category_ns(Category::Scripts),
+        frame.duration_ns()
+    );
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use kairos_editor_core::project::references::AssetKey;
+use kairos_editor_core::asset_database::AssetIdentity;
 use kairos_editor_widgets::{
     button::ButtonStyle,
     field::{FieldLabel, FieldStyle, ReferenceField, ReferenceIndicator},
@@ -83,11 +83,11 @@ impl Rows {
 
 pub(super) fn show(ui: &mut Ui, frame: &Frame, paths: &[&RelPath]) {
     let project = &frame.state.project;
-    let index = &project.references;
+    let index = &frame.state.assets.records;
     let mut rows = Rows::new(frame);
     if let [path] = paths {
         rows.value(ui, "Path", path.as_str(), true);
-        rows.value(ui, "Type", &humanize(kind(project, path)), false);
+        rows.value(ui, "Type", &humanize(kind(frame.state, path)), false);
         if !index.ready() {
             return;
         }
@@ -176,7 +176,7 @@ pub(super) fn references(
     out: &mut UiOut,
 ) {
     let project = &frame.state.project;
-    let index = &project.references;
+    let index = &frame.state.assets.records;
     if !index.ready() {
         ui.weak("Waiting for the project index…");
         return;
@@ -206,7 +206,7 @@ pub(super) fn references(
     // Let the name occupy the full width when the type would be squeezed out.
     let stack = ui.available_width() < 280.;
     let mut reference =
-        |ui: &mut Ui, title: &str, first: bool, key: &AssetKey, source: Option<&RelPath>| {
+        |ui: &mut Ui, title: &str, first: bool, key: &AssetIdentity, source: Option<&RelPath>| {
             let area = if stack {
                 if first {
                     let (id, label) = rows.band(ui);
@@ -224,24 +224,24 @@ pub(super) fn references(
                 Ok(target) => {
                     let name = crate::panels::project::rows::display_name(target.name(), false);
                     (
-                        format!("{name} ({})", humanize(&key.kind)),
+                        format!("{name} ({})", humanize(key.asset_type.as_str())),
                         Some(file_icon(ui, project, target)),
                         ReferenceIndicator::Locked(icons(ui).locked),
                         format!(
                             "Read-only · Click to locate in Project\n{target} ({})\n{}",
-                            humanize(&key.kind),
+                            humanize(key.asset_type.as_str()),
                             key.guid
                         ),
                     )
                 }
                 Err(reason) => (
-                    format!("{reason} ({})", humanize(&key.kind)),
+                    format!("{reason} ({})", humanize(key.asset_type.as_str())),
                     None,
                     ReferenceIndicator::Unavailable,
-                    format!("{reason}\n{} · {}", key.kind, key.guid),
+                    format!("{reason}\n{} · {}", key.asset_type, key.guid),
                 ),
             };
-            let id = ui.make_persistent_id((title, key.guid, &key.kind, source));
+            let id = ui.make_persistent_id((title, key.guid, &key.asset_type, source));
             let response = ReferenceField {
                 label: &label,
                 icon: icon.as_deref(),
@@ -271,10 +271,10 @@ pub(super) fn references(
         reference(ui, "Referenced By", first, key, Some(path));
         first = false;
         for edge in &source.dependencies {
-            if edge.guid == asset.guid && edge.kind != asset.kind {
+            if edge.guid == asset.guid && edge.asset_type != asset.asset_type {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    format!("Expected {}, found {}", edge.kind, asset.kind),
+                    format!("Expected {}, found {}", edge.asset_type, asset.asset_type),
                 );
             }
         }

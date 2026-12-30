@@ -250,7 +250,7 @@ use kairos_editor_widgets::style::{Style, StyleFile};
 use kairos_editor_widgets::text::TextStyle;
 use kairos_editor_widgets::ui_image;
 use kairos_profile::{
-    CaptureFiles, Category, FrameSnapshot, HierarchyRow, ProfileSession, SYSTEM_MARKER,
+    CaptureFiles, Category, FrameSnapshot, HierarchyRow, ProfileSession, Profiler, SYSTEM_MARKER,
     SampleSnapshot, ScopeInfo, ThreadSnapshot, classify_system, strip_tag,
 };
 use strum::{EnumCount, IntoEnumIterator};
@@ -637,7 +637,12 @@ impl Panel for ProfilerPanel {
             ui.weak("The host does not expose a profiler.");
             return;
         };
-        let session = profiler.session();
+        self.show_session(ui, profiler, &profiler.session());
+    }
+}
+
+impl ProfilerPanel {
+    fn show_session(&mut self, ui: &mut Ui, profiler: &Profiler, session: &ProfileSession) {
         self.recording = profiler.is_recording();
         // Point the panel at the newest frame while the header's Live toggle is on
         // (and keep the index inside the capture after a clear).
@@ -645,17 +650,10 @@ impl Panel for ProfilerPanel {
         if self.follow_latest || self.selected_frame > last {
             self.selected_frame = last;
         }
-        if session.frames.is_empty() {
-            self.frame = None;
-            // A cleared capture has no cached frame; the next one rebuilds it.
-            self.frame_state = CaptureFrameState::default();
-            // A cleared capture restarts the module area from its defaults: the
-            // last-frames window and an unpinned vertical scale.
-            self.module_view_started = false;
-            self.module_default_window = true;
-            self.module_scale_ms = 0.0;
-        } else {
-            self.refresh_frame_state(&session);
+        // An external Clear must invalidate the same rows and selection
+        // as a Clear issued by this panel.
+        if session.is_empty() && self.frame.is_some() {
+            self.reset_view();
         }
 
         // The panel is measured chrome: rows are flush and the gaps
@@ -663,12 +661,17 @@ impl Panel for ProfilerPanel {
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
         // top to bottom: toolbar, module area, splitter, timeline.
-        self.main_toolbar(ui, profiler, &session);
-        self.bands(ui, &session);
+        let cleared = self.main_toolbar(ui, profiler, session);
+        if cleared {
+            self.bands(ui, &ProfileSession::default());
+            return;
+        }
+        if !session.is_empty() {
+            self.refresh_frame_state(session);
+        }
+        self.bands(ui, session);
     }
-}
 
-impl ProfilerPanel {
     /// Toolbar typography, shared by the toolbar buttons, labels and chips.
     fn toolbar_text(&self) -> TextStyle {
         TextStyle::sized(
@@ -1397,6 +1400,9 @@ impl ProfilerPanel {
             self.follow_latest = !self.follow_latest;
             if self.follow_latest {
                 self.selected_frame = session.frames.len().saturating_sub(1);
+                if !session.is_empty() {
+                    self.refresh_frame_state(session);
+                }
             }
         }
 
@@ -1910,6 +1916,7 @@ impl ProfilerPanel {
             lanes,
         });
         self.sort_hierachy(session);
+        self.frame_state = current_frame_state;
     }
 
     fn reset_view(&mut self) {
@@ -1917,6 +1924,9 @@ impl ProfilerPanel {
         // Nothing cached: the next capture rebuilds the frame from scratch.
         self.frame_state = CaptureFrameState::default();
         self.frame_rows.clear();
+        self.module_view_started = false;
+        self.module_default_window = true;
+        self.module_scale_ms = 0.0;
         self.selected_frame = 0;
         self.follow_latest = true;
         // The selection addresses one frame of the capture being cleared.
@@ -2495,12 +2505,35 @@ mod probe {
     };
     use egui::pos2;
     use kairos_editor_core::EditorState;
-    use kairos_profile::{Profiler, ScopeKind};
+    use kairos_profile::{RecordingSegment, ScopeKind, WallClock};
 
-    struct ProfilerHost(Profiler);
+    // A single recorder owns puffin's process-wide sink. Geometry tests use a
+    // fixed session and the real toolbar controls, without enabling capture.
+    struct ProfilerHost {
+        recorder: Profiler,
+        session: ProfileSession,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ProfilerHost {
+        fn new(session: ProfileSession) -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let guard = LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let recorder = Profiler::new();
+            recorder.set_recording(!session.is_empty());
+            Self {
+                recorder,
+                session,
+                _guard: guard,
+            }
+        }
+    }
+
     impl HostView for ProfilerHost {
         fn profiler(&self) -> Option<&Profiler> {
-            Some(&self.0)
+            Some(&self.recorder)
         }
     }
 
@@ -2537,14 +2570,35 @@ mod probe {
         size: egui::Vec2,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            events,
+            ..Default::default()
+        };
+        kairos_editor_widgets::test_util::run_ui(ctx, input, |ui| {
+            panel.show_session(ui, &host.recorder, &host.session);
+        })
+    }
+
+    /// Exercise the host and its live recorder for checks that don't depend
+    /// on sample timings or on the absence of concurrent egui work.
+    fn draw_live_panel(
+        panel: &mut ProfilerPanel,
+        host: &ProfilerHost,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            ..Default::default()
+        };
         let state = EditorState::new();
         let shared_styles = SharedStyles::default();
-        let mut out = UiOut::new();
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), size));
-        input.events = events;
-        kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
-            panel.ui(ui, &Frame::new(&state, host, &shared_styles), &mut out);
+        kairos_editor_widgets::test_util::run_ui(&Context::default(), input, |ui| {
+            panel.ui(
+                ui,
+                &Frame::new(&state, host, &shared_styles),
+                &mut UiOut::new(),
+            );
         })
     }
 
@@ -2711,113 +2765,116 @@ mod probe {
             .collect()
     }
 
-    /// The profiler sink is process-global, so the tests that create one must
-    /// not run concurrently with each other.
-    static PROFILER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_profiler_tests() -> std::sync::MutexGuard<'static, ()> {
-        PROFILER_TESTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Put the test harness thread first in the timeline's lane list.
-    ///
-    /// The profiler sink is process-global: tests that run in parallel draw
-    /// egui panels, and egui emits its own profiler scopes, so a capture can
-    /// contain those tests' threads. The fixtures register the harness thread
-    /// as a lane so their marker's row is the first one (and stays on screen)
-    /// regardless of what else was captured.
-    fn register_test_thread_lane(profiler: &Profiler) {
-        let name = std::thread::current()
-            .name()
-            .unwrap_or("profiler-test")
-            .to_owned();
-        profiler.register_thread_lane(name);
-    }
-
-    /// Capture one committed frame that lasts a few milliseconds, so the module
-    /// clock axis has whole-millisecond ticks to label.
-    fn slow_captured_profiler() -> Profiler {
-        let profiler = Profiler::new();
-        register_test_thread_lane(&profiler);
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        {
-            kairos_profile::scope!(Category::Others, "profiler.test.frame");
-            std::thread::sleep(std::time::Duration::from_millis(2));
+    // A live capture includes egui work from every concurrent test. Fixed
+    // timestamps make label widths, zoom windows and hierarchy order reproducible.
+    fn marker(id: u32, name: &str, category: Category) -> ScopeInfo {
+        ScopeInfo {
+            id,
+            name: name.into(),
+            location: String::new(),
+            kind: ScopeKind::Named,
+            category,
         }
-        profiler.end_frame(true);
-        profiler.begin_frame();
-        assert!(
-            !profiler.session().is_empty(),
-            "the fixture captured one committed frame"
-        );
-        profiler
     }
 
-    /// Capture one committed frame with two nested scopes on this thread.
-    fn captured_profiler() -> Profiler {
-        let profiler = Profiler::new();
-        register_test_thread_lane(&profiler);
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        {
-            kairos_profile::scope!(Category::Others, "profiler.test.frame");
-            {
-                kairos_profile::scope!(Category::Others, "profiler.test.frame");
-            }
+    fn sample(scope: u32, start_ns: u64, duration_ns: u64) -> SampleSnapshot {
+        SampleSnapshot {
+            scope,
+            start_ns,
+            duration_ns,
+            data: None,
+            depth: 0,
+            parent: None,
         }
-        profiler.end_frame(true);
-        profiler.begin_frame();
-        assert!(
-            !profiler.session().is_empty(),
-            "the fixture captured one committed frame"
-        );
-        profiler
     }
 
-    /// Capture one frame in which `profiler.test.repeat` runs three times on
-    /// this thread, so the details box has accumulated time to report.
-    ///
-    /// Each block sleeps 10 ms rather than 1 ms: the timeline only paints a
-    /// block's label when the bar is at least 34 px wide, and tests running in
-    /// parallel can stretch the frame's overhead enough that 1 ms blocks fall
-    /// below that threshold. 10 ms keeps them labelled under parallel load.
-    fn repeated_marker_profiler() -> Profiler {
-        let profiler = Profiler::new();
-        register_test_thread_lane(&profiler);
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        for _ in 0..3 {
-            {
-                kairos_profile::scope!(Category::Others, "profiler.test.repeat");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+    fn session_with_frames(
+        count: usize,
+        scopes: Vec<ScopeInfo>,
+        samples: Vec<SampleSnapshot>,
+        times: &[(Category, u64)],
+    ) -> ProfileSession {
+        let duration = samples
+            .iter()
+            .map(|s| s.start_ns + s.duration_ns)
+            .max()
+            .unwrap();
+        let mut categories = [0; Category::COUNT];
+        for &(category, ns) in times {
+            categories[category as usize] = ns;
         }
-        profiler.end_frame(true);
-        profiler.begin_frame();
-        assert!(
-            !profiler.session().is_empty(),
-            "the fixture captured one committed frame"
-        );
-        profiler
+        let thread = ThreadSnapshot {
+            id: 1,
+            name: "Main".into(),
+            samples,
+            warning: None,
+        };
+        let frames = (0..count as u64)
+            .map(|index| {
+                Arc::new(FrameSnapshot {
+                    index,
+                    source_index: index,
+                    start_ns: index * duration,
+                    end_ns: (index + 1) * duration,
+                    threads: vec![thread.clone()],
+                    categories,
+                })
+            })
+            .collect();
+        ProfileSession {
+            revision: 1,
+            frames,
+            scopes,
+            thread_lanes: vec![thread.name],
+            wall_clock: Some(WallClock::default()),
+            ..Default::default()
+        }
     }
 
-    /// One headless pass of the whole panel.
+    fn frames(count: usize) -> ProfileSession {
+        session_with_frames(
+            count,
+            vec![marker(1, "profiler.test.frame", Category::Others)],
+            vec![sample(1, 0, 2_000_000)],
+            &[(Category::Others, 2_000_000)],
+        )
+    }
+
+    // Two distinct call sites with the same name. A 40 µs frame also keeps
+    // the zero tick at the ruler's finest (0.005 ms) step.
+    fn nested_frame() -> ProfileSession {
+        session_with_frames(
+            1,
+            vec![
+                marker(1, "profiler.test.frame", Category::Others),
+                marker(2, "profiler.test.frame", Category::Others),
+            ],
+            vec![
+                sample(1, 0, 40_000),
+                SampleSnapshot {
+                    depth: 1,
+                    parent: Some(0),
+                    ..sample(2, 10_000, 20_000)
+                },
+            ],
+            &[(Category::Others, 40_000)],
+        )
+    }
+
+    // The middle sample spans the entire 40%..50% zoom window.
+    fn repeated_markers() -> ProfileSession {
+        session_with_frames(
+            1,
+            vec![marker(1, "profiler.test.repeat", Category::Others)],
+            (0..3)
+                .map(|i| sample(1, i * 10_000_000, 10_000_000))
+                .collect(),
+            &[(Category::Others, 30_000_000)],
+        )
+    }
+
     fn draw_panel(panel: &mut ProfilerPanel, host: &ProfilerHost) -> egui::FullOutput {
-        let ctx = Context::default();
-        let state = EditorState::new();
-        let shared_styles = SharedStyles::default();
-        let mut out = UiOut::new();
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(Rect::from_min_size(
-            pos2(0.0, 0.0),
-            egui::vec2(900.0, 640.0),
-        ));
-        kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
-            panel.ui(ui, &Frame::new(&state, host, &shared_styles), &mut out);
-        })
+        draw_pass(&Context::default(), panel, host, Vec::new())
     }
 
     /// Text painted in one pass, in paint order.
@@ -2894,8 +2951,7 @@ mod probe {
     /// text carries the exact files, so the user can hand a capture over.
     #[test]
     fn the_toolbar_has_a_save_button_and_reports_the_written_files() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(Profiler::new());
+        let host = ProfilerHost::new(ProfileSession::default());
         let mut panel = ProfilerPanel::default();
         panel.save = Some(Ok(CaptureFiles {
             stem: "capture-test".to_owned(),
@@ -2919,24 +2975,10 @@ mod probe {
     /// closing that segment, and one full-width rule under the row.
     #[test]
     fn toolbar_draws_a_square_record_toggle_flanked_by_chrome_rules() {
-        let _guard = lock_profiler_tests();
-        let profiler = Profiler::new();
-        profiler.set_recording(true);
-
-        let ctx = Context::default();
-        let state = EditorState::new();
-        let host = ProfilerHost(profiler);
-        let shared_styles = SharedStyles::default();
+        let host = ProfilerHost::new(ProfileSession::default());
+        host.recorder.set_recording(true);
         let mut panel = ProfilerPanel::default();
-        let mut out = UiOut::new();
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(Rect::from_min_size(
-            pos2(0.0, 0.0),
-            egui::vec2(400.0, 300.0),
-        ));
-        let output = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
-            panel.ui(ui, &Frame::new(&state, &host, &shared_styles), &mut out);
-        });
+        let output = draw_live_panel(&mut panel, &host, egui::vec2(400.0, 300.0));
 
         let painted = painted(&output);
         let record = painted
@@ -3096,8 +3138,8 @@ mod probe {
     /// The timeline draws a row for a registered lane that never reported.
     #[test]
     fn the_timeline_lists_idle_registered_lanes() {
-        let _guard = lock_profiler_tests();
-        let profiler = Profiler::new();
+        let host = ProfilerHost::new(ProfileSession::default());
+        let profiler = &host.recorder;
         profiler.set_recording(true);
         profiler.begin_frame();
         {
@@ -3107,9 +3149,8 @@ mod probe {
         profiler.begin_frame();
         profiler.register_thread_lane("Compute (7)");
 
-        let host = ProfilerHost(profiler);
         let mut panel = ProfilerPanel::default();
-        let output = draw_panel(&mut panel, &host);
+        let output = draw_live_panel(&mut panel, &host, egui::vec2(900.0, 640.0));
         let text = painted_text(&output);
         assert!(
             text.iter().any(|line| line == "Compute (7)"),
@@ -3121,52 +3162,13 @@ mod probe {
     /// Unity's legend toggles.
     #[test]
     fn clicking_a_legend_row_hides_the_category() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
-        let state = EditorState::new();
-        let shared_styles = SharedStyles::default();
-        let mut out = UiOut::new();
         let ctx = Context::default();
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(Rect::from_min_size(
-            pos2(0.0, 0.0),
-            egui::vec2(900.0, 640.0),
-        ));
-
-        // The first pass lays the panel out; the click in the second pass hits
-        // the row rect the first pass registered.
-        let first = kairos_editor_widgets::test_util::run_ui(&ctx, input.clone(), |ui| {
-            panel.ui(ui, &Frame::new(&state, &host, &shared_styles), &mut out);
-        });
-        let label = first
-            .shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Physics" => Some(text.pos),
-                _ => None,
-            })
-            .expect("the legend paints a Physics row");
+        let first = draw_pass(&ctx, &mut panel, &host, Vec::new());
+        let label = text_pos_starting_with(&first, "Physics");
         let clicked_at = label + egui::vec2(4.0, 4.0);
-
-        input.events = vec![
-            egui::Event::PointerMoved(clicked_at),
-            egui::Event::PointerButton {
-                pos: clicked_at,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::default(),
-            },
-            egui::Event::PointerButton {
-                pos: clicked_at,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::default(),
-            },
-        ];
-        let _ = kairos_editor_widgets::test_util::run_ui(&ctx, input, |ui| {
-            panel.ui(ui, &Frame::new(&state, &host, &shared_styles), &mut out);
-        });
+        draw_pass(&ctx, &mut panel, &host, click_events(clicked_at));
 
         assert!(
             panel.hidden[Category::Physics as usize],
@@ -3179,35 +3181,35 @@ mod probe {
     /// folded into its category instead of getting one.
     #[test]
     fn the_legend_lists_categories_and_refines_scripts_into_systems() {
-        let _guard = lock_profiler_tests();
-        let profiler = Profiler::new();
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        {
-            kairos_profile::scope!(Category::Others, "Kairos.Stage", "Update");
-            {
-                kairos_profile::scope!(
-                    Category::Others,
-                    "Kairos.System",
-                    "Physics/kairos_physics::physics_step_system"
-                );
-                // Give the sample a measurable duration: puffin reads the clock
-                // in nanoseconds, and back-to-back scopes can land on the same
-                // tick, which would leave the Physics band at zero height.
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            {
-                kairos_profile::scope!(
-                    Category::Others,
-                    "Kairos.System",
-                    "Scripts/kairos_game::spin_system"
-                );
-            }
-        }
-        profiler.end_frame(true);
-        profiler.begin_frame();
-
-        let host = ProfilerHost(profiler);
+        let host = ProfilerHost::new(session_with_frames(
+            1,
+            vec![
+                marker(1, "Kairos.Stage", Category::Others),
+                marker(2, SYSTEM_MARKER, Category::Scripts),
+            ],
+            vec![
+                SampleSnapshot {
+                    data: Some("Update".into()),
+                    ..sample(1, 0, 2_000_000)
+                },
+                SampleSnapshot {
+                    data: Some("Physics/kairos_physics::physics_step_system".into()),
+                    depth: 1,
+                    parent: Some(0),
+                    ..sample(2, 0, 1_000_000)
+                },
+                SampleSnapshot {
+                    data: Some("Scripts/kairos_game::spin_system".into()),
+                    depth: 1,
+                    parent: Some(0),
+                    ..sample(2, 1_000_000, 1_000_000)
+                },
+            ],
+            &[
+                (Category::Physics, 1_000_000),
+                (Category::Scripts, 1_000_000),
+            ],
+        ));
         let mut panel = ProfilerPanel::default();
         let output = draw_panel(&mut panel, &host);
         let text = painted_text(&output);
@@ -3251,8 +3253,7 @@ mod probe {
     /// selected-frame cursor.
     #[test]
     fn module_area_draws_the_cpu_gpu_rows_and_history_chart() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(slow_captured_profiler());
+        let host = ProfilerHost::new(frames(1));
         let mut panel = ProfilerPanel::default();
         let output = draw_panel(&mut panel, &host);
 
@@ -3309,8 +3310,7 @@ mod probe {
     /// dragging it up gives the timeline the room back.
     #[test]
     fn dragging_the_splitter_resizes_the_module_area_and_the_timeline() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -3352,8 +3352,7 @@ mod probe {
     /// space under the cards.
     #[test]
     fn the_splitter_stops_at_both_bands_minimum_sizes() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -3400,8 +3399,7 @@ mod probe {
     /// Usage chart, and the cards keep their places.
     #[test]
     fn dragging_the_splitter_reveals_the_module_below() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -3469,8 +3467,7 @@ mod probe {
     /// taller than the pane.
     #[test]
     fn the_module_pane_scrolls_with_the_wheel() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -3503,8 +3500,7 @@ mod probe {
     /// the cards like the timeline's bar scrolls the tracks.
     #[test]
     fn dragging_the_module_scroll_bar_scrolls_the_cards() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -3540,8 +3536,7 @@ mod probe {
     /// paint over the splitter or the transparent timeline header below it.
     #[test]
     fn the_module_cards_are_clipped_to_the_pane() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         // A pane shorter than the card stack, so the stack overflows it.
         panel.module_height = 120.0;
@@ -3577,8 +3572,7 @@ mod probe {
     /// need.
     #[test]
     fn the_module_pane_defaults_to_the_cpu_card_and_half_the_next() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
         let output = draw_pass(&ctx, &mut panel, &host, Vec::new());
@@ -3624,8 +3618,7 @@ mod probe {
     /// more modules than room needs.
     #[test]
     fn the_splitter_collapses_the_timeline_to_its_header() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
         // A panel too short for the whole card stack beside the timeline: the
@@ -3692,8 +3685,7 @@ mod probe {
     /// it reads as a handle instead of another 1 px separator.
     #[test]
     fn the_splitter_line_is_brighter_than_the_section_rules() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -3723,8 +3715,7 @@ mod probe {
     /// on a double-click; the profiler splitter follows the dock.
     #[test]
     fn double_clicking_the_splitter_restores_the_default_height() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         panel.module_height = 300.0;
         let ctx = Context::default();
@@ -3747,8 +3738,7 @@ mod probe {
     /// The splitter tint follows the pointer, like the dock separators.
     #[test]
     fn the_splitter_highlights_under_the_pointer() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
         let _ = draw_pass(&ctx, &mut panel, &host, Vec::new());
@@ -3770,8 +3760,7 @@ mod probe {
     /// pane).
     #[test]
     fn a_short_panel_keeps_both_bands_usable() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let ctx = Context::default();
         let size = egui::vec2(900.0, 260.0);
         let mut panel = ProfilerPanel::default();
@@ -3803,8 +3792,7 @@ mod probe {
     /// marker palette to the right of the name column.
     #[test]
     fn timeline_draws_thread_tracks_with_sample_bars() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let output = draw_panel(&mut panel, &host);
 
@@ -3847,34 +3835,21 @@ mod probe {
     /// block, so parallel systems on different lanes still read as one module.
     #[test]
     fn timeline_blocks_are_named_and_coloured_by_category() {
-        let _guard = lock_profiler_tests();
-        let profiler = Profiler::new();
-        // The profiler sink is process-global: the other tests running in
-        // parallel emit egui scopes too. Put this test's thread lane first so
-        // its marker is the one that stays on screen, like the other fixtures.
-        register_test_thread_lane(&profiler);
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        {
-            kairos_profile::scope!(Category::Vsync, "Surface::get_current_texture");
-            // 10 ms rather than 1 ms: the timeline only paints a block's label
-            // when its bar is at least 34 px wide, and tests running in
-            // parallel can stretch the frame enough that a 1 ms block loses its
-            // label. `repeated_marker_profiler` makes the same accommodation.
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        {
-            kairos_profile::scope!(
-                Category::Others,
-                "Kairos.System",
-                "Physics/kairos_physics::physics_step_system"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        profiler.end_frame(true);
-        profiler.begin_frame();
-
-        let host = ProfilerHost(profiler);
+        let host = ProfilerHost::new(session_with_frames(
+            1,
+            vec![
+                marker(1, "Surface::get_current_texture", Category::Vsync),
+                marker(2, SYSTEM_MARKER, Category::Scripts),
+            ],
+            vec![
+                sample(1, 0, 1_000_000),
+                SampleSnapshot {
+                    data: Some("Physics/kairos_physics::physics_step_system".into()),
+                    ..sample(2, 1_000_000, 1_000_000)
+                },
+            ],
+            &[(Category::Vsync, 1_000_000), (Category::Physics, 1_000_000)],
+        ));
         let mut panel = ProfilerPanel::default();
         let output = draw_panel(&mut panel, &host);
         let text = painted_text(&output);
@@ -4093,20 +4068,7 @@ mod probe {
     /// it instead of describing a block that is no longer there.
     #[test]
     fn stepping_to_another_frame_drops_the_selection() {
-        let _guard = lock_profiler_tests();
-        let profiler = Profiler::new();
-        profiler.set_recording(true);
-        for _ in 0..2 {
-            profiler.begin_frame();
-            {
-                kairos_profile::scope!(Category::Others, "profiler.test.frame");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            profiler.end_frame(true);
-        }
-        profiler.begin_frame();
-
-        let host = ProfilerHost(profiler);
+        let host = ProfilerHost::new(frames(2));
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
         click_block(&ctx, &mut panel, &host, "Others · profiler.test.frame (");
@@ -4126,8 +4088,7 @@ mod probe {
     /// also pins the frame, so the box cannot be swapped out by a new one.
     #[test]
     fn clicking_a_block_selects_it_and_opens_the_details_box() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -4180,8 +4141,7 @@ mod probe {
     /// than once; a marker that never left this thread gets no frame line.
     #[test]
     fn repeated_markers_get_unitys_accumulated_time_section() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(repeated_marker_profiler());
+        let host = ProfilerHost::new(repeated_markers());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -4264,8 +4224,7 @@ mod probe {
     /// A second click on the selected block dismisses the box.
     #[test]
     fn clicking_the_selected_block_again_dismisses_the_details_box() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -4293,10 +4252,9 @@ mod probe {
     /// A click on a row without a block under the pointer dismisses the box.
     #[test]
     fn clicking_empty_track_dismisses_the_details_box() {
-        let _guard = lock_profiler_tests();
-        let profiler = captured_profiler();
-        profiler.register_thread_lane("Compute (7)");
-        let host = ProfilerHost(profiler);
+        let mut session = nested_frame();
+        session.thread_lanes.push("Compute (7)".into());
+        let host = ProfilerHost::new(session);
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -4336,8 +4294,7 @@ mod probe {
     /// pointer stays under it, the way Unity's zoomable timeline behaves.
     #[test]
     fn the_wheel_zooms_the_time_area_around_the_pointer() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(repeated_marker_profiler());
+        let host = ProfilerHost::new(repeated_markers());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -4370,8 +4327,7 @@ mod probe {
     /// Middle-drag pans the time area, Unity's other pan gesture.
     #[test]
     fn middle_drag_pans_the_time_area() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(repeated_marker_profiler());
+        let host = ProfilerHost::new(repeated_markers());
         let mut panel = ProfilerPanel::default();
         panel.timeline_view = TimelineView {
             pan: 0.3,
@@ -4409,8 +4365,7 @@ mod probe {
     /// min-max scroll bar.
     #[test]
     fn dragging_the_horizontal_bar_pans_the_timeline() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(repeated_marker_profiler());
+        let host = ProfilerHost::new(repeated_markers());
         let mut panel = ProfilerPanel::default();
         panel.timeline_view = TimelineView {
             pan: 0.25,
@@ -4443,8 +4398,7 @@ mod probe {
     /// how Unity's timeline zooms from its scroll bar.
     #[test]
     fn dragging_the_end_of_the_horizontal_bar_zooms_the_timeline() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(repeated_marker_profiler());
+        let host = ProfilerHost::new(repeated_markers());
         let mut panel = ProfilerPanel::default();
         panel.timeline_view = TimelineView {
             pan: 0.25,
@@ -4476,12 +4430,11 @@ mod probe {
     /// Dragging the vertical bar scrolls the rows, like any scrollbar.
     #[test]
     fn dragging_the_vertical_bar_scrolls_the_rows() {
-        let _guard = lock_profiler_tests();
-        let profiler = captured_profiler();
+        let mut session = nested_frame();
         for index in 0..30 {
-            profiler.register_thread_lane(format!("Lane {index:02}"));
+            session.thread_lanes.push(format!("Lane {index:02}"));
         }
-        let host = ProfilerHost(profiler);
+        let host = ProfilerHost::new(session);
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -4519,12 +4472,11 @@ mod probe {
     /// scrolls only the rows, Unity's side-column gesture.
     #[test]
     fn the_header_and_ruler_stay_pinned_while_the_tracks_scroll() {
-        let _guard = lock_profiler_tests();
-        let profiler = captured_profiler();
+        let mut session = nested_frame();
         for index in 0..30 {
-            profiler.register_thread_lane(format!("Lane {index:02}"));
+            session.thread_lanes.push(format!("Lane {index:02}"));
         }
-        let host = ProfilerHost(profiler);
+        let host = ProfilerHost::new(session);
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -4567,8 +4519,7 @@ mod probe {
     /// Unity's FrameAll: `A` over the timeline fits the whole frame again.
     #[test]
     fn pressing_a_fits_the_whole_frame_again() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(repeated_marker_profiler());
+        let host = ProfilerHost::new(repeated_markers());
         let mut panel = ProfilerPanel::default();
         panel.timeline_view = TimelineView {
             pan: 0.3,
@@ -4591,8 +4542,7 @@ mod probe {
     /// the thread names or the scroll bar.
     #[test]
     fn zoomed_blocks_are_clipped_to_the_track_column() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(repeated_marker_profiler());
+        let host = ProfilerHost::new(repeated_markers());
         let mut panel = ProfilerPanel::default();
         panel.timeline_view = TimelineView {
             pan: 0.4,
@@ -4635,8 +4585,7 @@ mod probe {
     /// selected and the details box opens.
     #[test]
     fn clicking_a_block_after_zooming_still_selects_it() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(repeated_marker_profiler());
+        let host = ProfilerHost::new(repeated_markers());
         let mut panel = ProfilerPanel::default();
         panel.timeline_view = TimelineView {
             pan: 0.0,
@@ -4679,8 +4628,7 @@ mod probe {
     /// Unity's Copy: the box's text lands on the clipboard.
     #[test]
     fn the_details_box_copy_button_writes_the_details_to_the_clipboard() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(repeated_marker_profiler());
+        let host = ProfilerHost::new(repeated_markers());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 
@@ -4803,8 +4751,7 @@ mod probe {
     /// empty track.
     #[test]
     fn an_empty_capture_asks_the_user_to_record() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(Profiler::new());
+        let host = ProfilerHost::new(ProfileSession::default());
         let mut panel = ProfilerPanel::default();
         let output = draw_panel(&mut panel, &host);
 
@@ -4821,88 +4768,23 @@ mod probe {
         );
     }
 
-    /// Capture `count` committed frames as fast as the host can flush them.
-    fn captured_frames(count: usize) -> Profiler {
-        let profiler = Profiler::new();
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        for _ in 0..count {
-            {
-                kairos_profile::scope!(Category::Others, "profiler.test.frame");
-            }
-            profiler.end_frame(true);
-            profiler.begin_frame();
-        }
-        profiler
-    }
-
-    /// Capture `count` committed frames with a guaranteed gap between their
-    /// start times.
-    ///
-    /// The plain fixture captures as fast as the machine allows, so on a fast
-    /// run consecutive frames can share a timestamp (and the built-in 300-frame
-    /// window then cannot be reasoned about: a test that expects the first frame
-    /// to be scrolled past sees it already inside the window and flakes). The
-    /// busy-wait is microseconds, not a sleep: it keeps the fixture snappy on
-    /// every platform while giving every frame a distinct wall time.
-    fn captured_frames_spaced(count: usize, gap: std::time::Duration) -> Profiler {
-        let profiler = Profiler::new();
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        for _ in 0..count {
-            {
-                kairos_profile::scope!(Category::Others, "profiler.test.frame");
-            }
-            profiler.end_frame(true);
-            let until = std::time::Instant::now() + gap;
-            while std::time::Instant::now() < until {
-                std::hint::spin_loop();
-            }
-            profiler.begin_frame();
-        }
-        profiler
-    }
-
-    /// Capture `count` frames that last about a millisecond each, so they have
-    /// distinct wall times on the module axis.
-    fn captured_slow_frames(count: usize) -> Profiler {
-        let profiler = Profiler::new();
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        for _ in 0..count {
-            {
-                kairos_profile::scope!(Category::Others, "profiler.test.frame");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            profiler.end_frame(true);
-            profiler.begin_frame();
-        }
-        profiler
-    }
-
-    /// Capture two takes with a pause between them: two recording segments, so
-    /// the module axis has one break band to draw.
-    fn two_take_profiler() -> Profiler {
-        let profiler = Profiler::new();
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        {
-            kairos_profile::scope!(Category::Others, "profiler.test.frame");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        profiler.end_frame(true);
-        profiler.begin_frame();
-        profiler.set_recording(false);
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        profiler.set_recording(true);
-        profiler.begin_frame();
-        {
-            kairos_profile::scope!(Category::Others, "profiler.test.frame");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        profiler.end_frame(true);
-        profiler.begin_frame();
-        profiler
+    /// Two 2 ms takes separated by a 2 ms pause.
+    fn two_takes() -> ProfileSession {
+        let mut session = frames(2);
+        let second = Arc::make_mut(&mut session.frames[1]);
+        second.start_ns = 4_000_000;
+        second.end_ns = 6_000_000;
+        session.segments = vec![
+            RecordingSegment {
+                start_ns: 0,
+                end_ns: Some(2_000_000),
+            },
+            RecordingSegment {
+                start_ns: second.start_ns,
+                end_ns: None,
+            },
+        ];
+        session
     }
 
     /// The module area's horizontal zoom bar thumb (the timeline's own bar is
@@ -4944,16 +4826,12 @@ mod probe {
     /// split view opens on the tail of a long capture, and on all of a short one.
     #[test]
     fn the_module_axis_defaults_to_the_last_frames_window() {
-        let _guard = lock_profiler_tests();
         let ctx = Context::default();
 
-        let host = ProfilerHost(captured_frames_spaced(
-            320,
-            std::time::Duration::from_micros(20),
-        ));
+        let host = ProfilerHost::new(frames(320));
         let mut panel = ProfilerPanel::default();
         let _ = draw_pass(&ctx, &mut panel, &host, Vec::new());
-        let session = host.0.session();
+        let session = &host.session;
         let count = session.frames.len();
         assert!(count > 300, "the fixture captured a long capture: {count}");
 
@@ -4976,7 +4854,7 @@ mod probe {
         drop(host);
 
         // A capture shorter than the window fits entirely.
-        let host = ProfilerHost(captured_frames(3));
+        let host = ProfilerHost::new(frames(3));
         let mut small = ProfilerPanel::default();
         let _ = draw_pass(&ctx, &mut small, &host, Vec::new());
         assert!(small.module_axis.window().value.abs() < 1e-9);
@@ -4986,9 +4864,8 @@ mod probe {
     /// keeps the newest frame on the right), dragging the thumb pans it.
     #[test]
     fn the_module_zoom_bar_zooms_and_pans_the_axis() {
-        let _guard = lock_profiler_tests();
         let ctx = Context::default();
-        let host = ProfilerHost(captured_slow_frames(30));
+        let host = ProfilerHost::new(frames(30));
         let mut panel = ProfilerPanel::default();
 
         let first = draw_pass(&ctx, &mut panel, &host, Vec::new());
@@ -5041,9 +4918,8 @@ mod probe {
     /// the time under the pointer stays put, like the timeline's zoom.
     #[test]
     fn the_module_wheel_zooms_the_clock_axis_around_the_pointer() {
-        let _guard = lock_profiler_tests();
         let ctx = Context::default();
-        let host = ProfilerHost(captured_slow_frames(40));
+        let host = ProfilerHost::new(frames(40));
         let mut panel = ProfilerPanel::default();
         let _ = draw_pass(&ctx, &mut panel, &host, Vec::new());
 
@@ -5084,18 +4960,15 @@ mod probe {
     /// and the restart clock on its right.
     #[test]
     fn a_pause_is_a_break_band_with_its_clock_times() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(two_take_profiler());
+        let host = ProfilerHost::new(two_takes());
         let mut panel = ProfilerPanel::default();
         let output = draw_panel(&mut panel, &host);
-        let session = host.0.session();
+        let session = &host.session;
 
         assert_eq!(session.segments.len(), 2, "two takes were recorded");
         let breaks = panel.module_axis.breaks();
         assert_eq!(breaks.len(), 1, "the pause is one break band");
-        let wall = session
-            .wall_clock
-            .expect("the live capture has a wall clock");
+        let wall = session.wall_clock.expect("the fixture has a wall clock");
         let stop = super::axis::clock_label(
             wall.time_of_day_ns as f64 + session.segments[0].end_ns.unwrap() as f64,
             true,
@@ -5134,12 +5007,17 @@ mod probe {
     /// Clicking a chart column selects the frame recorded at that time.
     #[test]
     fn clicking_a_chart_column_selects_the_frame_at_that_time() {
-        let _guard = lock_profiler_tests();
         let ctx = Context::default();
-        let host = ProfilerHost(captured_slow_frames(3));
+        let mut session = frames(3);
+        session
+            .scopes
+            .push(marker(2, "selected.frame", Category::Others));
+        Arc::make_mut(&mut session.frames[1]).threads[0].samples[0].scope = 2;
+        let host = ProfilerHost::new(session);
         let mut panel = ProfilerPanel::default();
+        panel.view_kind = PanelView::Hierarchy;
         let _ = draw_pass(&ctx, &mut panel, &host, Vec::new());
-        let session = host.0.session();
+        let session = &host.session;
         assert!(session.frames.len() >= 3);
 
         let chart_left = panel.style.module_name_width;
@@ -5149,11 +5027,16 @@ mod probe {
             .screen_of_source(session.frames[1].start_ns as f64)
             .expect("the second frame maps onto the axis");
         let at = egui::pos2(chart_left + x + 1.0, chart_top + 30.0);
-        let _ = draw_pass(&ctx, &mut panel, &host, click_events(at));
+        let clicked = draw_pass(&ctx, &mut panel, &host, click_events(at));
 
         assert_eq!(
             panel.selected_frame, 1,
             "the click selected the second frame"
+        );
+        assert!(
+            painted_text(&clicked)
+                .iter()
+                .any(|line| line == "selected.frame")
         );
         assert!(!panel.follow_latest, "clicking a frame leaves Live");
     }
@@ -5161,9 +5044,8 @@ mod probe {
     /// A click on a break band is a click on the pause, not on a frame.
     #[test]
     fn clicking_a_break_band_selects_nothing() {
-        let _guard = lock_profiler_tests();
         let ctx = Context::default();
-        let host = ProfilerHost(two_take_profiler());
+        let host = ProfilerHost::new(two_takes());
         let mut panel = ProfilerPanel::default();
         let _ = draw_pass(&ctx, &mut panel, &host, Vec::new());
         let before = panel.selected_frame;
@@ -5180,12 +5062,8 @@ mod probe {
     /// A double-click on the clock ruler restores the default last-frames window.
     #[test]
     fn double_clicking_the_clock_ruler_restores_the_default_window() {
-        let _guard = lock_profiler_tests();
         let ctx = Context::default();
-        let host = ProfilerHost(captured_frames_spaced(
-            320,
-            std::time::Duration::from_micros(20),
-        ));
+        let host = ProfilerHost::new(frames(320));
         let mut panel = ProfilerPanel::default();
         let _ = draw_pass(&ctx, &mut panel, &host, Vec::new());
 
@@ -5209,7 +5087,7 @@ mod probe {
             panel.module_default_window,
             "the double-click restored the window"
         );
-        let session = host.0.session();
+        let session = &host.session;
         let count = session.frames.len();
         let restored = panel.module_axis.window();
         let first_shown = session.frames[count - 300].start_ns as f64;
@@ -5224,15 +5102,11 @@ mod probe {
     /// axis to it, so the transport reaches the first recorded frame.
     #[test]
     fn stepping_to_an_older_frame_reveals_it_on_the_axis() {
-        let _guard = lock_profiler_tests();
         let ctx = Context::default();
-        let host = ProfilerHost(captured_frames_spaced(
-            320,
-            std::time::Duration::from_micros(20),
-        ));
+        let host = ProfilerHost::new(frames(320));
         let mut panel = ProfilerPanel::default();
         let toolbar = draw_pass(&ctx, &mut panel, &host, Vec::new());
-        let session = host.0.session();
+        let session = &host.session;
         assert!(session.frames.len() > 300);
         let before = panel
             .module_axis
@@ -5284,11 +5158,10 @@ mod probe {
     /// and rides the middle of the frame's bar.
     #[test]
     fn the_cursor_spans_the_clock_and_sits_on_the_bar_centre() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(slow_captured_profiler());
+        let host = ProfilerHost::new(frames(1));
         let mut panel = ProfilerPanel::default();
         let output = draw_panel(&mut panel, &host);
-        let session = host.0.session();
+        let session = &host.session;
         let frame = session.frames.last().expect("one frame");
 
         let cursor = panel.style.chart_cursor.to_egui();
@@ -5351,12 +5224,11 @@ mod probe {
     /// Dragging the cursor (or anywhere on the chart) scrubs the selected frame.
     #[test]
     fn dragging_the_cursor_scrubs_the_selected_frame() {
-        let _guard = lock_profiler_tests();
         let ctx = Context::default();
-        let host = ProfilerHost(captured_slow_frames(5));
+        let host = ProfilerHost::new(frames(5));
         let mut panel = ProfilerPanel::default();
         let _ = draw_pass(&ctx, &mut panel, &host, Vec::new());
-        let session = host.0.session();
+        let session = &host.session;
         assert!(session.frames.len() >= 5, "five frames captured");
         let selected_before = panel.selected_frame;
         assert!(selected_before > 1, "the newest frame starts selected");
@@ -5520,12 +5392,38 @@ mod probe {
         assert_eq!(hierarchy_row_label(&rows[0], &scopes), "root");
     }
 
+    #[test]
+    fn hierarchy_drops_cached_rows_when_the_host_clears_the_capture() {
+        let host = ProfilerHost::new(ProfileSession::default());
+        let profiler = &host.recorder;
+        profiler.set_recording(true);
+        profiler.begin_frame();
+        {
+            kairos_profile::scope!(Category::Editor, "test.before.clear");
+        }
+        profiler.end_frame(true);
+        profiler.begin_frame();
+        profiler.set_recording(false);
+        let mut panel = ProfilerPanel::default();
+        panel.view_kind = PanelView::Hierarchy;
+        let size = egui::vec2(900.0, 640.0);
+        draw_live_panel(&mut panel, &host, size);
+        assert!(!panel.frame_rows.is_empty());
+        profiler.clear();
+        let output = draw_live_panel(&mut panel, &host, size);
+        assert!(panel.frame_rows.is_empty());
+        assert!(
+            painted_text(&output)
+                .iter()
+                .any(|line| line.contains("No frames captured"))
+        );
+    }
+
     /// The Hierarchy view is the whole-frame ranking: headers, rows and the
     /// active view in the selector.
     #[test]
     fn the_hierarchy_view_paints_the_ranked_tree() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(slow_captured_profiler());
+        let host = ProfilerHost::new(frames(1));
         let mut panel = ProfilerPanel::default();
         panel.view_kind = PanelView::Hierarchy;
         let output = draw_panel(&mut panel, &host);
@@ -5551,8 +5449,7 @@ mod probe {
     /// columns; a clamp over crossed bounds would panic there.
     #[test]
     fn the_hierarchy_view_survives_a_narrow_panel() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         panel.view_kind = PanelView::Hierarchy;
         let ctx = Context::default();
@@ -5573,8 +5470,7 @@ mod probe {
     /// the direction.
     #[test]
     fn clicking_a_hierarchy_column_sorts_it() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         panel.view_kind = PanelView::Hierarchy;
         let ctx = Context::default();
@@ -5597,8 +5493,7 @@ mod probe {
     /// Clicking a row with children collapses its subtree.
     #[test]
     fn clicking_a_hierarchy_row_collapses_its_subtree() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         panel.view_kind = PanelView::Hierarchy;
         let ctx = Context::default();
@@ -5616,8 +5511,7 @@ mod probe {
     /// the Hierarchy view.
     #[test]
     fn the_view_selector_switches_to_the_hierarchy_view() {
-        let _guard = lock_profiler_tests();
-        let host = ProfilerHost(captured_profiler());
+        let host = ProfilerHost::new(nested_frame());
         let mut panel = ProfilerPanel::default();
         let ctx = Context::default();
 

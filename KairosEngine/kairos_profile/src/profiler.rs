@@ -186,25 +186,19 @@ impl Profiler {
     /// drawn when the user pressed Stop is dropped, while already stored frames
     /// stay visible.
     pub fn set_recording(&self, recording: bool) {
+        // Serialize the switch and segment changes, including the commit
+        // of a pending start after the potentially slow lane provider returns.
+        let mut store = self.lock_store();
+        self.inner
+            .wants_recording
+            .store(recording, Ordering::Relaxed);
         if recording {
-            if self.inner.wants_recording.swap(true, Ordering::Relaxed) {
-                return;
-            }
-        } else {
-            self.inner.wants_recording.store(false, Ordering::Relaxed);
-            self.close_segment();
+            return;
         }
         self.inner.recording.store(false, Ordering::Relaxed);
         set_scopes_on(false);
-    }
 
-    /// Close the take that is recording, if any.
-    ///
-    /// The stop is timed here rather than when the next frame is flushed: the
-    /// pause between two takes is the gap the module area's axis compresses and
-    /// labels.
-    fn close_segment(&self) {
-        let mut store = self.lock_store();
+        // Time the stop here so the axis can show the pause between takes.
         let Some(origin) = store.origin_ns else {
             return;
         };
@@ -376,8 +370,6 @@ impl Profiler {
     }
 
     fn start_capture(&self) {
-        self.inner.recording.store(true, Ordering::Relaxed);
-        set_scopes_on(true);
         GlobalProfiler::lock().emit_scope_snapshot();
 
         // Collect the lanes the host expects before taking the store lock: the
@@ -391,6 +383,9 @@ impl Profiler {
             .map(|provider| provider());
 
         let mut store = self.lock_store();
+        if !self.is_recording() || self.inner.recording.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(lanes) = lanes {
             store.set_thread_lanes(lanes);
         }
@@ -404,6 +399,9 @@ impl Profiler {
             start_ns,
             end_ns: None,
         });
+        self.inner.recording.store(true, Ordering::Relaxed);
+        // Workers can start a scope as soon as the global switch is on.
+        set_scopes_on(true);
     }
 
     fn lock_store(&self) -> MutexGuard<'_, Store> {
@@ -466,13 +464,17 @@ impl Inner {
         if !self.recording.load(Ordering::Relaxed) {
             return;
         }
-        if !self.pending_committed.load(Ordering::Relaxed) {
-            self.lock_store().discarded_passes += 1;
+        let mut store = self.lock_store();
+        if !self.recording.load(Ordering::Relaxed) {
             return;
         }
-
-        let mut store = self.lock_store();
+        // Marker registrations are deltas. A discarded pass can be the only
+        // one that supplies names and categories needed by later frames.
         store.ingest(&frame);
+        if !self.pending_committed.load(Ordering::Relaxed) {
+            store.discarded_passes += 1;
+            return;
+        }
 
         let Some(snapshot) = store.build_snapshot(&frame) else {
             return;
@@ -594,11 +596,23 @@ impl Store {
 
         let (frame_start, frame_end) = frame.meta().range_ns;
         let origin = *self.origin_ns.get_or_insert(frame_start);
+        // Puffin submits an entire stream when its outer scope closes. It may
+        // have started before Clear or a new take. Use one boundary for the
+        // frame, its sample offsets and exclusive category times.
+        let take_start = self.segments.last().map_or(origin, |segment| {
+            origin.saturating_add_unsigned(segment.start_ns)
+        });
+        if frame_start < take_start && frame_end <= take_start {
+            return None;
+        }
+        let frame_start = frame_start.max(take_start);
 
         let mut parsed: Vec<(ThreadInfo, Result<ParsedThread, PuffinError>)> = unpacked
             .thread_streams
             .iter()
-            .map(|(info, stream_info)| (info.clone(), parse_stream(&stream_info.stream)))
+            .map(|(info, stream_info)| {
+                (info.clone(), parse_stream(&stream_info.stream, frame_start))
+            })
             .collect();
         if parsed.is_empty() {
             return None;
@@ -687,9 +701,8 @@ impl Store {
     /// own `PFD4` header). Writing the bare `PFD4` records was the bug — the
     /// viewer rejects a file that does not start with `PUF0`.
     ///
-    /// Every record is written with the full scope table rather than only the
-    /// frame's delta, so the file stays readable even when the first captured
-    /// frame was a discarded pass (whose scope snapshot never reached the store).
+    /// Each record carries the complete scope table, including markers that
+    /// were first registered during a discarded pass.
     fn write_puffin(&self, path: &Path) -> std::io::Result<()> {
         let mut writer = BufWriter::new(File::create(path)?);
         writer.write_all(b"PUF0")?;
@@ -732,13 +745,13 @@ struct ParsedThread {
 }
 
 /// Parse one thread's puffin byte stream into pre-order samples.
-fn parse_stream(stream: &Stream) -> Result<ParsedThread, PuffinError> {
+fn parse_stream(stream: &Stream, frame_start: NanoSecond) -> Result<ParsedThread, PuffinError> {
     let mut samples = Vec::new();
     let mut truncated = false;
     parse_range(
         stream,
-        0,
-        stream.len() as u64,
+        0..stream.len() as u64,
+        frame_start,
         0,
         None,
         &mut samples,
@@ -751,15 +764,15 @@ fn parse_stream(stream: &Stream) -> Result<ParsedThread, PuffinError> {
 
 fn parse_range(
     stream: &Stream,
-    begin: u64,
-    end: u64,
+    range: std::ops::Range<u64>,
+    frame_start: NanoSecond,
     depth: u32,
     parent: Option<u32>,
     out: &mut Vec<RawSample>,
     truncated: &mut bool,
 ) -> Result<(), PuffinError> {
-    let mut position = begin;
-    while position < end {
+    let mut position = range.start;
+    while position < range.end {
         if out.len() >= MAX_SAMPLES_PER_THREAD {
             *truncated = true;
             break;
@@ -770,7 +783,23 @@ fn parse_range(
             break;
         };
         let scope = scope?;
+        if scope.next_sibling_position <= position {
+            break;
+        }
+        position = scope.next_sibling_position;
 
+        // Skip a completed subtree before assigning indices. For a crossing
+        // scope keep its children and count only time inside this take.
+        let mut start_ns = scope.record.start_ns;
+        let mut duration_ns = scope.record.duration_ns;
+        if start_ns < frame_start {
+            let end_ns = start_ns.saturating_add(duration_ns);
+            if end_ns <= frame_start {
+                continue;
+            }
+            start_ns = frame_start;
+            duration_ns = end_ns - frame_start;
+        }
         let index = out.len() as u32;
         let data = if scope.record.data.is_empty() {
             None
@@ -780,8 +809,8 @@ fn parse_range(
         out.push(RawSample {
             scope: scope.id.0.get(),
             data,
-            start_ns: scope.record.start_ns,
-            duration_ns: scope.record.duration_ns,
+            start_ns,
+            duration_ns,
             depth,
             parent,
         });
@@ -789,8 +818,8 @@ fn parse_range(
         if depth < MAX_DEPTH {
             parse_range(
                 stream,
-                scope.child_begin_position,
-                scope.child_end_position,
+                scope.child_begin_position..scope.child_end_position,
+                frame_start,
                 depth + 1,
                 Some(index),
                 out,
@@ -799,12 +828,6 @@ fn parse_range(
         } else if scope.child_end_position > scope.child_begin_position {
             *truncated = true;
         }
-
-        let next = scope.next_sibling_position;
-        if next <= position {
-            break;
-        }
-        position = next;
     }
     Ok(())
 }
@@ -926,7 +949,7 @@ mod tests {
     use std::{collections::HashMap, num::NonZeroU32};
 
     use profiling::puffin::{ScopeId, Stream};
-use strum::EnumCount;
+    use strum::EnumCount;
 
     use super::{ParsedThread, RawSample, ScopeClass, parse_stream, thread_snapshot};
     use crate::category::Category;
@@ -943,7 +966,7 @@ use strum::EnumCount;
         stream.end_scope(inner, 140);
         stream.end_scope(outer, 200);
 
-        let parsed = parse_stream(&stream).expect("parse");
+        let parsed = parse_stream(&stream, 0).expect("parse");
         assert_eq!(parsed.samples.len(), 2);
         assert!(parsed.warning.is_none());
 
@@ -961,6 +984,50 @@ use strum::EnumCount;
         assert_eq!(inner.data.as_deref(), Some("mesh"));
         assert_eq!(inner.start_ns, 110);
         assert_eq!(inner.duration_ns, 30);
+    }
+
+    #[test]
+    fn a_scope_spanning_two_takes_excludes_the_pause() {
+        use super::{RecordingSegment, Store};
+        use profiling::puffin::{FrameData, StreamInfo, ThreadInfo};
+
+        let mut store = Store {
+            origin_ns: Some(100),
+            segments: vec![
+                RecordingSegment {
+                    start_ns: 0,
+                    end_ns: Some(20),
+                },
+                RecordingSegment {
+                    start_ns: 50,
+                    end_ns: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let stream = |end| {
+            let mut data = Stream::default();
+            let (span, _) = data.begin_scope(|| 110, scope_id(1), "");
+            data.end_scope(span, end);
+            let thread = ThreadInfo {
+                name: "worker".into(),
+                start_time_ns: None,
+            };
+            (thread, StreamInfo::parse(data).unwrap())
+        };
+
+        // A stream that ended at the restart has no time in the second take.
+        let old = FrameData::new(0, [stream(150)].into(), vec![], false).unwrap();
+        assert!(store.build_snapshot(&old).is_none());
+
+        let crossing = FrameData::new(1, [stream(180)].into(), vec![], false).unwrap();
+        let frame = store
+            .build_snapshot(&crossing)
+            .expect("the part after restart");
+        assert_eq!((frame.start_ns, frame.end_ns), (50, 80));
+        let sample = &frame.threads[0].samples[0];
+        assert_eq!((sample.start_ns, sample.duration_ns), (0, 30));
+        assert_eq!(frame.category_ns(Category::Others), 30);
     }
 
     /// A scheduler driver's own time is a wrapper's time, like `Kairos.Stage`'s:

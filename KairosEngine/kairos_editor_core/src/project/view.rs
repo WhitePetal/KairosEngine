@@ -66,7 +66,8 @@ pub struct ProjectView {
     /// folder it opens; `Select` sets it to the clicked item's directory, so a
     /// single click moves the content pane (M2 acceptance fix).
     pub active: Option<RelPath>,
-    /// Selected rows (M3: a real multi-selection).
+    /// Projected rows for rendering and gesture planning. Only the selection
+    /// reducer commits editor targets. Standalone library browsers use local rows.
     pub selection: BTreeSet<RelPath>,
     /// The row a selection gesture extends from: the last row clicked or
     /// toggled, or the row a reveal selected.

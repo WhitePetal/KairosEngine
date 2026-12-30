@@ -39,7 +39,10 @@ pub(crate) mod rows;
 mod search_session;
 pub(crate) mod selection;
 pub(crate) mod style;
-pub(crate) mod tag_menu;
+use super::tag_menu::{self, project_tag_choices};
+use kairos_editor_core::asset_database::AssetAction;
+#[cfg(test)]
+use kairos_editor_core::project::TagPath;
 pub(crate) mod toolbar;
 
 pub(crate) use self::row_edit::{DeleteDialog, Pane, PendingCreate, RenameEdit};
@@ -61,7 +64,7 @@ use egui::{Context, CornerRadius, Key, Pos2, Rect, Ui, Vec2, WidgetText, pos2};
 use kairos_editor_asset_library::{AssetGuid, LibraryId, LibrarySource};
 use kairos_editor_core::project::search::SearchScope;
 use kairos_editor_core::project::{
-    FileName, Node, NodeId, ProjectState, ProjectView, RelPath, SelectMode, TagPath,
+    FileName, Node, NodeId, ProjectState, ProjectView, RelPath, SelectMode,
 };
 use kairos_editor_core::{Action, AssetLibrariesAction, ExternalLaunchersState, ProjectAction};
 use kairos_editor_widgets::color::ColorExt;
@@ -155,7 +158,7 @@ pub(crate) struct ProjectPanel {
     /// into view. Closing the tab drops the panel (and its scroll position), not
     /// the state; reopening must land where the user left off.
     reveal_selection: bool,
-    inspector_reveal: Option<(u64, f64)>,
+    last_ping: Option<(u64, f64)>,
     suspended_search: Option<SearchSession>,
     /// The row context menu, while one is open.
     menu: Option<RowMenu>,
@@ -167,7 +170,7 @@ pub(crate) struct ProjectPanel {
     /// selected instead of a generic "New Folder".
     pending_create: Option<PendingCreate>,
     /// The delete confirmation dialog; `Some` means it is open.
-    delete_confirm: Option<DeleteDialog>,
+    delete_confirm: Option<(u64, DeleteDialog)>,
     /// The tree drag in flight, if any.
     drag: Option<DragMove>,
     /// The move-blocked dialog; `Some` means it is open.
@@ -200,7 +203,7 @@ impl Default for ProjectPanel {
             split: None,
             tree_focused: false,
             reveal_selection: true,
-            inspector_reveal: None,
+            last_ping: None,
             suspended_search: None,
             menu: None,
             library_menu: None,
@@ -271,7 +274,7 @@ impl Panel for ProjectPanel {
             split,
             tree_focused,
             reveal_selection,
-            inspector_reveal,
+            last_ping,
             suspended_search,
             menu,
             library_menu,
@@ -323,21 +326,21 @@ impl Panel for ProjectPanel {
         // handoff all live in the shared SearchSession used by both browsers.
         let now = ui.input(|input| input.time);
         let mut flash = None;
-        if let Some((serial, path)) = &frame.state.inspector.reveal {
-            if inspector_reveal.is_none_or(|(shown, _)| shown != *serial) {
+        if let Some((serial, path)) = &frame.state.project.ping {
+            if last_ping.is_none_or(|(shown, _)| shown != *serial) {
                 if search.is_active() {
                     *suspended_search = Some(std::mem::take(search));
                 }
                 search.reveal_now(path.clone());
-                *inspector_reveal = Some((*serial, now + 1.6));
+                *last_ping = Some((*serial, now + 1.6));
             }
-            if inspector_reveal.is_some_and(|(_, until)| until > now) {
+            if last_ping.is_some_and(|(_, until)| until > now) {
                 flash = project.tree.find(path);
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }
         } else {
-            *inspector_reveal = None;
+            *last_ping = None;
         }
         if suspended_search.is_some() {
             if search.is_active() {
@@ -455,8 +458,12 @@ impl Panel for ProjectPanel {
         // The content lists this pass: the active folder's children (or project
         // search hits), plus the matching Asset Library entries when the
         // cross-library toggle is on. Rebuilt only when the key changes.
-        let content_update =
-            content_cache.update_project(project, search, &frame.state.asset_libraries);
+        let content_update = content_cache.update_project(
+            project,
+            &frame.state.assets.tags.index,
+            search,
+            &frame.state.asset_libraries,
+        );
         let content_items = content_update.items;
         let library_hits = content_update.library_hits;
         let library_issues = content_update.library_issues;
@@ -586,7 +593,7 @@ impl Panel for ProjectPanel {
                     &root,
                     icons,
                     id,
-                    &project.tags.index,
+                    &frame.state.assets.tags.index,
                     library,
                 )
                 .unwrap_or_else(rows::missing_row)
@@ -644,6 +651,7 @@ impl Panel for ProjectPanel {
                 ui,
                 style,
                 project,
+                &frame.state.assets.tags.index,
                 search,
                 content_libraries,
                 &content::SCOPES,
@@ -754,10 +762,7 @@ impl Panel for ProjectPanel {
         match advance {
             DragAdvance::None => {}
             DragAdvance::Move { paths, target } => {
-                out.push(Action::Project(ProjectAction::MoveRequested {
-                    paths,
-                    target,
-                }));
+                out.push(Action::Assets(AssetAction::MoveRequested { paths, target }));
             }
             DragAdvance::Blocked { path, target } => {
                 *move_blocked = Some(MoveBlockedDialog {
@@ -837,6 +842,7 @@ impl Panel for ProjectPanel {
             ui,
             style,
             project,
+            &frame.state.assets.tags,
             search,
             item_count,
             library_count,
@@ -862,6 +868,7 @@ impl Panel for ProjectPanel {
         row_context_menu(
             ui,
             project,
+            &frame.state.assets.tags,
             &frame.state.external_launchers,
             &frame.state.asset_libraries,
             menu,
@@ -1046,34 +1053,6 @@ fn row_actions(
     }
 }
 
-/// All Tags that the Project panel's picker can offer.
-///
-/// The project's own index and every bound Library's snapshot are merged:
-/// searching with `Asset Libraries` enabled covers them together, so a tag
-/// used only by a Library is still a real, selectable existing Tag here.
-/// Selecting it merely writes the same path to the project file's `.meta`; it
-/// never edits the Library. The Library Browser uses its own single-library
-/// index instead.
-pub(super) fn project_tag_choices(
-    project: &ProjectState,
-    libraries: &kairos_editor_core::AssetLibrariesState,
-) -> Vec<TagPath> {
-    let mut tags = project.tags.index.all_tags();
-    for library in &libraries.libraries {
-        let Some(snapshot) = library.snapshot.as_ref() else {
-            continue;
-        };
-        for file in &snapshot.files {
-            for raw in &file.tags {
-                if let Ok(tag) = TagPath::parse(raw) {
-                    tags.push(tag);
-                }
-            }
-        }
-    }
-    tag_menu::merge_tags(tags.iter())
-}
-
 /// The row context menu, drawn where the right click landed.
 ///
 /// The widget reports secondary_clicked and the pointer position; the menu
@@ -1083,6 +1062,7 @@ pub(super) fn project_tag_choices(
 fn row_context_menu(
     ui: &mut Ui,
     project: &ProjectState,
+    tags: &kairos_editor_core::project::TagState,
     external: &ExternalLaunchersState,
     libraries: &kairos_editor_core::AssetLibrariesState,
     menu: &mut Option<RowMenu>,
@@ -1090,7 +1070,7 @@ fn row_context_menu(
     search: &mut SearchSession,
     rename: &mut Option<RenameEdit>,
     pending_create: &mut Option<PendingCreate>,
-    delete_confirm: &mut Option<DeleteDialog>,
+    delete_confirm: &mut Option<(u64, DeleteDialog)>,
     out: &mut UiOut,
 ) {
     let Some(state) = menu.as_mut() else {
@@ -1133,8 +1113,8 @@ fn row_context_menu(
             if tag_targets.is_empty() {
                 return;
             }
-            let choices = project_tag_choices(project, libraries);
-            let counts = tag_menu::selected_counts(&project.tags.index, &tag_targets);
+            let choices = project_tag_choices(&tags.index, libraries);
+            let counts = tag_menu::selected_counts(&tags.index, &tag_targets);
             let mut tag_action = None;
             menu::submenu(ui, "Tag", |ui| {
                 tag_action = tag_menu::contents(
@@ -1143,12 +1123,12 @@ fn row_context_menu(
                     &choices,
                     &counts,
                     tag_targets.len(),
-                    project.tags.ready && !project.tags.loading,
-                    project.tags.writing,
+                    tags.ready && !tags.loading,
+                    tags.writing(),
                 );
             });
             if let Some(tag_menu::TagMenuAction::Set { tag, attach }) = tag_action {
-                out.push(Action::Project(ProjectAction::SetTagRequested {
+                out.push(Action::Assets(AssetAction::SetTagRequested {
                     paths: tag_targets.clone(),
                     tag,
                     attach,
@@ -1204,7 +1184,7 @@ fn apply_menu_command(
     search: &mut SearchSession,
     rename: &mut Option<RenameEdit>,
     pending_create: &mut Option<PendingCreate>,
-    delete_confirm: &mut Option<DeleteDialog>,
+    delete_confirm: &mut Option<(u64, DeleteDialog)>,
     out: &mut UiOut,
 ) {
     match command {
@@ -1279,7 +1259,7 @@ fn apply_menu_command(
             }
             // The request goes out either way: a refused name is the reducer's
             // message to show in the status bar.
-            out.push(Action::Project(ProjectAction::CreateRequested {
+            out.push(Action::Assets(AssetAction::CreateRequested {
                 parent,
                 name: name.to_owned(),
                 kind,
@@ -1306,10 +1286,13 @@ fn apply_menu_command(
             out.push(Action::Project(ProjectAction::RevealRequested { path }));
         }
         MenuCommand::Delete { paths } => {
-            *delete_confirm = Some(DeleteDialog {
-                paths,
-                offset: Vec2::ZERO,
-            });
+            *delete_confirm = Some((
+                project.scan.generation,
+                DeleteDialog {
+                    paths,
+                    offset: Vec2::ZERO,
+                },
+            ));
         }
     }
 }
@@ -1434,7 +1417,7 @@ fn edit_actions(
     let unchanged = node.name() == name.as_str();
     *rename = None;
     if !unchanged {
-        out.push(Action::Project(ProjectAction::RenameRequested {
+        out.push(Action::Assets(AssetAction::RenameRequested {
             path,
             name: name.to_string(),
         }));
@@ -1573,12 +1556,22 @@ fn library_hit_menu(
 fn delete_dialog(
     ui: &mut Ui,
     frame: &Frame,
-    delete_confirm: &mut Option<DeleteDialog>,
+    delete_confirm: &mut Option<(u64, DeleteDialog)>,
     out: &mut UiOut,
 ) {
-    let Some(dialog) = delete_confirm.as_mut() else {
+    let Some((generation, dialog)) = delete_confirm.as_mut() else {
         return;
     };
+    // The modal can outlive a watcher rescan. Never apply a decision
+    // about an older tree to a new occupant at the same path.
+    let scan = &frame.state.project.scan;
+    if scan.running || *generation != scan.generation || !frame.state.assets.records.ready() {
+        *delete_confirm = None;
+        out.push(Action::Project(ProjectAction::Failed {
+            message: "Project changed. Review the selection before deleting.".into(),
+        }));
+        return;
+    }
     let paths = dialog.paths.clone();
     let body = if paths.len() == 1 {
         format!(
@@ -1603,7 +1596,7 @@ fn delete_dialog(
     match choice {
         Some(ModalChoice::Button(1)) => {
             *delete_confirm = None;
-            out.push(Action::Project(ProjectAction::DeleteRequested { paths }));
+            out.push(Action::Assets(AssetAction::DeleteRequested { paths }));
         }
         Some(_) => *delete_confirm = None,
         None => {}
@@ -1616,7 +1609,7 @@ fn apply_key_outcome_project(
     project: &ProjectState,
     outcome: browser_keyboard::BrowserKeyOutcome,
     rename: &mut Option<RenameEdit>,
-    delete_confirm: &mut Option<DeleteDialog>,
+    delete_confirm: &mut Option<(u64, DeleteDialog)>,
     out: &mut UiOut,
 ) {
     let browser_keyboard::BrowserKeyOutcome {
@@ -1646,10 +1639,13 @@ fn apply_key_outcome_project(
         *rename = Some(RenameEdit::for_node(node, intent.pane));
     }
     if let Some(paths) = delete {
-        *delete_confirm = Some(DeleteDialog {
-            paths,
-            offset: Vec2::ZERO,
-        });
+        *delete_confirm = Some((
+            project.scan.generation,
+            DeleteDialog {
+                paths,
+                offset: Vec2::ZERO,
+            },
+        ));
     }
 }
 
@@ -1760,6 +1756,7 @@ fn status_bar(
     ui: &mut Ui,
     style: &ProjectStyle,
     project: &ProjectState,
+    tags: &kairos_editor_core::project::TagState,
     search: &SearchSession,
     item_count: usize,
     library_count: usize,
@@ -1779,7 +1776,7 @@ fn status_bar(
     } else {
         browser_shell::count_label(search.is_active(), item_count)
     };
-    if search.is_active() && project.tags.loading {
+    if search.is_active() && tags.loading {
         left.push_str(" · tags loading…");
     }
     if project.scan.truncated || project.tree.truncated() {
@@ -1837,8 +1834,8 @@ mod tests {
                 tags.iter().map(|tag| tag.to_string()).collect::<Vec<_>>(),
             )
         });
-        harness.state.project.tags.index = TagIndex::from_records(records, 1);
-        harness.state.project.tags.ready = true;
+        harness.state.assets.tags.index = TagIndex::from_records(records, 1);
+        harness.state.assets.tags.ready = true;
     }
 
     /// Build a minimal local-Library snapshot with real entries for the
@@ -2372,6 +2369,9 @@ mod tests {
         pos2(10.0, row_center(index).y)
     }
 
+    fn has_asset(actions: &[Action], wanted: &AssetAction) -> bool {
+        actions.contains(&Action::Assets(wanted.clone()))
+    }
     fn has(actions: &[Action], wanted: &ProjectAction) -> bool {
         actions
             .iter()
@@ -2612,9 +2612,9 @@ mod tests {
             .text_rect(Vec::new(), "Folder")
             .expect("Create > Folder is painted");
         let actions = harness.click(folder.center());
-        assert!(has(
+        assert!(has_asset(
             &actions,
-            &ProjectAction::CreateRequested {
+            &AssetAction::CreateRequested {
                 parent: rel("res"),
                 name: String::from("New Folder"),
                 kind: CreateKind::Folder,
@@ -3726,9 +3726,9 @@ mod tests {
         let actions = harness.click(markdown.center());
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::CreateRequested {
+                &AssetAction::CreateRequested {
                     parent: rel("res"),
                     name: String::from("New Document"),
                     kind: CreateKind::File {
@@ -3765,9 +3765,9 @@ mod tests {
         let actions = harness.actions(key(egui::Key::Enter));
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::RenameRequested {
+                &AssetAction::RenameRequested {
                     path: rel("res"),
                     name: String::from("x"),
                 }
@@ -3826,9 +3826,9 @@ mod tests {
         let actions = harness.actions(key(egui::Key::Enter));
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::RenameRequested {
+                &AssetAction::RenameRequested {
                     path: rel("res/readme.md"),
                     name: String::from("notes.md"),
                 }
@@ -3959,6 +3959,7 @@ mod tests {
     #[test]
     fn the_delete_menu_item_confirms_before_trashing() {
         let mut harness = ProjectHarness::new(&[]);
+        harness.state.assets.records.revision = 1;
         harness.right_click(row_center(1));
         harness.time += 2.0;
         let delete = harness
@@ -3973,7 +3974,7 @@ mod tests {
                 .panel
                 .delete_confirm
                 .as_ref()
-                .map(|dialog| dialog.paths.clone()),
+                .map(|(_, dialog)| dialog.paths.clone()),
             Some(vec![rel("Library")])
         );
         harness.time += 2.0;
@@ -3989,9 +3990,9 @@ mod tests {
         let actions = harness.click(button.center());
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::DeleteRequested {
+                &AssetAction::DeleteRequested {
                     paths: vec![rel("Library")],
                 }
             ),
@@ -4000,20 +4001,65 @@ mod tests {
         assert!(harness.panel.delete_confirm.is_none());
     }
 
+    #[test]
+    fn a_delete_confirmation_waits_for_an_indexed_tree() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state.assets.records.loading = true;
+        harness.state.project.view.selection.insert(rel("res"));
+        let _ = harness.click(row_center(0));
+        let actions = harness.key_with(egui::Key::Delete, Modifiers::NONE);
+        assert!(harness.panel.delete_confirm.is_none());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Project(ProjectAction::Failed { .. })))
+        );
+    }
+
+    #[test]
+    fn a_rescan_cancels_a_delete_confirmation_for_the_previous_tree() {
+        let mut harness = ProjectHarness::new(&[]);
+        harness.state.assets.records.revision = 1;
+        harness.panel.delete_confirm = Some((
+            harness.state.project.scan.generation,
+            DeleteDialog {
+                paths: vec![rel("res")],
+                offset: egui::Vec2::ZERO,
+            },
+        ));
+        harness.state.project.scan.generation += 1;
+        let actions = harness.actions(vec![]);
+        assert!(harness.panel.delete_confirm.is_none());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Project(ProjectAction::Failed { .. })))
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Assets(AssetAction::DeleteRequested { .. })))
+        );
+    }
+
     /// Enter is the safe default in the dialog: it cancels, it never deletes.
     #[test]
     fn enter_cancels_the_delete_dialog() {
         let mut harness = ProjectHarness::new(&[]);
-        harness.panel.delete_confirm = Some(DeleteDialog {
-            paths: vec![rel("res")],
-            offset: egui::Vec2::ZERO,
-        });
+        harness.state.assets.records.revision = 1;
+        harness.panel.delete_confirm = Some((
+            harness.state.project.scan.generation,
+            DeleteDialog {
+                paths: vec![rel("res")],
+                offset: egui::Vec2::ZERO,
+            },
+        ));
         harness.time += 2.0;
         let actions = harness.actions(key(egui::Key::Enter));
 
-        assert!(!has(
+        assert!(!has_asset(
             &actions,
-            &ProjectAction::DeleteRequested {
+            &AssetAction::DeleteRequested {
                 paths: vec![rel("res")],
             }
         ));
@@ -4095,9 +4141,9 @@ mod tests {
             );
         });
 
-        assert!(has(
+        assert!(has_asset(
             out.as_slice(),
-            &ProjectAction::CreateRequested {
+            &AssetAction::CreateRequested {
                 parent: rel("res"),
                 name: String::from("New Folder"),
                 kind: CreateKind::Folder,
@@ -4149,9 +4195,9 @@ mod tests {
             "res/models already exists; the create cannot produce a row"
         );
         assert!(
-            has(
+            has_asset(
                 out.as_slice(),
-                &ProjectAction::CreateRequested {
+                &AssetAction::CreateRequested {
                     parent: rel("res"),
                     name: String::from("models"),
                     kind: CreateKind::Folder,
@@ -4219,6 +4265,7 @@ mod tests {
     #[test]
     fn delete_opens_the_confirmation_for_the_selection() {
         let mut harness = ProjectHarness::new(&[]);
+        harness.state.assets.records.revision = 1;
         harness.state.project.view.selection.insert(rel("res"));
         harness.state.project.view.selection.insert(rel("Library"));
         let _ = harness.click(row_center(0));
@@ -4227,7 +4274,7 @@ mod tests {
         assert!(
             !actions.iter().any(|action| matches!(
                 action,
-                Action::Project(ProjectAction::DeleteRequested { .. })
+                Action::Assets(AssetAction::DeleteRequested { .. })
             )),
             "Delete asks first: {actions:?}"
         );
@@ -4236,7 +4283,7 @@ mod tests {
             .delete_confirm
             .as_ref()
             .expect("the confirmation is open");
-        assert_eq!(dialog.paths.len(), 2);
+        assert_eq!(dialog.1.paths.len(), 2);
     }
 
     /// Ctrl+A puts every visible row into the selection.
@@ -4289,9 +4336,9 @@ mod tests {
         let actions = harness.drag(row_center(0), row_center(1));
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::MoveRequested {
+                &AssetAction::MoveRequested {
                     paths: vec![rel("res")],
                     target: rel("Library"),
                 }
@@ -4371,10 +4418,9 @@ mod tests {
         let actions = harness.drag(row_center(2), row_center(3));
 
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "a blocked move must not reach the reducer: {actions:?}"
         );
         let dialog = harness
@@ -4425,9 +4471,9 @@ mod tests {
         let actions = harness.drag(row_center(3), row_center(2));
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::MoveRequested {
+                &AssetAction::MoveRequested {
                     paths: vec![rel("Library")],
                     target: rel("res"),
                 }
@@ -4471,6 +4517,7 @@ mod tests {
     #[test]
     fn clicking_outside_the_delete_dialog_does_not_dismiss_it() {
         let mut harness = ProjectHarness::new(&[]);
+        harness.state.assets.records.revision = 1;
         harness.state.project.view.selection.insert(rel("res"));
         let _ = harness.click(row_center(0));
         let _ = harness.key_with(egui::Key::Delete, Modifiers::NONE);
@@ -4485,7 +4532,7 @@ mod tests {
         assert!(
             !actions.iter().any(|action| matches!(
                 action,
-                Action::Project(ProjectAction::DeleteRequested { .. })
+                Action::Assets(AssetAction::DeleteRequested { .. })
             )),
             "nothing may be deleted: {actions:?}"
         );
@@ -4519,10 +4566,9 @@ mod tests {
         let actions = harness.drag(row_center(0), row_center(1));
 
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "self-nesting is not a move: {actions:?}"
         );
         assert!(harness.panel.move_blocked.is_none());
@@ -4583,9 +4629,9 @@ mod tests {
         let actions = harness.content_drag_labels("readme", "models");
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::MoveRequested {
+                &AssetAction::MoveRequested {
                     paths: vec![rel("res/readme.md")],
                     target: rel("res/models"),
                 }
@@ -4606,9 +4652,9 @@ mod tests {
         let actions = harness.content_drag_labels("readme", "models");
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::MoveRequested {
+                &AssetAction::MoveRequested {
                     paths: vec![rel("res/readme.md")],
                     target: rel("res/models"),
                 }
@@ -4633,9 +4679,9 @@ mod tests {
         let actions = harness.drag(from, row_center(1));
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::MoveRequested {
+                &AssetAction::MoveRequested {
                     paths: vec![rel("res/readme.md")],
                     target: rel("Library"),
                 }
@@ -4659,9 +4705,9 @@ mod tests {
         let actions = harness.drag(row_center(1), to);
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::MoveRequested {
+                &AssetAction::MoveRequested {
                     paths: vec![rel("Library")],
                     target: rel("res/empty"),
                 }
@@ -4734,7 +4780,7 @@ mod tests {
         let moved = actions
             .iter()
             .find_map(|action| match action {
-                Action::Project(ProjectAction::MoveRequested { paths, target }) => {
+                Action::Assets(AssetAction::MoveRequested { paths, target }) => {
                     Some((paths.clone(), target.clone()))
                 }
                 _ => None,
@@ -4766,10 +4812,9 @@ mod tests {
         let actions = harness.content_drag_labels("a", "b");
 
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "a blocked content move must not reach the reducer: {actions:?}"
         );
         let dialog = harness
@@ -4820,10 +4865,9 @@ mod tests {
         );
         let actions = harness.actions(release(to));
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "self-nesting is not a move: {actions:?}"
         );
         assert!(harness.panel.move_blocked.is_none());
@@ -4869,10 +4913,9 @@ mod tests {
         );
         let actions = harness.actions(release(to));
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "releasing on a file does nothing: {actions:?}"
         );
     }
@@ -4929,10 +4972,9 @@ mod tests {
 
         let actions = harness.actions(release(to));
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "releasing after Escape must not move anything: {actions:?}"
         );
         assert!(harness.panel.move_blocked.is_none());
@@ -4955,10 +4997,9 @@ mod tests {
         assert!(harness.panel.drag.is_none());
         let actions = harness.actions(release(row_center(1)));
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "releasing after Escape must not move the tree row: {actions:?}"
         );
     }
@@ -4996,10 +5037,9 @@ mod tests {
             "leaving the window must hand the dragged entries to the OS: {actions:?}"
         );
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "a pointer outside the window has no move target: {actions:?}"
         );
         assert!(harness.panel.drag.is_none());
@@ -5008,10 +5048,9 @@ mod tests {
         // target is a window of ours), the drag is already over and cannot move.
         let actions = harness.actions(release(row_center(1)));
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "the ended drag cannot revive on a later release: {actions:?}"
         );
     }
@@ -5118,10 +5157,9 @@ mod tests {
             "a release with no owning widget drops the stale payload"
         );
         assert!(
-            !actions.iter().any(|action| matches!(
-                action,
-                Action::Project(ProjectAction::MoveRequested { .. })
-            )),
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Assets(AssetAction::MoveRequested { .. }))),
             "a vanished list must not turn the release into a move: {actions:?}"
         );
         assert!(harness.panel.move_blocked.is_none());
@@ -5162,9 +5200,9 @@ mod tests {
         let actions = harness.content_drag_labels("move-b", "move-dest");
 
         assert!(
-            has(
+            has_asset(
                 &actions,
-                &ProjectAction::MoveRequested {
+                &AssetAction::MoveRequested {
                     paths: vec![rel("res/move-b.md")],
                     target: rel("res/move-dest"),
                 }
@@ -5544,7 +5582,7 @@ mod tests {
         assert!(
             actions.iter().any(|action| matches!(
                 action,
-                Action::Project(ProjectAction::SetTagRequested {
+                Action::Assets(AssetAction::SetTagRequested {
                     paths,
                     tag,
                     attach: true,
@@ -5641,8 +5679,7 @@ mod tests {
         };
         use kairos_editor_core::asset_libraries::{AssetLibrariesState, LibraryBindingState};
 
-        let mut project = ProjectState::at("D:/project");
-        project.tags.index =
+        let index =
             TagIndex::from_records([(rel("res/a.rs"), vec![String::from("Project/Buffer")])], 1);
         let id = LibraryId::new();
         let snapshot = LibrarySnapshot::new(kairos_editor_asset_library::SnapshotData {
@@ -5680,7 +5717,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let choices = project_tag_choices(&project, &libraries);
+        let choices = project_tag_choices(&index, &libraries);
         assert!(choices.contains(&TagPath::parse("Project/Buffer").unwrap()));
         assert!(choices.contains(&TagPath::parse("LibraryOnly/Tag").unwrap()));
     }
@@ -5708,7 +5745,7 @@ mod tests {
         assert!(
             actions.iter().any(|action| matches!(
                 action,
-                Action::Project(ProjectAction::SetTagRequested {
+                Action::Assets(AssetAction::SetTagRequested {
                     paths,
                     tag,
                     attach: true,
@@ -5815,7 +5852,7 @@ mod tests {
     #[test]
     fn search_reports_that_the_tag_index_is_still_loading() {
         let mut harness = ProjectHarness::content_fixture();
-        harness.state.project.tags.loading = true;
+        harness.state.assets.tags.loading = true;
         let _ = harness.type_search("docs");
         let texts = harness.texts();
         assert!(
@@ -5823,8 +5860,8 @@ mod tests {
             "a tag search must not silently look like 'no more matches' while loading: {texts:?}"
         );
 
-        harness.state.project.tags.loading = false;
-        harness.state.project.tags.ready = true;
+        harness.state.assets.tags.loading = false;
+        harness.state.assets.tags.ready = true;
         let texts = harness.texts();
         assert!(
             !texts.iter().any(|text| text.contains("tags loading…")),
@@ -5887,7 +5924,7 @@ mod tests {
         assert!(
             actions.iter().any(|action| matches!(
                 action,
-                Action::Project(ProjectAction::CreateRequested { parent, .. })
+                Action::Assets(AssetAction::CreateRequested { parent, .. })
                     if parent == &rel("res")
             )),
             "Create from the content background stays in the active folder: {actions:?}"
@@ -6210,13 +6247,13 @@ mod tests {
         search.set_text("brick");
         let mut content = ContentState::new();
         let start = Instant::now();
-        let first = content.update_project(project, &search, libraries);
+        let first = content.update_project(project, &TagIndex::default(), &search, libraries);
         let wide = start.elapsed();
         assert_eq!(first.library_hits.len(), count - count / 2);
         assert_eq!(first.items.len(), count / 2);
         let start = Instant::now();
         for _ in 0..100 {
-            let same = content.update_project(project, &search, libraries);
+            let same = content.update_project(project, &TagIndex::default(), &search, libraries);
             assert!(!same.reset_scroll);
             std::hint::black_box(same);
         }
@@ -6227,13 +6264,13 @@ mod tests {
         assert_eq!(copy.entries.len(), count);
         eprintln!("entries={count} wide={wide:?} idle={idle:?} clone={clone_time:?}");
         libraries.libraries[0].scanning = true;
-        let refreshing = content.update_project(project, &search, libraries);
+        let refreshing = content.update_project(project, &TagIndex::default(), &search, libraries);
         assert!(!refreshing.reset_scroll);
         assert_eq!(refreshing.library_hits.len(), count - count / 2);
         assert!(refreshing.library_issues[0].using_cached_snapshot);
         libraries.libraries[0].scanning = false;
         libraries.libraries[0].error = Some("offline".into());
-        let offline = content.update_project(project, &search, libraries);
+        let offline = content.update_project(project, &TagIndex::default(), &search, libraries);
         assert!(!offline.reset_scroll);
         assert!(offline.library_issues[0].message.contains("offline"));
         libraries.libraries[0].error = None;
@@ -6250,7 +6287,8 @@ mod tests {
             assert!(harness.texts().contains(&totals));
         } else {
             libraries.imported_assets.replace(Vec::new());
-            let detached = content.update_project(project, &search, libraries);
+            let detached =
+                content.update_project(project, &TagIndex::default(), &search, libraries);
             assert!(detached.reset_scroll);
             assert_eq!(detached.library_hits.len(), count);
         }
@@ -7191,6 +7229,28 @@ mod tests {
     }
 
     #[test]
+    fn backward_content_ranges_keep_the_clicked_or_keyboard_focus_primary() {
+        for keyboard in [false, true] {
+            let mut harness = ProjectHarness::content_fixture();
+            harness.state.project.view.active = Some(rel("res"));
+            let first = harness.click_content_text("models");
+            harness.apply(&first);
+            let actions = if keyboard {
+                harness.key_with(egui::Key::ArrowLeft, Modifiers::SHIFT)
+            } else {
+                let dest = harness.content_text_rect("materials").unwrap();
+                harness.click_with(dest.center(), Modifiers::SHIFT)
+            };
+            harness.apply(&actions);
+            assert_eq!(
+                harness.state.selection.primary().unwrap().path,
+                rel("res/materials")
+            );
+            assert_eq!(harness.state.project.view.anchor, Some(rel("res/models")));
+        }
+    }
+
+    #[test]
     fn escape_clears_the_content_selection() {
         let mut harness = ProjectHarness::content_fixture();
         harness.state.project.view.active = Some(rel("res"));
@@ -7227,7 +7287,7 @@ mod tests {
         assert!(
             actions.iter().any(|action| matches!(
                 action,
-                Action::Project(ProjectAction::CreateRequested { parent, name, .. })
+                Action::Assets(AssetAction::CreateRequested { parent, name, .. })
                     if parent == &rel("res/models") && name == "New Folder"
             )),
             "Create targets the hit's directory: {actions:?}"
@@ -7344,7 +7404,7 @@ mod tests {
         let before = harness.state.project.view.selection.clone();
         let path = rel("res/models/Suzanne.png");
         harness.state.project.locate(&path);
-        harness.state.inspector.reveal = Some((1, path));
+        harness.state.project.ping = Some((1, path));
         let texts = harness.texts();
         assert!(texts.iter().any(|s| s.contains("Suzanne")), "{texts:?}");
         assert!(!harness.panel.search.is_active());
@@ -7826,9 +7886,9 @@ mod tests {
         let mut out = UiOut::new();
         edit_actions(project, true, false, &mut rename, &mut out);
         assert!(
-            has(
+            has_asset(
                 out.as_slice(),
-                &ProjectAction::RenameRequested {
+                &AssetAction::RenameRequested {
                     path: rel("res/Cargo.toml"),
                     name: String::from("Cargo2.toml"),
                 }
@@ -7849,9 +7909,9 @@ mod tests {
         let mut out = UiOut::new();
         edit_actions(project, true, false, &mut rename, &mut out);
         assert!(
-            has(
+            has_asset(
                 out.as_slice(),
-                &ProjectAction::RenameRequested {
+                &AssetAction::RenameRequested {
                     path: rel("res/notes.xyz"),
                     name: String::from("notes2.xyz"),
                 }

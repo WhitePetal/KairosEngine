@@ -123,8 +123,8 @@ impl SelectGesture {
     }
 }
 
-/// The visible path range between `anchor` and `focus`, inclusive, in the
-/// order the content pane draws them. Falls back to just `focus` when the
+/// The visible interval from anchor to focus, inclusive. The last path
+/// carries the primary selection even for a backward gesture. Falls back to just `focus` when the
 /// anchor is not on screen (the tree selected another folder's item).
 pub(crate) fn range_paths(
     project: &ProjectState,
@@ -143,10 +143,14 @@ pub(crate) fn range_paths(
     match (position(anchor), position(focus)) {
         (Some(from), Some(to)) => {
             let (low, high) = if from <= to { (from, to) } else { (to, from) };
-            items[low..=high]
+            let mut paths: Vec<_> = items[low..=high]
                 .iter()
                 .filter_map(|id| project.tree.node(*id).map(|node| node.path.clone()))
-                .collect()
+                .collect();
+            if from > to {
+                paths.reverse();
+            }
+            paths
         }
         _ => vec![focus.clone()],
     }

@@ -18,7 +18,8 @@
 
 pub(crate) mod fs;
 pub(crate) mod ignore;
-mod references;
+use crate::asset_database;
+use kairos_editor_core::asset_database::AssetAction;
 pub(crate) mod scanner;
 pub(crate) mod tag_io;
 pub(crate) mod thumbnail;
@@ -80,8 +81,7 @@ pub(crate) struct ProjectService {
     mode: Mode,
     watcher: Option<watcher::Watcher>,
     scan: Option<ScanJob>,
-    records: Option<references::Job>,
-    tag_load: Option<TagLoadJob>,
+    records: Option<asset_database::Job>,
     tag_write: Option<TagWriteJob>,
     /// Deletes in flight, oldest first.
     ///
@@ -99,14 +99,6 @@ struct ScanJob {
     /// instead of finishing a result that will be discarded.
     cancel: Arc<AtomicBool>,
     result: Receiver<scanner::ScanResult>,
-}
-
-/// One Tag metadata read/write thread. Its worker sends its ready-to-reduce
-/// completion through the receiver, exactly like a finished scan sends
-/// [`ProjectAction::Scanned`].
-struct TagLoadJob {
-    generation: u64,
-    result: Receiver<(Vec<FileTags>, Vec<String>)>,
 }
 
 struct TagWriteJob {
@@ -152,7 +144,6 @@ impl ProjectService {
             watcher,
             scan: None,
             records: None,
-            tag_load: None,
             tag_write: None,
             trash: Vec::new(),
         };
@@ -175,7 +166,6 @@ impl ProjectService {
             watcher: None,
             scan: None,
             records: None,
-            tag_load: None,
             tag_write: None,
             trash: Vec::new(),
         }
@@ -218,27 +208,10 @@ impl ProjectService {
                 Err(pending) => self.records = Some(pending),
             }
         }
-        if let Some(job) = self.tag_load.take() {
-            match job.result.try_recv() {
-                Ok((files, errors)) => actions.push(Action::Project(ProjectAction::TagsLoaded {
-                    generation: job.generation,
-                    files,
-                    errors,
-                })),
-                Err(TryRecvError::Empty) => self.tag_load = Some(job),
-                Err(TryRecvError::Disconnected) => {
-                    actions.push(Action::Project(ProjectAction::TagsLoaded {
-                        generation: job.generation,
-                        files: Vec::new(),
-                        errors: vec![String::from("the tag-load thread stopped without a result")],
-                    }));
-                }
-            }
-        }
         if let Some(job) = self.tag_write.take() {
             match job.result.try_recv() {
                 Ok((updates, error)) => {
-                    actions.push(Action::Project(ProjectAction::TagWriteCompleted {
+                    actions.push(Action::Assets(AssetAction::TagWriteCompleted {
                         generation: job.generation,
                         updates,
                         error,
@@ -246,7 +219,7 @@ impl ProjectService {
                 }
                 Err(TryRecvError::Empty) => self.tag_write = Some(job),
                 Err(TryRecvError::Disconnected) => {
-                    actions.push(Action::Project(ProjectAction::TagWriteCompleted {
+                    actions.push(Action::Assets(AssetAction::TagWriteCompleted {
                         generation: job.generation,
                         updates: Vec::new(),
                         error: Some(String::from(
@@ -276,24 +249,12 @@ impl ProjectService {
         if let Some(watcher) = &self.watcher
             && let Some(changed) = watcher.take_changes()
         {
-            let tag_files = changed
-                .iter()
-                .filter_map(|path| path.as_str().strip_suffix(".meta"))
-                .filter_map(|path| RelPath::parse(path).ok())
-                .collect::<Vec<_>>();
-            actions.push(Action::Project(ProjectAction::RecordsChanged(
-                changed.clone(),
-            )));
+            actions.push(Action::Assets(AssetAction::RecordsChanged(changed.clone())));
             changed_paths = changed;
             actions.push(Action::Project(ProjectAction::ScanRequested {
                 reason: ScanReason::ExternalChange,
                 focus: None,
             }));
-            if !tag_files.is_empty() {
-                actions.push(Action::Project(ProjectAction::TagFilesChanged {
-                    files: tag_files,
-                }));
-            }
         }
 
         ProjectPoll {
@@ -316,14 +277,17 @@ impl ProjectService {
             } => {
                 #[cfg(test)]
                 if self.mode == Mode::Inline {
-                    return vec![references::inline(&root, generation, paths)];
+                    return vec![asset_database::inline(&root, generation, paths)];
                 }
-                match references::Job::start(root, generation, paths) {
+                match asset_database::Job::start(root, generation, paths) {
                     Ok(job) => {
                         self.records = Some(job);
                         vec![]
                     }
-                    Err(action) => vec![action],
+                    Err(error) => vec![asset_database::completion(
+                        generation,
+                        Err(error.to_string()),
+                    )],
                 }
             }
             ProjectEffect::Scan {
@@ -397,7 +361,10 @@ impl ProjectService {
             // of the thread it runs on, which is a mode the host's own thread
             // should not be switched into.
             ProjectEffect::Fs(op) => {
-                if matches!(&op.kind, FsOpKind::Trash { .. }) {
+                if matches!(
+                    &op.kind,
+                    FsOpKind::Trash { .. } | FsOpKind::TrashProject { .. }
+                ) {
                     self.execute_trash(op)
                 } else {
                     let result = fs::execute(&op.root, &op.companions, &op.kind);
@@ -425,19 +392,13 @@ impl ProjectService {
                 let absolute = root.join(path.as_str());
                 crate::external_launchers::launch::open(&absolute, &target, intent)
             }
-            ProjectEffect::LoadTags {
-                root,
-                generation,
-                files,
-            } => self.execute_tag_load(root, generation, files),
             ProjectEffect::WriteTags {
                 root,
-                expected,
+                targets,
                 generation,
-                files,
                 tag,
                 attach,
-            } => self.execute_tag_write(root, generation, files, tag, attach, expected),
+            } => self.execute_tag_write(root, generation, tag, attach, targets),
             // The drag-out is started by the app's EffectExecutor, which owns
             // the window handle the OS drag session needs; this service is
             // never handed it.
@@ -445,63 +406,19 @@ impl ProjectService {
         }
     }
 
-    /// Read one batch of `.meta` files, answering through the normal reducer
-    /// action. Inline mode is what the ProjectService protocol tests use;
-    /// production puts the parse off the frame thread.
-    fn execute_tag_load(
-        &mut self,
-        root: PathBuf,
-        generation: u64,
-        files: Vec<RelPath>,
-    ) -> Vec<Action> {
-        match self.mode {
-            #[cfg(test)]
-            Mode::Inline => {
-                let (updates, errors) = tag_io::read_tags(&root, &files);
-                vec![Action::Project(ProjectAction::TagsLoaded {
-                    generation,
-                    files: updates,
-                    errors,
-                })]
-            }
-            Mode::Background => {
-                let (sender, result) = mpsc::channel();
-                let spawned = std::thread::Builder::new()
-                    .name(String::from("project-tag-load"))
-                    .spawn(move || {
-                        let (updates, errors) = tag_io::read_tags(&root, &files);
-                        let _ = sender.send((updates, errors));
-                    });
-                match spawned {
-                    Ok(_) => {
-                        self.tag_load = Some(TagLoadJob { generation, result });
-                        Vec::new()
-                    }
-                    Err(error) => vec![Action::Project(ProjectAction::TagsLoaded {
-                        generation,
-                        files: Vec::new(),
-                        errors: vec![format!("cannot start the tag-load thread: {error}")],
-                    })],
-                }
-            }
-        }
-    }
-
     fn execute_tag_write(
         &mut self,
         root: PathBuf,
         generation: u64,
-        files: Vec<RelPath>,
         tag: TagPath,
         attach: bool,
-        expected: tag_io::ExpectedAssets,
+        targets: kairos_editor_core::asset_database::TagTargets,
     ) -> Vec<Action> {
         match self.mode {
             #[cfg(test)]
             Mode::Inline => {
-                let (updates, error) =
-                    tag_io::write_checked(&root, &files, &tag, attach, &expected);
-                vec![Action::Project(ProjectAction::TagWriteCompleted {
+                let (updates, error) = tag_io::write_checked(&root, &targets, &tag, attach);
+                vec![Action::Assets(AssetAction::TagWriteCompleted {
                     generation,
                     updates,
                     error,
@@ -512,8 +429,7 @@ impl ProjectService {
                 let spawned = std::thread::Builder::new()
                     .name(String::from("project-tag-write"))
                     .spawn(move || {
-                        let (updates, error) =
-                            tag_io::write_checked(&root, &files, &tag, attach, &expected);
+                        let (updates, error) = tag_io::write_checked(&root, &targets, &tag, attach);
                         let _ = sender.send((updates, error));
                     });
                 match spawned {
@@ -521,7 +437,7 @@ impl ProjectService {
                         self.tag_write = Some(TagWriteJob { generation, result });
                         Vec::new()
                     }
-                    Err(error) => vec![Action::Project(ProjectAction::TagWriteCompleted {
+                    Err(error) => vec![Action::Assets(AssetAction::TagWriteCompleted {
                         generation,
                         updates: Vec::new(),
                         error: Some(format!("cannot start the tag-write thread: {error}")),
@@ -534,7 +450,7 @@ impl ProjectService {
     /// Start (or, in tests, run) the one operation that leaves the frame thread.
     ///
     /// The worker owns the request and answers with an ordinary
-    /// [`ProjectAction::FsCompleted`], so the reducer has one completion shape
+    /// [`AssetAction::FsCompleted`], so the reducer has one completion shape
     /// whether the host work was a syscall or a thread. The thread name is the
     /// only attribution a crash log gets, so it says what the thread was doing.
     fn execute_trash(&mut self, op: FsOp) -> Vec<Action> {
@@ -587,7 +503,7 @@ impl ProjectService {
 
 /// The completion for one file operation, whichever host path ran it.
 fn fs_completion(op: FsOpId, result: Result<FsOutcome, String>) -> Action {
-    Action::Project(ProjectAction::FsCompleted { op, result })
+    Action::Assets(AssetAction::FsCompleted { op, result })
 }
 
 /// Turn a finished walk into the completion the reducer expects.
@@ -620,29 +536,27 @@ mod tag_service_tests {
         let mut service = ProjectService::inline();
         let path = RelPath::parse("combat.rs").unwrap();
         let actions = service.execute(
-            ProjectEffect::LoadTags {
+            ProjectEffect::LoadRecords {
                 root: root.clone(),
                 generation: 9,
-                files: vec![path.clone()],
+                paths: vec![kairos_editor_core::asset_database::RecordRead {
+                    path: path.clone(),
+                    inspect_sidecar: true,
+                }],
             },
             Instant::now(),
         );
         assert!(matches!(
             actions.as_slice(),
-            [Action::Project(ProjectAction::TagsLoaded {
-                generation: 9,
-                files,
-                errors,
-            })] if files[0].tags == vec![TagPath::parse("CombatSystem/Buffer").unwrap()]
-                && errors.is_empty()
+            [Action::Assets(AssetAction::RecordsLoaded{generation:9,result:Ok(rows)})]
+                if rows[0].1.tags==vec![TagPath::parse("CombatSystem/Buffer").unwrap()]
         ));
 
         let actions = service.execute(
             ProjectEffect::WriteTags {
                 root,
                 generation: 10,
-                expected: Default::default(),
-                files: vec![path],
+                targets: [(path, None)].into(),
                 tag: TagPath::parse("CombatSystem/Cooldown").unwrap(),
                 attach: true,
             },
@@ -650,7 +564,7 @@ mod tag_service_tests {
         );
         assert!(matches!(
             actions.as_slice(),
-            [Action::Project(ProjectAction::TagWriteCompleted {
+            [Action::Assets(AssetAction::TagWriteCompleted {
                 generation: 10,
                 updates,
                 error: None,

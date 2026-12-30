@@ -37,6 +37,7 @@
 use kairos_engine as _;
 
 pub mod action;
+pub mod asset_database;
 pub mod asset_libraries;
 pub mod effect;
 pub mod external_launchers;
@@ -45,6 +46,7 @@ pub mod inspector;
 pub mod panel;
 pub mod project;
 pub mod reduce;
+pub mod selection;
 pub mod source_sync;
 pub mod state;
 pub mod style;

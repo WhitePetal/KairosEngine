@@ -457,10 +457,8 @@ fn two_docked_inspectors_lock_only_the_clicked_selection() {
     use egui::{Event, Modifiers, PointerButton, Shape};
     use kairos_editor_core::{
         Action, LayoutAction, ProjectAction,
-        project::{
-            NodeKind, RelPath, ScanEntry, ScanReason, SelectMode,
-            references::{AssetKey, FileFacts},
-        },
+        asset_database::{AssetAction, AssetIdentity, FileFacts, RecordUpdate},
+        project::{NodeKind, RelPath, ScanEntry, ScanReason, SelectMode},
         reduce,
     };
     use kairos_editor_docking::{
@@ -514,36 +512,42 @@ fn two_docked_inspectors_lock_only_the_clicked_selection() {
             entries,
         }),
     );
-    let asset = |kind: &str| AssetKey {
+    let asset = |kind: &str| AssetIdentity {
         guid: kairos_editor_asset_library::AssetGuid::new(),
-        kind: kind.to_owned(),
+        asset_type: kind.into(),
     };
     let texture = asset("texture");
     reduce(
         &mut state,
-        Action::Project(ProjectAction::RecordsLoaded {
+        Action::Assets(AssetAction::RecordsLoaded {
             generation: 1,
             result: Ok(vec![
                 (
                     a.clone(),
-                    FileFacts {
-                        asset: Some(asset("material")),
-                        dependencies: [texture.clone()].into(),
+                    RecordUpdate {
+                        facts: FileFacts {
+                            asset: Some(asset("material")),
+                            dependencies: [texture.clone()].into(),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 ),
                 (
                     b.clone(),
-                    FileFacts {
-                        asset: Some(texture),
+                    RecordUpdate {
+                        facts: FileFacts {
+                            asset: Some(texture),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 ),
-                (dir.clone(), FileFacts::default()),
+                (dir.clone(), RecordUpdate::default()),
             ]),
         }),
     );
-    state.project.tags.ready = true;
+    state.assets.tags.ready = true;
     let select = |paths| {
         Action::Project(ProjectAction::SelectContent {
             paths,
@@ -609,10 +613,7 @@ fn two_docked_inspectors_lock_only_the_clicked_selection() {
     let selection = state.project.view.selection.clone();
     draw(&mut state, vec![Event::PointerMoved(pos), click(pos, true)]);
     draw(&mut state, vec![click(pos, false)]);
-    assert_eq!(
-        state.inspector.reveal.as_ref().map(|(_, path)| path),
-        Some(&b)
-    );
+    assert_eq!(state.project.ping.as_ref().map(|(_, path)| path), Some(&b));
     assert_eq!(state.project.view.selection, selection);
     assert!(state.inspector.locked(first));
     assert!(!egui::Popup::is_any_open(&ctx));
@@ -629,10 +630,7 @@ fn two_docked_inspectors_lock_only_the_clicked_selection() {
     let selection = state.project.view.selection.clone();
     draw(&mut state, vec![Event::PointerMoved(pos), click(pos, true)]);
     draw(&mut state, vec![click(pos, false)]);
-    assert_eq!(
-        state.inspector.reveal.as_ref().map(|(_, path)| path),
-        Some(&a)
-    );
+    assert_eq!(state.project.ping.as_ref().map(|(_, path)| path), Some(&a));
     assert_eq!(state.project.view.selection, selection);
     assert!(!state.inspector.locked(second));
     assert!(!egui::Popup::is_any_open(&ctx));

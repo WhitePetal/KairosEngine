@@ -275,13 +275,23 @@ impl ProfilerPanel {
         for segment in self.module_axis.visible_segments() {
             let (capture_start, capture_end) = segment.source;
             let frames = &session.frames;
-            let lo = frames.partition_point(|frame| (frame.end_ns as f64) <= capture_start);
-            let hi = frames.partition_point(|frame| (frame.start_ns as f64) <= capture_end);
-            for (offset, frame) in frames[lo..hi].iter().enumerate() {
+            let range = if self.module_axis.frames_overlap() {
+                0..frames.len()
+            } else {
+                let lo = frames.partition_point(|frame| (frame.end_ns as f64) <= capture_start);
+                let hi = frames.partition_point(|frame| (frame.start_ns as f64) <= capture_end);
+                lo..hi
+            };
+            // Paint the first committed frame on top, matching hit testing.
+            for index in range.rev() {
+                let frame = &frames[index];
+                if frame.end_ns as f64 <= capture_start || frame.start_ns as f64 > capture_end {
+                    continue;
+                }
                 let x = segment.x.0 + ((frame.start_ns as f64 - capture_start) * zoom) as f32;
                 let width = (((frame.end_ns - frame.start_ns) as f64 * zoom) as f32).max(1.0);
                 columns.push(ChartColumn {
-                    frame: lo + offset,
+                    frame: index,
                     x,
                     width,
                     ms: self.bar_ms(frame),

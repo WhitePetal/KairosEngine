@@ -17,7 +17,7 @@
 mod test;
 
 use std::path::Path;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use kairos_editor_core::project::{IgnoreRules, RelPath, ScanPolicy};
@@ -63,22 +63,26 @@ impl Watcher {
                 Ok(events) => {
                     // One notification per batch that contains at least one path
                     // worth rescanning. A batch of only ignored changes is not.
-                    let mut worth = false;
+                    let mut full = events.iter().any(|event| event.need_rescan());
                     let mut changed = Vec::new();
                     for event in &events {
                         for path in &event.paths {
                             if !worth_a_rescan(path, &filter_root, &ignore, &system_dirs) {
                                 continue;
                             }
-                            worth = true;
+
                             if let Some(relative) =
                                 watched_relative(path, &filter_root, &ignore, &system_dirs)
                             {
                                 changed.push(relative);
+                            } else {
+                                full = true;
                             }
                         }
                     }
-                    if worth {
+                    if full {
+                        let _ = sender.send(Vec::new());
+                    } else if !changed.is_empty() {
                         changed.sort();
                         changed.dedup();
                         // `send` cannot block (unbounded) and a failure only means
@@ -111,18 +115,27 @@ impl Watcher {
     /// them. `Some` means at least one batch was worth a rescan even when the
     /// paths are empty (an unclassifiable path outside the root).
     pub(crate) fn take_changes(&self) -> Option<Vec<RelPath>> {
-        let mut changed: Option<Vec<RelPath>> = None;
-        loop {
-            match self.changed.try_recv() {
-                Ok(mut paths) => changed.get_or_insert_with(Vec::new).append(&mut paths),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
+        merge_changes(self.changed.try_iter())
+    }
+}
+
+/// An empty batch means events were lost. Named paths in another batch
+/// must never narrow that request. Drain everything to avoid a second scan.
+fn merge_changes(batches: impl Iterator<Item = Vec<RelPath>>) -> Option<Vec<RelPath>> {
+    let mut paths = std::collections::BTreeSet::new();
+    let mut full = false;
+    for batch in batches {
+        full |= batch.is_empty();
+        if !full {
+            paths.extend(batch);
         }
-        if let Some(paths) = &mut changed {
-            paths.sort();
-            paths.dedup();
-        }
-        changed
+    }
+    if full {
+        Some(Vec::new())
+    } else if paths.is_empty() {
+        None
+    } else {
+        Some(paths.into_iter().collect())
     }
 }
 

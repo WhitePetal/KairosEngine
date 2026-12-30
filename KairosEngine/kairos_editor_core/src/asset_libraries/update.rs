@@ -247,6 +247,9 @@ pub(super) fn completed(
     }
     match result {
         Ok(outcome) => {
+            if outcome.project_changed {
+                libraries.project_change.record(None);
+            }
             libraries.imported_assets.edit(|rows| {
                 rows.retain(|r| r.library != outcome.library);
                 rows.extend(outcome.locations);

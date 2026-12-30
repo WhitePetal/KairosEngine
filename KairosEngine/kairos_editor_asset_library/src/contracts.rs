@@ -96,12 +96,6 @@ pub trait AssetTypeContract: Send + Sync {
         Ok(None)
     }
 
-    /// Can a reference-only scan skip reading the asset value? Unknown
-    /// contracts conservatively receive the complete value.
-    fn needs_dependency_value(&self) -> bool {
-        true
-    }
-
     /// Hard edges named by the canonical asset value. `meta_bytes` is supplied
     /// for declarations whose edges depend on sidecar facts too; the v1 asset
     /// edge contract only reads `value_bytes`.

@@ -11,6 +11,7 @@
 //! already has, so they need no scanner.
 
 // Link the crates whose file-family declarations the builtin view collects.
+use kairos_editor_core::asset_database::{AssetAction, RecordRead};
 use kairos_engine as _;
 
 use std::path::{Path, PathBuf};
@@ -92,7 +93,27 @@ fn completion(
     })
 }
 
-/// Reduce one project action, without the aggregate `Action` wrapper.
+/// Publish an identity-free record for each row of a synthetic project.
+fn finish_records(state: &mut EditorState) {
+    let rows = state
+        .project
+        .tree
+        .paths()
+        .filter(|p| !p.is_root())
+        .map(|p| (p.clone(), Default::default()))
+        .collect();
+    asset_action(
+        state,
+        AssetAction::RecordsLoaded {
+            generation: state.project.scan.generation,
+            result: Ok(rows),
+        },
+    );
+}
+
+fn asset_action(state: &mut EditorState, action: AssetAction) -> Vec<Effect> {
+    reduce(state, Action::Assets(action))
+}
 fn view_action(state: &mut EditorState, action: ProjectAction) -> Vec<Effect> {
     reduce(state, Action::Project(action))
 }
@@ -327,27 +348,32 @@ fn the_current_completion_assembles_the_tree_and_stops_the_scan() {
 
     assert_eq!(
         effects,
-        vec![
-            Effect::Project(ProjectEffect::LoadTags {
-                root: state.project.root.clone(),
-                generation: 1,
-                files: vec![rel("res/a.png")],
-            }),
-            Effect::Project(ProjectEffect::LoadRecords {
-                root: state.project.root.clone(),
-                generation: 1,
-                paths: vec![
-                    (rel("Library"), false),
-                    (rel("res"), false),
-                    (rel("res/a.png"), true),
-                    (rel("res/a.png.meta"), false)
-                ],
-            })
-        ],
-        "the first scan schedules the Tag index and project records"
+        vec![Effect::Project(ProjectEffect::LoadRecords {
+            root: state.project.root.clone(),
+            generation: 1,
+            paths: vec![
+                RecordRead {
+                    path: rel("Library"),
+                    inspect_sidecar: false
+                },
+                RecordRead {
+                    path: rel("res"),
+                    inspect_sidecar: false
+                },
+                RecordRead {
+                    path: rel("res/a.png"),
+                    inspect_sidecar: true
+                },
+                RecordRead {
+                    path: rel("res/a.png.meta"),
+                    inspect_sidecar: false
+                }
+            ],
+        })],
+        "the first scan reads tags and project records together"
     );
-    assert!(state.project.tags.loading);
-    assert!(!state.project.tags.ready);
+    assert!(state.assets.tags.loading);
+    assert!(!state.assets.tags.ready);
     assert!(!state.project.scan.running);
     assert_eq!(state.project.scan.last_ms, 7);
     assert_eq!(state.project.tree.revision(), 1);
@@ -1375,9 +1401,9 @@ fn asks_for_a_scan(effects: &[Effect]) -> bool {
 }
 
 fn fs_completed(state: &mut EditorState, result: Result<FsOutcome, String>) -> Vec<Effect> {
-    view_action(
+    asset_action(
         state,
-        ProjectAction::FsCompleted {
+        AssetAction::FsCompleted {
             op: FsOpId(0),
             result,
         },
@@ -2228,9 +2254,9 @@ fn a_trashed_anchor_falls_back_to_the_surviving_selection() {
 fn a_create_asks_for_host_work_with_the_template_extension() {
     let mut state = scanned_state();
 
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::CreateRequested {
+        AssetAction::CreateRequested {
             parent: rel("res"),
             name: String::from("New Document"),
             kind: CreateKind::File {
@@ -2252,7 +2278,7 @@ fn a_create_asks_for_host_work_with_the_template_extension() {
         })
     );
     assert_eq!(
-        state.project.next_fs_op,
+        state.assets.operations.next_fs_op,
         FsOpId(1),
         "the reducer owns request ids"
     );
@@ -2262,9 +2288,9 @@ fn a_create_asks_for_host_work_with_the_template_extension() {
 #[test]
 fn a_create_without_a_template_makes_a_folder() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::CreateRequested {
+        AssetAction::CreateRequested {
             parent: rel("res"),
             name: String::from("New Folder"),
             kind: CreateKind::Folder,
@@ -2284,9 +2310,9 @@ fn a_create_without_a_template_makes_a_folder() {
 #[test]
 fn an_invalid_create_name_is_a_visible_error_and_no_host_work() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::CreateRequested {
+        AssetAction::CreateRequested {
             parent: rel("res"),
             name: String::from("bad/name"),
             kind: CreateKind::Folder,
@@ -2309,9 +2335,9 @@ fn an_invalid_create_name_is_a_visible_error_and_no_host_work() {
 #[test]
 fn a_taken_create_name_is_rejected() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::CreateRequested {
+        AssetAction::CreateRequested {
             parent: rel("res"),
             name: String::from("A.PNG"),
             kind: CreateKind::File {
@@ -2336,9 +2362,9 @@ fn a_taken_create_name_is_rejected() {
 #[test]
 fn renaming_a_missing_path_does_nothing() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::RenameRequested {
+        AssetAction::RenameRequested {
             path: rel("res/gone.png"),
             name: String::from("x.png"),
         },
@@ -2352,9 +2378,9 @@ fn renaming_a_missing_path_does_nothing() {
 #[test]
 fn renaming_to_the_same_name_is_a_no_op() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::RenameRequested {
+        AssetAction::RenameRequested {
             path: rel("res/a.png"),
             name: String::from("a.png"),
         },
@@ -2368,9 +2394,9 @@ fn renaming_to_the_same_name_is_a_no_op() {
 #[test]
 fn a_case_only_rename_asks_for_host_work() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::RenameRequested {
+        AssetAction::RenameRequested {
             path: rel("res/a.png"),
             name: String::from("A.PNG"),
         },
@@ -2388,9 +2414,9 @@ fn a_case_only_rename_asks_for_host_work() {
 #[test]
 fn renaming_onto_a_sister_is_rejected() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::RenameRequested {
+        AssetAction::RenameRequested {
             path: rel("res/a.png"),
             name: String::from("models"),
         },
@@ -2409,9 +2435,9 @@ fn renaming_onto_a_sister_is_rejected() {
 #[test]
 fn moving_a_folder_into_itself_is_rejected() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::MoveRequested {
+        AssetAction::MoveRequested {
             paths: vec![rel("res")],
             target: rel("res/models"),
         },
@@ -2430,9 +2456,9 @@ fn moving_a_folder_into_itself_is_rejected() {
 #[test]
 fn a_move_of_a_folder_and_its_child_moves_only_the_folder() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::MoveRequested {
+        AssetAction::MoveRequested {
             paths: vec![rel("res/a.png"), rel("res/models"), rel("res/models/a.png")],
             target: rel("Library"),
         },
@@ -2451,9 +2477,9 @@ fn a_move_of_a_folder_and_its_child_moves_only_the_folder() {
 #[test]
 fn moving_entries_to_their_own_parent_is_a_no_op() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::MoveRequested {
+        AssetAction::MoveRequested {
             paths: vec![rel("res/a.png")],
             target: rel("res"),
         },
@@ -2476,9 +2502,9 @@ fn a_mixed_move_skips_entries_already_in_the_target() {
             file("res/models/b.png"),
         ],
     );
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::MoveRequested {
+        AssetAction::MoveRequested {
             paths: vec![rel("res/a.png"), rel("res/models/b.png")],
             target: rel("res"),
         },
@@ -2500,9 +2526,11 @@ fn a_mixed_move_skips_entries_already_in_the_target() {
 #[test]
 fn a_delete_asks_for_host_work_over_the_top_level_entries() {
     let mut state = scanned_state();
-    let effects = view_action(
+    use kairos_editor_core::asset_database::DeleteTarget;
+    finish_records(&mut state);
+    let effects = asset_action(
         &mut state,
-        ProjectAction::DeleteRequested {
+        AssetAction::DeleteRequested {
             paths: vec![
                 rel("res/models"),
                 rel("res/models/a.png"),
@@ -2513,8 +2541,11 @@ fn a_delete_asks_for_host_work_over_the_top_level_entries() {
     );
     assert_eq!(
         fs_kind(&effects),
-        Some(&FsOpKind::Trash {
-            paths: vec![rel("res/models"), rel("res/a.png")],
+        Some(&FsOpKind::TrashProject {
+            targets: vec![
+                DeleteTarget::Folder(rel("res/models")),
+                DeleteTarget::File(rel("res/a.png"), None)
+            ],
         })
     );
 }
@@ -2523,9 +2554,9 @@ fn a_delete_asks_for_host_work_over_the_top_level_entries() {
 #[test]
 fn deleting_nothing_asks_for_no_host_work() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::DeleteRequested { paths: Vec::new() },
+        AssetAction::DeleteRequested { paths: Vec::new() },
     );
     assert!(effects.is_empty());
     assert_eq!(state.project.error, None);
@@ -2535,9 +2566,9 @@ fn deleting_nothing_asks_for_no_host_work() {
 #[test]
 fn deleting_the_project_root_is_stale_input() {
     let mut state = scanned_state();
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::DeleteRequested {
+        AssetAction::DeleteRequested {
             paths: vec![RelPath::default()],
         },
     );
@@ -2773,7 +2804,7 @@ fn a_drag_out_drops_paths_the_tree_no_longer_has() {
 fn a_new_project_has_the_builtin_type_table() {
     let state = EditorState::new();
     assert_eq!(state.project.file_types, FileTypeRegistry::builtin());
-    assert_eq!(state.project.next_fs_op, FsOpId(0));
+    assert_eq!(state.assets.operations.next_fs_op, FsOpId(0));
 }
 
 #[test]
@@ -2786,89 +2817,74 @@ fn the_tag_index_loads_with_the_first_scan_and_patches_only_a_changed_meta() {
         file("res/b.rs"),
     ];
     let effects = scan_with(&mut state, entries.clone());
-    let (generation, files) = match effects.as_slice() {
-        [
-            Effect::Project(ProjectEffect::LoadTags {
-                generation, files, ..
+    use kairos_editor_core::asset_database::RecordUpdate;
+    let finish = |state: &mut EditorState, effects: Vec<Effect>, label: &str| {
+        let [
+            Effect::Project(ProjectEffect::LoadRecords {
+                generation, paths, ..
             }),
-            Effect::Project(ProjectEffect::LoadRecords { .. }),
-        ] => (*generation, files.clone()),
-        other => panic!("the first scan should ask for one full Tag load: {other:?}"),
+        ] = effects.as_slice()
+        else {
+            panic!("{effects:?}")
+        };
+        let updates = paths
+            .iter()
+            .map(|request| {
+                let path = &request.path;
+                let mut row = RecordUpdate::default();
+                if *path == rel("res/a.rs") {
+                    row.tags.push(tag(label));
+                }
+                (path.clone(), row)
+            })
+            .collect();
+        asset_action(
+            state,
+            AssetAction::RecordsLoaded {
+                generation: *generation,
+                result: Ok(updates),
+            },
+        )
     };
-    assert_eq!(files, vec![rel("res/a.rs")]);
-    assert!(state.project.tags.loading);
-    assert!(!state.project.tags.ready);
-
-    let effects = view_action(
-        &mut state,
-        ProjectAction::TagsLoaded {
-            generation,
-            files: vec![FileTags {
-                path: rel("res/a.rs"),
-                tags: vec![tag("CombatSystem/Buffer")],
-            }],
-            errors: Vec::new(),
-        },
-    );
-    assert!(effects.is_empty());
-    assert!(state.project.tags.ready);
-    assert!(!state.project.tags.loading);
+    assert!(state.assets.tags.loading);
+    assert!(!state.assets.tags.ready);
+    finish(&mut state, effects, "CombatSystem/Buffer");
+    assert!(state.assets.tags.ready && !state.assets.tags.loading);
     assert!(
         state
-            .project
+            .assets
             .tags
             .index
             .contains(&rel("res/a.rs"), &tag("CombatSystem/Buffer"))
     );
-
-    let effects = scan_with(&mut state, entries);
+    asset_action(
+        &mut state,
+        AssetAction::RecordsChanged(vec![rel("res/a.rs.meta")]),
+    );
+    view_action(
+        &mut state,
+        ProjectAction::ScanRequested {
+            reason: ScanReason::ExternalChange,
+            focus: None,
+        },
+    );
+    let effects = reduce(&mut state, completion(2, entries, false, vec![]));
     assert!(
-        matches!(
-            effects.as_slice(),
-            [Effect::Project(ProjectEffect::LoadRecords { .. })]
-        ),
-        "an ordinary rescan does not rebuild the Tag index"
+        matches!(effects.as_slice(),[Effect::Project(ProjectEffect::LoadRecords{paths,..})]
+        if paths==&[RecordRead{path:rel("res/a.rs"),inspect_sidecar:true},RecordRead{path:rel("res/a.rs.meta"),inspect_sidecar:false}])
     );
-
-    let effects = view_action(
-        &mut state,
-        ProjectAction::TagFilesChanged {
-            files: vec![rel("res/a.rs")],
-        },
-    );
-    let generation = match effects.as_slice() {
-        [
-            Effect::Project(ProjectEffect::LoadTags {
-                generation, files, ..
-            }),
-        ] => {
-            assert_eq!(files, &vec![rel("res/a.rs")]);
-            *generation
-        }
-        other => panic!("a metadata change should read only that file: {other:?}"),
-    };
-    let effects = view_action(
-        &mut state,
-        ProjectAction::TagsLoaded {
-            generation,
-            files: vec![FileTags {
-                path: rel("res/a.rs"),
-                tags: vec![tag("CombatSystem/Cooldown")],
-            }],
-            errors: Vec::new(),
-        },
-    );
+    let effects = finish(&mut state, effects, "CombatSystem/Cooldown");
     assert!(effects.is_empty());
     assert!(
         !state
-            .project
+            .assets
             .tags
             .index
             .contains(&rel("res/a.rs"), &tag("CombatSystem/Buffer"))
     );
     assert!(
         state
-            .project
+            .assets
             .tags
             .index
             .contains(&rel("res/a.rs"), &tag("CombatSystem/Cooldown"))
@@ -2878,11 +2894,10 @@ fn the_tag_index_loads_with_the_first_scan_and_patches_only_a_changed_meta() {
 #[test]
 fn setting_a_tag_waits_for_the_host_and_updates_the_index_from_its_answer() {
     let mut state = scanned_state();
-    state.project.tags.ready = true;
-
-    let effects = view_action(
+    finish_records(&mut state);
+    let effects = asset_action(
         &mut state,
-        ProjectAction::SetTagRequested {
+        AssetAction::SetTagRequested {
             paths: vec![rel("res/a.png")],
             tag: tag("CombatSystem/Buffer"),
             attach: true,
@@ -2892,31 +2907,31 @@ fn setting_a_tag_waits_for_the_host_and_updates_the_index_from_its_answer() {
         [
             Effect::Project(ProjectEffect::WriteTags {
                 generation,
-                files,
+                targets,
                 tag: written_tag,
                 attach,
                 ..
             }),
         ] => {
-            assert_eq!(files, &vec![rel("res/a.png")]);
+            assert_eq!(targets, &[(rel("res/a.png"), None)].into());
             assert_eq!(written_tag, &tag("CombatSystem/Buffer"));
             assert!(*attach);
             *generation
         }
         other => panic!("a tag edit should reach the host once: {other:?}"),
     };
-    assert!(state.project.tags.writing);
+    assert!(state.assets.tags.writing());
     assert!(
         !state
-            .project
+            .assets
             .tags
             .index
             .contains(&rel("res/a.png"), &tag("CombatSystem/Buffer"))
     );
 
-    let effects = view_action(
+    let effects = asset_action(
         &mut state,
-        ProjectAction::TagWriteCompleted {
+        AssetAction::TagWriteCompleted {
             generation,
             updates: vec![FileTags {
                 path: rel("res/a.png"),
@@ -2926,10 +2941,10 @@ fn setting_a_tag_waits_for_the_host_and_updates_the_index_from_its_answer() {
         },
     );
     assert!(effects.is_empty());
-    assert!(!state.project.tags.writing);
+    assert!(!state.assets.tags.writing());
     assert!(
         state
-            .project
+            .assets
             .tags
             .index
             .contains(&rel("res/a.png"), &tag("CombatSystem/Buffer"))

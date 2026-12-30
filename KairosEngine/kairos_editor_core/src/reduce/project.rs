@@ -1,40 +1,18 @@
-//! Project slice reducer: the request/completion protocol around scanning, the
-//! view intents over the tree, and the file-operation protocol.
-//!
-//! The reducer never walks the file system and never renames a file. It assigns
-//! the next generation to a scan or the next [`FsOpId`] to a file operation, marks
-//! the work requested, and returns the host work; the app answers either with
-//! [`ProjectAction::Scanned`] or [`ProjectAction::FsCompleted`] and this is where
-//! the answer becomes state.
-//!
-//! Two rules keep a slow or duplicated answer from corrupting the tree:
-//!
-//! * a completion is accepted only while a scan is running **and** its
-//!   generation is the current one — a stale result says nothing about the tree
-//!   a newer request will produce, and a duplicate delivery of the current one
-//!   is not news either;
-//! * nothing here is optimistic. A rename or a create does not edit the tree;
-//!   it asks for host work and lets the follow-up scan answer. Editing the tree
-//!   in place would race the watcher for no benefit, since a rescan is cheap.
-//!
-//! Every mutation request runs the same entry checks before it becomes host
-//! work: the [`FileName`] rules, sibling collisions, moving a folder into its
-//! own subtree, and de-duplicating a selection that names both a folder and
-//! something inside it. A failed check is a visible error
-//! ([`ProjectState::error`]) and **no** effect — the file system is never asked
-//! to do something the editor already knows is wrong.
-
+//! Project navigation and directory scan coordination. Changes to disk are
+//! visible only after a matching scan. The host reports filesystem outcomes
+//! through the asset reducer, which remaps the browser before requesting it.
+use super::assets::publish;
+use crate::asset_database::AssetDatabase;
 use std::collections::BTreeSet;
 
-use crate::asset_libraries::{AssetLibrariesState, local_content_root, snapshot_has_file};
+use crate::asset_libraries::{local_content_root, snapshot_has_file};
 use crate::external_launchers::{
     BrowseTarget, ExternalLaunchersEffect, OpenFileRef, PendingAsk, ResolvedTarget,
     effective_launcher, key_for_path,
 };
 use crate::project::{
-    CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, CreateKind, FileName, FileTags, FsOp, FsOpId,
-    FsOpKind, FsOutcome, MovePlan, MoveRefusal, Node, OpenIntent, ProjectError, ProjectState,
-    ProjectTree, ProjectView, RelPath, ScanReason, ScanState, TagIndex, TagPath, plan_move,
+    CONTENT_ICON_MAX, CONTENT_ICON_MIN_GRID, FsOpId, FsOutcome, Node, OpenIntent, ProjectError,
+    ProjectState, ProjectTree, ProjectView, RelPath, ScanReason, ScanState,
 };
 use crate::{AssetLibrariesEffect, EditorState, Effect, ProjectAction, ProjectEffect};
 
@@ -42,25 +20,16 @@ use super::external_launchers::enqueue_pending_ask;
 
 pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effect> {
     match action {
-        ProjectAction::RecordsChanged(paths) => {
-            state.project.references.invalidate(paths);
-            vec![]
-        }
-        ProjectAction::RecordsLoaded { generation, result } => {
-            let project = &mut state.project;
-            if generation == project.scan.generation && !project.scan.running {
-                project.references.publish(generation, result);
-                project.references.sync_origins(&mut state.asset_libraries);
-            }
-            vec![]
-        }
         ProjectAction::PolicyLoaded { policy } => {
             state.project.policy = policy;
             Vec::new()
         }
-        ProjectAction::ScanRequested { reason, focus } => {
-            request_scan(&mut state.project, reason, focus)
-        }
+        ProjectAction::ScanRequested { reason, focus } => request_scan(
+            &mut state.assets,
+            &mut state.project,
+            reason != ScanReason::ExternalChange,
+            focus,
+        ),
         ProjectAction::Scanned {
             generation,
             entries,
@@ -78,32 +47,44 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 return Vec::new();
             }
 
-            let old_meta = tag_meta_bases(&project.tree);
             let report = project
                 .tree
                 .assemble(&entries, &project.policy.system_dirs, truncated);
-            let new_meta = tag_meta_bases(&project.tree);
-            for base in old_meta.symmetric_difference(&new_meta) {
-                project.tags.pending.insert(base.clone());
-            }
             {
                 let tree = &project.tree;
-                project
+                state
+                    .assets
                     .tags
                     .index
                     .retain_files(|path| tree.find(path).is_some());
-            }
-            if !project.tags.ready && !project.tags.loading {
-                project.tags.pending_full = true;
             }
             project.scan.running = false;
             project.scan.last_ms = elapsed_ms;
             project.scan.truncated = truncated;
 
+            if project.pending_anchor.is_none() {
+                project.pending_anchor = project
+                    .view
+                    .anchor
+                    .clone()
+                    .filter(|path| project.tree.find(path).is_none());
+            }
             let ProjectState {
                 tree, view, scan, ..
             } = project;
+            let focus = scan
+                .focus_after_scan
+                .clone()
+                .filter(|p| tree.find(p).is_some() && !view.selection.contains(p));
             settle(tree, view, scan);
+            if let Some(focus) = focus {
+                state.selection.commit(
+                    project,
+                    &state.assets.records,
+                    project.view.clone(),
+                    Some(&focus),
+                );
+            }
 
             // A clean scan clears a *scan* error only. A host failure (a rename
             // the OS refused) must survive the rescan its own completion asks
@@ -112,14 +93,14 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
                 Some(error) => Some(error),
                 None => project.error.take().filter(|error| !error.clears_on_scan),
             };
-            let mut effects = drive_tag_load(project);
-            let paths = project.references.plan(
+            let mut effects = Vec::new();
+            let paths = state.assets.refresh.plan(
+                &mut state.assets.records,
                 &project.tree,
                 truncated || !errors.is_empty() || report.skipped != 0,
             );
             if paths.is_empty() {
-                project.references.publish(generation, Ok(vec![]));
-                project.references.sync_origins(&mut state.asset_libraries);
+                publish(state, generation, Ok(vec![]));
             } else {
                 effects.push(Effect::Project(ProjectEffect::LoadRecords {
                     root: project.root.clone(),
@@ -133,15 +114,42 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             let next = state
                 .project
                 .candidate(crate::project::SelectionGesture::Tree(&paths, mode));
-            state.inspector.commit(&mut state.project, next);
+            state.selection.commit(
+                &mut state.project,
+                &state.assets.records,
+                next,
+                paths.last(),
+            );
             Vec::new()
         }
         ProjectAction::SelectContent { paths, mode } => {
             let next = state
                 .project
                 .candidate(crate::project::SelectionGesture::Content(&paths, mode));
-            state.inspector.commit(&mut state.project, next);
+            state.selection.commit(
+                &mut state.project,
+                &state.assets.records,
+                next,
+                paths.last(),
+            );
             Vec::new()
+        }
+        ProjectAction::Ping { path } => {
+            let project = &mut state.project;
+            if path.is_root() || project.tree.find(&path).is_none() {
+                return vec![];
+            }
+            let anchor = project.view.anchor.clone();
+            project.locate(&path);
+            project.view.anchor = anchor;
+            project.ping_serial = project.ping_serial.wrapping_add(1);
+            project.ping = Some((project.ping_serial, path));
+            crate::reduce(
+                state,
+                crate::Action::Layout(crate::LayoutAction::FocusPanel {
+                    panel: crate::PanelId("project"),
+                }),
+            )
         }
         ProjectAction::Locate { path } => {
             state.project.locate(&path);
@@ -155,7 +163,9 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             let next = state
                 .project
                 .candidate(crate::project::SelectionGesture::Navigate(&path));
-            state.inspector.commit(&mut state.project, next);
+            state
+                .selection
+                .commit(&mut state.project, &state.assets.records, next, Some(&path));
             Vec::new()
         }
         ProjectAction::OpenRequested { path } => {
@@ -194,23 +204,6 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
             state.project.view.include_libraries = include_libraries;
             Vec::new()
         }
-        ProjectAction::TagFilesChanged { files } => {
-            state.project.tags.pending.extend(files);
-            drive_tag_load(&mut state.project)
-        }
-        ProjectAction::SetTagRequested { paths, tag, attach } => {
-            set_tag_requested(&mut state.project, paths, tag, attach)
-        }
-        ProjectAction::TagsLoaded {
-            generation,
-            files,
-            errors,
-        } => tags_loaded(&mut state.project, generation, files, errors),
-        ProjectAction::TagWriteCompleted {
-            generation,
-            updates,
-            error,
-        } => tag_write_completed(&mut state.project, generation, updates, error),
         ProjectAction::CollapseAll => {
             // Rows are what the toolbar collapses: the active directory and the
             // selection are the user's place in the project and survive.
@@ -246,23 +239,6 @@ pub(super) fn reduce(state: &mut EditorState, action: ProjectAction) -> Vec<Effe
         ProjectAction::Failed { message } => {
             state.project.error = Some(ProjectError::new(message));
             Vec::new()
-        }
-        ProjectAction::CreateRequested { parent, name, kind } => {
-            create_requested(&mut state.project, parent, &name, kind)
-        }
-        ProjectAction::RenameRequested { path, name } => {
-            rename_requested(&mut state.project, path, &name)
-        }
-        ProjectAction::MoveRequested { paths, target } => {
-            move_requested(&mut state.project, &paths, target)
-        }
-        ProjectAction::DeleteRequested { paths } => delete_requested(&mut state.project, &paths),
-        ProjectAction::FsCompleted { op, result } => {
-            if let Ok(outcome) = &result {
-                state.inspector.moved(outcome.moved_pairs());
-                rewrite_imported_locations(&mut state.asset_libraries, outcome);
-            }
-            fs_completed(&mut state.project, op, result)
         }
         ProjectAction::RevealRequested { path } => {
             let project = &state.project;
@@ -432,19 +408,16 @@ pub(super) fn open_effect(state: &EditorState, path: RelPath, target: ResolvedTa
 /// Ask for a walk: assign the generation, mark it running, remember what to
 /// reveal, and return the host work.
 ///
-/// The reason is not part of the effect (the walk is identical); it exists so
-/// the app's action log says *why* a scan happened, and so a future lazy scan
-/// can branch on it.
 fn request_scan(
+    db: &mut AssetDatabase,
     project: &mut ProjectState,
-    reason: ScanReason,
+    full: bool,
     focus: Option<RelPath>,
 ) -> Vec<Effect> {
     project.scan.generation = project.scan.generation.wrapping_add(1);
     project.scan.running = true;
-    project
-        .references
-        .begin_scan(reason != ScanReason::ExternalChange);
+    db.tags.loading = true;
+    db.refresh.begin_scan(&mut db.records, full);
     // `None` keeps a reveal that is still pending: a watcher rescan must not
     // cancel the path a rename just asked to show. The completion that lands on
     // it reveals the path and clears it.
@@ -459,187 +432,8 @@ fn request_scan(
 }
 
 // ---------------------------------------------------------------------------
-// tag index and tag edits
+// browser reconciliation
 // ---------------------------------------------------------------------------
-
-/// Every file that currently has a `.meta` companion in the tree.
-///
-/// The set holds the base file path (what Tag reads/writes use); only the
-/// `.meta` suffix is implied, so the host derives the sidecar path exactly as
-/// the asset and library scans do.
-fn tag_meta_bases(tree: &ProjectTree) -> BTreeSet<RelPath> {
-    tree.paths()
-        .filter_map(|path| {
-            let name = path.name();
-            if !name.ends_with(".meta") {
-                return None;
-            }
-            if !tree.get(path).is_some_and(|node| !node.is_folder()) {
-                return None;
-            }
-            let base = path.as_str().strip_suffix(".meta")?;
-            let base = RelPath::parse(base).ok()?;
-            tree.get(&base)
-                .is_some_and(|node| !node.is_folder())
-                .then_some(base)
-        })
-        .collect()
-}
-
-/// Start the next queued Tag metadata read. The reducer only starts one at a
-/// time; a completion calls this again, so changes that landed while it was in
-/// flight cannot be lost.
-fn drive_tag_load(project: &mut ProjectState) -> Vec<Effect> {
-    if project.tags.loading {
-        return Vec::new();
-    }
-    if !project.tags.ready {
-        project.tags.pending_full = true;
-    }
-    if !project.tags.pending_full && project.tags.pending.is_empty() {
-        return Vec::new();
-    }
-    let full = project.tags.pending_full;
-    let files = if full {
-        project.tags.pending.clear();
-        tag_meta_bases(&project.tree)
-            .into_iter()
-            .collect::<Vec<_>>()
-    } else {
-        std::mem::take(&mut project.tags.pending)
-            .into_iter()
-            .collect::<Vec<_>>()
-    };
-    if full && files.is_empty() {
-        // Nothing on disk can contribute a Tag: the empty index is already
-        // the complete answer, so do not bounce an empty read through the host.
-        project.tags.pending_full = false;
-        project.tags.ready = true;
-        return Vec::new();
-    }
-    project.tags.pending_full = false;
-    project.tags.load_generation = project.tags.load_generation.wrapping_add(1);
-    project.tags.loading = true;
-    project.tags.loading_full = full;
-    vec![Effect::Project(ProjectEffect::LoadTags {
-        root: project.root.clone(),
-        generation: project.tags.load_generation,
-        files,
-    })]
-}
-
-fn tags_loaded(
-    project: &mut ProjectState,
-    generation: u64,
-    files: Vec<FileTags>,
-    errors: Vec<String>,
-) -> Vec<Effect> {
-    if !project.tags.loading || generation != project.tags.load_generation {
-        return Vec::new();
-    }
-    project.tags.loading = false;
-    if project.tags.loading_full {
-        let records = files.iter().map(|file| {
-            (
-                file.path.clone(),
-                file.tags.iter().map(ToString::to_string).collect(),
-            )
-        });
-        project.tags.index =
-            TagIndex::from_records(records, project.tags.index.revision().wrapping_add(1));
-        project.tags.ready = true;
-    } else {
-        for file in files {
-            project.tags.index.set_file_tags(file.path, file.tags);
-        }
-    }
-    if !errors.is_empty() {
-        project.error = Some(ProjectError::new(format!(
-            "tag metadata: {}",
-            errors.join("; ")
-        )));
-    }
-    {
-        let tree = &project.tree;
-        project
-            .tags
-            .index
-            .retain_files(|path| tree.find(path).is_some());
-    }
-    drive_tag_load(project)
-}
-
-fn set_tag_requested(
-    project: &mut ProjectState,
-    paths: Vec<RelPath>,
-    tag: TagPath,
-    attach: bool,
-) -> Vec<Effect> {
-    if !project.tags.ready || project.tags.loading {
-        return fail(
-            project,
-            "the Tag index is still loading; try again when it is ready",
-        );
-    }
-    if project.tags.writing {
-        return fail(project, "a Tag update is already in progress");
-    }
-    let tag = project.tags.index.canonical(&tag);
-    let mut files = BTreeSet::new();
-    for path in paths {
-        if !project
-            .tree
-            .get(&path)
-            .is_some_and(|node| !node.is_folder())
-        {
-            continue;
-        }
-        if project.tags.index.contains(&path, &tag) == attach {
-            continue;
-        }
-        files.insert(path);
-    }
-    if files.is_empty() {
-        return Vec::new();
-    }
-    project.tags.write_generation = project.tags.write_generation.wrapping_add(1);
-    project.tags.writing = true;
-    vec![Effect::Project(ProjectEffect::WriteTags {
-        expected: files
-            .iter()
-            .filter_map(|path| {
-                project
-                    .references
-                    .facts(path)
-                    .map(|facts| (path.clone(), facts.asset.clone()))
-            })
-            .collect(),
-        root: project.root.clone(),
-        generation: project.tags.write_generation,
-        files: files.into_iter().collect(),
-        tag,
-        attach,
-    })]
-}
-
-fn tag_write_completed(
-    project: &mut ProjectState,
-    generation: u64,
-    updates: Vec<FileTags>,
-    error: Option<String>,
-) -> Vec<Effect> {
-    if !project.tags.writing || generation != project.tags.write_generation {
-        return Vec::new();
-    }
-    project.tags.writing = false;
-    for file in updates {
-        project.tags.index.set_file_tags(file.path, file.tags);
-    }
-    if let Some(message) = error {
-        project.error = Some(ProjectError::new(format!("Tag update: {message}")));
-    }
-    drive_tag_load(project)
-}
 
 /// Bring the view intent back in line with the new tree.
 ///
@@ -744,144 +538,9 @@ fn visible_error(errors: &[String], skipped: usize) -> Option<ProjectError> {
 // file operations
 // ---------------------------------------------------------------------------
 
-/// Remember one host failure and change nothing else.
-fn fail(project: &mut ProjectState, message: impl Into<String>) -> Vec<Effect> {
-    project.error = Some(ProjectError::new(message));
-    Vec::new()
-}
-
-/// Turn a validated operation into host work.
-fn push_fs(project: &mut ProjectState, kind: FsOpKind) -> Vec<Effect> {
-    let id = project.next_fs_op;
-    project.next_fs_op = id.next();
-    vec![Effect::Project(ProjectEffect::Fs(FsOp {
-        id,
-        root: project.root.clone(),
-        companions: project.file_types.companion_extensions().collect(),
-        kind,
-    }))]
-}
-
-/// The label the error messages use for a directory: the project name for the
-/// root, the relative path otherwise.
-fn directory_label(project: &ProjectState, directory: &RelPath) -> String {
-    if directory.is_root() {
-        project.name.clone()
-    } else {
-        directory.to_string()
-    }
-}
-
-fn create_requested(
-    project: &mut ProjectState,
-    parent: RelPath,
-    name: &str,
-    kind: CreateKind,
-) -> Vec<Effect> {
-    // Stale UI input (the panel's active directory vanished) is dropped, not
-    // reported: it is not intent the user can act on.
-    if !project.tree.get(&parent).is_some_and(Node::is_folder) {
-        return Vec::new();
-    }
-    let name = match FileName::for_create(name, kind) {
-        Ok(name) => name,
-        Err(error) => return fail(project, error.message()),
-    };
-    if project.tree.has_sister(&parent, name.as_str(), None) {
-        return fail(
-            project,
-            format!(
-                "\"{name}\" already exists in {}",
-                directory_label(project, &parent)
-            ),
-        );
-    }
-    push_fs(project, FsOpKind::Create { parent, name, kind })
-}
-
-fn rename_requested(project: &mut ProjectState, path: RelPath, name: &str) -> Vec<Effect> {
-    let Some(node) = project.tree.get(&path) else {
-        return Vec::new();
-    };
-    // The root is the window, not a row: it has no sister set and no row to
-    // edit, so a rename of it is stale input rather than intent.
-    if path.is_root() {
-        return Vec::new();
-    }
-    let name = match FileName::parse(name) {
-        Ok(name) => name,
-        Err(error) => return fail(project, error.message()),
-    };
-    if name.as_str() == node.name() {
-        // Renaming to the name it already has is a no-op, not an error: the
-        // inline editor is pre-filled, so Enter on an untouched name lands here.
-        return Vec::new();
-    }
-    let Some(parent) = path.parent() else {
-        return Vec::new();
-    };
-    // Case-only renames are allowed: `Node::name` is excluded from the sister
-    // set, so `READ.png` -> `read.png` is not a collision with itself.
-    if project
-        .tree
-        .has_sister(&parent, name.as_str(), Some(node.name()))
-    {
-        return fail(
-            project,
-            format!(
-                "\"{name}\" already exists in {}",
-                directory_label(project, &parent)
-            ),
-        );
-    }
-    push_fs(project, FsOpKind::Rename { from: path, name })
-}
-
-fn move_requested(project: &mut ProjectState, paths: &[RelPath], target: RelPath) -> Vec<Effect> {
-    match plan_move(&project.tree, paths, &target) {
-        MovePlan::Ready(plan) => push_fs(project, FsOpKind::Move(plan)),
-        MovePlan::NoChange => Vec::new(),
-        MovePlan::Refused(MoveRefusal::IntoItself(path)) => fail(
-            project,
-            format!("\"{}\" cannot be moved into itself", path.name()),
-        ),
-        MovePlan::Refused(MoveRefusal::NameTaken(path)) => fail(
-            project,
-            format!(
-                "\"{}\" already exists in {}",
-                path.name(),
-                directory_label(project, &target)
-            ),
-        ),
-    }
-}
-
-/// Ask the host to move the selection to the recycle bin.
-///
-/// By the time this runs the panel has already asked the user (D5's
-/// confirmation), so there is nothing left to validate beyond what the tree can
-/// answer: which of the named paths are still there, and which of them are
-/// already inside another one. The file system — not this function — is the
-/// only thing that knows whether the platform's trash works, so its failure
-/// comes back through [`ProjectAction::FsCompleted`] as a visible error.
-fn delete_requested(project: &mut ProjectState, paths: &[RelPath]) -> Vec<Effect> {
-    // The root is the project itself: deleting it would leave the panel with no
-    // project to show. It is not a row, so this is stale input rather than
-    // intent, and is dropped like a path the tree no longer has.
-    let paths: Vec<RelPath> = paths
-        .iter()
-        .filter(|path| !path.is_root())
-        .cloned()
-        .collect();
-    let selected = project.tree.top_level_paths(&paths);
-    if selected.is_empty() {
-        return Vec::new();
-    }
-    push_fs(project, FsOpKind::Trash { paths: selected })
-}
-
 /// Apply the result of one host operation.
-fn fs_completed(
+pub(super) fn fs_completed(
+    db: &mut AssetDatabase,
     project: &mut ProjectState,
     op: FsOpId,
     result: Result<FsOutcome, String>,
@@ -895,103 +554,47 @@ fn fs_completed(
             for (from, to) in outcome.moved_pairs() {
                 rewrite_prefixes(&mut project.view, from, to);
             }
-            request_scan(project, ScanReason::Manual, outcome.focus())
+            // The next tree supplies new descendants and removes vanished ones.
+            // Only affected paths need their surviving sidecars read again.
+            db.refresh.invalidate(match &outcome {
+                FsOutcome::Created(path) => vec![path.clone()],
+                FsOutcome::Moved(pairs) => pairs
+                    .iter()
+                    .flat_map(|(old, new)| [old.clone(), new.clone()])
+                    .collect(),
+                FsOutcome::Trashed(paths) => paths.clone(),
+            });
+            request_scan(db, project, false, outcome.focus())
         }
         Err(message) => {
             project.error = Some(ProjectError::operation(message));
             // Rescan even on failure: a move of several entries can fail
             // halfway, and the tree must show what is actually on disk.
-            request_scan(project, ScanReason::Manual, None)
+            request_scan(db, project, true, None)
         }
     }
 }
 
-/// Keep the Project panel's imported-asset rows aligned with a successful
-/// rename/move/delete. The Library origin itself lives in the asset's `.meta`;
-/// this only updates the in-memory path cache used to replace the duplicate
-/// Library hit and draw its badge.
-fn rewrite_imported_locations(libraries: &mut AssetLibrariesState, outcome: &FsOutcome) {
-    match outcome {
-        FsOutcome::Moved(pairs) => {
-            libraries.imported_assets.edit(|rows| {
-                for location in rows {
-                    let Ok(path) = RelPath::parse(&location.path) else {
-                        continue;
-                    };
-                    for (from, to) in pairs {
-                        let remapped = if &path == from {
-                            Some(to.clone())
-                        } else if path.is_under(from) {
-                            let suffix = path
-                                .strip_prefix(from)
-                                .expect("a path under `from` has a suffix");
-                            Some(to.join(&suffix))
-                        } else {
-                            None
-                        };
-                        if let Some(remapped) = remapped {
-                            location.path = remapped.as_str().to_owned();
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-        FsOutcome::Trashed(paths) => {
-            libraries.imported_assets.edit(|rows| {
-                rows.retain(|location| {
-                    let Ok(path) = RelPath::parse(&location.path) else {
-                        return true;
-                    };
-                    !paths
-                        .iter()
-                        .any(|trashed| &path == trashed || path.is_under(trashed))
-                })
-            });
-        }
-        FsOutcome::Created(_) => {}
-    }
-}
-
-/// Rewrite the view's prefixes after a rename so a renamed folder stays
-/// expanded and its selection survives.
-///
-/// Without this the follow-up scan prunes the old paths and the folder the user
-/// just renamed collapses — the "renaming a directory should not throw away
-/// where you were" half of the M3 acceptance.
 fn rewrite_prefixes(view: &mut ProjectView, from: &RelPath, to: &RelPath) {
-    fn remap(path: &RelPath, from: &RelPath, to: &RelPath) -> Option<RelPath> {
-        if path == from {
-            return Some(to.clone());
-        }
-        if path.is_under(from) {
-            let suffix = path
-                .strip_prefix(from)
-                .expect("a path under `from` has a suffix");
-            return Some(to.join(&suffix));
-        }
-        None
-    }
-
     fn remap_set(set: &mut BTreeSet<RelPath>, from: &RelPath, to: &RelPath) {
         if !set.iter().any(|path| path == from || path.is_under(from)) {
             return;
         }
         *set = set
             .iter()
-            .map(|path| remap(path, from, to).unwrap_or_else(|| path.clone()))
+            .map(|path| path.remapped(from, to).unwrap_or_else(|| path.clone()))
             .collect();
     }
 
     remap_set(&mut view.expanded, from, to);
     remap_set(&mut view.selection, from, to);
     if let Some(anchor) = &view.anchor
-        && let Some(rewritten) = remap(anchor, from, to)
+        && let Some(rewritten) = anchor.remapped(from, to)
     {
         view.anchor = Some(rewritten);
     }
     if let Some(active) = &view.active
-        && let Some(rewritten) = remap(active, from, to)
+        && let Some(rewritten) = active.remapped(from, to)
     {
         view.active = Some(rewritten);
     }

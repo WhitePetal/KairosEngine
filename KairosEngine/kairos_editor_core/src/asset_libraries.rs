@@ -37,9 +37,24 @@ use crate::project::{
 };
 use crate::{EditorState, Effect};
 
+/// Published by accepted library transactions only. The host coalesces
+/// changes within a frame and schedules the directory scan once.
+#[derive(Debug, Default)]
+pub struct ProjectChange {
+    pub revision: u64,
+    pub focus: Option<RelPath>,
+}
+impl ProjectChange {
+    fn record(&mut self, focus: Option<RelPath>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.focus = focus;
+    }
+}
+
 /// The Asset Libraries slice of [`EditorState`](crate::EditorState).
 #[derive(Debug, Default)]
 pub struct AssetLibrariesState {
+    pub project_change: ProjectChange,
     pub initialization: Option<InitializationDialog>,
     /// One state per valid binding, in binding order.
     pub libraries: Vec<LibraryBindingState>,
