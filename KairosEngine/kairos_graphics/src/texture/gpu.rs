@@ -1,14 +1,14 @@
 //! Upload and validation are device responsibilities. A failed candidate
 //! never displaces a binding still usable by the renderer.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
-use kairos_asset::{AssetEvent, AssetId, AssetServer, AssetView, AssetViews, Assets, Handle};
+use kairos_asset::{AssetEvent, AssetId, AssetView, AssetViews, Assets};
 use kairos_ecs::{
     change_detection::DetectChanges,
     message::MessageReader,
     resource::Resource,
-    system::{Local, Res, ResMut},
+    system::{Res, ResMut},
     world::World,
 };
 use wgpu::{
@@ -24,9 +24,15 @@ use super::{Texture, TexturePixels};
 /// binding into a prepared draw keeps that frame's resources alive.
 pub struct GpuTexture {
     bind_group: BindGroup,
-    pub(crate) layout: BindGroupLayout,
-    pub(crate) sample_type: wgpu::TextureSampleType,
-    pub(crate) sampler_type: wgpu::SamplerBindingType,
+    layout: BindGroupLayout,
+    binding: TextureBinding,
+}
+
+/// The exact layout inputs also identify compatible render pipelines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TextureBinding {
+    sample_type: wgpu::TextureSampleType,
+    sampler_type: wgpu::SamplerBindingType,
 }
 
 impl AssetView for GpuTexture {
@@ -48,31 +54,37 @@ pub fn install_device(world: &mut World, device: &Device, queue: &Queue) {
     });
 }
 
+/// Pending uploads request pixels by full source id, independently of the
+/// loader. If the source is retired, the upload can simply be cancelled.
+#[derive(Resource, Default)]
+pub(super) struct PendingUploads(HashSet<AssetId<Texture>>);
+
+impl PendingUploads {
+    pub(super) fn pixel_demand(&self) -> impl Iterator<Item = AssetId<Texture>> + '_ {
+        self.0.iter().copied()
+    }
+}
+
 pub(super) fn prepare_gpu(
     device: Option<Res<TextureDevice>>,
-    server: Res<AssetServer>,
     textures: Res<Assets<Texture>>,
     pixels: Res<AssetViews<TexturePixels>>,
     mut gpu: ResMut<AssetViews<GpuTexture>>,
     mut events: MessageReader<AssetEvent<Texture>>,
-    mut pending: Local<HashMap<AssetId<Texture>, Option<Handle<TexturePixels>>>>,
+    mut uploads: ResMut<PendingUploads>,
 ) {
     let Some(device) = device else { return };
-    let pin = |id| {
-        server
-            .get_id_handle(id)
-            .and_then(|source| pixels.get_handle(&source))
-    };
+    let pending = &mut uploads.0;
     if device.is_changed() {
         // A newly attached device cannot use any of the old device's bindings.
         gpu.invalidate_all();
         pending.clear();
-        pending.extend(textures.ids().map(|id| (id, pin(id))));
+        pending.extend(textures.ids());
     }
     for event in events.read() {
         match *event {
             AssetEvent::Added { id } | AssetEvent::Modified { id } => {
-                pending.entry(id).or_insert_with(|| pin(id));
+                pending.insert(id);
             }
             AssetEvent::Removed { id } | AssetEvent::Unused { id } => {
                 pending.remove(&id);
@@ -81,7 +93,7 @@ pub(super) fn prepare_gpu(
         }
     }
     let mut wrote = false;
-    pending.retain(|&id, demand| {
+    pending.retain(|&id| {
         let Some(source) = textures.get(id) else {
             return false;
         };
@@ -89,17 +101,15 @@ pub(super) fn prepare_gpu(
         if gpu.revision(id) == revision {
             return false;
         }
-        if pixels.revision(id) != revision {
-            // A device may arrive after initial pixels have already been evicted.
-            return demand.is_some();
-        }
-        let Some(levels) = pixels.snapshot(id) else {
-            return false;
+        // Pixel preparation services pending ids before this system runs.
+        // Neither a missing server handle nor a stale mip chain ends the wait.
+        let Some(levels) = pixels.get(id).filter(|_| pixels.revision(id) == revision) else {
+            return true;
         };
         let Some(request) = gpu.begin(&textures, id) else {
             return false;
         };
-        match GpuTexture::upload(&device.device, &device.queue, source, &levels) {
+        match GpuTexture::upload(&device.device, &device.queue, source, levels) {
             Ok(candidate) => {
                 wrote = true;
                 let _ = gpu.publish(&textures, request, candidate);
@@ -119,21 +129,77 @@ impl GpuTexture {
         &self.bind_group
     }
 
+    pub(crate) fn layout(&self) -> &BindGroupLayout {
+        &self.layout
+    }
+
+    pub(crate) fn binding(&self) -> TextureBinding {
+        self.binding
+    }
+
+    pub(crate) fn purple_fallback(device: &Device, queue: &Queue) -> Self {
+        let size = Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let tex = device.create_texture(&TextureDescriptor {
+            label: Some("Purple Fallback"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let purple: [u8; 4] = [128, 0, 128, 255];
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &purple,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            size,
+        );
+        let view = tex.create_view(&TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Purple Fallback Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        Self::bind(
+            device,
+            &view,
+            &sampler,
+            TextureBinding {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                sampler_type: wgpu::SamplerBindingType::NonFiltering,
+            },
+        )
+    }
+
     fn upload(
         device: &Device,
         queue: &Queue,
         source: &Texture,
         pixels: &TexturePixels,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(!pixels.levels().is_empty(), "texture has no mip levels");
         let limit = device.limits().max_texture_dimension_2d;
         anyhow::ensure!(
-            (1..=limit).contains(&source.width) && (1..=limit).contains(&source.height),
-            "invalid texture dimensions"
-        );
-        anyhow::ensure!(
-            pixels.levels().len() <= source.width.max(source.height).ilog2() as usize + 1,
-            "too many mip levels"
+            source.width <= limit && source.height <= limit,
+            "texture dimensions exceed the device limit"
         );
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -209,8 +275,25 @@ impl GpuTexture {
         }
         let texture_view = gpu_texture.create_view(&TextureViewDescriptor::default());
 
-        let sample_type: wgpu::TextureSampleType = texture_asset.format.into();
-        let sampler_type: wgpu::SamplerBindingType = texture_asset.format.into();
+        let sampler =
+            device.create_sampler(&texture_asset.sampler.to_wgpu_descriptor("Texture Sampler"));
+        Self::bind(
+            device,
+            &texture_view,
+            &sampler,
+            TextureBinding {
+                sample_type: texture_asset.format.into(),
+                sampler_type: texture_asset.format.into(),
+            },
+        )
+    }
+
+    fn bind(
+        device: &Device,
+        texture_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        binding: TextureBinding,
+    ) -> Self {
         let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Texture Bind Group Layout"),
             entries: &[
@@ -218,7 +301,7 @@ impl GpuTexture {
                     binding: 0,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture {
-                        sample_type,
+                        sample_type: binding.sample_type,
                         view_dimension: TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -227,33 +310,30 @@ impl GpuTexture {
                 BindGroupLayoutEntry {
                     binding: 1,
                     visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(sampler_type),
+                    ty: BindingType::Sampler(binding.sampler_type),
                     count: None,
                 },
             ],
         });
 
-        let texture_sampler =
-            device.create_sampler(&texture_asset.sampler.to_wgpu_descriptor("Texture Sampler"));
         let bind_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Texture Bind Group"),
             layout: &layout,
             entries: &[
                 BindGroupEntry {
                     binding: 0,
-                    resource: BindingResource::TextureView(&texture_view),
+                    resource: BindingResource::TextureView(texture_view),
                 },
                 BindGroupEntry {
                     binding: 1,
-                    resource: BindingResource::Sampler(&texture_sampler),
+                    resource: BindingResource::Sampler(sampler),
                 },
             ],
         });
         Self {
             bind_group,
             layout,
-            sample_type,
-            sampler_type,
+            binding,
         }
     }
 }

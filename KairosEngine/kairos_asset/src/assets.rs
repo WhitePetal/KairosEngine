@@ -243,7 +243,7 @@ pub struct Assets<A: Asset> {
     /// Extra strong handles handed out by [`Assets::get_strong_handle`] for a
     /// slot. While one exists, a drop event for that slot must not release the
     /// value, because the primary handle may already have been consumed.
-    duplicate_handles: HashMap<AssetIndex, u16>,
+    duplicate_handles: HashMap<AssetIndex, usize>,
 }
 
 impl<A: Asset> Default for Assets<A> {
@@ -364,7 +364,7 @@ impl<A: Asset> Assets<A> {
         let index = self.dense_storage.allocator.reserve();
         self.insert_with_index(index, asset.into())
             .expect("a freshly reserved index is always insertable");
-        Handle::Strong(self.handle_provider.get_handle(index, false, None, None))
+        UntypedHandle::Strong(self.handle_provider.get_handle(index, false, None, None)).typed()
     }
 
     /// Upgrades an [`AssetId`] into a strong [`Handle`] that keeps the asset
@@ -382,9 +382,10 @@ impl<A: Asset> Assets<A> {
             AssetId::Uuid { .. } => return None,
         };
         *self.duplicate_handles.entry(index).or_insert(0) += 1;
-        Some(Handle::Strong(
-            self.handle_provider.get_handle(index, false, None, None),
-        ))
+        Some(
+            UntypedHandle::Strong(self.handle_provider.get_handle(index, false, None, None))
+                .typed(),
+        )
     }
 
     /// Retrieves a reference to the asset with `id`, if it exists.
@@ -457,10 +458,8 @@ impl<A: Asset> Assets<A> {
     /// [`AssetEvent::Removed`].
     pub fn remove_untracked(&mut self, id: impl Into<AssetId<A>>) -> Option<A> {
         match id.into() {
-            AssetId::Index { index, .. } => {
-                self.duplicate_handles.remove(&index);
-                self.dense_storage.remove_still_alive(index)
-            }
+            // Removing a value does not release its independent strong handles.
+            AssetId::Index { index, .. } => self.dense_storage.remove_still_alive(index),
             AssetId::Uuid { uuid } => self.hash_map.remove(&uuid).map(|entry| entry.value),
         }
     }

@@ -1004,7 +1004,7 @@ fn load_erased_matches_the_typed_load() {
     assert_eq!(untyped.type_id(), TypeId::of::<ByteAsset>());
     wait_for(&mut world, &server, untyped.id());
 
-    let typed: Handle<ByteAsset> = untyped.typed_debug_checked();
+    let typed: Handle<ByteAsset> = untyped.typed();
     assert_eq!(
         world.resource::<Assets<ByteAsset>>().get(&typed),
         Some(&ByteAsset(b"hello".to_vec()))
@@ -1035,7 +1035,7 @@ fn load_untyped_async_resolves_the_handle() {
             .map(|handle| handle.id().untyped()),
         Some(resolved.id())
     );
-    let typed: Handle<ByteAsset> = resolved.typed_debug_checked();
+    let typed: Handle<ByteAsset> = resolved.typed();
     assert_eq!(
         world.resource::<Assets<ByteAsset>>().get(&typed),
         Some(&ByteAsset(b"hello".to_vec()))
@@ -1238,7 +1238,7 @@ fn load_folder_collects_every_asset_recursively() {
         .map(|handle| {
             assert_eq!(handle.type_id(), TypeId::of::<ByteAsset>());
             bytes
-                .get(&handle.clone().typed_debug_checked::<ByteAsset>())
+                .get(&handle.clone().typed::<ByteAsset>())
                 .expect("every discovered asset is loaded")
                 .0
                 .clone()
@@ -1651,4 +1651,181 @@ fn a_late_dependency_failure_does_not_poison_a_reloaded_parent() {
     wait_for(&mut world, &server, old_handle.id().untyped());
     assert!(server.load_state(&old_handle).is_failed());
     assert!(server.is_loaded_with_dependencies(&parent));
+}
+
+// Wait for delivery to the channel, without draining it on the main thread.
+fn queued_load(server: &AssetServer, path: &'static str) -> Handle<ByteAsset> {
+    let (guard, finished) = crossbeam_channel::bounded::<()>(0);
+    let handle = server
+        .load_builder()
+        .with_guard(guard)
+        .load::<ByteAsset>(path);
+    assert_eq!(
+        finished.recv_timeout(Duration::from_secs(5)),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+    handle
+}
+
+#[test]
+fn missing_label_does_not_steal_root_completion() {
+    let server = server_with_files(&[("main.labeled", b"ignored")]);
+    server.register_loader(LabeledLoader);
+    let mut world = world_for(&server);
+    // Both tasks complete before the first main-thread drain.
+    let root = queued_load(&server, "main.labeled");
+    let sub = queued_load(&server, "main.labeled#missing");
+    handle_internal_asset_events(&mut world);
+    assert!(server.load_state(&sub).is_failed());
+    assert_eq!(
+        world.resource::<Assets<ByteAsset>>().get(&root).unwrap().0,
+        b"root"
+    );
+    assert!(server.is_loaded_with_dependencies(&root));
+}
+
+#[test]
+fn reopening_then_dropping_emits_unused_once() {
+    use kairos_ecs::system::RunSystemOnce;
+    let server = server_with_files(&[("a.bytes", b"1")]);
+    server.register_loader(ByteLoader);
+    let mut world = world_for(&server);
+    let first = queued_load(&server, "a.bytes");
+    let id = first.id();
+    drop(first);
+    let next = server.load::<ByteAsset>("a.bytes");
+    assert_eq!(next.id(), id);
+    drop(next);
+    handle_internal_asset_events(&mut world);
+    world
+        .run_system_once(Assets::<ByteAsset>::track_assets)
+        .unwrap();
+    world
+        .run_system_once(Assets::<ByteAsset>::asset_events)
+        .unwrap();
+    let events: Vec<_> = world
+        .resource_mut::<Messages<AssetEvent<ByteAsset>>>()
+        .drain()
+        .collect();
+    assert_eq!(events.iter().filter(|ev| ev.is_unused(id)).count(), 1);
+}
+
+#[test]
+fn replaced_parent_does_not_report_old_dependencies_ready() {
+    let server = server_with_files(&[]);
+    let mut world = parent_world(&server);
+    let old = server.get_or_create_path_handle::<ByteAsset>("old.bytes".into());
+    let new = server.get_or_create_path_handle::<ByteAsset>("new.bytes".into());
+    let queue_parent = |dep| {
+        server
+            .load_asset_untyped(
+                Some("main.parent".into()),
+                crate::LoadedAsset::new_with_dependencies(ParentAsset { body: vec![], dep }),
+            )
+            .typed::<ParentAsset>()
+    };
+    let parent = queue_parent(old);
+    handle_internal_asset_events(&mut world);
+    assert!(server.is_loaded(&parent) && !server.is_loaded_with_dependencies(&parent));
+    // Enqueue the old dependency and the updated parent in the same drain.
+    let _old_dependency = server.load_asset_untyped(
+        Some("old.bytes".into()),
+        crate::LoadedAsset::new_with_dependencies(ByteAsset(vec![1])),
+    );
+    let replacement = queue_parent(new);
+    assert_eq!(parent, replacement);
+    handle_internal_asset_events(&mut world);
+    assert!(!server.is_loaded_with_dependencies(&parent));
+    let events: Vec<_> = world
+        .resource_mut::<Messages<AssetEvent<ParentAsset>>>()
+        .drain()
+        .collect();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.is_loaded_with_dependencies(&parent))
+    );
+    let _new_dependency = server.load_asset_untyped(
+        Some("new.bytes".into()),
+        crate::LoadedAsset::new_with_dependencies(ByteAsset(vec![2])),
+    );
+    handle_internal_asset_events(&mut world);
+    assert!(server.is_loaded_with_dependencies(&parent));
+    assert_eq!(
+        world
+            .resource_mut::<Messages<AssetEvent<ParentAsset>>>()
+            .drain()
+            .filter(|e| e.is_loaded_with_dependencies(&parent))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn reopen_before_first_delivery_keeps_an_independent_user_alive() {
+    use kairos_ecs::system::RunSystemOnce;
+    let server = server_with_files(&[("a.bytes", b"final")]);
+    server.register_loader(ByteLoader);
+    let mut world = world_for(&server);
+    let first = queued_load(&server, "a.bytes");
+    let id = first.id();
+    let held = {
+        let mut assets = world.resource_mut::<Assets<ByteAsset>>();
+        assets
+            .insert(id, ByteAsset(b"placeholder".to_vec()))
+            .unwrap();
+        assets.get_strong_handle(id).unwrap()
+    };
+    drop(first);
+    let next = server.load::<ByteAsset>("a.bytes");
+    assert_eq!(next.id(), id);
+    drop(next);
+    handle_internal_asset_events(&mut world);
+    world
+        .run_system_once(Assets::<ByteAsset>::track_assets)
+        .unwrap();
+    assert_eq!(
+        world.resource::<Assets<ByteAsset>>().get(&held).unwrap().0,
+        b"placeholder"
+    );
+    drop(held);
+    world
+        .run_system_once(Assets::<ByteAsset>::track_assets)
+        .unwrap();
+    assert!(!world.resource::<Assets<ByteAsset>>().contains(id));
+    let fresh = world
+        .resource_mut::<Assets<ByteAsset>>()
+        .add(ByteAsset(vec![]));
+    assert_eq!(
+        super::slot_of_id(id).index(),
+        super::index_of(&fresh).index()
+    );
+    assert_ne!(fresh.id(), id);
+}
+
+#[test]
+fn requesting_a_present_label_does_not_replace_the_root() {
+    use kairos_ecs::system::RunSystemOnce;
+    let server = server_with_files(&[("main.labeled", b"ignored")]);
+    server.register_loader(LabeledLoader);
+    let mut world = world_for(&server);
+    let root = queued_load(&server, "main.labeled");
+    handle_internal_asset_events(&mut world);
+    // Release the incidental label created by the first load. The next
+    // request must read the file again instead of joining a loaded handle.
+    world
+        .run_system_once(Assets::<ByteAsset>::track_assets)
+        .unwrap();
+    assert!(server.get_path_ids("main.labeled#sub").is_empty());
+    let revision = world
+        .resource::<Assets<ByteAsset>>()
+        .revision(&root)
+        .unwrap();
+    let sub = queued_load(&server, "main.labeled#sub");
+    handle_internal_asset_events(&mut world);
+    assert!(server.is_loaded_with_dependencies(&sub));
+    assert_eq!(
+        world.resource::<Assets<ByteAsset>>().revision(&root),
+        Some(revision)
+    );
 }

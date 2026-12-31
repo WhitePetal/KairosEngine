@@ -1,5 +1,5 @@
 use super::*;
-use crate::texture::{GpuTexture, TexturePixels, install_device};
+use crate::texture::{GpuTexture, PixelDatas, TexturePixels, install_device};
 use kairos_asset::{
     AssetEvent, AssetViews, AssetWorldExt, Handle, ResidencyPolicy,
     io::{AssetSourceBuilder, AssetSourceId},
@@ -145,11 +145,7 @@ fn floor_pixels_restore_the_accepted_revision_without_modifying_the_texture() {
 #[ignore = "requires a wgpu adapter, no window or surface"]
 fn headless_floor_upload_survives_pixel_eviction_and_recovery() {
     let (mut world, material, _dir) = floor_material(None);
-    let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    eprintln!("Headless texture upload on {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-    install_device(&mut world, &device, &queue);
+    let device = attach_device(&mut world);
     let texture = material_texture(&world, &material).clone();
     let id = texture.id();
     world.run_schedule(Events);
@@ -172,14 +168,23 @@ fn headless_floor_upload_survives_pixel_eviction_and_recovery() {
         height: 1,
         ..Default::default()
     };
+    // A well-formed mip chain can still exceed this device's capabilities.
+    let width = device.limits().max_texture_dimension_2d + 1;
+    let oversized = Texture::from_pixels(
+        TextureSettings {
+            width,
+            ..settings.clone()
+        },
+        vec![PixelDatas::U8(vec![0; 4 * width as usize])],
+    )
+    .unwrap();
     world
         .resource_mut::<Assets<Texture>>()
-        .insert(id, Texture::from_pixels(settings.clone(), Vec::new()))
+        .insert(id, oversized)
         .unwrap();
     world.run_schedule(Events);
     assert!(Arc::ptr_eq(&frame, &gpu(&world).snapshot(id).unwrap()));
-    let replacement =
-        Texture::from_pixels(settings, vec![crate::texture::PixelDatas::U8(vec![255; 4])]);
+    let replacement = Texture::from_pixels(settings, vec![PixelDatas::U8(vec![255; 4])]).unwrap();
     world
         .resource_mut::<Assets<Texture>>()
         .insert(id, replacement)
@@ -198,4 +203,73 @@ fn headless_floor_upload_survives_pixel_eviction_and_recovery() {
     assert!(gpu(&world).get(id).is_none());
     // The old frame still owns an actual GPU binding after logical retirement.
     let _binding = frame.bind_group().clone();
+}
+
+fn attach_device(world: &mut World) -> wgpu::Device {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    eprintln!("Headless texture upload on {:?}", adapter.get_info());
+    install_device(world, &device, &queue);
+    device
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter, no window or surface"]
+fn headless_cloned_png_upload_needs_no_server_or_inspector_handle() {
+    let (mut world, material, _dir) = floor_material(None);
+    attach_device(&mut world);
+    let texture = material_texture(&world, &material).clone();
+    world.run_schedule(Events);
+    assert!(gpu(&world).get(&texture).is_some());
+    world.run_schedule(Tracking);
+    assert!(pixels(&world).get(&texture).is_none());
+    let copy = world
+        .resource::<Assets<Texture>>()
+        .get(&texture)
+        .unwrap()
+        .clone();
+    let fork = world.resource_mut::<Assets<Texture>>().add(copy);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        world.run_schedule(Events);
+        if let Some(binding) = gpu(&world).snapshot(&fork) {
+            assert_eq!(
+                Some(binding.revision()),
+                world.resource::<Assets<Texture>>().revision(&fork)
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the local PNG copy was never uploaded"
+        );
+        thread::yield_now();
+        world.run_schedule(Tracking);
+    }
+    world.run_schedule(Tracking);
+    assert!(pixels(&world).get(&fork).is_none());
+    assert!(gpu(&world).get(&fork).is_some());
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter, no window or surface"]
+fn headless_explicit_removal_retires_the_binding_before_drawing() {
+    let (mut world, material, _dir) = floor_material(None);
+    attach_device(&mut world);
+    let texture = material_texture(&world, &material).clone();
+    world.run_schedule(Events);
+    let frame = gpu(&world).snapshot(&texture).unwrap();
+    world.run_schedule(Tracking);
+    world
+        .resource_mut::<Assets<Texture>>()
+        .remove(&texture)
+        .unwrap();
+    world.run_schedule(Events);
+    assert!(world.resource::<Assets<Texture>>().get(&texture).is_none());
+    assert!(
+        gpu(&world).get(&texture).is_none(),
+        "old binding available after explicit removal, frame={:?}",
+        frame.revision()
+    );
 }

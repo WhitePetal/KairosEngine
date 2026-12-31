@@ -33,6 +33,7 @@ log = "0.4"
 pollster = "0.3"
 tokio = { version = "1.52.3", features = ["full"] }
 anyhow = { version = "1.0" }
+thiserror = "2.0.19"
 kairos_asset = { path = "../kairos_asset" }
 kairos_ecs = { path = "../kairos_ecs" }
 kairos_math = { path = "../kairos_math", features = ["rkyv"] }

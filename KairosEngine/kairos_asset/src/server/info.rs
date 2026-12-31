@@ -12,7 +12,6 @@ use core::any::TypeId;
 use core::task::Waker;
 use std::sync::{Arc, Weak};
 
-use crossbeam_channel::Sender;
 use hashbrown::hash_map::Entry;
 use kairos_collections::{FixedHashMap as HashMap, FixedHashSet as HashSet};
 use kairos_ecs::world::World;
@@ -26,7 +25,7 @@ use crate::loader::ErasedLoadedAsset;
 use crate::meta::{AssetHash, MetaTransform};
 use crate::path::AssetPath;
 
-use super::{AssetLoadError, InternalAssetEvent, LoadRequestId, PathRebaseError};
+use super::{AssetLoadError, LoadRequestId, PathRebaseError};
 
 /// What the server knows about one asset.
 #[derive(Debug)]
@@ -58,15 +57,6 @@ pub(crate) struct AssetInfo {
     /// as processing inputs rather than as loaded-handle edges. Only populated
     /// when watching for changes, to save memory.
     loader_dependencies: HashMap<AssetPath<'static>, AssetHash>,
-    /// How many handle drops to ignore before this asset's bookkeeping is
-    /// removed.
-    ///
-    /// A `load` whose previous handles were all dropped before the tracking
-    /// system ran creates a fresh strong handle for the existing slot, so the
-    /// pending drop must not release the new handle's asset. Each such re-open
-    /// increments this counter; [`AssetInfos::process_handle_drop`] decrements
-    /// it instead of removing the asset.
-    handle_drops_to_skip: usize,
     /// Tasks waiting for this asset's load to settle, woken when it does.
     pub(crate) waiting_tasks: Vec<Waker>,
 }
@@ -86,16 +76,41 @@ impl AssetInfo {
             dependents_waiting_on_load: HashSet::default(),
             dependents_waiting_on_recursive_dep_load: HashSet::default(),
             loader_dependencies: HashMap::default(),
-            handle_drops_to_skip: 0,
             waiting_tasks: Vec::new(),
         }
     }
 
-    /// Moves the asset into [`LoadState::Loading`] across all three load states.
-    fn mark_loading(&mut self) {
+    /// Starting a load reserves its result and changes its state together.
+    /// A delayed untyped lookup may find a newer request already in flight.
+    fn begin_load(&mut self, mode: HandleLoadingMode) -> bool {
+        let request = match mode {
+            HandleLoadingMode::NotLoading => return false,
+            HandleLoadingMode::Request(_)
+                if matches!(self.load_state, LoadState::Loading | LoadState::Loaded) =>
+            {
+                return false;
+            }
+            HandleLoadingMode::Request(request) | HandleLoadingMode::Reload(request) => request,
+        };
+        if !self.record_request(request) {
+            return false;
+        }
+        // Keep an accepted value usable throughout a reload.
+        if self.load_state.is_loaded() {
+            return true;
+        }
         self.load_state = LoadState::Loading;
         self.dep_load_state = DependencyLoadState::Loading;
         self.rec_dep_load_state = RecursiveDependencyLoadState::Loading;
+        true
+    }
+
+    fn record_request(&mut self, request: LoadRequestId) -> bool {
+        if self.latest_request.is_some_and(|latest| latest > request) {
+            return false;
+        }
+        self.latest_request = Some(request);
+        true
     }
 
     /// Wakes every task parked on this asset, clearing the list.
@@ -130,6 +145,10 @@ pub(crate) struct AssetInfos {
     path_to_index: HashMap<AssetPath<'static>, HashMap<TypeId, UntypedAssetId>>,
     /// Every known asset's information, keyed by id.
     infos: HashMap<UntypedAssetId, AssetInfo>,
+    /// Reopening a server handle transfers one reservation to a new Arc.
+    /// Superseded drops belong to that reservation, even when a discarded
+    /// load has already removed the path and its AssetInfo.
+    superseded_drops: HashMap<UntypedAssetId, usize>,
     /// The handle provider for each asset type. A type must have a provider
     /// before any handle for it can be allocated.
     pub(crate) handle_providers: HashMap<TypeId, AssetHandleProvider>,
@@ -301,7 +320,7 @@ impl AssetInfos {
             HandleLoadingMode::NotLoading,
             meta_transform,
         );
-        (handle.typed_debug_checked(), created)
+        (handle.typed(), created)
     }
 
     /// The type-erased counterpart of [`AssetInfos::get_or_create_path_handle`].
@@ -337,22 +356,7 @@ impl AssetInfos {
                     .get_mut(&id)
                     .expect("a path-registered id always has an AssetInfo");
 
-                let should_load = match loading_mode {
-                    HandleLoadingMode::Force => true,
-                    HandleLoadingMode::Request
-                        if matches!(
-                            info.load_state,
-                            LoadState::NotLoaded | LoadState::Failed(_)
-                        ) =>
-                    {
-                        true
-                    }
-                    HandleLoadingMode::Request | HandleLoadingMode::NotLoading => false,
-                };
-                if should_load {
-                    info.mark_loading();
-                }
-
+                let should_load = info.begin_load(loading_mode);
                 if let Some(strong) = info.weak_handle.upgrade() {
                     (UntypedHandle::Strong(strong), should_load)
                 } else {
@@ -364,18 +368,14 @@ impl AssetInfos {
                     let UntypedAssetId::Index { index, .. } = id else {
                         unreachable!("path-registered ids are always strong")
                     };
-                    info.handle_drops_to_skip += 1;
+                    *self.superseded_drops.entry(id).or_default() += 1;
                     let handle = provider.get_handle(index, true, Some(path), meta_transform);
                     info.weak_handle = Arc::downgrade(&handle);
                     (UntypedHandle::Strong(handle), should_load)
                 }
             }
             Entry::Vacant(entry) => {
-                let should_load = match loading_mode {
-                    HandleLoadingMode::NotLoading => false,
-                    HandleLoadingMode::Request | HandleLoadingMode::Force => true,
-                };
-                let handle = Self::create_handle_internal(
+                let (handle, should_load) = Self::create_handle_internal(
                     &mut self.infos,
                     &self.handle_providers,
                     &mut self.living_labeled_assets,
@@ -383,7 +383,7 @@ impl AssetInfos {
                     type_id,
                     Some(path),
                     meta_transform,
-                    should_load,
+                    loading_mode,
                     type_name,
                 );
                 entry.insert(handle.id());
@@ -400,6 +400,7 @@ impl AssetInfos {
         &mut self,
         type_id: TypeId,
         type_name: &'static str,
+        request: LoadRequestId,
     ) -> UntypedHandle {
         Self::create_handle_internal(
             &mut self.infos,
@@ -409,9 +410,10 @@ impl AssetInfos {
             type_id,
             None,
             None,
-            true,
+            HandleLoadingMode::Request(request),
             Some(type_name),
         )
+        .0
     }
 
     /// Reserves a strong handle and records its [`AssetInfo`].
@@ -424,9 +426,9 @@ impl AssetInfos {
         type_id: TypeId,
         path: Option<AssetPath<'static>>,
         meta_transform: Option<MetaTransform>,
-        loading: bool,
+        loading_mode: HandleLoadingMode,
         type_name: Option<&str>,
-    ) -> UntypedHandle {
+    ) -> (UntypedHandle, bool) {
         let provider = handle_providers
             .get(&type_id)
             .unwrap_or_else(|| missing_provider(type_id, type_name));
@@ -446,15 +448,13 @@ impl AssetInfos {
         let handle = provider.reserve_handle_internal(true, path.clone(), meta_transform);
         let weak_handle = match &handle {
             UntypedHandle::Strong(strong) => Arc::downgrade(strong),
-            UntypedHandle::Uuid { .. } => unreachable!("reserve_handle returns a strong handle"),
+            UntypedHandle::Uuid(_) => unreachable!("reserve_handle returns a strong handle"),
         };
 
         let mut info = AssetInfo::new(weak_handle, path);
-        if loading {
-            info.mark_loading();
-        }
+        let should_load = info.begin_load(loading_mode);
         infos.insert(handle.id(), info);
-        handle
+        (handle, should_load)
     }
 
     /// The strong handles currently registered for `path`, across every type.
@@ -537,7 +537,6 @@ impl AssetInfos {
 
     /// Whether `id`, its direct dependencies, and its recursive dependencies
     /// have all finished loading.
-    #[allow(dead_code)] // the server exposes the same check over its public API
     pub(crate) fn is_loaded_with_dependencies(&self, id: impl Into<UntypedAssetId>) -> bool {
         match self.get(id) {
             Some(info) => {
@@ -657,13 +656,12 @@ impl AssetInfos {
     /// one pending drop. If the loader has already discarded the bookkeeping
     /// because nobody wanted the result, the store still owns the reservation.
     pub(crate) fn process_handle_drop(&mut self, id: UntypedAssetId) -> bool {
-        match self.infos.get_mut(&id) {
-            None => return true,
-            Some(info) if info.handle_drops_to_skip > 0 => {
-                info.handle_drops_to_skip -= 1;
-                return false;
+        if let Entry::Occupied(mut pending) = self.superseded_drops.entry(id) {
+            *pending.get_mut() -= 1;
+            if *pending.get() == 0 {
+                pending.remove();
             }
-            Some(_) => {}
+            return false;
         }
         self.remove_info(id);
         true
@@ -694,17 +692,12 @@ impl AssetInfos {
         }
     }
 
-    /// Reserve a request at dispatch and check it again under the same lock
-    /// as insertion/failure delivery. Older work cannot win by finishing last.
-    pub(crate) fn record_request(&mut self, id: UntypedAssetId, request: LoadRequestId) -> bool {
-        let Some(info) = self.infos.get_mut(&id) else {
-            return false;
-        };
-        if info.latest_request.is_some_and(|latest| latest > request) {
-            return false;
-        }
-        info.latest_request = Some(request);
-        true
+    /// The id and request order are checked under the same lock that starts
+    /// the reload, including when the prior attempt failed.
+    pub(crate) fn begin_reload(&mut self, id: UntypedAssetId, request: LoadRequestId) -> bool {
+        self.infos
+            .get_mut(&id)
+            .is_some_and(|info| info.begin_load(HandleLoadingMode::Reload(request)))
     }
 
     /// Records that an asset finished loading, inserting its value into its
@@ -715,11 +708,13 @@ impl AssetInfos {
         loaded_id: UntypedAssetId,
         loaded_asset: ErasedLoadedAsset,
         world: &mut World,
-        sender: &Sender<InternalAssetEvent>,
+        ready: &mut HashSet<UntypedAssetId>,
     ) {
         // A dropped root may still have live labels. A superseded root must
         // not publish any part of the obsolete load, including labels.
-        if self.infos.contains_key(&loaded_id) && !self.record_request(loaded_id, request) {
+        if let Some(info) = self.infos.get_mut(&loaded_id)
+            && !info.record_request(request)
+        {
             return;
         }
         let ErasedLoadedAsset {
@@ -734,7 +729,7 @@ impl AssetInfos {
         // root's handle has already been dropped.
         for labeled in labeled_assets {
             let id = labeled.handle.id();
-            self.process_asset_load(request, id, labeled.asset, world, sender);
+            self.process_asset_load(request, id, labeled.asset, world, ready);
         }
 
         let UntypedAssetId::Index { index, .. } = loaded_id else {
@@ -756,6 +751,9 @@ impl AssetInfos {
             return;
         }
 
+        // A ready notification still pending in this drain belongs to the
+        // previous content. Only this replacement can make the id ready again.
+        ready.remove(&loaded_id);
         value.insert(index, world);
         self.detach_dependencies(loaded_id);
 
@@ -817,8 +815,7 @@ impl AssetInfos {
 
         let rec_dep_load_state = match (loading_rec_deps.len(), failed_rec_deps.len()) {
             (0, 0) => {
-                // Everything this asset needs is ready: announce it.
-                let _ = sender.send(InternalAssetEvent::LoadedWithDependencies { id: loaded_id });
+                ready.insert(loaded_id);
                 RecursiveDependencyLoadState::Loaded
             }
             (_, 0) => RecursiveDependencyLoadState::Loading,
@@ -890,7 +887,7 @@ impl AssetInfos {
             match rec_dep_load_state {
                 RecursiveDependencyLoadState::Loaded => {
                     for waiting_id in dependents_waiting_on_rec_load {
-                        Self::propagate_loaded_state(self, loaded_id, waiting_id, sender);
+                        Self::propagate_loaded_state(self, loaded_id, waiting_id, ready);
                     }
                 }
                 RecursiveDependencyLoadState::Failed(ref error) => {
@@ -910,15 +907,14 @@ impl AssetInfos {
         infos: &mut AssetInfos,
         loaded_id: UntypedAssetId,
         waiting_id: UntypedAssetId,
-        sender: &Sender<InternalAssetEvent>,
+        ready: &mut HashSet<UntypedAssetId>,
     ) {
         let dependents_waiting_on_rec_load = if let Some(info) = infos.get_mut(waiting_id) {
             info.loading_rec_dependencies.remove(&loaded_id);
             if info.loading_rec_dependencies.is_empty() && info.failed_rec_dependencies.is_empty() {
                 info.rec_dep_load_state = RecursiveDependencyLoadState::Loaded;
                 if info.load_state.is_loaded() {
-                    let _ =
-                        sender.send(InternalAssetEvent::LoadedWithDependencies { id: waiting_id });
+                    ready.insert(waiting_id);
                 }
                 Some(std::mem::take(
                     &mut info.dependents_waiting_on_recursive_dep_load,
@@ -932,7 +928,7 @@ impl AssetInfos {
 
         if let Some(dependents) = dependents_waiting_on_rec_load {
             for dep_id in dependents {
-                Self::propagate_loaded_state(infos, waiting_id, dep_id, sender);
+                Self::propagate_loaded_state(infos, waiting_id, dep_id, ready);
             }
         }
     }
@@ -970,21 +966,21 @@ impl AssetInfos {
     }
 
     /// Records that an asset failed to load, propagating the failure to its
-    /// dependents.
+    /// dependents. Only accepted failures should produce public messages.
+    #[must_use]
     pub(crate) fn process_asset_fail(
         &mut self,
+        request: LoadRequestId,
         failed_id: UntypedAssetId,
         error: Arc<AssetLoadError>,
-    ) {
-        if !self.infos.contains_key(&failed_id) {
-            // The handle was dropped, so there is nobody left to inform.
-            return;
-        }
-
+    ) -> bool {
         let (dependents_waiting_on_load, dependents_waiting_on_rec_load) = {
             let Some(info) = self.infos.get_mut(&failed_id) else {
-                return;
+                return false;
             };
+            if !info.record_request(request) {
+                return false;
+            }
             info.load_state = LoadState::Failed(error.clone());
             info.dep_load_state = DependencyLoadState::Failed(error.clone());
             info.rec_dep_load_state = RecursiveDependencyLoadState::Failed(error.clone());
@@ -1008,6 +1004,7 @@ impl AssetInfos {
         for waiting_id in dependents_waiting_on_rec_load {
             Self::propagate_failed_state(self, failed_id, waiting_id, &error);
         }
+        true
     }
 }
 
@@ -1043,9 +1040,9 @@ pub(crate) enum HandleLoadingMode {
     NotLoading,
     /// Start a load unless one is already running or finished. A failed
     /// previous load counts as unfinished, so requesting it retries.
-    Request,
-    /// Start a load even if one already finished.
-    Force,
+    Request(LoadRequestId),
+    /// Replace the current content without hiding it during the reload.
+    Reload(LoadRequestId),
 }
 
 /// The load state of an asset.

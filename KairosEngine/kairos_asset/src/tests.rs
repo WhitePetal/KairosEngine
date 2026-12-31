@@ -92,7 +92,7 @@ fn strong_handle_refcount_is_arc_strong_count_and_drop_sends_event() {
 
     let handle: Handle<TestAsset> = provider.reserve_handle().typed();
     let strong_count = |handle: &Handle<TestAsset>| match handle {
-        Handle::Strong(strong) => Arc::strong_count(strong),
+        Handle::Strong(strong) => Arc::strong_count(strong.inner()),
         Handle::Uuid(..) => panic!("expected a strong handle"),
     };
     assert_eq!(strong_count(&handle), 1);
@@ -140,7 +140,8 @@ fn handle_identity_is_by_id() {
     let provider = provider::<TestAsset>();
     let first: Handle<TestAsset> = provider.reserve_handle().typed();
     let index = index_of(&first);
-    let second = Handle::<TestAsset>::Strong(provider.get_handle(index, false, None, None));
+    let second = crate::UntypedHandle::Strong(provider.get_handle(index, false, None, None))
+        .typed::<TestAsset>();
 
     assert_eq!(first, second);
     assert_eq!(first.cmp(&second), Ordering::Equal);
@@ -315,7 +316,7 @@ fn assets_strong_handle_lifecycle_removes_on_last_drop() {
     assert_eq!(assets.queued_events().len(), 1, "add queues Added");
 
     let strong_count = |handle: &Handle<TestAsset>| match handle {
-        Handle::Strong(strong) => Arc::strong_count(strong),
+        Handle::Strong(strong) => Arc::strong_count(strong.inner()),
         Handle::Uuid(..) => panic!("expected a strong handle"),
     };
     assert_eq!(strong_count(&handle), 1);
@@ -620,3 +621,18 @@ mod server;
 mod template;
 #[cfg(feature = "file_watcher")]
 mod watch;
+
+#[test]
+fn removing_a_value_does_not_release_independent_slot_owners() {
+    let mut assets = Assets::<TestAsset>::default();
+    let first = assets.add(TestAsset);
+    let held = assets.get_strong_handle(first.id()).unwrap();
+    assets.remove(&first).unwrap();
+    assets.insert(&held, TestAsset).unwrap();
+    drop(first);
+    assets.drain_dropped_assets();
+    assert!(assets.contains(&held));
+    drop(held);
+    assets.drain_dropped_assets();
+    assert!(assets.is_empty());
+}

@@ -11,11 +11,12 @@ use std::{
 
 use kairos_collections::FixedHashMap as HashMap;
 use kairos_ecs::{
+    message::MessageReader,
     resource::Resource,
     system::{Res, ResMut},
 };
 
-use crate::{Asset, AssetId, Assets, Handle, StrongHandle};
+use crate::{Asset, AssetEvent, AssetId, Assets, Handle, StrongHandle, UntypedHandle};
 
 /// What to do with a published representation after its last consumer leaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -132,11 +133,11 @@ impl<V: AssetView> AssetViews<V> {
         let mut demand = self.demand.lock().unwrap_or_else(|e| e.into_inner());
         let weak = demand.entry(source.id()).or_default();
         let handle = weak.upgrade().unwrap_or_else(|| {
-            let handle = StrongHandle::view::<V>(owner.clone());
+            let handle = StrongHandle::view::<V>(owner.inner().clone());
             *weak = Arc::downgrade(&handle);
             handle
         });
-        Some(Handle::Strong(handle))
+        Some(UntypedHandle::Strong(handle).typed())
     }
 
     /// The live consumers a producer can prepare missing representations for.
@@ -205,6 +206,35 @@ impl<V: AssetView> AssetViews<V> {
     /// environment (e.g. a GPU device) has been replaced. Demand survives.
     pub fn invalidate_all(&mut self) {
         self.slots.clear();
+    }
+
+    /// An explicit removal can happen after tracking and before rendering.
+    /// Retire old publications and attempts before producers consume the same
+    /// event batch. Existing snapshots and demand survive a same-id reinsertion.
+    pub(crate) fn retire_removed(
+        mut views: ResMut<Self>,
+        sources: Res<Assets<V::Source>>,
+        mut events: MessageReader<AssetEvent<V::Source>>,
+    ) {
+        for event in events.read() {
+            let AssetEvent::Removed { id } = event else {
+                continue;
+            };
+            let Some(current) = sources.revision(*id) else {
+                views.slots.remove(id);
+                continue;
+            };
+            // The id was reinserted before the flush. Keep any new work:
+            // publish already rejects attempts from the removed revision.
+            if let Some(slot) = views.slots.get_mut(id)
+                && slot
+                    .published
+                    .as_ref()
+                    .is_some_and(|v| v.revision() != current)
+            {
+                slot.published = None;
+            }
+        }
     }
 
     pub(crate) fn track(mut views: ResMut<Self>, sources: Res<Assets<V::Source>>) {

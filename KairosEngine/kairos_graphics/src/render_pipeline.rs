@@ -8,21 +8,19 @@ use petgraph::visit::{DfsEvent, Reversed, depth_first_search};
 use strum::EnumCount;
 use wgpu::{
     Adapter, BackendOptions, Backends, BindGroup, BindGroupDescriptor, BindGroupEntry,
-    BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType,
-    BufferUsages, ColorTargetState, ColorWrites, CommandBuffer, CommandEncoder,
-    CommandEncoderDescriptor, CurrentSurfaceTexture, DepthBiasState, DepthStencilState, Device,
-    ExperimentalFeatures, Extent3d, FragmentState, FrontFace, InstanceFlags, Limits, LoadOp,
-    LoadOpDontCare, MemoryBudgetThresholds, MemoryHints, MultisampleState, Operations, Origin3d,
-    PipelineCompilationOptions, PipelineLayoutDescriptor, PolygonMode, PowerPreference,
-    PresentMode, PrimitiveState, Queue, RenderPassColorAttachment,
-    RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
-    RequestAdapterOptions, SamplerBindingType, ShaderModuleDescriptor, ShaderSource, ShaderStages,
-    StencilState, StoreOp, Surface, SurfaceConfiguration, SurfaceTexture, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureDescriptor, TextureFormat, TextureUsages, TextureView,
-    TextureViewDescriptor, TextureViewDimension, Trace, VertexAttribute, VertexBufferLayout,
-    VertexFormat, VertexState, VertexStepMode,
+    BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType, BufferUsages,
+    ColorTargetState, ColorWrites, CommandBuffer, CommandEncoder, CommandEncoderDescriptor,
+    CurrentSurfaceTexture, DepthBiasState, DepthStencilState, Device, ExperimentalFeatures,
+    Extent3d, FragmentState, FrontFace, InstanceFlags, Limits, LoadOp, LoadOpDontCare,
+    MemoryBudgetThresholds, MemoryHints, MultisampleState, Operations, PipelineCompilationOptions,
+    PipelineLayoutDescriptor, PolygonMode, PowerPreference, PresentMode, PrimitiveState, Queue,
+    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+    RenderPipelineDescriptor, RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource,
+    ShaderStages, StencilState, StoreOp, Surface, SurfaceConfiguration, SurfaceTexture,
+    TextureDescriptor, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor, Trace,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
     util::{BufferInitDescriptor, DeviceExt},
-    wgt::{DeviceDescriptor, SamplerDescriptor},
+    wgt::DeviceDescriptor,
 };
 use winit::{dpi::PhysicalSize, window::Window};
 
@@ -41,7 +39,7 @@ use crate::{
     mesh::Mesh,
     render_state::RenderState,
     shader::ShaderAsset,
-    texture::{GpuTexture, Texture, format::TextureCompressionConfig},
+    texture::{GpuTexture, Texture, TextureBinding, format::TextureCompressionConfig},
     vertex::Vertex,
 };
 
@@ -54,14 +52,11 @@ const WHITE_TEXTURE_REF: &str = "d8df1c3e-916b-4c48-8d89-4652c7c7db60";
 struct PipelineKey {
     shader: Option<AssetId<ShaderAsset>>,
     render_state: RenderState,
-    texture_binding: Option<(wgpu::TextureSampleType, SamplerBindingType)>,
+    texture_binding: TextureBinding,
 }
 
 impl PipelineKey {
-    fn from_material(
-        material: &Material,
-        texture_binding: Option<(wgpu::TextureSampleType, SamplerBindingType)>,
-    ) -> Self {
+    fn from_material(material: &Material, texture_binding: TextureBinding) -> Self {
         Self {
             shader: material.shader.as_ref().map(|shader| shader.id()),
             render_state: material.render_state,
@@ -86,7 +81,7 @@ struct MeshBufferCache {
 
 struct PreparedDrawCall {
     pipeline: wgpu::RenderPipeline,
-    texture_bind_group: Option<BindGroup>,
+    texture_bind_group: BindGroup,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     indices_count: u32,
@@ -195,7 +190,7 @@ pub struct RenderPipeline {
     egui_texture_free_reciver: std::sync::mpsc::Receiver<egui::TextureId>,
 
     // #1: purple fallback for errored materials.
-    purple_fallback: Option<(BindGroup, BindGroupLayout)>,
+    purple_fallback: GpuTexture,
     error_material_indices: HashSet<AssetId<Material>>,
     /// The unready assets already warned about, so a draw skipped for many
     /// frames is reported once rather than every frame. Entries are evicted by
@@ -286,7 +281,7 @@ impl RenderPipeline {
             });
 
         // #1: create purple fallback texture for errored materials.
-        let purple_fb = Self::create_purple_fallback(&device, &queue);
+        let purple_fb = GpuTexture::purple_fallback(&device, &queue);
 
         let egui_texture_free_channel = std::sync::mpsc::channel::<egui::TextureId>();
 
@@ -313,7 +308,7 @@ impl RenderPipeline {
             pipeline_cache: HashMap::new(),
             mesh_buffer_cache: HashMap::new(),
             global_vp_bind_group_layout,
-            purple_fallback: Some(purple_fb),
+            purple_fallback: purple_fb,
             error_material_indices: HashSet::new(),
             unready_assets: HashSet::new(),
             white_texture_fallback,
@@ -599,7 +594,7 @@ impl RenderPipeline {
         render_pass_node: &RenderPassNode,
         world: &World,
         error_material_indices: &mut HashSet<AssetId<Material>>,
-        purple_fallback: &Option<(BindGroup, BindGroupLayout)>,
+        purple_fallback: &GpuTexture,
         error_scopes: &mut Vec<(AssetId<Material>, wgpu::ErrorScopeGuard)>,
         unready_assets: &mut HashSet<UnreadyAsset>,
         white_texture_fallback: &Handle<Texture>,
@@ -773,23 +768,8 @@ impl RenderPipeline {
             };
 
             // --- Texture bind group ---
-            let texture_binding;
-            let texture_bind_group: Option<BindGroup>;
-            let texture_bind_group_layout: Option<&BindGroupLayout>;
-
-            if material_errored {
-                if let Some((bg, layout)) = purple_fallback.as_ref() {
-                    texture_binding = Some((
-                        wgpu::TextureSampleType::Float { filterable: false },
-                        SamplerBindingType::NonFiltering,
-                    ));
-                    texture_bind_group = Some(bg.clone());
-                    texture_bind_group_layout = Some(layout);
-                } else {
-                    texture_binding = None;
-                    texture_bind_group = None;
-                    texture_bind_group_layout = None;
-                }
+            let texture = if material_errored {
+                purple_fallback
             } else {
                 let Some(texture_asset) = textures.get(texture_handle) else {
                     let unready = if material.texture.is_none() {
@@ -800,16 +780,14 @@ impl RenderPipeline {
                     report_unready(unready_assets, world, unready);
                     continue;
                 };
-                texture_binding = Some((texture_asset.sample_type, texture_asset.sampler_type));
-                texture_bind_group = Some(texture_asset.bind_group().clone());
-                texture_bind_group_layout = Some(&texture_asset.layout);
+                texture_asset
             };
 
             // --- Pipeline ---
             // The key includes the published texture binding types. A modified
             // shader is evicted wholesale by `invalidate_caches`, so a surviving
             // entry is always current.
-            let pipeline_key = PipelineKey::from_material(material, texture_binding);
+            let pipeline_key = PipelineKey::from_material(material, texture.binding());
             let pipeline = match pipeline_cache.entry(pipeline_key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().pipeline.clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -820,7 +798,7 @@ impl RenderPipeline {
                     let pipeline = Self::create_pipeline(
                         device,
                         global_vp_bind_group_layout,
-                        texture_bind_group_layout,
+                        texture.layout(),
                         shader,
                         &depth_state,
                         &material.render_state,
@@ -869,7 +847,7 @@ impl RenderPipeline {
 
             prepared_draws.push(PreparedDrawCall {
                 pipeline,
-                texture_bind_group,
+                texture_bind_group: texture.bind_group().clone(),
                 vertex_buffer,
                 index_buffer,
                 indices_count: indices_num,
@@ -916,9 +894,7 @@ impl RenderPipeline {
             // Also issue any prepared regular draws (in case graph merging combined them).
             for p in &prepared_draws {
                 render_pass.set_pipeline(&p.pipeline);
-                if let Some(ref bg) = p.texture_bind_group {
-                    render_pass.set_bind_group(1, bg, &[]);
-                }
+                render_pass.set_bind_group(1, &p.texture_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, p.vertex_buffer.slice(..));
                 render_pass.set_index_buffer(p.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 render_pass.set_vertex_buffer(1, p.instancing_buffer.slice(..));
@@ -947,9 +923,7 @@ impl RenderPipeline {
 
             for p in &prepared_draws {
                 render_pass.set_pipeline(&p.pipeline);
-                if let Some(ref bg) = p.texture_bind_group {
-                    render_pass.set_bind_group(1, bg, &[]);
-                }
+                render_pass.set_bind_group(1, &p.texture_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, p.vertex_buffer.slice(..));
                 render_pass.set_index_buffer(p.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 render_pass.set_vertex_buffer(1, p.instancing_buffer.slice(..));
@@ -989,88 +963,6 @@ impl RenderPipeline {
             wgpu::TextureFormat::Rg11b10Ufloat => AttachmentFormat::RG11B10UFloat,
             _ => todo!("Not impl frame buffer format -> attachment format convert"),
         }
-    }
-
-    fn create_purple_fallback(device: &Device, queue: &Queue) -> (BindGroup, BindGroupLayout) {
-        let size = Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        };
-        let tex = device.create_texture(&TextureDescriptor {
-            label: Some("Purple Fallback"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let purple: [u8; 4] = [128, 0, 128, 255];
-        queue.write_texture(
-            TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &purple,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            size,
-        );
-        let view = tex.create_view(&TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("Purple Fallback Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Purple Fallback Layout"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        // Use filterable: false so this layout is compatible
-                        // with non-filterable formats like Rgba32Float.
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::NonFiltering),
-                    count: None,
-                },
-            ],
-        });
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Purple Fallback Bind Group"),
-            layout: &layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&view),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-        (bind_group, layout)
     }
 
     /// #1: Clear error state for a material, re-enabling its real texture.
@@ -1156,7 +1048,7 @@ impl RenderPipeline {
     fn create_pipeline(
         device: &Device,
         vp_bind_group_layout: &BindGroupLayout,
-        texture_bind_group_layout: Option<&BindGroupLayout>,
+        texture_bind_group_layout: &BindGroupLayout,
         shader: &ShaderAsset,
         depth_state: &Option<DepthStencilState>,
         render_state: &RenderState,
@@ -1165,7 +1057,7 @@ impl RenderPipeline {
     ) -> wgpu::RenderPipeline {
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Render Pipeline Layout"),
-            bind_group_layouts: &[Some(vp_bind_group_layout), texture_bind_group_layout],
+            bind_group_layouts: &[Some(vp_bind_group_layout), Some(texture_bind_group_layout)],
             immediate_size: 0,
         });
 

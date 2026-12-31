@@ -217,6 +217,19 @@ impl AssetHandleProvider {
     }
 }
 
+/// A strong reference bound to its target type. Only checked conversions can
+/// construct the payload, so a logical handle cannot be rewrapped as a view.
+pub struct TypedStrongHandle<A: AssetView> {
+    inner: Arc<StrongHandle>,
+    marker: PhantomData<fn() -> A>,
+}
+
+impl<A: AssetView> TypedStrongHandle<A> {
+    pub(crate) fn inner(&self) -> &Arc<StrongHandle> {
+        &self.inner
+    }
+}
+
 /// A reference to an [`Asset`] or one of its runtime representations.
 ///
 /// A [`Handle::Strong`] keeps its asset alive until every clone is dropped; a
@@ -224,7 +237,7 @@ impl AssetHandleProvider {
 /// asset is freed only once the last clone goes away.
 pub enum Handle<A: AssetView> {
     /// A live (or loading) asset, kept alive while this handle lives.
-    Strong(Arc<StrongHandle>),
+    Strong(TypedStrongHandle<A>),
     /// The weak form: a stable-across-runs identifier that neither keeps the
     /// asset alive nor guarantees it exists.
     Uuid(Uuid, PhantomData<fn() -> A>),
@@ -236,7 +249,7 @@ impl<A: AssetView> Handle<A> {
     pub fn id(&self) -> AssetId<A::Source> {
         match self {
             Handle::Strong(handle) => AssetId::Index {
-                index: handle.index,
+                index: handle.inner.index,
                 marker: PhantomData,
             },
             Handle::Uuid(uuid, _) => AssetId::Uuid { uuid: *uuid },
@@ -251,7 +264,7 @@ impl<A: AssetView> Handle<A> {
     #[inline]
     pub fn path(&self) -> Option<&AssetPath<'static>> {
         match self {
-            Handle::Strong(handle) => handle.source().path.as_ref(),
+            Handle::Strong(handle) => handle.inner.source().path.as_ref(),
             Handle::Uuid(..) => None,
         }
     }
@@ -278,7 +291,10 @@ impl<A: AssetView> Handle<A> {
 impl<A: AssetView> Clone for Handle<A> {
     fn clone(&self) -> Self {
         match self {
-            Handle::Strong(handle) => Handle::Strong(handle.clone()),
+            Handle::Strong(handle) => Handle::Strong(TypedStrongHandle {
+                inner: handle.inner.clone(),
+                marker: PhantomData,
+            }),
             Handle::Uuid(uuid, _) => Handle::Uuid(*uuid, PhantomData),
         }
     }
@@ -430,9 +446,9 @@ impl<A: AssetView> Debug for Handle<A> {
             Handle::Strong(handle) => write!(
                 f,
                 "StrongHandle<{name}>{{ index: {:?}, type_id: {:?}, path: {:?} }}",
-                handle.index,
-                handle.type_id,
-                handle.source().path
+                handle.inner.index,
+                handle.inner.type_id,
+                handle.inner.source().path
             ),
             Handle::Uuid(uuid, _) => write!(f, "UuidHandle<{name}>({uuid})"),
         }
@@ -529,24 +545,32 @@ pub enum UntypedHandle {
     /// A strong handle, keeping the asset alive while any clone lives.
     Strong(Arc<StrongHandle>),
     /// A UUID handle, which does not keep the asset alive.
-    Uuid {
-        /// The asset type this handle names.
-        type_id: TypeId,
-        /// Type of the logical asset, also for a runtime view.
-        source_type_id: TypeId,
-        /// The registered UUID.
-        uuid: Uuid,
-    },
+    Uuid(UntypedUuid),
+}
+
+/// A weak identity and its target/source pair. The pair is derived together
+/// when erasing a typed handle and cannot be edited separately.
+#[derive(Clone, Debug)]
+pub struct UntypedUuid {
+    type_id: TypeId,
+    source_type_id: TypeId,
+    uuid: Uuid,
 }
 
 impl UntypedHandle {
-    /// The default handle for an asset type, mirroring [`Handle::default`].
-    pub fn default_for_type(type_id: TypeId) -> Self {
-        Self::Uuid {
+    /// The default weak handle for an asset or a view.
+    pub fn default_for_type<V: AssetView>() -> Self {
+        Handle::<V>::default().untyped()
+    }
+
+    /// Only the erased file loader uses a dynamic asset type. Its targets
+    /// are always logical assets.
+    pub(crate) fn default_for_asset_type(type_id: TypeId) -> Self {
+        Self::Uuid(UntypedUuid {
             type_id,
             source_type_id: type_id,
             uuid: DEFAULT_UUID,
-        }
+        })
     }
 
     /// The [`UntypedAssetId`] this handle names.
@@ -557,13 +581,9 @@ impl UntypedHandle {
                 type_id: handle.source().type_id,
                 index: handle.index,
             },
-            UntypedHandle::Uuid {
-                source_type_id,
-                uuid,
-                ..
-            } => UntypedAssetId::Uuid {
-                type_id: *source_type_id,
-                uuid: *uuid,
+            UntypedHandle::Uuid(weak) => UntypedAssetId::Uuid {
+                type_id: weak.source_type_id,
+                uuid: weak.uuid,
             },
         }
     }
@@ -574,7 +594,7 @@ impl UntypedHandle {
     pub fn path(&self) -> Option<&AssetPath<'static>> {
         match self {
             UntypedHandle::Strong(handle) => handle.source().path.as_ref(),
-            UntypedHandle::Uuid { .. } => None,
+            UntypedHandle::Uuid(_) => None,
         }
     }
 
@@ -583,30 +603,8 @@ impl UntypedHandle {
     pub fn type_id(&self) -> TypeId {
         match self {
             UntypedHandle::Strong(handle) => handle.type_id,
-            UntypedHandle::Uuid { type_id, .. } => *type_id,
+            UntypedHandle::Uuid(weak) => weak.type_id,
         }
-    }
-
-    /// Converts to a typed [`Handle`] without checking the recorded type.
-    #[inline]
-    pub fn typed_unchecked<A: AssetView>(self) -> Handle<A> {
-        match self {
-            UntypedHandle::Strong(handle) => Handle::Strong(handle),
-            UntypedHandle::Uuid { uuid, .. } => Handle::Uuid(uuid, PhantomData),
-        }
-    }
-
-    /// Converts to a typed [`Handle`], checking the recorded type in debug
-    /// builds only.
-    #[inline]
-    pub fn typed_debug_checked<A: AssetView>(self) -> Handle<A> {
-        debug_assert_eq!(
-            self.type_id(),
-            TypeId::of::<A>(),
-            "the target Handle<{}>'s TypeId does not match the TypeId of this UntypedHandle",
-            core::any::type_name::<A>()
-        );
-        self.typed_unchecked()
     }
 
     /// Converts to a typed [`Handle`].
@@ -637,7 +635,7 @@ impl UntypedHandle {
     pub(crate) fn meta_transform(&self) -> Option<&MetaTransform> {
         match self {
             UntypedHandle::Strong(handle) => handle.meta_transform.as_ref(),
-            UntypedHandle::Uuid { .. } => None,
+            UntypedHandle::Uuid(_) => None,
         }
     }
 }
@@ -652,9 +650,7 @@ impl Debug for UntypedHandle {
                 handle.index,
                 handle.source().path
             ),
-            UntypedHandle::Uuid { type_id, uuid, .. } => {
-                write!(f, "UuidHandle{{ type_id: {type_id:?}, uuid: {uuid} }}")
-            }
+            UntypedHandle::Uuid(weak) => Debug::fmt(weak, f),
         }
     }
 }
@@ -727,12 +723,12 @@ impl<A: AssetView> PartialOrd<Handle<A>> for UntypedHandle {
 impl<A: AssetView> From<Handle<A>> for UntypedHandle {
     fn from(value: Handle<A>) -> Self {
         match value {
-            Handle::Strong(handle) => UntypedHandle::Strong(handle),
-            Handle::Uuid(uuid, _) => UntypedHandle::Uuid {
+            Handle::Strong(handle) => UntypedHandle::Strong(handle.inner),
+            Handle::Uuid(uuid, _) => UntypedHandle::Uuid(UntypedUuid {
                 type_id: TypeId::of::<A>(),
                 source_type_id: TypeId::of::<A::Source>(),
                 uuid,
-            },
+            }),
         }
     }
 }
@@ -754,8 +750,11 @@ impl<A: AssetView> TryFrom<UntypedHandle> for Handle<A> {
             return Err(UntypedAssetConversionError::TypeIdMismatch { expected, found });
         }
         Ok(match value {
-            UntypedHandle::Strong(handle) => Handle::Strong(handle),
-            UntypedHandle::Uuid { uuid, .. } => Handle::Uuid(uuid, PhantomData),
+            UntypedHandle::Strong(inner) => Handle::Strong(TypedStrongHandle {
+                inner,
+                marker: PhantomData,
+            }),
+            UntypedHandle::Uuid(weak) => Handle::Uuid(weak.uuid, PhantomData),
         })
     }
 }

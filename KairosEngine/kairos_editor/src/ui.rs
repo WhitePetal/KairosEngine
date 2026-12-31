@@ -691,12 +691,15 @@ impl Context {
                     ShaderInspector::save_shader(&mut engine.world, &path, handle, content);
                 }
                 Message::TextureInspectorApply(handle, edit) => {
-                    if let Some(inspector) = self.get_window_mut::<InspectorWindow>()
+                    if let Err(error) =
+                        TextureInspector::save_texture(&mut engine.world, &handle, &edit)
+                    {
+                        log::error!("Cannot apply texture settings: {error}");
+                    } else if let Some(inspector) = self.get_window_mut::<InspectorWindow>()
                         && let Some(texture) = inspector.get_inspector_mut::<TextureInspector>()
                     {
                         texture.apply();
                     }
-                    TextureInspector::save_texture(&mut engine.world, &handle, &edit);
                 }
                 Message::AudioInspectorTick => {
                     if let Some(inspector) = self.get_window_mut::<InspectorWindow>()

@@ -90,7 +90,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
     #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
     pub fn load<'a, A: Asset>(self, path: impl Into<AssetPath<'a>>) -> Handle<A> {
         self.load_internal(TypeId::of::<A>(), Some(type_name::<A>()), path.into())
-            .typed_debug_checked()
+            .typed()
     }
 
     /// Loads `path` as the runtime asset type `type_id`, returning its handle.
@@ -131,7 +131,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
                     Some(type_name::<LoadedUntypedAsset>()),
                     self.meta_transform,
                 )
-                .typed_debug_checked()
+                .typed()
         };
         record_dependency(self.load_context, handle.id().untyped());
         handle
@@ -229,7 +229,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
     ) -> UntypedHandle {
         let path = path.into_owned();
         if path.path() == Path::new("") {
-            return UntypedHandle::default_for_type(type_id);
+            return UntypedHandle::default_for_asset_type(type_id);
         }
         let handle = if self.load_context.should_load_dependencies {
             self.load_context.asset_server.load_with_meta_transform(

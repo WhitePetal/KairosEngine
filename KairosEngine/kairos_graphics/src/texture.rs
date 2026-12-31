@@ -18,8 +18,9 @@ pub mod sampler;
 mod gpu;
 mod serialize;
 mod views;
+pub(crate) use gpu::TextureBinding;
 pub use gpu::{GpuTexture, install_device};
-pub use views::TexturePixels;
+pub use views::{TextureDataError, TexturePixels};
 
 #[cfg(test)]
 mod test;
@@ -127,11 +128,24 @@ impl std::ops::Deref for Texture {
 
 impl Texture {
     /// Build a runtime texture from an already encoded mip chain.
-    pub fn from_pixels(settings: TextureSettings, data: Vec<PixelDatas>) -> Self {
-        Self {
+    pub fn from_pixels(
+        settings: TextureSettings,
+        data: Vec<PixelDatas>,
+    ) -> Result<Self, TextureDataError> {
+        let pixels = TexturePixels::try_new(&settings, data)?;
+        Ok(Self {
             settings,
-            source: PixelSource::Resident(TexturePixels::new(data)),
-        }
+            source: PixelSource::Resident(pixels),
+        })
+    }
+
+    /// Build a standalone preview using the same conversion as a loaded PNG.
+    pub fn from_image(
+        image: image::DynamicImage,
+        settings: &TextureSettings,
+    ) -> Result<Self, TextureDataError> {
+        let (resolved, data) = TextureSettings::convert_image(image, settings)?;
+        Self::from_pixels(resolved, data)
     }
 
     /// Direct access for a standalone texture created with [`Self::from_pixels`].
@@ -196,7 +210,7 @@ impl AssetLoader for TextureLoader {
                 settings.format,
             )?;
 
-            Ok(Texture::from_pixels(settings.clone(), data))
+            Ok(Texture::from_pixels(settings.clone(), data)?)
         }
     }
 
@@ -229,13 +243,13 @@ impl AssetLoader for TextureAssetLoader {
         async move {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await?;
-            let (resolved, data) = TextureSettings::convert_source(&bytes, settings)
+            let (resolved, pixels) = TextureSettings::decode_pixels(&bytes, settings)
                 .map_err(|error| KairosError::error(error.to_string()))?;
             Ok(Texture {
                 settings: resolved,
                 source: PixelSource::Png {
                     bytes: bytes.into(),
-                    initial: Some(TexturePixels::new(data)),
+                    initial: Some(pixels),
                 },
             })
         }
@@ -275,10 +289,10 @@ impl Process for TextureProcessor {
                     err: error.into(),
                 })?;
 
-            let (resolved, data) = TextureSettings::convert_source(&bytes, settings)
+            let (resolved, pixels) = TextureSettings::decode_pixels(&bytes, settings)
                 .map_err(|error| ProcessError::AssetTransformError(error.into()))?;
 
-            let encoded = TextureSettings::serialize_pixel_datas(&data);
+            let encoded = TextureSettings::serialize_pixel_datas(pixels.levels());
             writer
                 .write_all(&encoded)
                 .await

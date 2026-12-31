@@ -132,3 +132,66 @@ fn texture_processor_resizes_to_the_requested_dimensions() {
     assert_eq!((resolved.width, resolved.height), (2, 2));
     assert_eq!(data.len(), 1);
 }
+
+#[test]
+fn invalid_mip_chains_are_rejected_before_they_can_be_published() {
+    use super::{PixelDatas, TextureDataError, TextureSettings};
+    let settings = TextureSettings {
+        width: 1,
+        height: 1,
+        ..Default::default()
+    };
+    let build = |levels| Texture::from_pixels(settings.clone(), levels);
+    assert!(matches!(
+        build(vec![PixelDatas::U8(vec![1, 2, 3])]),
+        Err(TextureDataError::ByteCount {
+            level: 0,
+            expected: 4,
+            actual: 3
+        })
+    ));
+    assert!(matches!(
+        build(vec![PixelDatas::F32(vec![1.0])]),
+        Err(TextureDataError::PixelType { .. })
+    ));
+    assert!(matches!(
+        build(vec![]),
+        Err(TextureDataError::LevelCount { .. })
+    ));
+    assert!(matches!(
+        build(vec![PixelDatas::U8(vec![1; 4]); 2]),
+        Err(TextureDataError::LevelCount { .. })
+    ));
+    assert!(matches!(
+        Texture::from_pixels(TextureSettings::default(), vec![PixelDatas::U8(vec![0; 4])]),
+        Err(TextureDataError::Dimensions { .. })
+    ));
+    let two = TextureSettings {
+        width: 2,
+        height: 2,
+        ..settings
+    };
+    assert!(matches!(
+        Texture::from_pixels(
+            two,
+            vec![PixelDatas::U8(vec![0; 16]), PixelDatas::U8(vec![0; 5])]
+        ),
+        Err(TextureDataError::ByteCount { level: 1, .. })
+    ));
+}
+
+#[test]
+fn impossible_product_sizes_are_reported_without_overflow() {
+    for size in [0, u32::MAX] {
+        assert!(
+            super::TextureSettings::deserialize_pixel_datas(
+                &[0; 4],
+                size,
+                size,
+                32.0,
+                TextureFormat::Rgba8Unorm
+            )
+            .is_err()
+        );
+    }
+}

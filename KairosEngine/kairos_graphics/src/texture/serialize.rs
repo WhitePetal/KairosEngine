@@ -1,7 +1,7 @@
-use anyhow::{Error, Ok};
+use anyhow::Error;
 use half::f16;
 
-use crate::texture::{PixelDatas, TextureSettings, format};
+use crate::texture::{PixelDatas, TextureDataError, TexturePixels, TextureSettings, format};
 
 /// The decode/mip/encode algorithm shared by the texture processor.
 ///
@@ -19,7 +19,33 @@ impl TextureSettings {
         bytes: &[u8],
         settings: &TextureSettings,
     ) -> Result<(TextureSettings, Vec<PixelDatas>), Error> {
-        let image = image::load_from_memory(bytes)?;
+        Ok(Self::convert_image(
+            image::load_from_memory(bytes)?,
+            settings,
+        )?)
+    }
+
+    pub(super) fn decode_pixels(
+        bytes: &[u8],
+        settings: &Self,
+    ) -> anyhow::Result<(Self, TexturePixels)> {
+        let (resolved, data) = Self::convert_source(bytes, settings)?;
+        let pixels = TexturePixels::try_new(&resolved, data)?;
+        Ok((resolved, pixels))
+    }
+
+    pub(super) fn convert_image(
+        image: image::DynamicImage,
+        settings: &Self,
+    ) -> Result<(Self, Vec<PixelDatas>), TextureDataError> {
+        // An editor placeholder can have a requested output size even when
+        // the original image is unavailable. Never resize an empty input.
+        if image.width() == 0 || image.height() == 0 {
+            return Err(TextureDataError::Dimensions {
+                width: image.width(),
+                height: image.height(),
+            });
+        }
         let width = if settings.width == 0 {
             image.width()
         } else {
@@ -31,7 +57,13 @@ impl TextureSettings {
             settings.height
         };
 
-        let data = if is_hdr_source(&image) {
+        // Validate before allocating the RGBA intermediate or shifting mip sizes.
+        let hdr = is_hdr_source(&image);
+        let stride = if hdr { 16 } else { 4 };
+        if u64::from(width) * u64::from(height) > isize::MAX as u64 / stride {
+            return Err(TextureDataError::Dimensions { width, height });
+        }
+        let data = if hdr {
             encode_f16_chain(
                 image,
                 width,
@@ -85,12 +117,15 @@ impl TextureSettings {
         format: format::TextureFormat,
     ) -> Result<Vec<PixelDatas>, Error> {
         let mip_count = format.stored_mip_count(width, height, lod_max_clamp);
+        if mip_count == 0 {
+            return Err(TextureDataError::Dimensions { width, height }.into());
+        }
 
         let mut pos = 0;
         let mut levels = Vec::with_capacity(mip_count);
         for level_idx in 0..mip_count {
             let expected_len = format.mip_level_byte_count(width, height, level_idx as u32);
-            if pos + expected_len > bytes.len() {
+            if expected_len > bytes.len() - pos {
                 return Err(Error::msg(format!(
                     "texture product: mip level {level_idx} truncated (need {expected_len} bytes, have {})",
                     bytes.len() - pos
@@ -133,7 +168,7 @@ fn end_level(
     let Some(mipmap) = mipmap else {
         return 0;
     };
-    let max_possible = (width.max(height) as f32).log2().floor() as u32;
+    let max_possible = width.max(height).ilog2();
     (mipmap.lod_max_clamp.floor() as u32).min(max_possible)
 }
 

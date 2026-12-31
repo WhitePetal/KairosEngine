@@ -52,42 +52,34 @@ pub async fn load_texture_edit(source_path: PathBuf) -> TextureEdit {
     let settings = read_settings(&source_path).await;
     let source_bytes = async_fs::read(&source_path).await.ok();
 
-    let (original_width, original_height, original_rgba) = match source_bytes
+    let image = source_bytes
         .as_deref()
-        .and_then(|bytes| image::load_from_memory(bytes).ok())
-    {
-        Some(image) => (
-            image.width(),
-            image.height(),
-            image.clone().into_rgba8().into_vec(),
-        ),
+        .and_then(|bytes| image::load_from_memory(bytes).ok());
+    let (original_width, original_height, original_rgba, texture) = match image {
+        Some(image) => {
+            let rgba = image.to_rgba8();
+            let texture = Texture::from_image(image, &settings).unwrap_or_else(|error| {
+                log::warn!(
+                    "TextureEdit: failed to convert '{}': {error}",
+                    source_path.display()
+                );
+                placeholder()
+            });
+            (rgba.width(), rgba.height(), rgba.into_raw(), texture)
+        }
         None => {
             log::warn!(
                 "TextureEdit: failed to read or decode source image '{}'",
                 source_path.display()
             );
-            (0, 0, Vec::new())
+            (0, 0, Vec::new(), placeholder())
         }
-    };
-
-    let (resolved, data) = match source_bytes.as_deref() {
-        Some(bytes) => match TextureSettings::convert_source(bytes, &settings) {
-            Ok(converted) => converted,
-            Err(error) => {
-                log::warn!(
-                    "TextureEdit: failed to convert '{}': {error}",
-                    source_path.display()
-                );
-                (settings.clone(), placeholder())
-            }
-        },
-        None => (settings.clone(), placeholder()),
     };
 
     TextureEdit {
         source_path,
         settings,
-        texture: Texture::from_pixels(resolved, data),
+        texture,
         original_width,
         original_height,
         original_rgba,
@@ -136,8 +128,16 @@ async fn read_settings(source_path: &Path) -> TextureSettings {
 }
 
 /// A 1x1 white placeholder for when the source cannot be read.
-fn placeholder() -> Vec<PixelDatas> {
-    vec![PixelDatas::U8(vec![255; 4])]
+fn placeholder() -> Texture {
+    Texture::from_pixels(
+        TextureSettings {
+            width: 1,
+            height: 1,
+            ..Default::default()
+        },
+        vec![PixelDatas::U8(vec![255; 4])],
+    )
+    .expect("one hard-coded RGBA8 texel")
 }
 
 #[cfg(test)]

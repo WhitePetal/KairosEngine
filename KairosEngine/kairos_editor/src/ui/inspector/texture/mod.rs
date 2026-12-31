@@ -193,112 +193,27 @@ impl TextureInspector {
         world: &mut kairos_ecs::world::World,
         handle: &Handle<TextureEdit>,
         edit: &Arc<Mutex<Option<TextureEdit>>>,
-    ) {
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut guard = edit.lock();
-        let Some(mut edit) = guard.deref_mut().take() else {
-            return;
+        let Some(draft) = guard.as_ref() else {
+            return Err("texture draft is unavailable".into());
         };
-
-        let (new_w, new_h) = (edit.settings.width, edit.settings.height);
-        let (orig_w, orig_h) = (edit.original_width, edit.original_height);
-        let original_rgba = edit.original_rgba.clone();
-
-        // 1. Resize from cached original RGBA
-        let rgba_data = if new_w == orig_w && new_h == orig_h {
-            original_rgba.clone()
-        } else {
-            match image::RgbaImage::from_raw(orig_w, orig_h, original_rgba.clone()) {
-                Some(source_image) => {
-                    let filtered = image::imageops::resize(
-                        &source_image,
-                        new_w,
-                        new_h,
-                        image::imageops::FilterType::Lanczos3,
-                    );
-                    filtered.into_vec()
-                }
-                None => {
-                    log::error!(
-                        "Failed to reconstruct source image from cached data, source_path: {:?}",
-                        edit.source_path
-                    );
-                    Vec::new()
-                }
-            }
-        };
-
-        // 2. Encode base level + generate cascading mip-chain.
-        let mip_data: Vec<kairos_engine::graphics::texture::PixelDatas> = if let Some(ref mip) =
-            edit.settings.sampler.mipmap
-        {
-            let max_possible = (new_w.max(new_h) as f32).log2().floor() as u32;
-            let end_level = (mip.lod_max_clamp.floor() as u32).min(max_possible);
-            let total_levels = end_level + 1;
-            let (block_w, block_h) = edit.settings.format.block_dimensions();
-            let mut levels = Vec::with_capacity(total_levels as usize);
-            let mut current_w = new_w;
-            let mut current_h = new_h;
-            let mut current_rgba = rgba_data;
-
-            for _ in 0..total_levels {
-                if current_w < block_w || current_h < block_h {
-                    break;
-                }
-                let pixels = kairos_engine::graphics::texture::PixelDatas::U8(current_rgba.clone());
-                let encoded = kairos_engine::graphics::texture::format::encode(
-                    &pixels,
-                    current_w,
-                    current_h,
-                    edit.settings.format,
-                );
-                levels.push(encoded);
-                let (pw, ph) = (current_w, current_h);
-                current_w = (current_w / 2).max(1);
-                current_h = (current_h / 2).max(1);
-                if let Some(source) = image::RgbaImage::from_raw(pw, ph, current_rgba) {
-                    current_rgba = image::imageops::resize(
-                        &source,
-                        current_w,
-                        current_h,
-                        image::imageops::FilterType::Lanczos3,
-                    )
-                    .into_vec();
-                } else {
-                    break;
-                }
-            }
-            levels
-        } else {
-            let pixels = kairos_engine::graphics::texture::PixelDatas::U8(rgba_data);
-            let encoded = kairos_engine::graphics::texture::format::encode(
-                &pixels,
-                new_w,
-                new_h,
-                edit.settings.format,
-            );
-            vec![encoded]
-        };
-
-        // 3. Persist the processor settings to the source's `.meta` rather than
-        //    the product: the processor — the only writer of the product —
-        //    regenerates the processed bytes from them.
-        if let Err(err) = write_settings_meta(&edit.source_path, &edit.settings) {
-            log::error!(
-                "Failed to write texture `.meta`, error: {}, source_path: {:?}",
-                err,
-                edit.source_path
-            );
-            return;
-        }
-
-        // 4. Update the edit and store it back for the inspector to poll.
-        edit.texture = Texture::from_pixels(edit.settings.clone(), mip_data);
-        if let Some(mut stored) = world
-            .resource_mut::<Assets<TextureEdit>>()
-            .get_mut(handle.id())
-        {
-            *stored = edit;
-        }
+        let image = image::RgbaImage::from_raw(
+            draft.original_width,
+            draft.original_height,
+            draft.original_rgba.clone(),
+        )
+        .ok_or("invalid texture source pixels")?;
+        // Validate the whole replacement before writing settings or consuming
+        // the draft. The original dimensions resolve zero-sized settings.
+        let texture = Texture::from_image(image.into(), &draft.settings)?;
+        let mut edits = world.resource_mut::<Assets<TextureEdit>>();
+        let mut stored = edits.get_mut(handle).ok_or("texture edit was removed")?;
+        write_settings_meta(&draft.source_path, &draft.settings)?;
+        let mut accepted = guard.take().expect("the draft is locked throughout Apply");
+        accepted.texture = texture;
+        *stored = accepted;
+        Ok(())
     }
 }
 
@@ -812,6 +727,25 @@ mod test {
                 border_color: None,
             },
         }
+    }
+
+    #[test]
+    fn failed_conversion_preserves_the_draft_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.png");
+        let mut edit = pollster::block_on(load_texture_edit(path.clone()));
+        assert_eq!((edit.texture.width, edit.texture.height), (1, 1));
+        edit.settings.width = 4;
+        edit.settings.height = 4;
+        let mut world = World::new();
+        world.init_resource::<Assets<TextureEdit>>();
+        let handle = world
+            .resource_mut::<Assets<TextureEdit>>()
+            .add(edit.clone());
+        let draft = std::sync::Arc::new(parking_lot::Mutex::new(Some(edit)));
+        assert!(super::TextureInspector::save_texture(&mut world, &handle, &draft).is_err());
+        assert!(draft.lock().is_some());
+        assert!(!kairos_engine::asset::io::get_meta_path(&path).exists());
     }
 
     /// `add_async` lands the edit in `Assets<TextureEdit>`, where the inspector

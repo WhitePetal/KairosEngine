@@ -536,24 +536,25 @@ impl AssetServer {
     ) -> UntypedHandle {
         let path = path.into().into_owned();
         if path.path() == Path::new("") {
-            return UntypedHandle::default_for_type(type_id);
+            return UntypedHandle::default_for_asset_type(type_id);
         }
         if path.is_unapproved()
             && !unapproved_allowed(self.data.unapproved_path_mode, override_unapproved)
         {
-            return UntypedHandle::default_for_type(type_id);
+            return UntypedHandle::default_for_asset_type(type_id);
         }
 
         let mut infos = self.write_infos();
+        let request = LoadRequestId::next();
         let (handle, should_load) = infos.get_or_create_path_handle_erased(
             path.clone(),
             type_id,
             type_name,
-            HandleLoadingMode::Request,
+            HandleLoadingMode::Request(request),
             meta_transform,
         );
         if should_load {
-            self.spawn_load_task(handle.clone(), path, infos, guard);
+            self.spawn_load_task(handle.clone(), path, request, infos, guard);
         }
         handle
     }
@@ -570,11 +571,10 @@ impl AssetServer {
         &self,
         handle: UntypedHandle,
         path: AssetPath<'static>,
+        request: LoadRequestId,
         mut infos: RwLockWriteGuard<'_, AssetInfos>,
         guard: G,
     ) {
-        let request = LoadRequestId::next();
-        infos.record_request(handle.id(), request);
         let owned_handle = handle.clone();
         let server = self.clone();
         let task = io_task_pool().spawn(async move {
@@ -632,13 +632,13 @@ impl AssetServer {
             (*meta_transform)(&mut *meta);
         }
 
-        // The id the load reports against, plus the handle to return when the
-        // caller did not supply one (the untyped case).
-        let (asset_id, fetched_handle) = if let Some(input_handle) = input_handle {
-            let asset_id = input_handle.id();
-            // A handle of the wrong type for this path is a configuration error; a
-            // labeled handle is exempt because a label may name a different type.
-            if path.label().is_none() && asset_id.type_id() != loader.asset_type_id() {
+        // The job releases its input handle before awaiting the loader. An
+        // untyped root must instead keep its newly resolved handle for return.
+        let requested = input_handle.map(|handle| handle.id());
+        let target = if let Some(name) = path.label_cow() {
+            LoadTarget::Label { name, requested }
+        } else if let Some(asset_id) = requested {
+            if asset_id.type_id() != loader.asset_type_id() {
                 let error = AssetLoadError::RequestedHandleTypeMismatch {
                     path: path.clone(),
                     requested: asset_id.type_id(),
@@ -647,56 +647,27 @@ impl AssetServer {
                 };
                 return self.fail_load(request, Some(asset_id), &path, error);
             }
-            // Drop our own handle reference now that the load is underway.
-            drop(input_handle);
-            (Some(asset_id), None)
-        } else if path.label().is_none() {
+            LoadTarget::ReservedRoot(asset_id)
+        } else {
             // The loader's asset type is the only thing that can name the handle.
             let (handle, should_load) = self.write_infos().get_or_create_path_handle_erased(
                 path.clone(),
                 loader.asset_type_id(),
                 Some(loader.asset_type_name()),
-                HandleLoadingMode::Request,
+                if force {
+                    HandleLoadingMode::Reload(request)
+                } else {
+                    HandleLoadingMode::Request(request)
+                },
                 None,
             );
-            if !should_load && !force {
+            if !should_load {
                 return Ok(Some(handle));
             }
-            (Some(handle.id()), Some(handle))
-        } else {
-            // A labeled path's sub-asset type is unknown until the load resolves
-            // it, so there is no handle to create (or reuse) up front.
-            (None, None)
+            LoadTarget::ResolvedRoot(handle)
         };
 
-        // A labeled load also needs the base asset's handle kept alive until the
-        // load finishes, or `process_asset_load` would discard the result.
-        let (base_asset_id, _base_handle, base_path) = if path.label().is_some() {
-            let base_path = path.without_label().into_owned();
-            let base_handle = self
-                .write_infos()
-                .get_or_create_path_handle_erased(
-                    base_path.clone(),
-                    loader.asset_type_id(),
-                    Some(loader.asset_type_name()),
-                    HandleLoadingMode::Force,
-                    None,
-                )
-                .0;
-            (base_handle.id(), Some(base_handle), base_path)
-        } else {
-            (
-                asset_id.expect("a non-labeled path always resolves a handle"),
-                None,
-                path.clone(),
-            )
-        };
-
-        // Untyped and labeled calls can only identify their root after
-        // resolving the loader. Never move a newer request backwards.
-        if fetched_handle.is_some() || path.label().is_some() {
-            self.write_infos().record_request(base_asset_id, request);
-        }
+        let base_path = path.without_label();
         let loaded_asset = match self
             .load_with_settings_loader_and_reader(
                 &base_path,
@@ -709,34 +680,19 @@ impl AssetServer {
             .await
         {
             Ok(loaded_asset) => loaded_asset,
-            Err(error) => return self.fail_load(request, asset_id, &path, error),
+            Err(error) => return self.fail_load(request, target.failure_id(), &path, error),
         };
 
-        let final_handle = if let Some(label) = path.label_cow() {
-            match loaded_asset.label_to_asset_index.get(&label) {
-                Some(index) => {
-                    let labeled = &loaded_asset.labeled_assets[*index];
-                    // If we know the requested type then check it matches the
-                    // labeled asset; an untyped load has no type to check.
-                    if let Some(asset_id) = asset_id
-                        && labeled.handle.type_id() != asset_id.type_id()
-                    {
-                        let error = AssetLoadError::RequestedHandleTypeMismatch {
-                            path: path.clone(),
-                            requested: asset_id.type_id(),
-                            actual_asset_name: labeled.asset.asset_type_name(),
-                            loader_name: loader.type_name(),
-                        };
-                        return self.fail_load(request, Some(asset_id), &path, error);
-                    }
-                    Some(labeled.handle.clone())
-                }
-                None => {
-                    let mut all_labels: Vec<String> = loaded_asset
-                        .label_to_asset_index
-                        .keys()
-                        .map(|label| label.to_string())
-                        .collect();
+        let (id, fetched_handle) = match target {
+            LoadTarget::ReservedRoot(id) => (id, None),
+            LoadTarget::ResolvedRoot(handle) => (handle.id(), Some(handle)),
+            LoadTarget::Label {
+                name: label,
+                requested: asset_id,
+            } => {
+                let Some(&index) = loaded_asset.label_to_asset_index.get(&label) else {
+                    let mut all_labels: Vec<_> =
+                        loaded_asset.iter_labels().map(str::to_owned).collect();
                     all_labels.sort_unstable();
                     let error = AssetLoadError::MissingLabel {
                         base_path: path.without_label().into_owned(),
@@ -744,18 +700,39 @@ impl AssetServer {
                         all_labels,
                     };
                     return self.fail_load(request, asset_id, &path, error);
+                };
+                let labeled = &loaded_asset.labeled_assets[index];
+                if let Some(id) = asset_id
+                    && labeled.handle.type_id() != id.type_id()
+                {
+                    let error = AssetLoadError::RequestedHandleTypeMismatch {
+                        path: path.clone(),
+                        requested: id.type_id(),
+                        actual_asset_name: labeled.asset.asset_type_name(),
+                        loader_name: loader.type_name(),
+                    };
+                    return self.fail_load(request, Some(id), &path, error);
                 }
+                let handle = labeled.handle.clone();
+                // A requested label can itself depend on other labels in the
+                // file. Each output is ordered by its own id on delivery.
+                for labeled in loaded_asset.labeled_assets {
+                    self.send_asset_event(InternalAssetEvent::Loaded {
+                        request,
+                        id: labeled.handle.id(),
+                        loaded_asset: labeled.asset,
+                    });
+                }
+                return Ok(Some(handle));
             }
-        } else {
-            fetched_handle
         };
 
         self.send_asset_event(InternalAssetEvent::Loaded {
             request,
-            id: base_asset_id,
+            id,
             loaded_asset,
         });
-        Ok(final_handle)
+        Ok(fetched_handle)
     }
 
     /// Reports a failure for `asset_id` (when the load resolved one) over the
@@ -920,11 +897,9 @@ impl AssetServer {
         let (request, handles, labeled_only) = {
             let mut infos = self.write_infos();
             let request = LoadRequestId::next();
-            let handles = infos.get_handles_untyped(&path);
-            for handle in &handles {
-                infos.record_request(handle.id(), request);
-            }
+            let mut handles = infos.get_handles_untyped(&path);
             let labeled_only = handles.is_empty() && infos.should_reload(&path);
+            handles.retain(|handle| infos.begin_reload(handle.id(), request));
             (request, handles, labeled_only)
         };
         if handles.is_empty() && !labeled_only {
@@ -990,20 +965,20 @@ impl AssetServer {
         });
 
         let mut infos = self.write_infos();
+        let request = LoadRequestId::next();
         let (handle, should_load) = infos.get_or_create_path_handle_erased(
             path.clone().with_source(untyped_source),
             TypeId::of::<LoadedUntypedAsset>(),
             Some(type_name::<LoadedUntypedAsset>()),
-            HandleLoadingMode::Request,
+            HandleLoadingMode::Request(request),
             meta_transform,
         );
         if !should_load {
-            return handle.typed_debug_checked();
+            return handle.typed();
         }
 
         let untyped_asset_id = handle.id();
-        let request = LoadRequestId::next();
-        infos.record_request(untyped_asset_id, request);
+
         let server = self.clone();
         let task = io_task_pool().spawn(async move {
             let path_clone = path.clone();
@@ -1032,7 +1007,7 @@ impl AssetServer {
         });
         infos.pending_tasks.insert(untyped_asset_id, task);
 
-        handle.typed_debug_checked()
+        handle.typed()
     }
 
     /// Queues a new asset to be tracked by the server and returns a handle to
@@ -1048,7 +1023,7 @@ impl AssetServer {
     /// Queues an already-[`LoadedAsset`] and returns its handle.
     pub(crate) fn load_asset<A: Asset>(&self, asset: impl Into<LoadedAsset<A>>) -> Handle<A> {
         let erased: crate::loader::ErasedLoadedAsset = asset.into().into();
-        self.load_asset_untyped(None, erased).typed_debug_checked()
+        self.load_asset_untyped(None, erased).typed()
     }
 
     /// The type-erased counterpart of [`AssetServer::load_asset`].
@@ -1058,24 +1033,26 @@ impl AssetServer {
         asset: impl Into<crate::loader::ErasedLoadedAsset>,
     ) -> UntypedHandle {
         let loaded_asset = asset.into();
+        let mut infos = self.write_infos();
         let request = LoadRequestId::next();
         let handle = if let Some(path) = path {
-            self.write_infos()
+            infos
                 .get_or_create_path_handle_erased(
                     path,
                     loaded_asset.asset_type_id(),
                     Some(loaded_asset.asset_type_name()),
-                    HandleLoadingMode::NotLoading,
+                    HandleLoadingMode::Reload(request),
                     None,
                 )
                 .0
         } else {
-            self.write_infos().create_loading_handle_untyped(
+            infos.create_loading_handle_untyped(
                 loaded_asset.asset_type_id(),
                 loaded_asset.asset_type_name(),
+                request,
             )
         };
-        self.write_infos().record_request(handle.id(), request);
+        drop(infos);
         self.send_asset_event(InternalAssetEvent::Loaded {
             request,
             id: handle.id(),
@@ -1098,11 +1075,10 @@ impl AssetServer {
         future: impl Future<Output = Result<A, E>> + Send + 'static,
     ) -> Handle<A> {
         let mut infos = self.write_infos();
-        let handle = infos.create_loading_handle_untyped(TypeId::of::<A>(), type_name::<A>());
-        let id = handle.id();
-
         let request = LoadRequestId::next();
-        infos.record_request(id, request);
+        let handle =
+            infos.create_loading_handle_untyped(TypeId::of::<A>(), type_name::<A>(), request);
+        let id = handle.id();
         let sender = self.data.internal_event_sender.clone();
         let task = io_task_pool().spawn(async move {
             match future.await {
@@ -1131,7 +1107,7 @@ impl AssetServer {
         });
         infos.pending_tasks.insert(id, task);
 
-        handle.typed_debug_checked()
+        handle.typed()
     }
 
     /// Loads every asset under `path` recursively.
@@ -1148,24 +1124,30 @@ impl AssetServer {
     #[must_use = "not using the returned strong handle may result in the unexpected release of the assets"]
     pub fn load_folder<'a>(&self, path: impl Into<AssetPath<'a>>) -> Handle<LoadedFolder> {
         let path = path.into().into_owned();
+        let request = LoadRequestId::next();
         let (handle, should_load) = self.write_infos().get_or_create_path_handle_erased(
             path.clone(),
             TypeId::of::<LoadedFolder>(),
             Some(type_name::<LoadedFolder>()),
-            HandleLoadingMode::Request,
+            HandleLoadingMode::Request(request),
             None,
         );
         if should_load {
-            self.load_folder_internal(handle.id(), path);
+            self.load_folder_internal(handle.id(), path, request);
         }
-        handle.typed_debug_checked()
+        handle.typed()
     }
 
     /// Spawns the task that walks a folder and collects its assets' handles.
     ///
     /// Kept separate from [`AssetServer::load_folder`] so the hot-reload track
     /// can re-run a folder walk for a handle that already exists.
-    pub(crate) fn load_folder_internal(&self, id: UntypedAssetId, path: AssetPath<'static>) {
+    fn load_folder_internal(
+        &self,
+        id: UntypedAssetId,
+        path: AssetPath<'static>,
+        request: LoadRequestId,
+    ) {
         /// Walks `path` in `reader`, pushing one handle per discovered asset.
         async fn load_folder<'a>(
             source: AssetSourceId<'static>,
@@ -1209,8 +1191,6 @@ impl AssetServer {
         }
 
         let server = self.clone();
-        let request = LoadRequestId::next();
-        self.write_infos().record_request(id, request);
         io_task_pool()
             .spawn(async move {
                 let result = async {
@@ -1494,7 +1474,7 @@ impl AssetServer {
     /// An active handle for `path`, if the asset has started loading or is alive.
     pub fn get_handle<'a, A: Asset>(&self, path: impl Into<AssetPath<'a>>) -> Option<Handle<A>> {
         self.get_path_and_type_id_handle(&path.into(), TypeId::of::<A>())
-            .map(UntypedHandle::typed_debug_checked)
+            .map(UntypedHandle::typed)
     }
 
     /// An active untyped handle for `path`, if any asset at that path has
@@ -1513,7 +1493,7 @@ impl AssetServer {
     /// An active handle for `id`, if the server manages that asset.
     pub fn get_id_handle<A: Asset>(&self, id: AssetId<A>) -> Option<Handle<A>> {
         self.get_id_handle_untyped(id.untyped())
-            .map(UntypedHandle::typed_debug_checked)
+            .map(UntypedHandle::typed)
     }
 
     /// The type-erased counterpart of [`AssetServer::get_id_handle`].
@@ -1730,7 +1710,7 @@ impl<'a> LoadBuilder<'a> {
     #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
     pub fn load<'b, A: Asset>(self, asset_path: impl Into<AssetPath<'b>>) -> Handle<A> {
         self.load_typed_internal(TypeId::of::<A>(), Some(type_name::<A>()), asset_path.into())
-            .typed_debug_checked()
+            .typed()
     }
 
     /// Same as [`load`](Self::load), but the asset type is given at runtime as a
@@ -1850,6 +1830,9 @@ impl<'a> LoadBuilder<'a> {
 /// folder walk).
 pub fn handle_internal_asset_events(world: &mut World) {
     world.resource_scope(|world, server: Mut<AssetServer>| {
+        // Readiness is a consequence of the accepted graph, not an async
+        // result. Coalesce candidates locally until every queued change lands.
+        let mut ready = kairos_collections::FixedHashSet::default();
         for event in server.data.internal_event_receiver.try_iter() {
             match event {
                 InternalAssetEvent::Loaded {
@@ -1862,24 +1845,8 @@ pub fn handle_internal_asset_events(world: &mut World) {
                         id,
                         loaded_asset,
                         world,
-                        &server.data.internal_event_sender,
+                        &mut ready,
                     );
-                }
-                InternalAssetEvent::LoadedWithDependencies { id } => {
-                    let sender = server
-                        .read_infos()
-                        .dependency_loaded_event_sender
-                        .get(&id.type_id())
-                        .copied();
-                    if let Some(sender) = sender {
-                        sender(world, id);
-                    }
-                    // Wake everyone parked on this asset now that it (and its
-                    // dependency tree) is ready.
-                    let mut infos = server.write_infos();
-                    if let Some(info) = infos.get_mut(id) {
-                        info.wake_waiting_tasks();
-                    }
                 }
                 InternalAssetEvent::Failed {
                     request,
@@ -1887,12 +1854,11 @@ pub fn handle_internal_asset_events(world: &mut World) {
                     path,
                     error,
                 } => {
+                    if !server
+                        .write_infos()
+                        .process_asset_fail(request, id, error.clone())
                     {
-                        let mut infos = server.write_infos();
-                        if !infos.record_request(id, request) {
-                            continue;
-                        }
-                        infos.process_asset_fail(id, error.clone());
+                        continue;
                     }
 
                     // The untyped failure is emitted for every failure, whatever
@@ -1912,6 +1878,21 @@ pub fn handle_internal_asset_events(world: &mut World) {
                     if let Some(sender) = sender {
                         sender(world, id, path, error);
                     }
+                }
+            }
+        }
+
+        if !ready.is_empty() {
+            let mut infos = server.write_infos();
+            for id in ready {
+                if !infos.is_loaded_with_dependencies(id) {
+                    continue;
+                }
+                if let Some(sender) = infos.dependency_loaded_event_sender.get(&id.type_id()) {
+                    sender(world, id);
+                }
+                if let Some(info) = infos.get_mut(id) {
+                    info.wake_waiting_tasks();
                 }
             }
         }
@@ -1949,7 +1930,10 @@ pub fn handle_internal_asset_events(world: &mut World) {
 
             // Lock is released above so the spawned reload tasks do not block on it.
             for (handle, path) in folders_to_reload {
-                server.load_folder_internal(handle.id(), path);
+                let request = LoadRequestId::next();
+                if server.write_infos().begin_reload(handle.id(), request) {
+                    server.load_folder_internal(handle.id(), path, request);
+                }
             }
             // `paths_to_reload` is a set, so a path touched several times in one
             // batch is reloaded once.
@@ -2069,6 +2053,27 @@ fn unapproved_allowed(mode: UnapprovedPathMode, override_unapproved: bool) -> bo
     )
 }
 
+/// The file being read and the result being requested have distinct identities.
+/// A label lookup never takes ownership of a root request.
+enum LoadTarget {
+    ReservedRoot(UntypedAssetId),
+    ResolvedRoot(UntypedHandle),
+    Label {
+        name: CowArc<'static, str>,
+        requested: Option<UntypedAssetId>,
+    },
+}
+
+impl LoadTarget {
+    fn failure_id(&self) -> Option<UntypedAssetId> {
+        match self {
+            Self::ReservedRoot(id) => Some(*id),
+            Self::ResolvedRoot(handle) => Some(handle.id()),
+            Self::Label { requested, .. } => *requested,
+        }
+    }
+}
+
 /// Orders requests at dispatch, before even the first read of a sidecar.
 /// One load can also produce labeled assets whose ids are only known later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2090,11 +2095,6 @@ pub(crate) enum InternalAssetEvent {
         id: UntypedAssetId,
         /// The loaded value, its dependencies, and its labeled assets.
         loaded_asset: crate::loader::ErasedLoadedAsset,
-    },
-    /// An asset and everything it depends on finished loading.
-    LoadedWithDependencies {
-        /// The id of the fully loaded asset.
-        id: UntypedAssetId,
     },
     /// A load failed.
     Failed {

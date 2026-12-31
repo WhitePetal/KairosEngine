@@ -164,6 +164,17 @@ pub enum PixelDatas {
 }
 
 impl PixelDatas {
+    pub fn raw_pixel_type(&self) -> RawPixelType {
+        match self {
+            Self::U8(_) => RawPixelType::U8,
+            Self::S8(_) => RawPixelType::S8,
+            Self::U16(_) => RawPixelType::U16,
+            Self::S16(_) => RawPixelType::S16,
+            Self::F16(_) => RawPixelType::F16,
+            Self::F32(_) => RawPixelType::F32,
+        }
+    }
+
     /// View the inner storage as raw bytes (`&[u8]`), regardless of variant.
     /// Pure — never panics.
     pub fn as_bytes(&self) -> &[u8] {
@@ -1829,7 +1840,10 @@ impl TextureFormat {
     /// the block size are omitted from the binary, even if `lod_max_clamp`
     /// suggests a higher count.
     pub fn stored_mip_count(&self, width: u32, height: u32, lod_max_clamp: f32) -> usize {
-        let max_possible = (width.max(height) as f32).log2().floor() as u32;
+        if width == 0 || height == 0 {
+            return 0;
+        }
+        let max_possible = width.max(height).ilog2();
         let end_level = (lod_max_clamp.floor() as u32).min(max_possible);
         let (bw, bh) = self.block_dimensions();
         let mut count = 0;
@@ -1851,13 +1865,15 @@ impl TextureFormat {
     ///
     /// For uncompressed formats: `ceil(w)·ceil(h)·bytes_per_pixel`
     /// For block-compressed formats: `num_blocks·block_bytes`
+    /// Saturates at `usize::MAX` for impossible allocations, which is
+    /// larger than any valid byte slice.
     pub fn mip_level_byte_count(&self, width: u32, height: u32, level: u32) -> usize {
-        let w = (width >> level).max(1);
-        let h = (height >> level).max(1);
+        let w = width.checked_shr(level).unwrap_or(0).max(1);
+        let h = height.checked_shr(level).unwrap_or(0).max(1);
         let (bw, bh) = self.block_dimensions();
-        let blocks_x = (w + bw - 1) / bw;
-        let blocks_y = (h + bh - 1) / bh;
-        (blocks_x * blocks_y * self.block_byte_size()) as usize
+        (w.div_ceil(bw) as usize)
+            .saturating_mul(h.div_ceil(bh) as usize)
+            .saturating_mul(self.block_byte_size() as usize)
     }
 
     /// Map each format variant to its raw pixel storage type.

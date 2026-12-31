@@ -488,8 +488,15 @@ impl AssetWorldExt for World {
             "register the source before its views"
         );
         self.init_resource::<AssetViews<V>>();
-        let stage = self.resource::<AssetStages>().tracking;
-        self.resource_mut::<Schedules>().entry(stage).add_systems(
+        let stages = *self.resource::<AssetStages>();
+        let mut schedules = self.resource_mut::<Schedules>();
+        schedules.entry(stages.event).add_systems(
+            AssetViews::<V>::retire_removed
+                .in_set(AssetEventSystems)
+                .after(Assets::<V::Source>::asset_events)
+                .category(Category::IO),
+        );
+        schedules.entry(stages.tracking).add_systems(
             AssetViews::<V>::track
                 .in_set(AssetTrackingSystems)
                 .after(Assets::<V::Source>::track_assets)

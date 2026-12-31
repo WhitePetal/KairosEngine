@@ -154,3 +154,49 @@ fn dropping_a_view_before_the_initial_load_is_inserted_recycles_the_slot() {
     assert_eq!(slot.index(), reused.index());
     assert_ne!(slot.generation(), reused.generation());
 }
+
+#[test]
+fn erasing_a_default_view_keeps_its_logical_source() {
+    let erased = crate::UntypedHandle::default_for_type::<Pixels>();
+    assert_eq!(erased.id(), Handle::<ByteAsset>::default().id().untyped());
+    assert!(erased.clone().try_typed::<ByteAsset>().is_err());
+    let view = erased.try_typed::<Pixels>().unwrap();
+    assert!(view.is_uuid());
+    assert_eq!(view.untyped(), Handle::<Pixels>::default().untyped());
+}
+
+#[test]
+fn explicit_removal_retires_the_view_before_replacement_and_keeps_snapshots() {
+    let mut world = installed_world();
+    world.init_asset_view::<Uploaded>();
+    let source = world
+        .resource_mut::<Assets<ByteAsset>>()
+        .add(ByteAsset(vec![1]));
+    let id = source.id();
+    let (snapshot, late) = world.resource_scope::<AssetViews<Uploaded>, _>(|world, mut views| {
+        let sources = world.resource::<Assets<ByteAsset>>();
+        let request = views.begin(sources, id).unwrap();
+        views.publish(sources, request, Uploaded(1)).unwrap();
+        (
+            views.snapshot(id).unwrap(),
+            views.begin(sources, id).unwrap(),
+        )
+    });
+    let mut sources = world.resource_mut::<Assets<ByteAsset>>();
+    sources.remove(id).unwrap();
+    sources.insert(id, ByteAsset(vec![2])).unwrap();
+    let replacement = world.resource_scope::<AssetViews<Uploaded>, _>(|world, mut views| {
+        views
+            .begin(world.resource::<Assets<ByteAsset>>(), id)
+            .unwrap()
+    });
+    world.run_schedule(Events);
+    world.resource_scope::<AssetViews<Uploaded>, _>(|world, mut views| {
+        assert!(views.get(id).is_none());
+        let sources = world.resource::<Assets<ByteAsset>>();
+        assert!(views.publish(sources, late, Uploaded(1)).is_err());
+        views.publish(sources, replacement, Uploaded(2)).unwrap();
+        assert_eq!(views.get(id).unwrap().0, 2);
+    });
+    assert_eq!(snapshot.0, 1);
+}
