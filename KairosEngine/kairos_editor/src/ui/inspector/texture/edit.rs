@@ -87,13 +87,7 @@ pub async fn load_texture_edit(source_path: PathBuf) -> TextureEdit {
     TextureEdit {
         source_path,
         settings,
-        texture: Texture {
-            width: resolved.width,
-            height: resolved.height,
-            format: resolved.format,
-            data,
-            sampler: resolved.sampler,
-        },
+        texture: Texture::from_pixels(resolved, data),
         original_width,
         original_height,
         original_rgba,
@@ -195,6 +189,7 @@ mod test {
             height: 0,
             format: TextureFormat::Rgba8Unorm,
             sampler: nearest_sampler(),
+            pixel_residency: None,
         }
     }
 }

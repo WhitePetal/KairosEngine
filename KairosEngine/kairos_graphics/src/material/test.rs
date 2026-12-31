@@ -293,3 +293,5 @@ fn serialized_material_saves_and_loads() {
     assert_eq!(loaded.texture, serialized.texture);
     assert_eq!(loaded.render_state, serialized.render_state);
 }
+
+mod texture_views;

@@ -1,11 +1,8 @@
 //! Graphics-side consumption of the asset event face.
 //!
-//! The render caches (pipelines, texture bind groups) used to be validated by
-//! comparing per-asset version counters each frame. The asset core replaces
-//! those counters with [`AssetEvent`]s, so this
-//! module collects the `Modified`/`Removed` events of the graphics asset types
-//! into [`GraphicsAssetEvents`] — a World resource the render pipeline drains
-//! before it draws, evicting the stale cache entries.
+//! [`GraphicsAssetEvents`] collects changes for the pipeline and mesh caches,
+//! plus the per-asset diagnostics the renderer needs to reset. Texture
+//! replacement and removal are handled separately by the texture view systems.
 //!
 //! Collection runs in the graphics crate's `Extract` stage, after every modifier
 //! has run and before the frame is presented, so the invalidation the pipeline

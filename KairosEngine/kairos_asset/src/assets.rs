@@ -36,6 +36,7 @@ use crate::handle::{AssetHandleProvider, Handle, UntypedHandle};
 use crate::id::{AssetId, UntypedAssetId};
 use crate::index::{AssetIndex, AssetIndexAllocator};
 use crate::server::AssetServer;
+use crate::view::{AssetRevision, AssetVersion};
 
 /// One slot in a [`DenseAssetStorage`].
 ///
@@ -48,7 +49,10 @@ use crate::server::AssetServer;
 ///   recycled while that handle lives.
 enum Entry<A: Asset> {
     None,
-    Some { value: Option<A>, generation: u32 },
+    Some {
+        value: Option<AssetVersion<A>>,
+        generation: u32,
+    },
 }
 
 /// Stores [`Asset`] values in a `Vec`-like storage identified by [`AssetIndex`].
@@ -108,7 +112,7 @@ impl<A: Asset> DenseAssetStorage<A> {
                 if !exists {
                     self.len += 1;
                 }
-                *value = Some(asset);
+                *value = Some(AssetVersion::new(asset));
                 Ok(exists)
             } else {
                 Err(InvalidGenerationError::Occupied {
@@ -154,10 +158,10 @@ impl<A: Asset> DenseAssetStorage<A> {
             }
         };
         removed_action(self);
-        value
+        value.map(|entry| entry.value)
     }
 
-    fn get(&self, index: AssetIndex) -> Option<&A> {
+    fn get(&self, index: AssetIndex) -> Option<&AssetVersion<A>> {
         match self.storage.get(index.index() as usize)? {
             Entry::None => None,
             Entry::Some { value, generation } => {
@@ -170,7 +174,7 @@ impl<A: Asset> DenseAssetStorage<A> {
         }
     }
 
-    fn get_mut(&mut self, index: AssetIndex) -> Option<&mut A> {
+    fn get_mut(&mut self, index: AssetIndex) -> Option<&mut AssetVersion<A>> {
         match self.storage.get_mut(index.index() as usize)? {
             Entry::None => None,
             Entry::Some { value, generation } => {
@@ -232,7 +236,7 @@ impl<A: Asset> DenseAssetStorage<A> {
 #[derive(Resource)]
 pub struct Assets<A: Asset> {
     dense_storage: DenseAssetStorage<A>,
-    hash_map: HashMap<Uuid, A>,
+    hash_map: HashMap<Uuid, AssetVersion<A>>,
     handle_provider: AssetHandleProvider,
     /// Events accumulated since the last [`Assets::asset_events`] flush.
     queued_events: Vec<AssetEvent<A>>,
@@ -325,7 +329,10 @@ impl<A: Asset> Assets<A> {
     }
 
     pub(crate) fn insert_with_uuid(&mut self, uuid: Uuid, asset: A) -> Option<A> {
-        let result = self.hash_map.insert(uuid, asset);
+        let result = self
+            .hash_map
+            .insert(uuid, AssetVersion::new(asset))
+            .map(|entry| entry.value);
         if result.is_some() {
             self.queued_events
                 .push(AssetEvent::Modified { id: uuid.into() });
@@ -382,7 +389,17 @@ impl<A: Asset> Assets<A> {
 
     /// Retrieves a reference to the asset with `id`, if it exists.
     pub fn get(&self, id: impl Into<AssetId<A>>) -> Option<&A> {
-        match id.into() {
+        self.version(id.into()).map(|entry| &entry.value)
+    }
+
+    /// The revision of the last accepted content. Pure reads, failed loads,
+    /// and representation changes do not advance it.
+    pub fn revision(&self, id: impl Into<AssetId<A>>) -> Option<AssetRevision> {
+        self.version(id.into()).map(AssetVersion::revision)
+    }
+
+    fn version(&self, id: AssetId<A>) -> Option<&AssetVersion<A>> {
+        match id {
             AssetId::Index { index, .. } => self.dense_storage.get(index),
             AssetId::Uuid { uuid } => self.hash_map.get(&uuid),
         }
@@ -400,10 +417,12 @@ impl<A: Asset> Assets<A> {
             AssetId::Index { index, .. } => self.dense_storage.get_mut(index),
             AssetId::Uuid { uuid } => self.hash_map.get_mut(&uuid),
         };
+        let version = result?;
         Some(AssetMut {
-            asset: result?,
+            asset: &mut version.value,
             guard: AssetMutChangeNotifier {
                 changed: false,
+                revision: &mut version.revision,
                 asset_id: id,
                 queued_events: &mut self.queued_events,
             },
@@ -413,12 +432,14 @@ impl<A: Asset> Assets<A> {
     /// Retrieves a mutable reference to the asset with `id`, if it exists.
     ///
     /// The same as [`Assets::get_mut`], except it never queues an
-    /// [`AssetEvent::Modified`].
+    /// [`AssetEvent::Modified`] or changes the revision. Only use for bookkeeping
+    /// that cannot affect derived representations.
     pub fn get_mut_untracked(&mut self, id: impl Into<AssetId<A>>) -> Option<&mut A> {
         match id.into() {
             AssetId::Index { index, .. } => self.dense_storage.get_mut(index),
             AssetId::Uuid { uuid } => self.hash_map.get_mut(&uuid),
         }
+        .map(|entry| &mut entry.value)
     }
 
     /// Removes (and returns) the asset with `id`, if it exists, queuing
@@ -440,7 +461,7 @@ impl<A: Asset> Assets<A> {
                 self.duplicate_handles.remove(&index);
                 self.dense_storage.remove_still_alive(index)
             }
-            AssetId::Uuid { uuid } => self.hash_map.remove(&uuid),
+            AssetId::Uuid { uuid } => self.hash_map.remove(&uuid).map(|entry| entry.value),
         }
     }
 
@@ -485,8 +506,7 @@ impl<A: Asset> Assets<A> {
         let drop_receiver = assets.handle_provider.drop_receiver();
         while let Ok(drop_event) = drop_receiver.try_recv() {
             if drop_event.asset_server_managed && !infos.process_handle_drop(drop_event.id()) {
-                // A replacement handle exists for this slot, or the asset is not
-                // tracked here: keep the value.
+                // A replacement handle exists for this slot: keep the value.
                 continue;
             }
             assets.remove_dropped(drop_event.index());
@@ -561,13 +581,13 @@ impl<A: Asset> Assets<A> {
                         },
                         marker: PhantomData,
                     };
-                    (id, value)
+                    (id, &value.value)
                 }),
             })
             .chain(
                 self.hash_map
                     .iter()
-                    .map(|(uuid, value)| (AssetId::Uuid { uuid: *uuid }, value)),
+                    .map(|(uuid, value)| (AssetId::Uuid { uuid: *uuid }, &value.value)),
             )
     }
 
@@ -652,6 +672,7 @@ impl<A: Asset> DerefMut for AssetMut<'_, A> {
 /// it while change tracking stays sound.
 struct AssetMutChangeNotifier<'a, A: Asset> {
     changed: bool,
+    revision: &'a mut AssetRevision,
     asset_id: AssetId<A>,
     queued_events: &'a mut Vec<AssetEvent<A>>,
 }
@@ -659,6 +680,7 @@ struct AssetMutChangeNotifier<'a, A: Asset> {
 impl<A: Asset> Drop for AssetMutChangeNotifier<'_, A> {
     fn drop(&mut self) {
         if self.changed {
+            *self.revision = AssetRevision::fresh();
             self.queued_events
                 .push(AssetEvent::Modified { id: self.asset_id });
         }
@@ -669,7 +691,7 @@ impl<A: Asset> Drop for AssetMutChangeNotifier<'_, A> {
 pub struct AssetsMutIterator<'a, A: Asset> {
     queued_events: &'a mut Vec<AssetEvent<A>>,
     dense_storage: Enumerate<IterMut<'a, Entry<A>>>,
-    hash_map: hashbrown::hash_map::IterMut<'a, Uuid, A>,
+    hash_map: hashbrown::hash_map::IterMut<'a, Uuid, AssetVersion<A>>,
 }
 
 impl<'a, A: Asset> Iterator for AssetsMutIterator<'a, A> {
@@ -687,9 +709,10 @@ impl<'a, A: Asset> Iterator for AssetsMutIterator<'a, A> {
                         },
                         marker: PhantomData,
                     };
-                    self.queued_events.push(AssetEvent::Modified { id });
                     if let Some(value) = value {
-                        return Some((id, value));
+                        self.queued_events.push(AssetEvent::Modified { id });
+                        value.revision = AssetRevision::fresh();
+                        return Some((id, &mut value.value));
                     }
                 }
             }
@@ -697,7 +720,8 @@ impl<'a, A: Asset> Iterator for AssetsMutIterator<'a, A> {
         if let Some((uuid, value)) = self.hash_map.next() {
             let id = AssetId::Uuid { uuid: *uuid };
             self.queued_events.push(AssetEvent::Modified { id });
-            Some((id, value))
+            value.revision = AssetRevision::fresh();
+            Some((id, &mut value.value))
         } else {
             None
         }

@@ -26,7 +26,7 @@ use crate::loader::ErasedLoadedAsset;
 use crate::meta::{AssetHash, MetaTransform};
 use crate::path::AssetPath;
 
-use super::{AssetLoadError, InternalAssetEvent, PathRebaseError};
+use super::{AssetLoadError, InternalAssetEvent, LoadRequestId, PathRebaseError};
 
 /// What the server knows about one asset.
 #[derive(Debug)]
@@ -37,6 +37,7 @@ pub(crate) struct AssetInfo {
     /// The path the asset was requested from, if it was loaded by path rather
     /// than added directly.
     pub(crate) path: Option<AssetPath<'static>>,
+    latest_request: Option<LoadRequestId>,
     /// How far the asset's own load has got.
     pub(crate) load_state: LoadState,
     /// How far its direct dependencies' loads have got.
@@ -75,6 +76,7 @@ impl AssetInfo {
         Self {
             weak_handle,
             path,
+            latest_request: None,
             load_state: LoadState::NotLoaded,
             dep_load_state: DependencyLoadState::NotLoaded,
             rec_dep_load_state: RecursiveDependencyLoadState::NotLoaded,
@@ -580,19 +582,10 @@ impl AssetInfos {
             .is_some_and(|labels| !labels.is_empty())
     }
 
-    /// Drops `info`'s reverse loader-dependent and labeled-asset bookkeeping.
-    fn remove_dependents_and_labels(
-        info: &AssetInfo,
-        loader_dependents: &mut HashMap<AssetPath<'static>, HashSet<AssetPath<'static>>>,
+    fn remove_label(
         path: &AssetPath<'static>,
         living_labeled_assets: &mut HashMap<AssetPath<'static>, HashSet<Box<str>>>,
     ) {
-        for loader_dependency in info.loader_dependencies.keys() {
-            if let Some(dependents) = loader_dependents.get_mut(loader_dependency) {
-                dependents.remove(path);
-            }
-        }
-
         let Some(label) = path.label() else {
             return;
         };
@@ -610,18 +603,41 @@ impl AssetInfos {
         }
     }
 
+    /// A wait edge belongs to the accepted version of the parent. Remove the
+    /// old reverse edges before registering the dependencies of its replacement.
+    fn detach_dependencies(&mut self, id: UntypedAssetId) {
+        let Some(info) = self.infos.get_mut(&id) else {
+            return;
+        };
+        let direct = std::mem::take(&mut info.loading_dependencies);
+        let recursive = std::mem::take(&mut info.loading_rec_dependencies);
+        if let Some(path) = &info.path {
+            for input in info.loader_dependencies.keys() {
+                if let Some(dependents) = self.loader_dependents.get_mut(input) {
+                    dependents.remove(path);
+                }
+            }
+        }
+        for dep in direct {
+            if let Some(info) = self.infos.get_mut(&dep) {
+                info.dependents_waiting_on_load.remove(&id);
+            }
+        }
+        for dep in recursive {
+            if let Some(info) = self.infos.get_mut(&dep) {
+                info.dependents_waiting_on_recursive_dep_load.remove(&id);
+            }
+        }
+    }
+
     /// Removes an asset's bookkeeping, keeping `path_to_index` in lockstep.
     fn remove_info(&mut self, id: UntypedAssetId) {
+        self.detach_dependencies(id);
         if let Some(info) = self.infos.remove(&id)
             && let Some(path) = info.path.clone()
         {
             if self.watching_for_changes {
-                Self::remove_dependents_and_labels(
-                    &info,
-                    &mut self.loader_dependents,
-                    &path,
-                    &mut self.living_labeled_assets,
-                );
+                Self::remove_label(&path, &mut self.living_labeled_assets);
             }
             let path_is_empty = match self.path_to_index.get_mut(&path) {
                 Some(by_type) => {
@@ -637,17 +653,12 @@ impl AssetInfos {
         self.pending_tasks.remove(&id);
     }
 
-    /// Processes a dropped handle for the asset `id`.
-    ///
-    /// Returns `true` when the asset's bookkeeping was removed, so its store
-    /// should release the value too. Returns `false` when the drop must be
-    /// ignored: either the asset is not tracked here (a non-server-managed
-    /// handle), or a replacement handle was handed out for the same slot before
-    /// the drop was processed, in which case the pending drop is consumed and
-    /// the asset stays alive.
+    /// Only called for a server-managed drop. A replacement handle consumes
+    /// one pending drop. If the loader has already discarded the bookkeeping
+    /// because nobody wanted the result, the store still owns the reservation.
     pub(crate) fn process_handle_drop(&mut self, id: UntypedAssetId) -> bool {
         match self.infos.get_mut(&id) {
-            None => return false,
+            None => return true,
             Some(info) if info.handle_drops_to_skip > 0 => {
                 info.handle_drops_to_skip -= 1;
                 return false;
@@ -683,15 +694,34 @@ impl AssetInfos {
         }
     }
 
+    /// Reserve a request at dispatch and check it again under the same lock
+    /// as insertion/failure delivery. Older work cannot win by finishing last.
+    pub(crate) fn record_request(&mut self, id: UntypedAssetId, request: LoadRequestId) -> bool {
+        let Some(info) = self.infos.get_mut(&id) else {
+            return false;
+        };
+        if info.latest_request.is_some_and(|latest| latest > request) {
+            return false;
+        }
+        info.latest_request = Some(request);
+        true
+    }
+
     /// Records that an asset finished loading, inserting its value into its
     /// store and updating dependency state across the tree.
     pub(crate) fn process_asset_load(
         &mut self,
+        request: LoadRequestId,
         loaded_id: UntypedAssetId,
         loaded_asset: ErasedLoadedAsset,
         world: &mut World,
         sender: &Sender<InternalAssetEvent>,
     ) {
+        // A dropped root may still have live labels. A superseded root must
+        // not publish any part of the obsolete load, including labels.
+        if self.infos.contains_key(&loaded_id) && !self.record_request(loaded_id, request) {
+            return;
+        }
         let ErasedLoadedAsset {
             value,
             dependencies,
@@ -704,7 +734,7 @@ impl AssetInfos {
         // root's handle has already been dropped.
         for labeled in labeled_assets {
             let id = labeled.handle.id();
-            self.process_asset_load(id, labeled.asset, world, sender);
+            self.process_asset_load(request, id, labeled.asset, world, sender);
         }
 
         let UntypedAssetId::Index { index, .. } = loaded_id else {
@@ -727,6 +757,7 @@ impl AssetInfos {
         }
 
         value.insert(index, world);
+        self.detach_dependencies(loaded_id);
 
         let mut loading_deps = dependencies;
         let mut failed_deps: HashSet<UntypedAssetId> = HashSet::default();

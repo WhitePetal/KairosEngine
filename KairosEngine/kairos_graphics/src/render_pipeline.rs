@@ -30,7 +30,7 @@ use kairos_ecs::world::World;
 use kairos_math::{float4, float4x4};
 
 use kairos_asset::project::AssetRef;
-use kairos_asset::{AssetId, AssetServer, Assets, Handle, UntypedAssetId};
+use kairos_asset::{AssetId, AssetServer, AssetViews, Assets, Handle, UntypedAssetId};
 
 use crate::{
     asset_events::{GraphicsAssetEventSets, GraphicsAssetEvents},
@@ -41,7 +41,7 @@ use crate::{
     mesh::Mesh,
     render_state::RenderState,
     shader::ShaderAsset,
-    texture::{Texture, format::TextureCompressionConfig},
+    texture::{GpuTexture, Texture, format::TextureCompressionConfig},
     vertex::Vertex,
 };
 
@@ -54,24 +54,24 @@ const WHITE_TEXTURE_REF: &str = "d8df1c3e-916b-4c48-8d89-4652c7c7db60";
 struct PipelineKey {
     shader: Option<AssetId<ShaderAsset>>,
     render_state: RenderState,
+    texture_binding: Option<(wgpu::TextureSampleType, SamplerBindingType)>,
 }
 
 impl PipelineKey {
-    fn from_material(material: &Material) -> Self {
+    fn from_material(
+        material: &Material,
+        texture_binding: Option<(wgpu::TextureSampleType, SamplerBindingType)>,
+    ) -> Self {
         Self {
             shader: material.shader.as_ref().map(|shader| shader.id()),
             render_state: material.render_state,
+            texture_binding,
         }
     }
 }
 
 struct PipelineCache {
     pipeline: wgpu::RenderPipeline,
-}
-
-struct TextureCache {
-    bind_group: BindGroup,
-    layout: BindGroupLayout,
 }
 
 /// GPU buffers for one mesh.
@@ -113,7 +113,7 @@ enum UnreadyAsset {
     MaterialWithoutShader(AssetId<Material>),
     /// The material's shader is absent from `Assets<ShaderAsset>`.
     Shader(AssetId<ShaderAsset>),
-    /// The material's texture is absent from `Assets<Texture>`.
+    /// The material has no published GPU binding yet.
     Texture(AssetId<Texture>),
     /// A material without a texture, and the built-in white fallback it falls
     /// back to, has not loaded.
@@ -142,7 +142,7 @@ impl UnreadyAsset {
             ),
             Self::Texture(id) => (
                 id.untyped(),
-                "the material's texture is not in Assets<Texture>",
+                "the material's texture has no published GPU binding",
             ),
             Self::FallbackTexture(id) => (
                 id.untyped(),
@@ -188,7 +188,6 @@ pub struct RenderPipeline {
     window_size_changed: bool,
 
     pipeline_cache: HashMap<PipelineKey, PipelineCache>,
-    texture_cache: HashMap<AssetId<Texture>, TextureCache>,
     mesh_buffer_cache: HashMap<AssetId<Mesh>, MeshBufferCache>,
     global_vp_bind_group_layout: BindGroupLayout,
 
@@ -209,7 +208,7 @@ impl RenderPipeline {
     pub async fn new(
         window: Arc<Window>,
         compression_config: &TextureCompressionConfig,
-        world: &World,
+        world: &mut World,
     ) -> Result<Self, Box<dyn Error>> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: Backends::all(),
@@ -291,8 +290,12 @@ impl RenderPipeline {
 
         let egui_texture_free_channel = std::sync::mpsc::channel::<egui::TextureId>();
 
+        let white_texture_fallback = world
+            .resource::<AssetServer>()
+            .try_load_ref::<Texture>(WHITE_TEXTURE_REF.parse::<AssetRef>()?)?;
+        crate::texture::install_device(world, &device, &queue);
         Ok(Self {
-            window: window,
+            window,
             device,
             surface,
             surface_config,
@@ -308,15 +311,12 @@ impl RenderPipeline {
             egui_texture_free_reciver: egui_texture_free_channel.1,
 
             pipeline_cache: HashMap::new(),
-            texture_cache: HashMap::new(),
             mesh_buffer_cache: HashMap::new(),
             global_vp_bind_group_layout,
             purple_fallback: Some(purple_fb),
             error_material_indices: HashSet::new(),
             unready_assets: HashSet::new(),
-            white_texture_fallback: world
-                .resource::<AssetServer>()
-                .try_load_ref::<Texture>(WHITE_TEXTURE_REF.parse::<AssetRef>()?)?,
+            white_texture_fallback,
         })
     }
 
@@ -502,7 +502,6 @@ impl RenderPipeline {
                         &self.queue,
                         &mut encoder,
                         &mut self.pipeline_cache,
-                        &mut self.texture_cache,
                         &mut self.mesh_buffer_cache,
                         &mut self.egui_renderer,
                         &render_pass_color_attachments,
@@ -591,7 +590,6 @@ impl RenderPipeline {
         queue: &Queue,
         encoder: &mut CommandEncoder,
         pipeline_cache: &mut HashMap<PipelineKey, PipelineCache>,
-        texture_cache: &mut HashMap<AssetId<Texture>, TextureCache>,
         mesh_buffer_cache: &mut HashMap<AssetId<Mesh>, MeshBufferCache>,
         egui_renderer: &mut egui_wgpu::Renderer,
         render_pass_color_attachments: &Vec<RenderPassColorAttachment>,
@@ -608,7 +606,7 @@ impl RenderPipeline {
     ) -> Option<Vec<CommandBuffer>> {
         let materials = world.resource::<Assets<Material>>();
         let shaders = world.resource::<Assets<ShaderAsset>>();
-        let textures = world.resource::<Assets<Texture>>();
+        let textures = world.resource::<AssetViews<GpuTexture>>();
         let meshes = world.resource::<Assets<Mesh>>();
         let attachment_ids = &render_pass_node.attachments;
 
@@ -775,14 +773,20 @@ impl RenderPipeline {
             };
 
             // --- Texture bind group ---
+            let texture_binding;
             let texture_bind_group: Option<BindGroup>;
             let texture_bind_group_layout: Option<&BindGroupLayout>;
 
             if material_errored {
                 if let Some((bg, layout)) = purple_fallback.as_ref() {
+                    texture_binding = Some((
+                        wgpu::TextureSampleType::Float { filterable: false },
+                        SamplerBindingType::NonFiltering,
+                    ));
                     texture_bind_group = Some(bg.clone());
                     texture_bind_group_layout = Some(layout);
                 } else {
+                    texture_binding = None;
                     texture_bind_group = None;
                     texture_bind_group_layout = None;
                 }
@@ -796,36 +800,16 @@ impl RenderPipeline {
                     report_unready(unready_assets, world, unready);
                     continue;
                 };
-                let texture_id = texture_handle.id();
-                let result = {
-                    error_scopes.push((
-                        material_id,
-                        device.push_error_scope(wgpu::ErrorFilter::Validation),
-                    ));
-                    match texture_cache.entry(texture_id) {
-                        std::collections::hash_map::Entry::Occupied(entry) => {
-                            entry.get().bind_group.clone()
-                        }
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            let (bind_group, layout) =
-                                Self::create_texture(device, queue, texture_asset);
-                            entry.insert(TextureCache {
-                                bind_group: bind_group.clone(),
-                                layout,
-                            });
-                            bind_group
-                        }
-                    }
-                };
-                texture_bind_group = Some(result);
-                texture_bind_group_layout = texture_cache.get(&texture_id).map(|c| &c.layout);
+                texture_binding = Some((texture_asset.sample_type, texture_asset.sampler_type));
+                texture_bind_group = Some(texture_asset.bind_group().clone());
+                texture_bind_group_layout = Some(&texture_asset.layout);
             };
 
             // --- Pipeline ---
-            // The key is the shader identity plus the render state. A modified
+            // The key includes the published texture binding types. A modified
             // shader is evicted wholesale by `invalidate_caches`, so a surviving
             // entry is always current.
-            let pipeline_key = PipelineKey::from_material(material);
+            let pipeline_key = PipelineKey::from_material(material, texture_binding);
             let pipeline = match pipeline_cache.entry(pipeline_key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().pipeline.clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1097,15 +1081,14 @@ impl RenderPipeline {
     /// Applies this frame's collected [`AssetEvent`](kairos_asset::AssetEvent)s
     /// to the render caches.
     ///
-    /// A modified or removed shader drops every pipeline compiled from it; a
-    /// modified or removed texture drops its bind group; a modified or removed
+    /// Texture bindings stay published until the replacement validates. A
+    /// changed shader drops every pipeline compiled from it; a modified or removed
     /// mesh drops its vertex/index buffers; a modified or removed material clears
     /// any render error recorded against it so the next frame retries it. Each
     /// one also forgets its pending "unready" report, so an asset that comes
     /// back and then breaks again is warned about again.
     ///
-    /// Modified and removed are treated identically: both leave the cache entry
-    /// it names stale. Removing is what finally bounds the caches, because a
+    /// Removing is what finally bounds the caches, because a
     /// recycled slot names a different `AssetId` and so cannot reuse the entry.
     fn invalidate_caches(&mut self, world: &World) {
         let events = world.resource::<GraphicsAssetEvents>().clone();
@@ -1124,7 +1107,6 @@ impl RenderPipeline {
         let before = self.cache_sizes();
 
         for id in modified_textures.drain().chain(removed_textures.drain()) {
-            self.texture_cache.remove(&id);
             self.unready_assets.remove(&UnreadyAsset::Texture(id));
             self.unready_assets
                 .remove(&UnreadyAsset::FallbackTexture(id));
@@ -1148,24 +1130,18 @@ impl RenderPipeline {
         if before != after {
             log::debug!(
                 "Invalidated render caches for changed graphics assets: \
-                 textures {}→{}, pipelines {}→{}, meshes {}→{}",
+                 pipelines {}→{}, meshes {}→{}",
                 before.0,
                 after.0,
                 before.1,
                 after.1,
-                before.2,
-                after.2,
             );
         }
     }
 
-    /// The sizes of the three asset-keyed caches, for the invalidation log.
-    fn cache_sizes(&self) -> (usize, usize, usize) {
-        (
-            self.texture_cache.len(),
-            self.pipeline_cache.len(),
-            self.mesh_buffer_cache.len(),
-        )
+    /// The sizes of the pipeline-local caches, for the invalidation log.
+    fn cache_sizes(&self) -> (usize, usize) {
+        (self.pipeline_cache.len(), self.mesh_buffer_cache.len())
     }
 
     /// Clear all cached pipelines.
@@ -1280,110 +1256,6 @@ impl RenderPipeline {
         });
 
         pipeline
-    }
-
-    fn create_texture(
-        device: &Device,
-        queue: &Queue,
-        texture_asset: &Texture,
-    ) -> (BindGroup, BindGroupLayout) {
-        // Miss or version mismatch: create GPU resources
-        let texture_dimension = (texture_asset.width, texture_asset.height);
-        let wgpu_fmt: wgpu::TextureFormat = texture_asset.format.into();
-        let texture_size = Extent3d {
-            width: texture_dimension.0,
-            height: texture_dimension.1,
-            depth_or_array_layers: 1,
-        };
-        let tex_desc = TextureDescriptor {
-            label: Some("Kairos Texture"),
-            size: texture_size,
-            mip_level_count: texture_asset.data.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu_fmt,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: &[],
-        };
-        let gpu_texture = device.create_texture(&tex_desc);
-
-        // Write each mip level.
-        for (level, level_data) in texture_asset.data.iter().enumerate() {
-            let level = level as u32;
-            let level_w = (texture_dimension.0 >> level).max(1);
-            let level_h = (texture_dimension.1 >> level).max(1);
-            let block_bytes = texture_asset.format.block_byte_size();
-            let (block_w, block_h) = texture_asset.format.block_dimensions();
-            let blocks_per_row = (level_w + block_w - 1) / block_w;
-            let blocks_per_column = (level_h + block_h - 1) / block_h;
-            let bytes_per_row = block_bytes * blocks_per_row;
-
-            // Get raw bytes from any PixelDatas variant (pure, never panics).
-            let raw_bytes = level_data.as_bytes();
-
-            queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: &gpu_texture,
-                    mip_level: level,
-                    origin: Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                raw_bytes,
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(blocks_per_column),
-                },
-                Extent3d {
-                    width: level_w,
-                    height: level_h,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        let texture_view = gpu_texture.create_view(&TextureViewDescriptor::default());
-
-        let sample_type: wgpu::TextureSampleType = texture_asset.format.into();
-        let sampler_type: wgpu::SamplerBindingType = texture_asset.format.into();
-        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Texture Bind Group Layout"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type,
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(sampler_type),
-                    count: None,
-                },
-            ],
-        });
-
-        let texture_sampler =
-            device.create_sampler(&texture_asset.sampler.to_wgpu_descriptor("Texture Sampler"));
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Texture Bind Group"),
-            layout: &layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&texture_view),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(&texture_sampler),
-                },
-            ],
-        });
-        (bind_group, layout)
     }
 
     fn create_mesh(device: &Device, mesh: &Mesh) -> (wgpu::Buffer, wgpu::Buffer) {

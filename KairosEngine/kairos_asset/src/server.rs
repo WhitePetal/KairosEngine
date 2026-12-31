@@ -28,6 +28,7 @@ pub use info::{DependencyLoadState, LoadState, RecursiveDependencyLoadState};
 
 use core::any::{TypeId, type_name};
 use core::future::{Future, poll_fn};
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll};
 use std::{
     fmt,
@@ -572,11 +573,13 @@ impl AssetServer {
         mut infos: RwLockWriteGuard<'_, AssetInfos>,
         guard: G,
     ) {
+        let request = LoadRequestId::next();
+        infos.record_request(handle.id(), request);
         let owned_handle = handle.clone();
         let server = self.clone();
         let task = io_task_pool().spawn(async move {
             let _ = server
-                .load_internal(Some(owned_handle), path, false, None)
+                .load_internal(Some(owned_handle), path, false, request)
                 .await;
             drop(guard);
         });
@@ -603,7 +606,7 @@ impl AssetServer {
         input_handle: Option<UntypedHandle>,
         path: AssetPath<'static>,
         force: bool,
-        meta_transform: Option<MetaTransform>,
+        request: LoadRequestId,
     ) -> Result<Option<UntypedHandle>, AssetLoadError> {
         let input_handle_type_id = input_handle.as_ref().map(UntypedHandle::type_id);
         let (mut meta, loader, mut reader) = match self
@@ -612,15 +615,17 @@ impl AssetServer {
         {
             Ok(found) => found,
             Err(error) => {
-                return self.fail_load(input_handle.as_ref().map(UntypedHandle::id), &path, error);
+                return self.fail_load(
+                    request,
+                    input_handle.as_ref().map(UntypedHandle::id),
+                    &path,
+                    error,
+                );
             }
         };
 
-        // An explicit transform wins; otherwise the one stored on the input handle
-        // is replayed, which is what makes a hot-reload keep its loader settings.
-        if let Some(meta_transform) = meta_transform {
-            meta_transform(&mut *meta);
-        } else if let Some(meta_transform) = input_handle
+        // Hot reload replays the settings stored on the original handle.
+        if let Some(meta_transform) = input_handle
             .as_ref()
             .and_then(|handle| handle.meta_transform())
         {
@@ -640,7 +645,7 @@ impl AssetServer {
                     actual_asset_name: loader.asset_type_name(),
                     loader_name: loader.type_name(),
                 };
-                return self.fail_load(Some(asset_id), &path, error);
+                return self.fail_load(request, Some(asset_id), &path, error);
             }
             // Drop our own handle reference now that the load is underway.
             drop(input_handle);
@@ -687,6 +692,11 @@ impl AssetServer {
             )
         };
 
+        // Untyped and labeled calls can only identify their root after
+        // resolving the loader. Never move a newer request backwards.
+        if fetched_handle.is_some() || path.label().is_some() {
+            self.write_infos().record_request(base_asset_id, request);
+        }
         let loaded_asset = match self
             .load_with_settings_loader_and_reader(
                 &base_path,
@@ -699,7 +709,7 @@ impl AssetServer {
             .await
         {
             Ok(loaded_asset) => loaded_asset,
-            Err(error) => return self.fail_load(asset_id, &path, error),
+            Err(error) => return self.fail_load(request, asset_id, &path, error),
         };
 
         let final_handle = if let Some(label) = path.label_cow() {
@@ -717,7 +727,7 @@ impl AssetServer {
                             actual_asset_name: labeled.asset.asset_type_name(),
                             loader_name: loader.type_name(),
                         };
-                        return self.fail_load(Some(asset_id), &path, error);
+                        return self.fail_load(request, Some(asset_id), &path, error);
                     }
                     Some(labeled.handle.clone())
                 }
@@ -733,7 +743,7 @@ impl AssetServer {
                         label: label.to_string(),
                         all_labels,
                     };
-                    return self.fail_load(asset_id, &path, error);
+                    return self.fail_load(request, asset_id, &path, error);
                 }
             }
         } else {
@@ -741,6 +751,7 @@ impl AssetServer {
         };
 
         self.send_asset_event(InternalAssetEvent::Loaded {
+            request,
             id: base_asset_id,
             loaded_asset,
         });
@@ -754,12 +765,14 @@ impl AssetServer {
     /// the duration of [`AssetServer::load_internal`].
     fn fail_load(
         &self,
+        request: LoadRequestId,
         asset_id: Option<UntypedAssetId>,
         path: &AssetPath<'static>,
         error: AssetLoadError,
     ) -> Result<Option<UntypedHandle>, AssetLoadError> {
         if let Some(asset_id) = asset_id {
             self.send_asset_event(InternalAssetEvent::Failed {
+                request,
                 id: asset_id,
                 path: path.clone(),
                 error: Arc::new(error.clone()),
@@ -902,40 +915,38 @@ impl AssetServer {
     fn reload_internal<'a>(&self, path: impl Into<AssetPath<'a>>, log: bool) {
         let server = self.clone();
         let path = path.into().into_owned();
+        // Snapshot the actual handles now. A delayed task must never resolve a
+        // recycled slot (or a later load of the same path) as its target.
+        let (request, handles, labeled_only) = {
+            let mut infos = self.write_infos();
+            let request = LoadRequestId::next();
+            let handles = infos.get_handles_untyped(&path);
+            for handle in &handles {
+                infos.record_request(handle.id(), request);
+            }
+            let labeled_only = handles.is_empty() && infos.should_reload(&path);
+            (request, handles, labeled_only)
+        };
+        if handles.is_empty() && !labeled_only {
+            return;
+        }
         io_task_pool()
             .spawn(async move {
                 let mut reloaded = false;
-
-                // First, try to reload every handle registered at the exact path.
-                // This covers the root asset; a labeled sub-asset lives at
-                // `path#label` and is only reached by the untyped fallback below.
-                let requests = server
-                    .read_infos()
-                    .get_handles_untyped(&path)
+                // A surviving label may need a base load after the root was dropped.
+                let targets = handles
                     .into_iter()
-                    .map(|handle| server.load_internal(Some(handle), path.clone(), true, None))
-                    .collect::<Vec<_>>();
-
-                for result in requests {
-                    match result.await {
+                    .map(Some)
+                    .chain(labeled_only.then_some(None));
+                for target in targets {
+                    match server
+                        .load_internal(target, path.clone(), true, request)
+                        .await
+                    {
                         Ok(_) => reloaded = true,
                         Err(error) => tracing::error!("{error}"),
                     }
                 }
-
-                // If nothing above reloaded and there are still living
-                // sub-assets, try an untyped load. This catches the case where the
-                // root asset's handle was dropped but its labeled sub-assets are
-                // still in use: the typed reload above would have looked for a
-                // loader by the root asset's type, so the untyped path is the only
-                // way to find the right loader again.
-                if !reloaded && server.read_infos().should_reload(&path) {
-                    match server.load_internal(None, path.clone(), true, None).await {
-                        Ok(_) => reloaded = true,
-                        Err(error) => tracing::error!("{error}"),
-                    }
-                }
-
                 if log && reloaded {
                     tracing::info!("Reloaded {path}");
                 }
@@ -991,12 +1002,15 @@ impl AssetServer {
         }
 
         let untyped_asset_id = handle.id();
+        let request = LoadRequestId::next();
+        infos.record_request(untyped_asset_id, request);
         let server = self.clone();
         let task = io_task_pool().spawn(async move {
             let path_clone = path.clone();
-            match server.load_internal(None, path, false, None).await {
+            match server.load_internal(None, path, false, request).await {
                 Ok(Some(resolved_handle)) => {
                     server.send_asset_event(InternalAssetEvent::Loaded {
+                        request,
                         id: untyped_asset_id,
                         loaded_asset: LoadedAsset::new_with_dependencies(LoadedUntypedAsset {
                             handle: resolved_handle,
@@ -1007,6 +1021,7 @@ impl AssetServer {
                 Ok(None) => unreachable!("an untyped load always resolves a handle"),
                 Err(error) => {
                     server.send_asset_event(InternalAssetEvent::Failed {
+                        request,
                         id: untyped_asset_id,
                         path: path_clone,
                         error: Arc::new(error),
@@ -1043,6 +1058,7 @@ impl AssetServer {
         asset: impl Into<crate::loader::ErasedLoadedAsset>,
     ) -> UntypedHandle {
         let loaded_asset = asset.into();
+        let request = LoadRequestId::next();
         let handle = if let Some(path) = path {
             self.write_infos()
                 .get_or_create_path_handle_erased(
@@ -1059,7 +1075,9 @@ impl AssetServer {
                 loaded_asset.asset_type_name(),
             )
         };
+        self.write_infos().record_request(handle.id(), request);
         self.send_asset_event(InternalAssetEvent::Loaded {
+            request,
             id: handle.id(),
             loaded_asset,
         });
@@ -1083,13 +1101,19 @@ impl AssetServer {
         let handle = infos.create_loading_handle_untyped(TypeId::of::<A>(), type_name::<A>());
         let id = handle.id();
 
+        let request = LoadRequestId::next();
+        infos.record_request(id, request);
         let sender = self.data.internal_event_sender.clone();
         let task = io_task_pool().spawn(async move {
             match future.await {
                 Ok(asset) => {
                     let loaded_asset: crate::loader::ErasedLoadedAsset =
                         LoadedAsset::new_with_dependencies(asset).into();
-                    let _ = sender.send(InternalAssetEvent::Loaded { id, loaded_asset });
+                    let _ = sender.send(InternalAssetEvent::Loaded {
+                        request,
+                        id,
+                        loaded_asset,
+                    });
                 }
                 Err(error) => {
                     let error = AddAsyncError {
@@ -1097,6 +1121,7 @@ impl AssetServer {
                     };
                     tracing::error!("{error}");
                     let _ = sender.send(InternalAssetEvent::Failed {
+                        request,
                         id,
                         path: AssetPath::default(),
                         error: Arc::new(AssetLoadError::AddAsyncError(error)),
@@ -1184,6 +1209,8 @@ impl AssetServer {
         }
 
         let server = self.clone();
+        let request = LoadRequestId::next();
+        self.write_infos().record_request(id, request);
         io_task_pool()
             .spawn(async move {
                 let result = async {
@@ -1202,11 +1229,13 @@ impl AssetServer {
 
                 match result {
                     Ok(handles) => server.send_asset_event(InternalAssetEvent::Loaded {
+                        request,
                         id,
                         loaded_asset: LoadedAsset::new_with_dependencies(LoadedFolder { handles })
                             .into(),
                     }),
                     Err(error) => server.send_asset_event(InternalAssetEvent::Failed {
+                        request,
                         id,
                         path,
                         error: Arc::new(error),
@@ -1775,7 +1804,7 @@ impl<'a> LoadBuilder<'a> {
         }
 
         match asset_server
-            .load_internal(None, path.into_owned(), false, None)
+            .load_internal(None, path.into_owned(), false, LoadRequestId::next())
             .await
         {
             Ok(Some(handle)) => Ok(handle),
@@ -1823,8 +1852,13 @@ pub fn handle_internal_asset_events(world: &mut World) {
     world.resource_scope(|world, server: Mut<AssetServer>| {
         for event in server.data.internal_event_receiver.try_iter() {
             match event {
-                InternalAssetEvent::Loaded { id, loaded_asset } => {
+                InternalAssetEvent::Loaded {
+                    request,
+                    id,
+                    loaded_asset,
+                } => {
                     server.write_infos().process_asset_load(
+                        request,
                         id,
                         loaded_asset,
                         world,
@@ -1847,8 +1881,19 @@ pub fn handle_internal_asset_events(world: &mut World) {
                         info.wake_waiting_tasks();
                     }
                 }
-                InternalAssetEvent::Failed { id, path, error } => {
-                    server.write_infos().process_asset_fail(id, error.clone());
+                InternalAssetEvent::Failed {
+                    request,
+                    id,
+                    path,
+                    error,
+                } => {
+                    {
+                        let mut infos = server.write_infos();
+                        if !infos.record_request(id, request) {
+                            continue;
+                        }
+                        infos.process_asset_fail(id, error.clone());
+                    }
 
                     // The untyped failure is emitted for every failure, whatever
                     // the asset type, so a host can observe them all.
@@ -2024,10 +2069,23 @@ fn unapproved_allowed(mode: UnapprovedPathMode, override_unapproved: bool) -> bo
     )
 }
 
+/// Orders requests at dispatch, before even the first read of a sidecar.
+/// One load can also produce labeled assets whose ids are only known later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LoadRequestId(u64);
+
+impl LoadRequestId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// The results a load task sends back to the main thread.
 pub(crate) enum InternalAssetEvent {
     /// A load succeeded; the value should be inserted into its store.
     Loaded {
+        request: LoadRequestId,
         /// The id of the asset that finished loading.
         id: UntypedAssetId,
         /// The loaded value, its dependencies, and its labeled assets.
@@ -2040,6 +2098,7 @@ pub(crate) enum InternalAssetEvent {
     },
     /// A load failed.
     Failed {
+        request: LoadRequestId,
         /// The id of the asset that failed.
         id: UntypedAssetId,
         /// The path that was being loaded.

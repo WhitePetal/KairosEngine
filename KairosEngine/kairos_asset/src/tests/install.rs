@@ -745,7 +745,7 @@ fn preregister_asset_loader_registers_through_the_world() {
 fn direct_access_adds_an_asset_through_the_world() {
     let mut world = installed_world();
 
-    let handle = world.add_asset(ByteAsset(b"direct".to_vec()));
+    let handle = world.add_asset::<ByteAsset>(ByteAsset(b"direct".to_vec()));
 
     assert_eq!(
         world.resource::<Assets<ByteAsset>>().get(handle.id()),
@@ -788,3 +788,5 @@ fn direct_access_load_builder_starts_a_load_through_the_world() {
         Some(&ByteAsset(b"built".to_vec()))
     );
 }
+
+mod views;

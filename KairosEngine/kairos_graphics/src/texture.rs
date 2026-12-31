@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use futures_lite::AsyncWriteExt;
 use kairos_asset::{
     Asset, AssetLoader, AssetProcessor, AssetWorldExt, LoadContext, Process, ProcessContext,
-    ProcessError, Reader, VisitAssetDependencies, Writer,
+    ProcessError, Reader, ResidencyPolicy, VisitAssetDependencies, Writer,
 };
 use kairos_ecs::error::KairosError;
 use kairos_ecs::world::World;
@@ -13,7 +15,11 @@ use crate::consts::TEXTURE_ASSETS_CAPACITY;
 pub mod format;
 pub mod sampler;
 
+mod gpu;
 mod serialize;
+mod views;
+pub use gpu::{GpuTexture, install_device};
+pub use views::TexturePixels;
 
 #[cfg(test)]
 mod test;
@@ -74,6 +80,9 @@ pub struct TextureSettings {
     pub format: TextureFormat,
     /// Sampler configuration (filter, wrap, mipmap, etc.).
     pub sampler: SamplerConfig,
+    /// Override the default lifetime of decoded pixels on rebuildable sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_residency: Option<ResidencyPolicy>,
 }
 
 impl Default for TextureSettings {
@@ -83,27 +92,56 @@ impl Default for TextureSettings {
             height: 0,
             format: TextureFormat::Rgba8Unorm,
             sampler: SamplerConfig::default(),
+            pixel_residency: None,
         }
     }
 }
 
-/// Runtime form held by [`Assets<Texture>`](kairos_asset::Assets).
-///
-/// Contains the resolved dimensions, the pixel data loaded from the product,
-/// and the sampler configuration. `data` is a mip-chain: `data[0]` = base
-/// level, `data[1..]` = coarser levels.
+/// The logical texture. Dimensions, encoding and the recovery source belong
+/// to one revision. A consumer needing a mip chain holds a `Handle<TexturePixels>`.
 #[derive(Debug, Clone)]
 pub struct Texture {
-    /// Texture width in pixels.
-    pub width: u32,
-    /// Texture height in pixels.
-    pub height: u32,
-    /// GPU texture format.
-    pub format: TextureFormat,
-    /// Pixel data per mip level. `data[0]` = base level.
-    pub data: Vec<PixelDatas>,
-    /// Sampler configuration (filter, wrap, mipmap, etc.).
-    pub sampler: SamplerConfig,
+    settings: TextureSettings,
+    source: PixelSource,
+}
+
+#[derive(Debug, Clone)]
+enum PixelSource {
+    // The accepted compressed bytes let us recover exactly this revision even
+    // if a subsequent file edit is incomplete or fails to load.
+    Png {
+        bytes: Arc<[u8]>,
+        initial: Option<TexturePixels>,
+    },
+    // Runtime and headerless baked textures have no smaller recovery input.
+    Resident(TexturePixels),
+}
+
+impl std::ops::Deref for Texture {
+    type Target = TextureSettings;
+
+    fn deref(&self) -> &TextureSettings {
+        &self.settings
+    }
+}
+
+impl Texture {
+    /// Build a runtime texture from an already encoded mip chain.
+    pub fn from_pixels(settings: TextureSettings, data: Vec<PixelDatas>) -> Self {
+        Self {
+            settings,
+            source: PixelSource::Resident(TexturePixels::new(data)),
+        }
+    }
+
+    /// Direct access for a standalone texture created with [`Self::from_pixels`].
+    /// Loaded PNGs use the world's `AssetViews<TexturePixels>` instead.
+    pub fn resident_pixels(&self) -> Option<&TexturePixels> {
+        match &self.source {
+            PixelSource::Resident(pixels) => Some(pixels),
+            PixelSource::Png { .. } => None,
+        }
+    }
 }
 
 #[kairos_file_family::file_family(
@@ -158,13 +196,7 @@ impl AssetLoader for TextureLoader {
                 settings.format,
             )?;
 
-            Ok(Texture {
-                width: settings.width,
-                height: settings.height,
-                format: settings.format,
-                data,
-                sampler: settings.sampler.clone(),
-            })
+            Ok(Texture::from_pixels(settings.clone(), data))
         }
     }
 
@@ -200,11 +232,11 @@ impl AssetLoader for TextureAssetLoader {
             let (resolved, data) = TextureSettings::convert_source(&bytes, settings)
                 .map_err(|error| KairosError::error(error.to_string()))?;
             Ok(Texture {
-                width: resolved.width,
-                height: resolved.height,
-                format: resolved.format,
-                data,
-                sampler: resolved.sampler,
+                settings: resolved,
+                source: PixelSource::Png {
+                    bytes: bytes.into(),
+                    initial: Some(TexturePixels::new(data)),
+                },
             })
         }
     }
@@ -266,6 +298,7 @@ impl Process for TextureProcessor {
 /// `AssetServer` and the `AssetStages` this reads.
 pub fn install(world: &mut World) {
     world.init_asset_with_capacity::<Texture>(TEXTURE_ASSETS_CAPACITY);
+    views::install(world);
     world.register_asset_loader(TextureLoader);
     world.register_asset_loader(TextureAssetLoader);
 }

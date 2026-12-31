@@ -3,8 +3,9 @@
 //! A [`Handle<A>`] is either [`Handle::Strong`] — keeping the asset alive while
 //! any clone exists — or [`Handle::Uuid`], the weak form, which only names the
 //! asset. Strong handles share an [`Arc<StrongHandle>`], so the reference count
-//! *is* the `Arc` strong count and the last clone to drop sends a `DropEvent`
-//! down a [`crossbeam_channel`] that the owning asset store drains.
+//! *is* the `Arc` strong count. Logical assets send a `DropEvent` to their
+//! store on last drop. A view retains the source handle and its own store
+//! observes demand through a weak reference.
 
 use core::{
     any::TypeId,
@@ -27,6 +28,7 @@ use crate::index::{AssetIndex, AssetIndexAllocator};
 use crate::meta::MetaTransform;
 use crate::path::AssetPath;
 use crate::server::AssetServer;
+use crate::view::AssetView;
 
 /// Announces that the last strong handle to an asset was dropped.
 ///
@@ -65,8 +67,8 @@ impl DropEvent {
 
 /// The shared storage behind every [`Handle::Strong`] clone of one asset.
 ///
-/// Its [`Drop`] is the reference count hitting zero: it sends the `DropEvent`
-/// that tells the asset store the value is no longer needed.
+/// A logical handle reports its final drop to the asset store. A view handle
+/// releases its source normally and cannot recycle the slot itself.
 ///
 /// It also carries the [`MetaTransform`] the asset was loaded with. It is stored
 /// on the handle because it is configuration tied to the lifetime of one load
@@ -74,16 +76,42 @@ impl DropEvent {
 pub struct StrongHandle {
     pub(crate) index: AssetIndex,
     pub(crate) type_id: TypeId,
-    /// Whether the asset is managed by the [`AssetServer`]: its drops are
-    /// reported back so the server can clear its bookkeeping too.
-    pub(crate) asset_server_managed: bool,
+    lifetime: Lifetime,
     /// The path the asset was loaded from, if it was loaded by path rather than
     /// added directly. Lets [`Handle::path`] recover it without the server.
     pub(crate) path: Option<AssetPath<'static>>,
     /// The settings override applied when the asset was loaded, replayed on
     /// reload.
     pub(crate) meta_transform: Option<MetaTransform>,
-    pub(crate) drop_sender: Sender<DropEvent>,
+}
+
+enum Lifetime {
+    Asset {
+        asset_server_managed: bool,
+        drop_sender: Sender<DropEvent>,
+    },
+    // Views use the source's actual handle, including any server-managed
+    // path and settings. The view store observes its own independent Weak.
+    View(Arc<StrongHandle>),
+}
+
+impl StrongHandle {
+    pub(crate) fn view<V: AssetView>(source: Arc<Self>) -> Arc<Self> {
+        Arc::new(Self {
+            index: source.index,
+            type_id: TypeId::of::<V>(),
+            lifetime: Lifetime::View(source),
+            path: None,
+            meta_transform: None,
+        })
+    }
+
+    fn source(&self) -> &Self {
+        match &self.lifetime {
+            Lifetime::Asset { .. } => self,
+            Lifetime::View(source) => source,
+        }
+    }
 }
 
 // Hand-written because [`MetaTransform`] is a boxed closure and therefore not
@@ -93,19 +121,24 @@ impl Debug for StrongHandle {
         f.debug_struct("StrongHandle")
             .field("index", &self.index)
             .field("type_id", &self.type_id)
-            .field("asset_server_managed", &self.asset_server_managed)
-            .field("path", &self.path)
-            .field("drop_sender", &self.drop_sender)
+            .field("path", &self.source().path)
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for StrongHandle {
     fn drop(&mut self) {
-        let _ = self.drop_sender.send(DropEvent {
+        let Lifetime::Asset {
+            asset_server_managed,
+            drop_sender,
+        } = &self.lifetime
+        else {
+            return;
+        };
+        let _ = drop_sender.send(DropEvent {
             index: self.index,
             type_id: self.type_id,
-            asset_server_managed: self.asset_server_managed,
+            asset_server_managed: *asset_server_managed,
         });
     }
 }
@@ -163,10 +196,12 @@ impl AssetHandleProvider {
         Arc::new(StrongHandle {
             index,
             type_id: self.type_id,
-            asset_server_managed,
+            lifetime: Lifetime::Asset {
+                asset_server_managed,
+                drop_sender: self.drop_sender.clone(),
+            },
             path,
             meta_transform,
-            drop_sender: self.drop_sender.clone(),
         })
     }
 
@@ -182,12 +217,12 @@ impl AssetHandleProvider {
     }
 }
 
-/// A reference to an [`Asset`] of type `A`.
+/// A reference to an [`Asset`] or one of its runtime representations.
 ///
 /// A [`Handle::Strong`] keeps its asset alive until every clone is dropped; a
 /// [`Handle::Uuid`] does not. Cloning a handle clones the reference, so the
 /// asset is freed only once the last clone goes away.
-pub enum Handle<A: Asset> {
+pub enum Handle<A: AssetView> {
     /// A live (or loading) asset, kept alive while this handle lives.
     Strong(Arc<StrongHandle>),
     /// The weak form: a stable-across-runs identifier that neither keeps the
@@ -195,10 +230,10 @@ pub enum Handle<A: Asset> {
     Uuid(Uuid, PhantomData<fn() -> A>),
 }
 
-impl<A: Asset> Handle<A> {
-    /// The [`AssetId`] this handle names.
+impl<A: AssetView> Handle<A> {
+    /// The [`AssetId`] of the logical source, shared by all its representations.
     #[inline]
-    pub fn id(&self) -> AssetId<A> {
+    pub fn id(&self) -> AssetId<A::Source> {
         match self {
             Handle::Strong(handle) => AssetId::Index {
                 index: handle.index,
@@ -216,7 +251,7 @@ impl<A: Asset> Handle<A> {
     #[inline]
     pub fn path(&self) -> Option<&AssetPath<'static>> {
         match self {
-            Handle::Strong(handle) => handle.path.as_ref(),
+            Handle::Strong(handle) => handle.source().path.as_ref(),
             Handle::Uuid(..) => None,
         }
     }
@@ -240,7 +275,7 @@ impl<A: Asset> Handle<A> {
     }
 }
 
-impl<A: Asset> Clone for Handle<A> {
+impl<A: AssetView> Clone for Handle<A> {
     fn clone(&self) -> Self {
         match self {
             Handle::Strong(handle) => Handle::Strong(handle.clone()),
@@ -249,7 +284,7 @@ impl<A: Asset> Clone for Handle<A> {
     }
 }
 
-impl<A: Asset> Default for Handle<A> {
+impl<A: AssetView> Default for Handle<A> {
     fn default() -> Self {
         Handle::Uuid(DEFAULT_UUID, PhantomData)
     }
@@ -262,7 +297,7 @@ impl<A: Asset> Default for Handle<A> {
 // the blanket `impl<T: Clone + Default + Unpin> FromTemplate for T`. Writing a
 // manual `Unpin` impl with an unsatisfiable where-clause makes `Handle<A>`
 // `!Unpin` in practice, escaping the blanket impl so the manual one below wins.
-impl<A: Asset> Unpin for Handle<A> where for<'a> [()]: SpecializeFromTemplate {}
+impl<A: AssetView> Unpin for Handle<A> where for<'a> [()]: SpecializeFromTemplate {}
 
 impl<A: Asset> FromTemplate for Handle<A> {
     type Template = HandleTemplate<A>;
@@ -388,14 +423,16 @@ pub fn asset_value<I: Into<A>, A: Asset>(asset: I) -> HandleTemplate<A> {
     HandleTemplate::value(asset)
 }
 
-impl<A: Asset> Debug for Handle<A> {
+impl<A: AssetView> Debug for Handle<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = core::any::type_name::<A>();
         match self {
             Handle::Strong(handle) => write!(
                 f,
                 "StrongHandle<{name}>{{ index: {:?}, type_id: {:?}, path: {:?} }}",
-                handle.index, handle.type_id, handle.path
+                handle.index,
+                handle.type_id,
+                handle.source().path
             ),
             Handle::Uuid(uuid, _) => write!(f, "UuidHandle<{name}>({uuid})"),
         }
@@ -404,63 +441,63 @@ impl<A: Asset> Debug for Handle<A> {
 
 // Handles compare, order and hash purely by their id, so a `HashMap<Handle, _>`
 // behaves like a `HashMap<AssetId, _>`.
-impl<A: Asset> Hash for Handle<A> {
+impl<A: AssetView> Hash for Handle<A> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.id().hash(state);
     }
 }
 
-impl<A: Asset> PartialEq for Handle<A> {
+impl<A: AssetView> PartialEq for Handle<A> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.id() == other.id()
     }
 }
 
-impl<A: Asset> Eq for Handle<A> {}
+impl<A: AssetView> Eq for Handle<A> {}
 
-impl<A: Asset> PartialOrd for Handle<A> {
+impl<A: AssetView> PartialOrd for Handle<A> {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<A: Asset> Ord for Handle<A> {
+impl<A: AssetView> Ord for Handle<A> {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.id().cmp(&other.id())
     }
 }
 
-impl<A: Asset> From<&Handle<A>> for AssetId<A> {
+impl<A: AssetView> From<&Handle<A>> for AssetId<A::Source> {
     #[inline]
     fn from(value: &Handle<A>) -> Self {
         value.id()
     }
 }
 
-impl<A: Asset> From<&Handle<A>> for UntypedAssetId {
+impl<A: AssetView> From<&Handle<A>> for UntypedAssetId {
     #[inline]
     fn from(value: &Handle<A>) -> Self {
         value.id().into()
     }
 }
 
-impl<A: Asset> From<&mut Handle<A>> for AssetId<A> {
+impl<A: AssetView> From<&mut Handle<A>> for AssetId<A::Source> {
     #[inline]
     fn from(value: &mut Handle<A>) -> Self {
         value.id()
     }
 }
 
-impl<A: Asset> From<&mut Handle<A>> for UntypedAssetId {
+impl<A: AssetView> From<&mut Handle<A>> for UntypedAssetId {
     #[inline]
     fn from(value: &mut Handle<A>) -> Self {
         value.id().into()
     }
 }
 
-impl<A: Asset> From<Uuid> for Handle<A> {
+impl<A: AssetView> From<Uuid> for Handle<A> {
     #[inline]
     fn from(uuid: Uuid) -> Self {
         Handle::Uuid(uuid, PhantomData)
@@ -495,6 +532,8 @@ pub enum UntypedHandle {
     Uuid {
         /// The asset type this handle names.
         type_id: TypeId,
+        /// Type of the logical asset, also for a runtime view.
+        source_type_id: TypeId,
         /// The registered UUID.
         uuid: Uuid,
     },
@@ -505,6 +544,7 @@ impl UntypedHandle {
     pub fn default_for_type(type_id: TypeId) -> Self {
         Self::Uuid {
             type_id,
+            source_type_id: type_id,
             uuid: DEFAULT_UUID,
         }
     }
@@ -514,11 +554,15 @@ impl UntypedHandle {
     pub fn id(&self) -> UntypedAssetId {
         match self {
             UntypedHandle::Strong(handle) => UntypedAssetId::Index {
-                type_id: handle.type_id,
+                type_id: handle.source().type_id,
                 index: handle.index,
             },
-            UntypedHandle::Uuid { type_id, uuid } => UntypedAssetId::Uuid {
-                type_id: *type_id,
+            UntypedHandle::Uuid {
+                source_type_id,
+                uuid,
+                ..
+            } => UntypedAssetId::Uuid {
+                type_id: *source_type_id,
                 uuid: *uuid,
             },
         }
@@ -529,12 +573,12 @@ impl UntypedHandle {
     #[inline]
     pub fn path(&self) -> Option<&AssetPath<'static>> {
         match self {
-            UntypedHandle::Strong(handle) => handle.path.as_ref(),
+            UntypedHandle::Strong(handle) => handle.source().path.as_ref(),
             UntypedHandle::Uuid { .. } => None,
         }
     }
 
-    /// The asset type this handle names.
+    /// The target type, which can be a view. [`Self::id`] identifies its source.
     #[inline]
     pub fn type_id(&self) -> TypeId {
         match self {
@@ -545,7 +589,7 @@ impl UntypedHandle {
 
     /// Converts to a typed [`Handle`] without checking the recorded type.
     #[inline]
-    pub fn typed_unchecked<A: Asset>(self) -> Handle<A> {
+    pub fn typed_unchecked<A: AssetView>(self) -> Handle<A> {
         match self {
             UntypedHandle::Strong(handle) => Handle::Strong(handle),
             UntypedHandle::Uuid { uuid, .. } => Handle::Uuid(uuid, PhantomData),
@@ -555,7 +599,7 @@ impl UntypedHandle {
     /// Converts to a typed [`Handle`], checking the recorded type in debug
     /// builds only.
     #[inline]
-    pub fn typed_debug_checked<A: Asset>(self) -> Handle<A> {
+    pub fn typed_debug_checked<A: AssetView>(self) -> Handle<A> {
         debug_assert_eq!(
             self.type_id(),
             TypeId::of::<A>(),
@@ -571,7 +615,7 @@ impl UntypedHandle {
     ///
     /// Panics if the recorded type does not match `A`.
     #[inline]
-    pub fn typed<A: Asset>(self) -> Handle<A> {
+    pub fn typed<A: AssetView>(self) -> Handle<A> {
         let Ok(handle) = self.try_typed() else {
             panic!(
                 "the target Handle<{}>'s TypeId does not match the TypeId of this UntypedHandle",
@@ -583,7 +627,7 @@ impl UntypedHandle {
 
     /// Converts to a typed [`Handle`] if the recorded type matches `A`.
     #[inline]
-    pub fn try_typed<A: Asset>(self) -> Result<Handle<A>, UntypedAssetConversionError> {
+    pub fn try_typed<A: AssetView>(self) -> Result<Handle<A>, UntypedAssetConversionError> {
         Handle::try_from(self)
     }
 
@@ -604,9 +648,11 @@ impl Debug for UntypedHandle {
             UntypedHandle::Strong(handle) => write!(
                 f,
                 "StrongHandle{{ type_id: {:?}, index: {:?}, path: {:?} }}",
-                handle.type_id, handle.index, handle.path
+                handle.type_id,
+                handle.index,
+                handle.source().path
             ),
-            UntypedHandle::Uuid { type_id, uuid } => {
+            UntypedHandle::Uuid { type_id, uuid, .. } => {
                 write!(f, "UuidHandle{{ type_id: {type_id:?}, uuid: {uuid} }}")
             }
         }
@@ -648,21 +694,21 @@ impl From<&UntypedHandle> for UntypedAssetId {
 
 // Cross operations between typed and untyped handles.
 
-impl<A: Asset> PartialEq<UntypedHandle> for Handle<A> {
+impl<A: AssetView> PartialEq<UntypedHandle> for Handle<A> {
     #[inline]
     fn eq(&self, other: &UntypedHandle) -> bool {
         TypeId::of::<A>() == other.type_id() && self.id() == other.id()
     }
 }
 
-impl<A: Asset> PartialEq<Handle<A>> for UntypedHandle {
+impl<A: AssetView> PartialEq<Handle<A>> for UntypedHandle {
     #[inline]
     fn eq(&self, other: &Handle<A>) -> bool {
         other == self
     }
 }
 
-impl<A: Asset> PartialOrd<UntypedHandle> for Handle<A> {
+impl<A: AssetView> PartialOrd<UntypedHandle> for Handle<A> {
     fn partial_cmp(&self, other: &UntypedHandle) -> Option<core::cmp::Ordering> {
         if TypeId::of::<A>() != other.type_id() {
             None
@@ -672,25 +718,26 @@ impl<A: Asset> PartialOrd<UntypedHandle> for Handle<A> {
     }
 }
 
-impl<A: Asset> PartialOrd<Handle<A>> for UntypedHandle {
+impl<A: AssetView> PartialOrd<Handle<A>> for UntypedHandle {
     fn partial_cmp(&self, other: &Handle<A>) -> Option<core::cmp::Ordering> {
         Some(other.partial_cmp(self)?.reverse())
     }
 }
 
-impl<A: Asset> From<Handle<A>> for UntypedHandle {
+impl<A: AssetView> From<Handle<A>> for UntypedHandle {
     fn from(value: Handle<A>) -> Self {
         match value {
             Handle::Strong(handle) => UntypedHandle::Strong(handle),
             Handle::Uuid(uuid, _) => UntypedHandle::Uuid {
                 type_id: TypeId::of::<A>(),
+                source_type_id: TypeId::of::<A::Source>(),
                 uuid,
             },
         }
     }
 }
 
-impl<A: Asset> TryFrom<UntypedHandle> for Handle<A> {
+impl<A: AssetView> TryFrom<UntypedHandle> for Handle<A> {
     type Error = UntypedAssetConversionError;
 
     fn try_from(value: UntypedHandle) -> Result<Self, Self::Error> {
@@ -701,6 +748,11 @@ impl<A: Asset> TryFrom<UntypedHandle> for Handle<A> {
             return Err(UntypedAssetConversionError::TypeIdMismatch { expected, found });
         }
 
+        let found = value.id().type_id();
+        let expected = TypeId::of::<A::Source>();
+        if found != expected {
+            return Err(UntypedAssetConversionError::TypeIdMismatch { expected, found });
+        }
         Ok(match value {
             UntypedHandle::Strong(handle) => Handle::Strong(handle),
             UntypedHandle::Uuid { uuid, .. } => Handle::Uuid(uuid, PhantomData),

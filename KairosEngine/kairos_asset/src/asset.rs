@@ -40,7 +40,7 @@ pub trait VisitAssetDependencies {
     fn visit_dependencies(&self, _visit: &mut impl FnMut(UntypedAssetId)) {}
 }
 
-impl<A: Asset> VisitAssetDependencies for Handle<A> {
+impl<A: crate::AssetView> VisitAssetDependencies for Handle<A> {
     fn visit_dependencies(&self, visit: &mut impl FnMut(UntypedAssetId)) {
         visit(self.id().untyped());
     }

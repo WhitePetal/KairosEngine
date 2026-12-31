@@ -36,6 +36,17 @@ A loaded representation produced from an asset — the resolved `Material`, the 
 project asset and has no asset guid of its own.
 *Avoid*: sub-asset, variant asset
 
+**Asset view** (`AssetView`):
+A runtime representation addressed by the full asset id of its source. Each
+`AssetViews<V>` store publishes and retires its values independently. A strong
+`Handle<V>` keeps the source alive and expresses demand for that view. A snapshot
+keeps one specific publication alive while newer content can replace it.
+
+**Asset revision** (`AssetRevision`):
+The runtime stamp of accepted source content. Restoring the same representation
+after eviction preserves it. A slot generation distinguishes recycled identities,
+and a load request id orders in-flight work.
+
 **Derived product**:
 An output of a processor or bake stored under `Library/` for a particular build. It is
 rebuildable, has no project identity, and is never the target of a durable asset reference.

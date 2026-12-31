@@ -93,10 +93,10 @@ impl AssetLoader for ParentLoader {
         _settings: &(),
         load_context: &mut LoadContext,
     ) -> impl ConditionalSendFuture<Output = Result<ParentAsset, std::io::Error>> {
-        let dep: Handle<ByteAsset> = load_context.load("dep.bytes");
         async move {
             let mut body = Vec::new();
             reader.read_to_end(&mut body).await?;
+            let dep = load_context.load(PathBuf::from(std::str::from_utf8(&body).unwrap()));
             Ok(ParentAsset { body, dep })
         }
     }
@@ -574,25 +574,23 @@ fn a_loaded_asset_is_inserted_into_its_store() {
     );
 }
 
+fn parent_world(server: &AssetServer) -> World {
+    let mut world = world_for(server);
+    let parents = Assets::<ParentAsset>::default();
+    server.register_asset(&parents);
+    world.insert_resource(parents);
+    world.insert_resource(Messages::<AssetEvent<ParentAsset>>::default());
+    world.insert_resource(Messages::<AssetLoadFailedEvent<ParentAsset>>::default());
+    world
+}
+
 #[test]
 fn a_declared_dependency_is_waited_on() {
-    let server = server_with_files(&[("main.parent", b"body"), ("dep.bytes", b"dep")]);
+    let server = server_with_files(&[("main.parent", b"dep.bytes"), ("dep.bytes", b"dep")]);
     server.register_loader(ByteLoader);
     server.register_loader(ParentLoader);
 
-    let parent_assets = Assets::<ParentAsset>::default();
-    let byte_assets = Assets::<ByteAsset>::default();
-    server.register_asset(&parent_assets);
-    server.register_asset(&byte_assets);
-    let mut world = World::new();
-    world.insert_resource(parent_assets);
-    world.insert_resource(byte_assets);
-    world.insert_resource(server.clone());
-    world.insert_resource(Messages::<AssetEvent<ParentAsset>>::default());
-    world.insert_resource(Messages::<AssetEvent<ByteAsset>>::default());
-    world.insert_resource(Messages::<AssetLoadFailedEvent<ParentAsset>>::default());
-    world.insert_resource(Messages::<AssetLoadFailedEvent<ByteAsset>>::default());
-    world.insert_resource(Messages::<UntypedAssetLoadFailedEvent>::default());
+    let mut world = parent_world(&server);
 
     let handle = server.load::<ParentAsset>("main.parent");
     let id = handle.id().untyped();
@@ -603,7 +601,7 @@ fn a_declared_dependency_is_waited_on() {
         .resource::<Assets<ParentAsset>>()
         .get(handle.id())
         .unwrap();
-    assert_eq!(loaded.body, b"body");
+    assert_eq!(loaded.body, b"dep.bytes");
     // The dependency was loaded too, and the parent's handle names it.
     let dep_id = loaded.dep.id();
     assert!(server.is_loaded(dep_id.untyped()));
@@ -739,23 +737,11 @@ fn wait_for_asset_id_reports_a_failed_load() {
 #[test]
 fn wait_for_asset_untyped_reports_a_dependency_failure() {
     // `main.parent` loads, but the `dep.bytes` it depends on does not.
-    let server = server_with_files(&[("main.parent", b"body")]);
+    let server = server_with_files(&[("main.parent", b"dep.bytes")]);
     server.register_loader(ByteLoader);
     server.register_loader(ParentLoader);
 
-    let parent_assets = Assets::<ParentAsset>::default();
-    let byte_assets = Assets::<ByteAsset>::default();
-    server.register_asset(&parent_assets);
-    server.register_asset(&byte_assets);
-    let mut world = World::new();
-    world.insert_resource(parent_assets);
-    world.insert_resource(byte_assets);
-    world.insert_resource(server.clone());
-    world.insert_resource(Messages::<AssetEvent<ParentAsset>>::default());
-    world.insert_resource(Messages::<AssetEvent<ByteAsset>>::default());
-    world.insert_resource(Messages::<AssetLoadFailedEvent<ParentAsset>>::default());
-    world.insert_resource(Messages::<AssetLoadFailedEvent<ByteAsset>>::default());
-    world.insert_resource(Messages::<UntypedAssetLoadFailedEvent>::default());
+    let mut world = parent_world(&server);
 
     let handle = server.load::<ParentAsset>("main.parent");
     let handle = handle.untyped();
@@ -919,8 +905,7 @@ impl Drop for DropFlag {
 /// A loader that announces it has started and then blocks until the gate is
 /// released, so a test can inspect the world while a load is in flight.
 struct GatedLoader {
-    started: async_channel::Sender<()>,
-    gate: async_channel::Receiver<()>,
+    started: async_channel::Sender<async_channel::Sender<std::io::Result<()>>>,
 }
 
 impl AssetLoader for GatedLoader {
@@ -935,11 +920,12 @@ impl AssetLoader for GatedLoader {
         _load_context: &mut LoadContext,
     ) -> impl ConditionalSendFuture<Output = Result<ByteAsset, std::io::Error>> {
         async move {
+            let (release, gate) = async_channel::bounded(1);
             self.started
-                .send(())
+                .send(release)
                 .await
                 .expect("the started channel is open");
-            self.gate.recv().await.expect("the gate channel is open");
+            gate.recv().await.expect("the gate channel is open")?;
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await?;
             Ok(ByteAsset(bytes))
@@ -1175,11 +1161,7 @@ fn load_untyped_async_enforces_the_unapproved_gate() {
 fn a_guard_is_held_until_the_load_settles() {
     let server = server_with_files(&[("data.bytes", b"hello")]);
     let (started, started_rx) = async_channel::bounded(1);
-    let (gate, gate_rx) = async_channel::bounded(1);
-    server.register_loader(GatedLoader {
-        started,
-        gate: gate_rx,
-    });
+    server.register_loader(GatedLoader { started });
     let mut world = world_for(&server);
 
     let dropped = Arc::new(AtomicBool::new(false));
@@ -1190,14 +1172,14 @@ fn a_guard_is_held_until_the_load_settles() {
 
     // Wait until the loader is running: the guard must still be held while the
     // load is in flight.
-    started_rx.recv_blocking().expect("the loader started");
+    let gate = started_rx.recv_blocking().expect("the loader started");
     assert!(
         !dropped.load(Ordering::SeqCst),
         "the guard is held while the load runs"
     );
 
     // Release the loader; once the load settles the guard drops.
-    gate.send_blocking(()).expect("release the loader gate");
+    gate.send_blocking(Ok(())).expect("release the loader gate");
     wait_for(&mut world, &server, handle.id().untyped());
     assert!(
         dropped.load(Ordering::SeqCst),
@@ -1584,4 +1566,89 @@ fn handle_template_path_loads_through_the_server() {
 
     assert!(built.is_strong());
     assert_eq!(built, server.load::<ByteAsset>("thing.bytes"));
+}
+
+#[test]
+fn late_load_success_and_failure_cannot_overwrite_a_newer_reload() {
+    for outcome in [Ok(()), Err(std::io::Error::other("stale load"))] {
+        let files = MutableReader::new(&[("data.bytes", b"old")]);
+        let server = server_with_reader(files.clone());
+        let (started, gates) = async_channel::bounded(1);
+        server.register_loader(GatedLoader { started });
+        let mut world = world_for(&server);
+        let (guard, finished) = crossbeam_channel::bounded::<()>(0);
+        let handle = server
+            .load_builder()
+            .with_guard(guard)
+            .load::<ByteAsset>("data.bytes");
+        let old = gates.recv_blocking().unwrap();
+        files.set("data.bytes", b"new");
+        server.reload("data.bytes");
+        let new = gates.recv_blocking().unwrap();
+        new.send_blocking(Ok(())).unwrap();
+        wait_for(&mut world, &server, handle.id().untyped());
+        let revision = world
+            .resource::<Assets<ByteAsset>>()
+            .revision(&handle)
+            .unwrap();
+
+        old.send_blocking(outcome).unwrap();
+        assert_eq!(
+            finished.recv_timeout(Duration::from_secs(5)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        );
+        handle_internal_asset_events(&mut world);
+        assert!(server.is_loaded_with_dependencies(&handle));
+        let assets = world.resource::<Assets<ByteAsset>>();
+        assert_eq!(assets.get(&handle).unwrap().0, b"new");
+        assert_eq!(assets.revision(&handle), Some(revision));
+        assert!(
+            world
+                .resource::<Messages<AssetLoadFailedEvent<ByteAsset>>>()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_late_dependency_failure_does_not_poison_a_reloaded_parent() {
+    let files = MutableReader::new(&[
+        ("main.parent", b"old.bytes"),
+        ("old.bytes", b"old"),
+        ("new.bytes", b"new"),
+    ]);
+    let server = server_with_reader(files.clone());
+    let (started, gates) = async_channel::bounded(1);
+    server.register_loader(GatedLoader { started });
+    server.register_loader(ParentLoader);
+    let mut world = parent_world(&server);
+    let (guard, finished) = crossbeam_channel::bounded::<()>(0);
+    let parent = server
+        .load_builder()
+        .with_guard(guard)
+        .load::<ParentAsset>("main.parent");
+    let old = gates.recv_blocking().unwrap();
+    assert_eq!(
+        finished.recv_timeout(Duration::from_secs(5)),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+    handle_internal_asset_events(&mut world);
+    let old_handle = server.get_handle::<ByteAsset>("old.bytes").unwrap();
+    assert!(server.is_loaded(&parent));
+    assert!(!server.is_loaded_with_dependencies(&parent));
+
+    files.set("main.parent", b"new.bytes");
+    server.reload("main.parent");
+    gates
+        .recv_blocking()
+        .unwrap()
+        .send_blocking(Ok(()))
+        .unwrap();
+    wait_for(&mut world, &server, parent.id().untyped());
+    assert!(server.is_loaded_with_dependencies(&parent));
+    old.send_blocking(Err(std::io::Error::other("obsolete dependency")))
+        .unwrap();
+    wait_for(&mut world, &server, old_handle.id().untyped());
+    assert!(server.load_state(&old_handle).is_failed());
+    assert!(server.is_loaded_with_dependencies(&parent));
 }

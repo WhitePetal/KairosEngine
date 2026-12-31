@@ -6,7 +6,7 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use kairos_engine::asset::project::AssetRef;
-use kairos_engine::asset::{AssetServer, Assets, Handle};
+use kairos_engine::asset::{AssetRevision, AssetServer, AssetViews, Assets, Handle};
 use kairos_engine::project_assets::ProjectAssets;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -42,7 +42,7 @@ use kairos_engine::{
             RenderState,
         },
         shader::ShaderAsset,
-        texture::Texture,
+        texture::{Texture, TexturePixels},
     },
     math::{self, Vector, float3, float4x4},
     spatial::AABB,
@@ -208,39 +208,49 @@ impl ShaderMenuNode {
 // 纹理缩略图缓存
 // ============================================================
 
-/// 缓存最近的纹理缩略图 egui handle。
-/// Tuple: (纹理路径, egui::TextureHandle)
+/// 只在等待像素时保活 CPU 表示。缩略图上传给 egui 后即可释放。
 struct Thumbnail {
-    path: PathBuf,
-    handle: egui::TextureHandle,
+    revision: AssetRevision,
+    state: ThumbnailState,
+}
+
+enum ThumbnailState {
+    Loading(Handle<TexturePixels>),
+    Ready(egui::TextureHandle),
 }
 
 impl Thumbnail {
-    pub fn new(
+    fn poll(
+        &mut self,
         ui: &egui::Ui,
-        path: &PathBuf,
-        texture: &kairos_engine::graphics::texture::Texture,
-    ) -> Self {
-        let rgba = kairos_engine::graphics::texture::format::decode(
-            &texture.data[0],
-            texture.width,
-            texture.height,
-            texture.format,
-        )
-        .convert_to_u8();
-        let rgba_bytes = rgba.as_bytes().to_vec();
-        let w = texture.width as usize;
-        let h = texture.height as usize;
-        let color_image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba_bytes);
-        let handle = ui.ctx().load_texture(
-            "material_tex_thumb",
-            color_image,
-            egui::TextureOptions::LINEAR,
-        );
-
-        Self {
-            path: path.clone(),
-            handle,
+        texture: &Texture,
+        pixels: &AssetViews<TexturePixels>,
+    ) -> Option<egui::TextureId> {
+        match &self.state {
+            ThumbnailState::Ready(handle) => Some(handle.id()),
+            ThumbnailState::Loading(handle) => {
+                if pixels.revision(handle) != Some(self.revision) {
+                    return None;
+                }
+                let level = pixels.get(handle)?.levels().first()?;
+                let rgba = kairos_engine::graphics::texture::format::decode(
+                    level,
+                    texture.width,
+                    texture.height,
+                    texture.format,
+                )
+                .convert_to_u8();
+                let size = [texture.width as usize, texture.height as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_bytes());
+                let preview = ui.ctx().load_texture(
+                    "material_tex_thumb",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                let id = preview.id();
+                self.state = ThumbnailState::Ready(preview);
+                Some(id)
+            }
         }
     }
 }
@@ -548,39 +558,40 @@ impl MaterialInspector {
             egui::pos2(texture_rect.min.x + padding, texture_rect.min.y + padding),
             Vec2::splat(thumb_size),
         );
-        if let Some(texture_path) = current_texture_path {
-            // ── 缩略图 ──
-            // 尝试从缓存或 asset server 取缩略图
-            let mut thumb_guard = self.model.thumbnail.lock();
-            let thumb_mismatch = thumb_guard
+        let textures = world.resource::<Assets<Texture>>();
+        if current_texture_path.is_some()
+            && let Some(material) = world
+                .resource::<Assets<Material>>()
+                .get(&self.model.material_handle)
+            && let Some(source) = &material.texture
+            && let Some(texture) = textures.get(source)
+            && let Some(revision) = textures.revision(source)
+        {
+            let pixels = world.resource::<AssetViews<TexturePixels>>();
+            let mut thumbnail = self.model.thumbnail.lock();
+            if thumbnail
                 .as_ref()
-                .map_or(true, |thumb| thumb.path != *texture_path);
-
-            if thumb_mismatch {
-                // 路径变了，重新生成
-                *thumb_guard = None;
-                // 异步加载 texture 并生成缩略图
-                if let Some(mat) = world
-                    .resource::<Assets<Material>>()
-                    .get(self.model.material_handle.id())
-                    && let Some(tex_handle) = &mat.texture
-                    && let Some(texture) = world.resource::<Assets<Texture>>().get(tex_handle.id())
-                {
-                    *thumb_guard = Some(Thumbnail::new(ui, texture_path, texture));
-                }
+                .is_none_or(|cached| cached.revision != revision)
+            {
+                *thumbnail = pixels.get_handle(source).map(|handle| Thumbnail {
+                    revision,
+                    state: ThumbnailState::Loading(handle),
+                });
             }
-
-            if let Some(ref thumb) = *thumb_guard {
-                // 缩略图可用 → 绘制
+            if let Some(id) = thumbnail
+                .as_mut()
+                .and_then(|thumb| thumb.poll(ui, texture, pixels))
+            {
                 ui.painter().image(
-                    thumb.handle.id(),
+                    id,
                     thumb_rect,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
-
                 return;
             }
+        } else {
+            *self.model.thumbnail.lock() = None;
         }
 
         // 缩略图不可用 → 占位色块

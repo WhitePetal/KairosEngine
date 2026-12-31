@@ -19,6 +19,9 @@
 //!   stores, with [`AssetMut`] for tracked mutation; [`AssetEvent<A>`] — the five-variant
 //!   event face (a `Message`); [`AssetChanged`]/[`AsAssetId`] — a filter-only
 //!   query that reacts to an asset changing behind a handle-holding component.
+//! - Runtime representations: [`AssetView`] associates each handle with a
+//!   logical source. [`AssetViews`] holds independent publications indexed by
+//!   the source id. [`AssetVersion`] pins one immutable revision for a frame.
 //! - Io, paths, and meta: [`AssetPath`]/[`AssetSourceId`] address an asset as
 //!   `source://path#label`; [`io::AssetReader`] and [`io::AssetSource`] read its
 //!   bytes; [`meta::AssetMeta`] is the RON `.meta` sidecar that names the
@@ -84,6 +87,7 @@ mod path;
 mod processor;
 pub mod project;
 mod server;
+mod view;
 
 pub use asset::{Asset, VisitAssetDependencies};
 pub use asset_changed::{AsAssetId, AssetChanged};
@@ -135,6 +139,9 @@ pub use processor::{
     SetTransactionLogFactoryError, TransformedAsset, ValidateLogError,
 };
 pub use uuid;
+pub use view::{
+    AssetRevision, AssetVersion, AssetView, AssetViews, ResidencyPolicy, StaleView, ViewRequest,
+};
 
 /// The asset prelude: the types most code needs in scope.
 ///
@@ -145,8 +152,8 @@ pub mod prelude {
     pub use crate::asset_changed::AssetChanged;
 
     pub use crate::{
-        Asset, AssetEvent, AssetId, AssetMode, AssetServer, AssetWorldExt, Assets,
-        DirectAssetAccessExt, Handle, UntypedHandle, asset_value,
+        Asset, AssetEvent, AssetId, AssetMode, AssetServer, AssetView, AssetViews, AssetWorldExt,
+        Assets, DirectAssetAccessExt, Handle, ResidencyPolicy, UntypedHandle, asset_value,
     };
 }
 

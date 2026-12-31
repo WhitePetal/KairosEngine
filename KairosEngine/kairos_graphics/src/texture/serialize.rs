@@ -53,8 +53,7 @@ impl TextureSettings {
             TextureSettings {
                 width,
                 height,
-                format: settings.format,
-                sampler: settings.sampler.clone(),
+                ..settings.clone()
             },
             data,
         ))

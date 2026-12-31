@@ -58,7 +58,7 @@ fn handle_template_value_adds_once_and_caches_the_handle() {
 
 #[test]
 fn asset_value_is_the_value_constructor() {
-    let template = asset_value(TestAsset(3));
+    let template = asset_value::<_, TestAsset>(TestAsset(3));
 
     let mut world = World::new();
     world.insert_resource(Assets::<TestAsset>::default());

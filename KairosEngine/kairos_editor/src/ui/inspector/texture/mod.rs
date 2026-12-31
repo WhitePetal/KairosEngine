@@ -121,8 +121,14 @@ impl TextureInspector {
         }
 
         // Decode to RGBA bytes for the egui preview (converts F16/F32 if needed).
+        let Some(base) = texture
+            .resident_pixels()
+            .and_then(|pixels| pixels.levels().first())
+        else {
+            return;
+        };
         let rgba_bytes = kairos_engine::graphics::texture::format::decode(
-            &texture.data[0],
+            base,
             texture.width,
             texture.height,
             texture.format,
@@ -286,13 +292,7 @@ impl TextureInspector {
         }
 
         // 4. Update the edit and store it back for the inspector to poll.
-        edit.texture = Texture {
-            width: new_w,
-            height: new_h,
-            format: edit.settings.format,
-            data: mip_data,
-            sampler: edit.settings.sampler.clone(),
-        };
+        edit.texture = Texture::from_pixels(edit.settings.clone(), mip_data);
         if let Some(mut stored) = world
             .resource_mut::<Assets<TextureEdit>>()
             .get_mut(handle.id())
@@ -801,6 +801,7 @@ mod test {
             width: 0,
             height: 0,
             format: TextureFormat::Rgba8Unorm,
+            pixel_residency: None,
             sampler: SamplerConfig {
                 filter_mode: FilterMode::Nearest,
                 address_mode_u: AddressMode::ClampToEdge,

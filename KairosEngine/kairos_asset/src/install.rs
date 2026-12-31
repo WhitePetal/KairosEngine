@@ -48,6 +48,7 @@ use crate::loader::AssetLoader;
 use crate::meta::AssetMetaCheck;
 use crate::processor::{AssetProcessor, Process};
 use crate::server::{AssetServer, AssetServerMode, handle_internal_asset_events};
+use crate::view::{AssetView, AssetViews};
 
 /// The schedule labels the asset drivers are installed into, recorded by
 /// [`install`] so later `init_asset` calls can mount their systems without
@@ -392,6 +393,10 @@ pub trait AssetWorldExt {
     /// [`AssetWorldExt::init_asset`] with a preallocated store.
     fn init_asset_with_capacity<A: Asset>(&mut self, capacity: usize) -> &mut Self;
 
+    /// Register a representation after its source and maintain it after
+    /// source handle drops have been processed.
+    fn init_asset_view<V: AssetView>(&mut self) -> &mut Self;
+
     /// Registers `loader` so loads of the formats it names can resolve it.
     fn register_asset_loader<L: AssetLoader>(&mut self, loader: L) -> &mut Self;
 
@@ -474,6 +479,22 @@ impl AssetWorldExt for World {
                     .category(Category::IO),
             );
         });
+        self
+    }
+
+    fn init_asset_view<V: AssetView>(&mut self) -> &mut Self {
+        assert!(
+            self.contains_resource::<Assets<V::Source>>(),
+            "register the source before its views"
+        );
+        self.init_resource::<AssetViews<V>>();
+        let stage = self.resource::<AssetStages>().tracking;
+        self.resource_mut::<Schedules>().entry(stage).add_systems(
+            AssetViews::<V>::track
+                .in_set(AssetTrackingSystems)
+                .after(Assets::<V::Source>::track_assets)
+                .category(Category::IO),
+        );
         self
     }
 

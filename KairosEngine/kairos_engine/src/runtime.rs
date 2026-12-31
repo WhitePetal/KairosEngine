@@ -254,7 +254,7 @@ impl<L: Layer> EngineRunner<L> {
         let render_pipeline = pollster::block_on(RenderPipeline::new(
             window.clone(),
             &self.config.texture_compression,
-            &self.engine.world,
+            &mut self.engine.world,
         ))?;
 
         let proxy = self.proxy.clone();

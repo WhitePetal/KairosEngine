@@ -5,7 +5,16 @@ Textures, materials, meshes, shaders, and the rendering pipeline.
 ## Language
 
 **PixelDatas**:
-An enum over whole array buffers (`U8(Vec<u8>)`, `F16(Vec<u16>)`, `F32(Vec<f32>)`) representing one mip level of texture pixel data. The variant is chosen by the texture format's bit depth — never mixed within a single mip level. Used both as encode/decode IO and as `Texture.data`.
+An enum over whole array buffers (`U8(Vec<u8>)`, `F16(Vec<u16>)`, `F32(Vec<f32>)`) representing one mip level of texture pixel data. The variant is chosen by the texture format's bit depth — never mixed within a single mip level. Used as encode/decode IO and in `TexturePixels::levels()`.
+
+**Texture pixels** (`TexturePixels`):
+The encoded mip chain for a texture revision. PNGs can recreate this view from
+their accepted compressed input. A material's logical texture handle alone does
+not pin the mip chain.
+
+**GPU texture** (`GpuTexture`):
+A validated texture binding and layout for a texture revision. It shares the
+logical texture id with the pixel view and can remain published without it.
 *Avoid*: Raw `Vec<u8>`, per-element enums, dynamic typing
 
 **SDR format**:
