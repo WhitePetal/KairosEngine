@@ -143,7 +143,7 @@ fn placeholder() -> Texture {
 #[cfg(test)]
 mod test {
     use kairos_engine::graphics::texture::{
-        TextureFormat,
+        ColorFormat,
         sampler::{AddressMode, FilterMode, SamplerConfig},
     };
 
@@ -179,7 +179,7 @@ mod test {
 
         assert_eq!((edit.original_width, edit.original_height), (2, 2));
         assert_eq!((edit.texture.width, edit.texture.height), (2, 2));
-        assert_eq!(edit.settings.format, TextureFormat::Rgba8Unorm);
+        assert_eq!(edit.settings.format, ColorFormat::Rgba8Unorm);
         assert_eq!(edit.settings.sampler.filter_mode, FilterMode::Nearest);
     }
 
@@ -187,7 +187,7 @@ mod test {
         kairos_engine::graphics::texture::TextureSettings {
             width: 0,
             height: 0,
-            format: TextureFormat::Rgba8Unorm,
+            format: ColorFormat::Rgba8Unorm,
             sampler: nearest_sampler(),
             pixel_residency: None,
         }

@@ -94,14 +94,14 @@ impl GameViewHost {
             Some("Game Panel Attachment"),
             size.width,
             size.height,
-            kairos_engine::graphics::attachment::AttachmentFormat::RGBA8UNorm,
+            kairos_engine::graphics::texture::TextureFormat::Rgba8Unorm,
         )
         .with_clear_color(clear_color);
         let depth = Attachment::new(
             Some("Game Panel DepthStencil"),
             size.width,
             size.height,
-            kairos_engine::graphics::attachment::AttachmentFormat::D24S8,
+            kairos_engine::graphics::texture::TextureFormat::Depth24PlusStencil8,
         );
         let color_id = graphics_command.create_color_attachment(color);
         let color_bind = ColorAttachmentBind::new(

@@ -490,31 +490,30 @@ impl<'a> AssetPath<'a> {
     }
 }
 
-// Only implemented for `'static` so a literal stays borrowed rather than
-// allocating. Prefer this over `parse` for string literals.
-impl From<&'static str> for AssetPath<'static> {
+impl<'a> TryFrom<&'a str> for AssetPath<'a> {
+    type Error = ParseAssetPathError;
+
     #[inline]
-    fn from(asset_path: &'static str) -> Self {
-        let (source, path, label) = Self::parse_internal(asset_path).unwrap();
-        AssetPath {
-            source: source.into(),
-            path: CowArc::Static(path),
-            label: label.map(CowArc::Static),
-        }
+    fn try_from(asset_path: &'a str) -> Result<Self, Self::Error> {
+        AssetPath::try_parse(asset_path)
     }
 }
 
-impl<'a> From<&'a String> for AssetPath<'a> {
+impl<'a> TryFrom<&'a String> for AssetPath<'a> {
+    type Error = ParseAssetPathError;
+
     #[inline]
-    fn from(asset_path: &'a String) -> Self {
-        AssetPath::parse(asset_path.as_str())
+    fn try_from(asset_path: &'a String) -> Result<Self, Self::Error> {
+        AssetPath::try_parse(asset_path.as_str())
     }
 }
 
-impl From<String> for AssetPath<'static> {
+impl TryFrom<String> for AssetPath<'static> {
+    type Error = ParseAssetPathError;
+
     #[inline]
-    fn from(asset_path: String) -> Self {
-        AssetPath::parse(asset_path.as_str()).into_owned()
+    fn try_from(asset_path: String) -> Result<Self, Self::Error> {
+        AssetPath::try_parse(asset_path.as_str()).map(AssetPath::into_owned)
     }
 }
 
@@ -570,21 +569,33 @@ impl<'de> Deserialize<'de> for AssetPath<'static> {
     }
 }
 
+/// Deserializes an asset path from its string form.
+///
+/// A deserialized path must be owned: the string handed to serde does not
+/// necessarily outlive the value being deserialized.
 struct AssetPathVisitor;
 
 impl<'de> Visitor<'de> for AssetPathVisitor {
     type Value = AssetPath<'static>;
 
+    /// Describes the expected input when serde reports a type mismatch.
     fn expecting(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
         formatter.write_str("string AssetPath")
     }
 
+    /// Parses the string form so malformed source or label syntax becomes a
+    /// serde error instead of a panic. The default `visit_string` also routes
+    /// owned strings through this method.
     fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
     where
         E: serde::de::Error,
     {
+        // The parsed path borrows from `v`, which does not outlive the
+        // deserialized value, so detach it from the input buffer.
         match AssetPath::try_parse(v) {
             Ok(path) => Ok(path.into_owned()),
+            // `E::custom` is the generic way to surface a parser error through
+            // a deserializer that may use any error type.
             Err(err) => Err(E::custom(err)),
         }
     }

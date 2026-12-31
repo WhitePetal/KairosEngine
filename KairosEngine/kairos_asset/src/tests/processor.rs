@@ -17,7 +17,7 @@ fn processed_info(hash: u8, full_hash: u8, dependencies: &[(&'static str, u8)]) 
             .iter()
             .map(|(path, full_hash)| ProcessDependencyInfo {
                 full_hash: [*full_hash; 32],
-                path: AssetPath::from(*path),
+                path: AssetPath::parse(path),
             })
             .collect(),
     }
@@ -27,7 +27,7 @@ fn processed_info(hash: u8, full_hash: u8, dependencies: &[(&'static str, u8)]) 
 fn the_three_states_are_representable() {
     block_on(async {
         let mut infos = ProcessorAssetInfos::default();
-        let path = AssetPath::from("asset.bin");
+        let path = AssetPath::parse("asset.bin");
 
         // Absent from the graph means non-existent.
         assert!(infos.get(&path).is_none());
@@ -60,9 +60,9 @@ fn the_three_states_are_representable() {
 fn the_graph_is_queryable_in_both_directions() {
     block_on(async {
         let mut infos = ProcessorAssetInfos::default();
-        let a = AssetPath::from("a.bin");
-        let b = AssetPath::from("b.bin");
-        let c = AssetPath::from("c.bin");
+        let a = AssetPath::parse("a.bin");
+        let b = AssetPath::parse("b.bin");
+        let c = AssetPath::parse("c.bin");
 
         // b depends on a; c depends on a and b.
         infos
@@ -103,8 +103,8 @@ fn the_graph_is_queryable_in_both_directions() {
 fn reprocessing_an_asset_returns_its_dependents_for_requeueing() {
     block_on(async {
         let mut infos = ProcessorAssetInfos::default();
-        let a = AssetPath::from("a.bin");
-        let b = AssetPath::from("b.bin");
+        let a = AssetPath::parse("a.bin");
+        let b = AssetPath::parse("b.bin");
 
         infos
             .insert_processed(a.clone(), processed_info(1, 10, &[]))
@@ -124,8 +124,8 @@ fn reprocessing_an_asset_returns_its_dependents_for_requeueing() {
 fn a_dependent_that_appears_before_its_dependency_is_resolved() {
     block_on(async {
         let mut infos = ProcessorAssetInfos::default();
-        let a = AssetPath::from("a.bin");
-        let b = AssetPath::from("b.bin");
+        let a = AssetPath::parse("a.bin");
+        let b = AssetPath::parse("b.bin");
 
         // b is processed first: a does not exist yet, so the edge is parked.
         infos
@@ -148,8 +148,8 @@ fn a_dependent_that_appears_before_its_dependency_is_resolved() {
 fn unchanged_input_is_skipped() {
     block_on(async {
         let mut infos = ProcessorAssetInfos::default();
-        let a = AssetPath::from("a.bin");
-        let b = AssetPath::from("b.bin");
+        let a = AssetPath::parse("a.bin");
+        let b = AssetPath::parse("b.bin");
 
         infos
             .insert_processed(a.clone(), processed_info(1, 10, &[]))
@@ -166,8 +166,8 @@ fn unchanged_input_is_skipped() {
 fn a_changed_hash_or_dependency_is_not_skipped() {
     block_on(async {
         let mut infos = ProcessorAssetInfos::default();
-        let a = AssetPath::from("a.bin");
-        let b = AssetPath::from("b.bin");
+        let a = AssetPath::parse("a.bin");
+        let b = AssetPath::parse("b.bin");
 
         infos
             .insert_processed(a.clone(), processed_info(1, 10, &[]))
@@ -191,8 +191,8 @@ fn a_changed_hash_or_dependency_is_not_skipped() {
 fn a_missing_asset_or_dependency_is_not_skipped() {
     block_on(async {
         let mut infos = ProcessorAssetInfos::default();
-        let a = AssetPath::from("a.bin");
-        let b = AssetPath::from("b.bin");
+        let a = AssetPath::parse("a.bin");
+        let b = AssetPath::parse("b.bin");
 
         // b is processed against a dependency that does not exist.
         infos
@@ -201,7 +201,7 @@ fn a_missing_asset_or_dependency_is_not_skipped() {
         assert!(!infos.is_up_to_date(&b, [2u8; 32]));
 
         // An asset that was never processed is never up to date.
-        assert!(!infos.is_up_to_date(&AssetPath::from("ghost.bin"), [0u8; 32]));
+        assert!(!infos.is_up_to_date(&AssetPath::parse("ghost.bin"), [0u8; 32]));
 
         // Nor is one whose dependency has since been removed.
         infos
@@ -217,8 +217,8 @@ fn a_missing_asset_or_dependency_is_not_skipped() {
 fn stale_dependency_edges_are_cleared_on_reprocess() {
     block_on(async {
         let mut infos = ProcessorAssetInfos::default();
-        let a = AssetPath::from("a.bin");
-        let b = AssetPath::from("b.bin");
+        let a = AssetPath::parse("a.bin");
+        let b = AssetPath::parse("b.bin");
 
         infos
             .insert_processed(a.clone(), processed_info(1, 10, &[]))

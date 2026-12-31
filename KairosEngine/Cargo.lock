@@ -3269,6 +3269,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-fs",
+ "bitflags 2.13.1",
  "bytemuck",
  "egui",
  "egui-wgpu",
@@ -3278,6 +3279,7 @@ dependencies = [
  "half",
  "image",
  "kairos_asset",
+ "kairos_color",
  "kairos_ecs",
  "kairos_file_family",
  "kairos_math",

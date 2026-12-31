@@ -25,7 +25,7 @@ use crate::io::{
 };
 use crate::{
     Asset, AssetEvent, AssetEventSystems, AssetLoadFailedEvent, AssetLoader, AssetMetaCheck,
-    AssetMode, AssetOptions, AssetProcessor, AssetServer, AssetServerMode, AssetStages,
+    AssetMode, AssetOptions, AssetPath, AssetProcessor, AssetServer, AssetServerMode, AssetStages,
     AssetWorldExt, Assets, DirectAssetAccessExt, Handle, LoadContext, VisitAssetDependencies,
     install,
 };
@@ -413,7 +413,7 @@ fn unprocessed_mode_loads_from_the_source_reader() {
     let server = world.resource::<AssetServer>().clone();
     assert_eq!(server.mode(), AssetServerMode::Unprocessed);
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     load_until_settled(&mut world, &server, &handle);
 
     assert_eq!(
@@ -439,7 +439,7 @@ fn reloading_after_the_last_handle_dropped_loads_again() {
     let mut world = world_for_layout(source, AssetMode::Unprocessed);
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let first_id = handle.id();
     load_until_settled(&mut world, &server, &handle);
     assert_eq!(
@@ -455,7 +455,7 @@ fn reloading_after_the_last_handle_dropped_loads_again() {
 
     // Asking for the same path again must load it afresh rather than hand back
     // a handle to a slot nothing will fill.
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     load_until_settled(&mut world, &server, &handle);
     assert_eq!(
         world.resource::<Assets<ByteAsset>>().get(handle.id()),
@@ -475,14 +475,14 @@ fn loading_again_before_tracking_consumes_the_pending_drop() {
     let mut world = world_for_layout(source, AssetMode::Unprocessed);
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let id = handle.id();
     load_until_settled(&mut world, &server, &handle);
 
     // The last handle drops, but no tracking stage runs before the path is
     // asked for again: the drop event is still queued.
     drop(handle);
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     assert_eq!(handle.id(), id, "the pending slot is reused");
 
     // The tracking stage now sees the stale drop; it must skip it rather than
@@ -511,7 +511,7 @@ fn the_unapproved_path_mode_option_reaches_the_server() {
     {
         let server = forbidden.resource::<AssetServer>();
         assert_eq!(
-            server.load::<ByteAsset>("../escape.bytes"),
+            server.load::<ByteAsset>(AssetPath::parse("../escape.bytes")),
             Handle::<ByteAsset>::default(),
             "the default mode must refuse an escaping path"
         );
@@ -532,7 +532,7 @@ fn the_unapproved_path_mode_option_reaches_the_server() {
     allowing.register_asset_loader(ByteLoader);
 
     let server = allowing.resource::<AssetServer>().clone();
-    let handle = server.load::<ByteAsset>("../escape.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("../escape.bytes"));
     load_until_settled(&mut allowing, &server, &handle);
     assert_eq!(
         allowing.resource::<Assets<ByteAsset>>().get(handle.id()),
@@ -557,7 +557,7 @@ fn register_asset_source_registers_a_named_source() {
         .register_asset_loader(ByteLoader);
 
     let server = world.resource::<AssetServer>().clone();
-    let handle = server.load::<ByteAsset>("named://data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("named://data.bytes"));
     load_until_settled(&mut world, &server, &handle);
     assert_eq!(
         world.resource::<Assets<ByteAsset>>().get(handle.id()),
@@ -582,7 +582,7 @@ fn processed_mode_without_a_processor_loads_from_the_processed_reader() {
     let server = world.resource::<AssetServer>().clone();
     assert_eq!(server.mode(), AssetServerMode::Processed);
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     load_until_settled(&mut world, &server, &handle);
 
     assert_eq!(
@@ -762,7 +762,7 @@ fn direct_access_loads_an_asset_through_the_world() {
     );
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = world.load_asset::<ByteAsset>("data.bytes");
+    let handle = world.load_asset::<ByteAsset>(AssetPath::parse("data.bytes"));
     load_until_settled(&mut world, &server, &handle);
 
     assert_eq!(
@@ -780,7 +780,9 @@ fn direct_access_load_builder_starts_a_load_through_the_world() {
     );
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = world.load_builder().load::<ByteAsset>("data.bytes");
+    let handle = world
+        .load_builder()
+        .load::<ByteAsset>(AssetPath::parse("data.bytes"));
     load_until_settled(&mut world, &server, &handle);
 
     assert_eq!(

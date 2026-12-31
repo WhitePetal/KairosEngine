@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::asset::{Asset, VisitAssetDependencies};
 use crate::asset_changed::AssetChanges;
 use crate::event::AssetEvent;
-use crate::handle::{AssetHandleProvider, Handle, UntypedHandle};
+use crate::handle::{AssetHandleProvider, Handle, SlotOwner, UntypedHandle};
 use crate::id::{AssetId, UntypedAssetId};
 use crate::index::{AssetIndex, AssetIndexAllocator};
 use crate::server::AssetServer;
@@ -364,7 +364,11 @@ impl<A: Asset> Assets<A> {
         let index = self.dense_storage.allocator.reserve();
         self.insert_with_index(index, asset.into())
             .expect("a freshly reserved index is always insertable");
-        UntypedHandle::Strong(self.handle_provider.get_handle(index, false, None, None)).typed()
+        UntypedHandle::Strong(
+            self.handle_provider
+                .get_handle(index, SlotOwner::Store, None, None),
+        )
+        .typed()
     }
 
     /// Upgrades an [`AssetId`] into a strong [`Handle`] that keeps the asset
@@ -383,8 +387,13 @@ impl<A: Asset> Assets<A> {
         };
         *self.duplicate_handles.entry(index).or_insert(0) += 1;
         Some(
-            UntypedHandle::Strong(self.handle_provider.get_handle(index, false, None, None))
-                .typed(),
+            UntypedHandle::Strong(self.handle_provider.get_handle(
+                index,
+                SlotOwner::Store,
+                None,
+                None,
+            ))
+            .typed(),
         )
     }
 
@@ -504,9 +513,14 @@ impl<A: Asset> Assets<A> {
         let mut infos = asset_server.write_infos();
         let drop_receiver = assets.handle_provider.drop_receiver();
         while let Ok(drop_event) = drop_receiver.try_recv() {
-            if drop_event.asset_server_managed && !infos.process_handle_drop(drop_event.id()) {
-                // A replacement handle exists for this slot: keep the value.
-                continue;
+            match drop_event.owner {
+                SlotOwner::Server => {
+                    if !infos.process_handle_drop(drop_event.id()) {
+                        // A replacement handle exists for this slot: keep the value.
+                        continue;
+                    }
+                }
+                SlotOwner::Store => {}
             }
             assets.remove_dropped(drop_event.index());
         }

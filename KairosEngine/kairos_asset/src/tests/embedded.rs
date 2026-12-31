@@ -19,8 +19,8 @@ use crate::io::{
     AssetWriter, ErasedAssetReader, Reader,
 };
 use crate::{
-    Asset, AssetEvent, AssetLoader, AssetOptions, AssetServer, AssetWorldExt, Assets, Handle,
-    LoadContext, UntypedAssetId, VisitAssetDependencies, install,
+    Asset, AssetEvent, AssetLoader, AssetOptions, AssetPath, AssetServer, AssetWorldExt, Assets,
+    Handle, LoadContext, UntypedAssetId, VisitAssetDependencies, install,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -385,7 +385,7 @@ fn embedded_assets_load_through_the_embedded_source() {
     world.register_asset_loader(ByteLoader);
 
     let server = world.resource::<AssetServer>().clone();
-    let handle = server.load::<ByteAsset>("embedded://my_crate/thing.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("embedded://my_crate/thing.bytes"));
     settle(&mut world, &server, handle.id().untyped());
 
     assert_eq!(
@@ -485,7 +485,8 @@ fn embedded_asset_hot_reloads_after_the_source_changes() {
     let server = world.resource::<AssetServer>().clone();
     let asset_path = Path::new("my_crate/thing.bytes");
 
-    let handle: Handle<ByteAsset> = server.load("embedded://my_crate/thing.bytes");
+    let handle: Handle<ByteAsset> =
+        server.load(AssetPath::parse("embedded://my_crate/thing.bytes"));
     let id = handle.id().untyped();
     settle(&mut world, &server, id);
     assert_eq!(

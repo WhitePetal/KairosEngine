@@ -11,6 +11,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(docsrs_dep)
 [dependencies]
 kairos_file_family = { path = "../kairos_file_family" }
 async-fs = "2.1"
+bitflags = "2.13.1"
 bytemuck = { version = "1.25.0", features = ["derive"] }
 egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = "0.38.1"
@@ -35,6 +36,7 @@ tokio = { version = "1.52.3", features = ["full"] }
 anyhow = { version = "1.0" }
 thiserror = "2.0.19"
 kairos_asset = { path = "../kairos_asset" }
+kairos_color = { path = "../kairos_color" }
 kairos_ecs = { path = "../kairos_ecs" }
 kairos_math = { path = "../kairos_math", features = ["rkyv"] }
 kairos_tasks = { path = "../kairos_tasks" }

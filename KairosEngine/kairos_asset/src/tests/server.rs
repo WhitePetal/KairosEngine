@@ -436,8 +436,8 @@ fn repeated_loads_reuse_the_same_id() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let first = server.load::<ByteAsset>("data.bytes");
-    let second = server.load::<ByteAsset>("data.bytes");
+    let first = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
+    let second = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
 
     assert_eq!(first.id(), second.id());
     assert_ne!(first.id(), crate::AssetId::<ByteAsset>::default());
@@ -452,26 +452,33 @@ fn rebasing_a_path_keeps_the_loaded_id_and_value() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("old.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("old.bytes"));
     let id = handle.id();
     wait_for(&mut world, &server, id.untyped());
-    let old = AssetPath::from("old.bytes");
-    let new = AssetPath::from("new.bytes");
+    let old = AssetPath::parse("old.bytes");
+    let new = AssetPath::parse("new.bytes");
 
     server.rebase_path(&old, &new).unwrap();
 
     assert_eq!(server.get_path(id), Some(new.clone_owned()));
     assert_eq!(
-        server.get_handle::<ByteAsset>("new.bytes").unwrap().id(),
+        server
+            .get_handle::<ByteAsset>(AssetPath::parse("new.bytes"))
+            .unwrap()
+            .id(),
         id
     );
-    assert!(server.get_handle::<ByteAsset>("old.bytes").is_none());
+    assert!(
+        server
+            .get_handle::<ByteAsset>(AssetPath::parse("old.bytes"))
+            .is_none()
+    );
     assert_eq!(
         world.resource::<Assets<ByteAsset>>().get(id).unwrap().0,
         b"hello"
     );
 
-    let again = server.load::<ByteAsset>("new.bytes");
+    let again = server.load::<ByteAsset>(AssetPath::parse("new.bytes"));
     assert_eq!(again.id(), id, "a path rebind must not create a new slot");
 }
 
@@ -480,10 +487,10 @@ fn rebasing_rejects_labeled_paths() {
     let server = server_with_files(&[("old.labeled", b"ignored")]);
     server.register_loader(LabeledLoader);
 
-    let old = AssetPath::from("old.labeled");
-    let old_labeled = AssetPath::from("old.labeled#sub");
-    let new = AssetPath::from("new.labeled");
-    let new_labeled = AssetPath::from("new.labeled#sub");
+    let old = AssetPath::parse("old.labeled");
+    let old_labeled = AssetPath::parse("old.labeled#sub");
+    let new = AssetPath::parse("new.labeled");
+    let new_labeled = AssetPath::parse("new.labeled#sub");
 
     assert_eq!(
         server.rebase_path(&old_labeled, &new),
@@ -505,7 +512,7 @@ fn missing_file_fails_without_panicking() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("missing.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("missing.bytes"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -523,7 +530,7 @@ fn a_failed_load_reports_its_path_and_error_on_both_failure_messages() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("missing.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("missing.bytes"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -539,7 +546,7 @@ fn a_failed_load_reports_its_path_and_error_on_both_failure_messages() {
     assert_eq!(typed.len(), 1, "one typed failure for one failed load");
     assert_eq!(untyped.len(), 1, "one untyped failure for one failed load");
 
-    let expected_path = AssetPath::from("missing.bytes");
+    let expected_path = AssetPath::parse("missing.bytes");
     assert_eq!(typed[0].id, handle.id());
     assert_eq!(typed[0].path, expected_path);
     assert_eq!(untyped[0].id, id);
@@ -562,7 +569,7 @@ fn a_loaded_asset_is_inserted_into_its_store() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -592,7 +599,7 @@ fn a_declared_dependency_is_waited_on() {
 
     let mut world = parent_world(&server);
 
-    let handle = server.load::<ParentAsset>("main.parent");
+    let handle = server.load::<ParentAsset>(AssetPath::parse("main.parent"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -617,7 +624,7 @@ fn a_labeled_asset_is_loaded_and_inserted() {
     server.register_loader(LabeledLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("main.labeled#sub");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("main.labeled#sub"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -707,7 +714,7 @@ fn wait_for_asset_resolves_when_the_load_completes() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let waiter = {
         let server = server.clone();
         let handle = handle.clone();
@@ -723,7 +730,7 @@ fn wait_for_asset_id_reports_a_failed_load() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("missing.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("missing.bytes"));
     let id = handle.id().untyped();
     let waiter = {
         let server = server.clone();
@@ -743,7 +750,7 @@ fn wait_for_asset_untyped_reports_a_dependency_failure() {
 
     let mut world = parent_world(&server);
 
-    let handle = server.load::<ParentAsset>("main.parent");
+    let handle = server.load::<ParentAsset>(AssetPath::parse("main.parent"));
     let handle = handle.untyped();
     let waiter = {
         let server = server.clone();
@@ -765,7 +772,7 @@ fn handles_and_paths_are_reported_for_a_loaded_asset() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let id = handle.id();
     wait_for(&mut world, &server, id.untyped());
 
@@ -773,7 +780,7 @@ fn handles_and_paths_are_reported_for_a_loaded_asset() {
     assert_eq!(server.get_id_handle(id).map(|handle| handle.id()), Some(id));
     assert_eq!(
         server
-            .get_handle::<ByteAsset>("data.bytes")
+            .get_handle::<ByteAsset>(AssetPath::parse("data.bytes"))
             .map(|handle| handle.id()),
         Some(id)
     );
@@ -803,7 +810,7 @@ fn the_untyped_accessors_expose_the_loaded_asset() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -811,19 +818,29 @@ fn the_untyped_accessors_expose_the_loaded_asset() {
     assert_eq!(server.get_id_handle_untyped(id).map(|h| h.id()), Some(id));
     assert_eq!(
         server
-            .get_path_and_type_id_handle(&AssetPath::from("data.bytes"), TypeId::of::<ByteAsset>())
+            .get_path_and_type_id_handle(&AssetPath::parse("data.bytes"), TypeId::of::<ByteAsset>())
             .map(|h| h.id()),
         Some(id)
     );
     assert_eq!(
-        server.get_handle_untyped("data.bytes").map(|h| h.id()),
+        server
+            .get_handle_untyped(AssetPath::parse("data.bytes"))
+            .map(|h| h.id()),
         Some(id)
     );
-    assert_eq!(server.get_handles_untyped("data.bytes").len(), 1);
+    assert_eq!(
+        server
+            .get_handles_untyped(AssetPath::parse("data.bytes"))
+            .len(),
+        1
+    );
 
     // Path id accessors.
-    assert_eq!(server.get_path_id("data.bytes"), Some(id));
-    assert_eq!(server.get_path_ids("data.bytes"), vec![id]);
+    assert_eq!(server.get_path_id(AssetPath::parse("data.bytes")), Some(id));
+    assert_eq!(
+        server.get_path_ids(AssetPath::parse("data.bytes")),
+        vec![id]
+    );
 
     // Source accessor.
     assert!(server.get_source(AssetSourceId::Default).is_ok());
@@ -841,7 +858,7 @@ fn reload_picks_up_new_bytes() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
     assert_eq!(
@@ -850,7 +867,7 @@ fn reload_picks_up_new_bytes() {
     );
 
     files.set("data.bytes", b"two");
-    server.reload("data.bytes");
+    server.reload(AssetPath::parse("data.bytes"));
 
     for _ in 0..5000 {
         handle_internal_asset_events(&mut world);
@@ -870,7 +887,7 @@ fn dropping_the_handle_discards_the_load() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let id = handle.id();
     // Drop the only strong handle: nobody wants the result any more.
     drop(handle);
@@ -965,7 +982,9 @@ fn untyped_load_resolves_the_asset_under_its_synthetic_source() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let untyped_handle = server.load_builder().load_untyped("data.bytes");
+    let untyped_handle = server
+        .load_builder()
+        .load_untyped(AssetPath::parse("data.bytes"));
     let untyped_id = untyped_handle.id().untyped();
     wait_for(&mut world, &server, untyped_id);
 
@@ -977,7 +996,7 @@ fn untyped_load_resolves_the_asset_under_its_synthetic_source() {
         .handle
         .clone();
     let typed = server
-        .get_handle::<ByteAsset>("data.bytes")
+        .get_handle::<ByteAsset>(AssetPath::parse("data.bytes"))
         .expect("the resolved asset has a typed handle");
     assert_eq!(resolved.id(), typed.id().untyped());
     assert_eq!(
@@ -1000,7 +1019,7 @@ fn load_erased_matches_the_typed_load() {
 
     let untyped = server
         .load_builder()
-        .load_erased(TypeId::of::<ByteAsset>(), "data.bytes");
+        .load_erased(TypeId::of::<ByteAsset>(), AssetPath::parse("data.bytes"));
     assert_eq!(untyped.type_id(), TypeId::of::<ByteAsset>());
     wait_for(&mut world, &server, untyped.id());
 
@@ -1011,7 +1030,7 @@ fn load_erased_matches_the_typed_load() {
     );
     assert_eq!(
         server
-            .get_handle::<ByteAsset>("data.bytes")
+            .get_handle::<ByteAsset>(AssetPath::parse("data.bytes"))
             .map(|handle| handle.id()),
         Some(typed.id())
     );
@@ -1023,15 +1042,18 @@ fn load_untyped_async_resolves_the_handle() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let resolved =
-        futures_lite::future::block_on(server.load_builder().load_untyped_async("data.bytes"))
-            .expect("the untyped load resolves");
+    let resolved = futures_lite::future::block_on(
+        server
+            .load_builder()
+            .load_untyped_async(AssetPath::parse("data.bytes")),
+    )
+    .expect("the untyped load resolves");
     assert_eq!(resolved.type_id(), TypeId::of::<ByteAsset>());
     wait_for(&mut world, &server, resolved.id());
 
     assert_eq!(
         server
-            .get_handle::<ByteAsset>("data.bytes")
+            .get_handle::<ByteAsset>(AssetPath::parse("data.bytes"))
             .map(|handle| handle.id().untyped()),
         Some(resolved.id())
     );
@@ -1046,8 +1068,12 @@ fn load_untyped_async_resolves_the_handle() {
 fn load_untyped_async_rejects_an_empty_path() {
     let server = server_with_files(&[]);
 
-    let error = futures_lite::future::block_on(server.load_builder().load_untyped_async(""))
-        .expect_err("an empty path is rejected");
+    let error = futures_lite::future::block_on(
+        server
+            .load_builder()
+            .load_untyped_async(AssetPath::parse("")),
+    )
+    .expect_err("an empty path is rejected");
     assert!(matches!(error, crate::AssetLoadError::EmptyPath(_)));
 }
 
@@ -1057,9 +1083,12 @@ fn load_untyped_async_reports_a_loader_error() {
     server.register_loader(FailingLoader);
     let _world = world_for(&server);
 
-    let error =
-        futures_lite::future::block_on(server.load_builder().load_untyped_async("bad.failing"))
-            .expect_err("the loader fails");
+    let error = futures_lite::future::block_on(
+        server
+            .load_builder()
+            .load_untyped_async(AssetPath::parse("bad.failing")),
+    )
+    .expect_err("the loader fails");
     assert!(matches!(error, crate::AssetLoadError::AssetLoaderError(_)));
 }
 
@@ -1069,7 +1098,9 @@ fn a_failed_untyped_load_marks_the_resolved_handle_failed() {
     server.register_loader(FailingLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load_builder().load_untyped("bad.failing");
+    let handle = server
+        .load_builder()
+        .load_untyped(AssetPath::parse("bad.failing"));
     let wrapper_id = handle.id().untyped();
     wait_for(&mut world, &server, wrapper_id);
     assert!(server.load_state(wrapper_id).is_failed());
@@ -1077,7 +1108,7 @@ fn a_failed_untyped_load_marks_the_resolved_handle_failed() {
     // The resolved typed handle is failed too, not left loading, so a later load
     // of the same path can retry instead of joining a stuck handle.
     let resolved_id = server
-        .get_path_id("bad.failing")
+        .get_path_id(AssetPath::parse("bad.failing"))
         .expect("the resolved handle is registered");
     assert_eq!(resolved_id.type_id(), TypeId::of::<ByteAsset>());
     assert!(server.load_state(resolved_id).is_failed());
@@ -1092,7 +1123,7 @@ fn override_unapproved_loads_denied_paths_but_never_forbidden_ones() {
     let rejected = forbidden
         .load_builder()
         .override_unapproved()
-        .load::<ByteAsset>("../escape.bytes");
+        .load::<ByteAsset>(AssetPath::parse("../escape.bytes"));
     assert_eq!(rejected, Handle::<ByteAsset>::default());
 
     // `Deny` rejects the plain load but yields to the builder override.
@@ -1101,13 +1132,13 @@ fn override_unapproved_loads_denied_paths_but_never_forbidden_ones() {
     denied.register_loader(ByteLoader);
     let mut world = world_for(&denied);
 
-    let rejected = denied.load::<ByteAsset>("../escape.bytes");
+    let rejected = denied.load::<ByteAsset>(AssetPath::parse("../escape.bytes"));
     assert_eq!(rejected, Handle::<ByteAsset>::default());
 
     let handle = denied
         .load_builder()
         .override_unapproved()
-        .load::<ByteAsset>("../escape.bytes");
+        .load::<ByteAsset>(AssetPath::parse("../escape.bytes"));
     assert_ne!(handle, Handle::<ByteAsset>::default());
     wait_for(&mut world, &denied, handle.id().untyped());
     assert_eq!(
@@ -1126,7 +1157,7 @@ fn load_untyped_async_enforces_the_unapproved_gate() {
         forbidden
             .load_builder()
             .override_unapproved()
-            .load_untyped_async("../escape.bytes"),
+            .load_untyped_async(AssetPath::parse("../escape.bytes")),
     )
     .expect_err("forbid rejects an unapproved path");
     assert!(matches!(
@@ -1140,8 +1171,11 @@ fn load_untyped_async_enforces_the_unapproved_gate() {
     denied.register_loader(ByteLoader);
     let mut world = world_for(&denied);
 
-    let rejected =
-        futures_lite::future::block_on(denied.load_builder().load_untyped_async("../escape.bytes"));
+    let rejected = futures_lite::future::block_on(
+        denied
+            .load_builder()
+            .load_untyped_async(AssetPath::parse("../escape.bytes")),
+    );
     assert!(matches!(
         rejected,
         Err(crate::AssetLoadError::UnapprovedPath { .. })
@@ -1151,7 +1185,7 @@ fn load_untyped_async_enforces_the_unapproved_gate() {
         denied
             .load_builder()
             .override_unapproved()
-            .load_untyped_async("../escape.bytes"),
+            .load_untyped_async(AssetPath::parse("../escape.bytes")),
     )
     .expect("the override loads the denied path");
     wait_for(&mut world, &denied, resolved.id());
@@ -1168,7 +1202,7 @@ fn a_guard_is_held_until_the_load_settles() {
     let handle = server
         .load_builder()
         .with_guard(DropFlag(dropped.clone()))
-        .load::<ByteAsset>("data.bytes");
+        .load::<ByteAsset>(AssetPath::parse("data.bytes"));
 
     // Wait until the loader is running: the guard must still be held while the
     // load is in flight.
@@ -1197,7 +1231,7 @@ fn a_guard_is_dropped_when_the_load_fails() {
     let handle = server
         .load_builder()
         .with_guard(DropFlag(dropped.clone()))
-        .load::<ByteAsset>("missing.bytes");
+        .load::<ByteAsset>(AssetPath::parse("missing.bytes"));
     wait_for(&mut world, &server, handle.id().untyped());
 
     assert!(server.load_state(handle.id().untyped()).is_failed());
@@ -1220,7 +1254,7 @@ fn load_folder_collects_every_asset_recursively() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load_folder("folder");
+    let handle = server.load_folder(AssetPath::parse("folder"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -1254,7 +1288,7 @@ fn load_folder_of_an_empty_directory_loads_with_no_handles() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load_folder("empty");
+    let handle = server.load_folder(AssetPath::parse("empty"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -1272,7 +1306,7 @@ fn load_folder_of_a_missing_directory_fails() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load_folder("missing");
+    let handle = server.load_folder(AssetPath::parse("missing"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -1294,7 +1328,7 @@ fn load_folder_skips_files_without_a_loader() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load_folder("mixed");
+    let handle = server.load_folder(AssetPath::parse("mixed"));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -1312,8 +1346,8 @@ fn repeated_folder_loads_reuse_the_same_handle() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let first = server.load_folder("folder");
-    let second = server.load_folder("folder");
+    let first = server.load_folder(AssetPath::parse("folder"));
+    let second = server.load_folder(AssetPath::parse("folder"));
     assert_eq!(first.id(), second.id());
 
     wait_for(&mut world, &server, first.id().untyped());
@@ -1350,7 +1384,7 @@ fn load_folder_walks_a_real_directory() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let handle = server.load_folder("");
+    let handle = server.load_folder(AssetPath::parse(""));
     let id = handle.id().untyped();
     wait_for(&mut world, &server, id);
 
@@ -1370,10 +1404,11 @@ fn load_folder_walks_a_real_directory() {
 #[test]
 fn read_asset_bytes_returns_bytes_and_records_a_loader_dependency() {
     let server = server_with_files(&[("data.bytes", b"hello")]);
-    let mut context = LoadContext::new(&server, AssetPath::from("root.bytes"), true, false);
+    let mut context = LoadContext::new(&server, AssetPath::parse("root.bytes"), true, false);
 
-    let bytes = futures_lite::future::block_on(context.read_asset_bytes("data.bytes"))
-        .expect("the bytes are read");
+    let bytes =
+        futures_lite::future::block_on(context.read_asset_bytes(AssetPath::parse("data.bytes")))
+            .expect("the bytes are read");
     assert_eq!(bytes, b"hello");
 
     // The read is a loader dependency (the processor's input), not a handle
@@ -1383,7 +1418,7 @@ fn read_asset_bytes_returns_bytes_and_records_a_loader_dependency() {
     assert_eq!(
         loaded
             .loader_dependencies
-            .get(&AssetPath::from("data.bytes")),
+            .get(&AssetPath::parse("data.bytes")),
         Some(&[0u8; 32]),
         "without hash population the dependency records the zero hash"
     );
@@ -1404,17 +1439,18 @@ fn read_asset_bytes_records_the_processed_full_hash() {
 
     let server = server_with_files(&[("data.bytes", b"hello"), ("data.bytes.meta", &meta_bytes)]);
     // A context that populates hashes, as the processor's would.
-    let mut context = LoadContext::new(&server, AssetPath::from("root.bytes"), false, true);
+    let mut context = LoadContext::new(&server, AssetPath::parse("root.bytes"), false, true);
 
-    let bytes = futures_lite::future::block_on(context.read_asset_bytes("data.bytes"))
-        .expect("the bytes are read");
+    let bytes =
+        futures_lite::future::block_on(context.read_asset_bytes(AssetPath::parse("data.bytes")))
+            .expect("the bytes are read");
     assert_eq!(bytes, b"hello");
 
     let loaded = context.finish(ByteAsset(vec![]));
     assert_eq!(
         loaded
             .loader_dependencies
-            .get(&AssetPath::from("data.bytes")),
+            .get(&AssetPath::parse("data.bytes")),
         Some(&full_hash),
         "the processed asset's full_hash is what a dependent records"
     );
@@ -1423,9 +1459,9 @@ fn read_asset_bytes_records_the_processed_full_hash() {
 #[test]
 fn read_asset_bytes_rejects_an_empty_path() {
     let server = server_with_files(&[]);
-    let mut context = LoadContext::new(&server, AssetPath::from("root.bytes"), true, false);
+    let mut context = LoadContext::new(&server, AssetPath::parse("root.bytes"), true, false);
 
-    let error = futures_lite::future::block_on(context.read_asset_bytes(""))
+    let error = futures_lite::future::block_on(context.read_asset_bytes(AssetPath::parse("")))
         .expect_err("an empty path is rejected");
     assert!(matches!(error, ReadAssetBytesError::EmptyPath(_)));
 }
@@ -1438,10 +1474,11 @@ fn read_asset_bytes_requires_hash_metadata_when_populating_hashes() {
     .expect("the processed info serializes")
     .into_bytes();
     let server = server_with_files(&[("data.bytes", b"hello"), ("data.bytes.meta", &meta_bytes)]);
-    let mut context = LoadContext::new(&server, AssetPath::from("root.bytes"), false, true);
+    let mut context = LoadContext::new(&server, AssetPath::parse("root.bytes"), false, true);
 
-    let error = futures_lite::future::block_on(context.read_asset_bytes("data.bytes"))
-        .expect_err("hash metadata is required");
+    let error =
+        futures_lite::future::block_on(context.read_asset_bytes(AssetPath::parse("data.bytes")))
+            .expect_err("hash metadata is required");
     assert!(matches!(error, ReadAssetBytesError::MissingAssetHash));
 }
 
@@ -1449,10 +1486,12 @@ fn read_asset_bytes_requires_hash_metadata_when_populating_hashes() {
 fn builder_load_value_loads_from_the_source() {
     let server = server_with_files(&[("data.bytes", b"hello")]);
     server.register_loader(ByteLoader);
-    let mut context = LoadContext::new(&server, AssetPath::from("root.bytes"), true, false);
+    let mut context = LoadContext::new(&server, AssetPath::parse("root.bytes"), true, false);
 
     let loaded = futures_lite::future::block_on(
-        context.load_builder().load_value::<ByteAsset>("data.bytes"),
+        context
+            .load_builder()
+            .load_value::<ByteAsset>(AssetPath::parse("data.bytes")),
     )
     .expect("the immediate load succeeds");
     assert_eq!(loaded.get(), &ByteAsset(b"hello".to_vec()));
@@ -1463,7 +1502,7 @@ fn builder_load_value_loads_from_the_source() {
     assert!(
         loaded
             .loader_dependencies
-            .contains_key(&AssetPath::from("data.bytes"))
+            .contains_key(&AssetPath::parse("data.bytes"))
     );
 }
 
@@ -1472,17 +1511,19 @@ fn builder_override_unapproved_allows_a_denied_path() {
     let denied =
         server_with_files_and_mode(&[("../escape.bytes", b"ok")], UnapprovedPathMode::Deny);
     denied.write_infos().register_handle_provider::<ByteAsset>();
-    let mut context = LoadContext::new(&denied, AssetPath::from("root.bytes"), true, false);
+    let mut context = LoadContext::new(&denied, AssetPath::parse("root.bytes"), true, false);
 
     // `Deny` rejects the escaping path by default, yielding the default handle.
-    let rejected: Handle<ByteAsset> = context.load_builder().load("../escape.bytes");
+    let rejected: Handle<ByteAsset> = context
+        .load_builder()
+        .load(AssetPath::parse("../escape.bytes"));
     assert!(rejected.is_uuid());
 
     // The nested builder's override lets the deferred load through.
     let allowed: Handle<ByteAsset> = context
         .load_builder()
         .override_unapproved()
-        .load("../escape.bytes");
+        .load(AssetPath::parse("../escape.bytes"));
     assert!(allowed.is_strong());
 
     // The refused load's default handle is not a handle edge; only the allowed
@@ -1524,8 +1565,10 @@ fn write_default_loader_meta_file_writes_an_idempotent_sidecar() {
     );
     server.register_loader(ByteLoader);
 
-    futures_lite::future::block_on(server.write_default_loader_meta_file_for_path("data.bytes"))
-        .expect("the default meta is written");
+    futures_lite::future::block_on(
+        server.write_default_loader_meta_file_for_path(AssetPath::parse("data.bytes")),
+    )
+    .expect("the default meta is written");
 
     // The sidecar names the loader that a path-only lookup resolves.
     let meta_bytes = std::fs::read(dir.join("data.bytes.meta")).expect("the sidecar exists");
@@ -1537,14 +1580,14 @@ fn write_default_loader_meta_file_writes_an_idempotent_sidecar() {
 
     // A second write refuses to clobber the existing sidecar.
     let error = futures_lite::future::block_on(
-        server.write_default_loader_meta_file_for_path("data.bytes"),
+        server.write_default_loader_meta_file_for_path(AssetPath::parse("data.bytes")),
     )
     .expect_err("an existing sidecar is not overwritten");
     assert!(matches!(error, WriteDefaultMetaError::MetaAlreadyExists));
 
     // A path no loader matches reports the loader error.
     let error = futures_lite::future::block_on(
-        server.write_default_loader_meta_file_for_path("unknown.xyz"),
+        server.write_default_loader_meta_file_for_path(AssetPath::parse("unknown.xyz")),
     )
     .expect_err("a path with no loader cannot get a default meta");
     assert!(matches!(
@@ -1561,11 +1604,14 @@ fn handle_template_path_loads_through_the_server() {
     server.register_loader(ByteLoader);
     let mut world = world_for(&server);
 
-    let template = HandleTemplate::<ByteAsset>::from("thing.bytes");
+    let template = HandleTemplate::<ByteAsset>::from(AssetPath::parse("thing.bytes"));
     let built = world.spawn_empty().build_template(&template).unwrap();
 
     assert!(built.is_strong());
-    assert_eq!(built, server.load::<ByteAsset>("thing.bytes"));
+    assert_eq!(
+        built,
+        server.load::<ByteAsset>(AssetPath::parse("thing.bytes"))
+    );
 }
 
 #[test]
@@ -1580,10 +1626,10 @@ fn late_load_success_and_failure_cannot_overwrite_a_newer_reload() {
         let handle = server
             .load_builder()
             .with_guard(guard)
-            .load::<ByteAsset>("data.bytes");
+            .load::<ByteAsset>(AssetPath::parse("data.bytes"));
         let old = gates.recv_blocking().unwrap();
         files.set("data.bytes", b"new");
-        server.reload("data.bytes");
+        server.reload(AssetPath::parse("data.bytes"));
         let new = gates.recv_blocking().unwrap();
         new.send_blocking(Ok(())).unwrap();
         wait_for(&mut world, &server, handle.id().untyped());
@@ -1626,19 +1672,21 @@ fn a_late_dependency_failure_does_not_poison_a_reloaded_parent() {
     let parent = server
         .load_builder()
         .with_guard(guard)
-        .load::<ParentAsset>("main.parent");
+        .load::<ParentAsset>(AssetPath::parse("main.parent"));
     let old = gates.recv_blocking().unwrap();
     assert_eq!(
         finished.recv_timeout(Duration::from_secs(5)),
         Err(crossbeam_channel::RecvTimeoutError::Disconnected)
     );
     handle_internal_asset_events(&mut world);
-    let old_handle = server.get_handle::<ByteAsset>("old.bytes").unwrap();
+    let old_handle = server
+        .get_handle::<ByteAsset>(AssetPath::parse("old.bytes"))
+        .unwrap();
     assert!(server.is_loaded(&parent));
     assert!(!server.is_loaded_with_dependencies(&parent));
 
     files.set("main.parent", b"new.bytes");
-    server.reload("main.parent");
+    server.reload(AssetPath::parse("main.parent"));
     gates
         .recv_blocking()
         .unwrap()
@@ -1659,7 +1707,7 @@ fn queued_load(server: &AssetServer, path: &'static str) -> Handle<ByteAsset> {
     let handle = server
         .load_builder()
         .with_guard(guard)
-        .load::<ByteAsset>(path);
+        .load::<ByteAsset>(AssetPath::parse(path));
     assert_eq!(
         finished.recv_timeout(Duration::from_secs(5)),
         Err(crossbeam_channel::RecvTimeoutError::Disconnected)
@@ -1693,7 +1741,7 @@ fn reopening_then_dropping_emits_unused_once() {
     let first = queued_load(&server, "a.bytes");
     let id = first.id();
     drop(first);
-    let next = server.load::<ByteAsset>("a.bytes");
+    let next = server.load::<ByteAsset>(AssetPath::parse("a.bytes"));
     assert_eq!(next.id(), id);
     drop(next);
     handle_internal_asset_events(&mut world);
@@ -1714,12 +1762,12 @@ fn reopening_then_dropping_emits_unused_once() {
 fn replaced_parent_does_not_report_old_dependencies_ready() {
     let server = server_with_files(&[]);
     let mut world = parent_world(&server);
-    let old = server.get_or_create_path_handle::<ByteAsset>("old.bytes".into());
-    let new = server.get_or_create_path_handle::<ByteAsset>("new.bytes".into());
+    let old = server.get_or_create_path_handle::<ByteAsset>(AssetPath::parse("old.bytes"));
+    let new = server.get_or_create_path_handle::<ByteAsset>(AssetPath::parse("new.bytes"));
     let queue_parent = |dep| {
         server
             .load_asset_untyped(
-                Some("main.parent".into()),
+                Some(AssetPath::parse("main.parent")),
                 crate::LoadedAsset::new_with_dependencies(ParentAsset { body: vec![], dep }),
             )
             .typed::<ParentAsset>()
@@ -1729,7 +1777,7 @@ fn replaced_parent_does_not_report_old_dependencies_ready() {
     assert!(server.is_loaded(&parent) && !server.is_loaded_with_dependencies(&parent));
     // Enqueue the old dependency and the updated parent in the same drain.
     let _old_dependency = server.load_asset_untyped(
-        Some("old.bytes".into()),
+        Some(AssetPath::parse("old.bytes")),
         crate::LoadedAsset::new_with_dependencies(ByteAsset(vec![1])),
     );
     let replacement = queue_parent(new);
@@ -1746,7 +1794,7 @@ fn replaced_parent_does_not_report_old_dependencies_ready() {
             .any(|e| e.is_loaded_with_dependencies(&parent))
     );
     let _new_dependency = server.load_asset_untyped(
-        Some("new.bytes".into()),
+        Some(AssetPath::parse("new.bytes")),
         crate::LoadedAsset::new_with_dependencies(ByteAsset(vec![2])),
     );
     handle_internal_asset_events(&mut world);
@@ -1777,7 +1825,7 @@ fn reopen_before_first_delivery_keeps_an_independent_user_alive() {
         assets.get_strong_handle(id).unwrap()
     };
     drop(first);
-    let next = server.load::<ByteAsset>("a.bytes");
+    let next = server.load::<ByteAsset>(AssetPath::parse("a.bytes"));
     assert_eq!(next.id(), id);
     drop(next);
     handle_internal_asset_events(&mut world);
@@ -1816,7 +1864,11 @@ fn requesting_a_present_label_does_not_replace_the_root() {
     world
         .run_system_once(Assets::<ByteAsset>::track_assets)
         .unwrap();
-    assert!(server.get_path_ids("main.labeled#sub").is_empty());
+    assert!(
+        server
+            .get_path_ids(AssetPath::parse("main.labeled#sub"))
+            .is_empty()
+    );
     let revision = world
         .resource::<Assets<ByteAsset>>()
         .revision(&root)

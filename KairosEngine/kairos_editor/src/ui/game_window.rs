@@ -195,13 +195,13 @@ impl Drawer for GameWindow {
             Some("GameWindow Attachment"),
             size.width,
             size.height,
-            kairos_engine::graphics::attachment::AttachmentFormat::RGBA8UNorm,
+            kairos_engine::graphics::texture::TextureFormat::Rgba8Unorm,
         );
         let game_depth_stencil = Attachment::new(
             Some("GameWindow DepthStencil"),
             size.width,
             size.height,
-            kairos_engine::graphics::attachment::AttachmentFormat::D24S8,
+            kairos_engine::graphics::texture::TextureFormat::Depth24PlusStencil8,
         );
         let game_view_id = graphics_command.create_color_attachment(game_view);
         let game_view_bind = ColorAttachmentBind::new(

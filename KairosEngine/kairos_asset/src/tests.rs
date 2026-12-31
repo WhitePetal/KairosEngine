@@ -115,10 +115,7 @@ fn strong_handle_refcount_is_arc_strong_count_and_drop_sends_event() {
         .expect("last clone must send a drop event");
     assert_eq!(event.index(), index);
     assert_eq!(event.id().type_id(), TypeId::of::<TestAsset>());
-    assert!(
-        !event.asset_server_managed,
-        "a store-owned handle is not server-managed"
-    );
+    assert_eq!(event.owner, crate::handle::SlotOwner::Store);
 }
 
 #[test]
@@ -140,8 +137,13 @@ fn handle_identity_is_by_id() {
     let provider = provider::<TestAsset>();
     let first: Handle<TestAsset> = provider.reserve_handle().typed();
     let index = index_of(&first);
-    let second = crate::UntypedHandle::Strong(provider.get_handle(index, false, None, None))
-        .typed::<TestAsset>();
+    let second = crate::UntypedHandle::Strong(provider.get_handle(
+        index,
+        crate::handle::SlotOwner::Store,
+        None,
+        None,
+    ))
+    .typed::<TestAsset>();
 
     assert_eq!(first, second);
     assert_eq!(first.cmp(&second), Ordering::Equal);
@@ -598,11 +600,11 @@ fn asset_event_variants_report_themselves() {
 
     let failed = AssetLoadFailedEvent::<TestAsset> {
         id,
-        path: AssetPath::from("test.asset"),
+        path: AssetPath::parse("test.asset"),
         error: AssetLoadError::EmptyPath(AssetPath::default()),
     };
     assert_eq!(failed.id, id);
-    assert_eq!(failed.path, AssetPath::from("test.asset"));
+    assert_eq!(failed.path, AssetPath::parse("test.asset"));
     assert_eq!(failed.untyped().id, id.untyped());
 }
 

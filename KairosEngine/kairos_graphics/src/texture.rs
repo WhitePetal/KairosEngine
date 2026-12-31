@@ -25,7 +25,7 @@ pub use views::{TextureDataError, TexturePixels};
 #[cfg(test)]
 mod test;
 
-pub use format::{PixelDatas, TextureFormat};
+pub use format::{ColorFormat, PixelDatas, TextureFormat};
 use sampler::SamplerConfig;
 
 /// Power-of-two size presets for texture dimensions.
@@ -78,7 +78,7 @@ pub struct TextureSettings {
     /// Output height in pixels; `0` keeps the source image's height.
     pub height: u32,
     /// GPU texture format the product is encoded in.
-    pub format: TextureFormat,
+    pub format: ColorFormat,
     /// Sampler configuration (filter, wrap, mipmap, etc.).
     pub sampler: SamplerConfig,
     /// Override the default lifetime of decoded pixels on rebuildable sources.
@@ -91,7 +91,7 @@ impl Default for TextureSettings {
         Self {
             width: 0,
             height: 0,
-            format: TextureFormat::Rgba8Unorm,
+            format: ColorFormat::Rgba8Unorm,
             sampler: SamplerConfig::default(),
             pixel_residency: None,
         }

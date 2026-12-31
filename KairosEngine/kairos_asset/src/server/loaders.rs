@@ -313,7 +313,7 @@ mod tests {
         loaders.push(LoaderA);
         loaders.push(LoaderB);
 
-        let path = AssetPath::from("thing.a");
+        let path = AssetPath::parse("thing.a");
 
         assert!(block_on(loaders.get_by_name(LoaderA::loader_name()).unwrap().get()).is_ok());
 
@@ -363,9 +363,13 @@ mod tests {
         assert!(loaders.get_by_name("nope").is_none());
         assert!(
             loaders
-                .get_by_path(&AssetPath::from("thing.nope"))
+                .get_by_path(&AssetPath::parse("thing.nope"))
                 .is_none()
         );
-        assert!(loaders.find(None, &AssetPath::from("thing.nope")).is_none());
+        assert!(
+            loaders
+                .find(None, &AssetPath::parse("thing.nope"))
+                .is_none()
+        );
     }
 }

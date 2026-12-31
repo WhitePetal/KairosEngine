@@ -4,6 +4,18 @@ Textures, materials, meshes, shaders, and the rendering pipeline.
 
 ## Language
 
+**Texture format** (`TextureFormat`):
+The engine storage format, shared by graph declarations, legacy attachments
+and backend conversion. The same catalog defines the `ColorFormat` subset for
+asset settings and pixel codecs. Depth and stencil formats have no color codec.
+A decoded glTF image describes its source channels with `ImagePixelLayout`.
+
+**Graph texture** (`GraphTexture`):
+A frame-local handle to a logical texture version. A write consumes the handle.
+A compiled version binds either to the original import or to a planned temporary
+object. Attachment Load preserves storage. Clear and a full copy can start a
+new allocation interval. Graph versions are independent of asset revisions.
+
 **PixelDatas**:
 An enum over whole array buffers (`U8(Vec<u8>)`, `F16(Vec<u16>)`, `F32(Vec<f32>)`) representing one mip level of texture pixel data. The variant is chosen by the texture format's bit depth — never mixed within a single mip level. Used as encode/decode IO and in `TexturePixels::levels()`.
 
@@ -24,10 +36,10 @@ A texture format whose pixel channels fit in 8-bit unsigned or signed integers (
 A texture format whose pixel channels require half-float (f16) or full-float (f32) precision (Float, Ufloat, HDR variants). Encoded/decoded via half-float RGBA intermediate representation.
 
 **Encode**:
-Convert a single mip level of RGBA pixel data (`PixelDatas`) into the target `TextureFormat`'s native GPU memory layout (compressed or uncompressed). Pure computation — infallible, no Result. Operates on one mip level per call; the caller loops over mip chains.
+Convert a single mip level of RGBA pixel data (`PixelDatas`) into the target `ColorFormat`'s native GPU memory layout (compressed or uncompressed). Pure computation — infallible, no Result. Operates on one mip level per call; the caller loops over mip chains.
 
 **Decode**:
-Convert a single mip level of compressed/uncompressed data in a `TextureFormat`'s native GPU layout back to `PixelDatas`. Pure computation — infallible, no Result. Operates on one mip level per call.
+Convert a single mip level of compressed/uncompressed data in a `ColorFormat`'s native GPU layout back to `PixelDatas`. Pure computation — infallible, no Result. Operates on one mip level per call.
 
 **HDR pixel data**:
 HDR formats (Float, Ufloat, ASTC HDR) use `PixelDatas::F16` as the input/output intermediate representation, following the target format's native precision. Native f32 formats (e.g. `Rgba32Float`) use `PixelDatas::F32`.

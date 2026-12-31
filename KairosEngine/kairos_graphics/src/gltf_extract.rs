@@ -436,7 +436,7 @@ pub fn extract_animation_clips_from_document(
 /// The decoded pixel layout of a [`TextureValue`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TextureFormat {
+pub enum ImagePixelLayout {
     /// Red only, 8 bits.
     R8,
     /// Red, green, 8 bits each.
@@ -467,7 +467,7 @@ pub struct TextureValue {
     /// Image height in pixels.
     pub height: u32,
     /// Pixel layout.
-    pub format: TextureFormat,
+    pub format: ImagePixelLayout,
     /// Pixel bytes in [`TextureValue::format`]'s layout.
     pub pixels: Vec<u8>,
 }
@@ -499,7 +499,7 @@ pub struct ExtractedTexture {
 /// Extracts every image of a glTF or GLB source file as a Texture.
 ///
 /// Images are decoded through the glTF crate's image loader (8/16-bit and
-/// float layouts become [`TextureFormat`]). External URI images are resolved
+/// float layouts become [`ImagePixelLayout`]). External URI images are resolved
 /// relative to nothing (a GLB is self-contained); a document that needs a base
 /// path is an error for now.
 pub fn extract_textures(bytes: &[u8]) -> Result<Vec<ExtractedTexture>, gltf::Error> {
@@ -512,16 +512,16 @@ pub fn extract_textures(bytes: &[u8]) -> Result<Vec<ExtractedTexture>, gltf::Err
         .zip(images)
         .map(|(image, data)| {
             let format = match data.format {
-                gltf::image::Format::R8 => TextureFormat::R8,
-                gltf::image::Format::R8G8 => TextureFormat::R8G8,
-                gltf::image::Format::R8G8B8 => TextureFormat::R8G8B8,
-                gltf::image::Format::R8G8B8A8 => TextureFormat::R8G8B8A8,
-                gltf::image::Format::R16 => TextureFormat::R16,
-                gltf::image::Format::R16G16 => TextureFormat::R16G16,
-                gltf::image::Format::R16G16B16 => TextureFormat::R16G16B16,
-                gltf::image::Format::R16G16B16A16 => TextureFormat::R16G16B16A16,
-                gltf::image::Format::R32G32B32FLOAT => TextureFormat::R32G32B32Float,
-                gltf::image::Format::R32G32B32A32FLOAT => TextureFormat::R32G32B32A32Float,
+                gltf::image::Format::R8 => ImagePixelLayout::R8,
+                gltf::image::Format::R8G8 => ImagePixelLayout::R8G8,
+                gltf::image::Format::R8G8B8 => ImagePixelLayout::R8G8B8,
+                gltf::image::Format::R8G8B8A8 => ImagePixelLayout::R8G8B8A8,
+                gltf::image::Format::R16 => ImagePixelLayout::R16,
+                gltf::image::Format::R16G16 => ImagePixelLayout::R16G16,
+                gltf::image::Format::R16G16B16 => ImagePixelLayout::R16G16B16,
+                gltf::image::Format::R16G16B16A16 => ImagePixelLayout::R16G16B16A16,
+                gltf::image::Format::R32G32B32FLOAT => ImagePixelLayout::R32G32B32Float,
+                gltf::image::Format::R32G32B32A32FLOAT => ImagePixelLayout::R32G32B32A32Float,
             };
             let value = TextureValue {
                 width: data.width,

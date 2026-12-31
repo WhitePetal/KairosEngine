@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_complete_transaction_validates() {
-        let asset = AssetPath::from("asset.bin");
+        let asset = AssetPath::parse("asset.bin");
         validate(vec![
             LogEntry::BeginProcessing(asset.clone()),
             LogEntry::EndProcessing(asset),
@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn an_unfinished_transaction_is_reported() {
-        let asset = AssetPath::from("asset.bin");
+        let asset = AssetPath::parse("asset.bin");
         let error = validate(vec![LogEntry::BeginProcessing(asset.clone())])
             .expect_err("a begin with no end is unfinished");
 
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn a_duplicate_begin_is_reported() {
-        let asset = AssetPath::from("asset.bin");
+        let asset = AssetPath::parse("asset.bin");
         let error = validate(vec![
             LogEntry::BeginProcessing(asset.clone()),
             LogEntry::BeginProcessing(asset.clone()),
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn an_end_without_a_begin_is_reported() {
-        let asset = AssetPath::from("asset.bin");
+        let asset = AssetPath::parse("asset.bin");
         let error = validate(vec![LogEntry::EndProcessing(asset.clone())])
             .expect_err("an end with no begin is invalid");
         let ValidateLogError::EntryErrors(errors) = error else {
@@ -463,8 +463,8 @@ mod tests {
             file_path: dir.join("log"),
         };
 
-        let a = AssetPath::from("a.bin");
-        let b = AssetPath::from("b.bin");
+        let a = AssetPath::parse("a.bin");
+        let b = AssetPath::parse("b.bin");
 
         futures_lite::future::block_on(async {
             let mut log = factory.create_new_log().await.unwrap();

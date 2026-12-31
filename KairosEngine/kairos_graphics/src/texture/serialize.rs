@@ -114,7 +114,7 @@ impl TextureSettings {
         width: u32,
         height: u32,
         lod_max_clamp: f32,
-        format: format::TextureFormat,
+        format: format::ColorFormat,
     ) -> Result<Vec<PixelDatas>, Error> {
         let mip_count = format.stored_mip_count(width, height, lod_max_clamp);
         if mip_count == 0 {
@@ -177,7 +177,7 @@ fn encode_u8_chain(
     image: image::DynamicImage,
     width: u32,
     height: u32,
-    format: format::TextureFormat,
+    format: format::ColorFormat,
     mipmap: Option<&crate::texture::sampler::MipmapConfig>,
 ) -> Vec<PixelDatas> {
     let mut rgba = image.into_rgba8();
@@ -223,7 +223,7 @@ fn encode_f16_chain(
     image: image::DynamicImage,
     width: u32,
     height: u32,
-    format: format::TextureFormat,
+    format: format::ColorFormat,
     mipmap: Option<&crate::texture::sampler::MipmapConfig>,
 ) -> Vec<PixelDatas> {
     let needs_normalize = matches!(

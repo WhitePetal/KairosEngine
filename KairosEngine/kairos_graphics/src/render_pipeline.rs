@@ -32,7 +32,7 @@ use kairos_asset::{AssetId, AssetServer, AssetViews, Assets, Handle, UntypedAsse
 
 use crate::{
     asset_events::{GraphicsAssetEventSets, GraphicsAssetEvents},
-    attachment::{AttachmentFormat, InternalAttachmentId},
+    attachment::InternalAttachmentId,
     egui_texture_handle::EguiTextureHandle,
     graphics_graph::{self, GraphicsGraph, graphics_node::RenderPassNode},
     material::Material,
@@ -53,14 +53,23 @@ struct PipelineKey {
     shader: Option<AssetId<ShaderAsset>>,
     render_state: RenderState,
     texture_binding: TextureBinding,
+    color_format: TextureFormat,
+    depth_format: Option<TextureFormat>,
 }
 
 impl PipelineKey {
-    fn from_material(material: &Material, texture_binding: TextureBinding) -> Self {
+    fn from_material(
+        material: &Material,
+        texture_binding: TextureBinding,
+        color_format: TextureFormat,
+        depth_format: Option<TextureFormat>,
+    ) -> Self {
         Self {
             shader: material.shader.as_ref().map(|shader| shader.id()),
             render_state: material.render_state,
             texture_binding,
+            color_format,
+            depth_format,
         }
     }
 }
@@ -358,6 +367,39 @@ impl RenderPipeline {
         let Some(mut encoder) = self.encoder.take() else {
             return;
         };
+
+        // The shared catalog also contains sampled-only and depth formats.
+        // Validate the legacy executor's attachment roles against the enabled
+        // device before handing a descriptor to wgpu.
+        let features = self.device.features();
+        for attachment in &graphics_graph.attachments {
+            if attachment.bind_internal_id.is_some() {
+                continue;
+            }
+            let format = TextureFormat::from(attachment.format);
+            if !attachment.format.is_color_target()
+                || !format
+                    .guaranteed_format_features(features)
+                    .allowed_usages
+                    .contains(TextureUsages::RENDER_ATTACHMENT)
+            {
+                log::error!(
+                    "Unsupported color target {:?}: {format:?}",
+                    attachment.label
+                );
+                return;
+            }
+        }
+        for attachment in &graphics_graph.depth_attachments {
+            let format = TextureFormat::from(attachment.format);
+            if !format.has_depth_aspect() || !features.contains(format.required_features()) {
+                log::error!(
+                    "Unsupported depth target {:?}: {format:?}",
+                    attachment.label
+                );
+                return;
+            }
+        }
 
         let attachments = graphics_graph.attachments;
         let attachment_clear_colors: Vec<wgpu::Color> = attachments
@@ -681,8 +723,13 @@ impl RenderPipeline {
                             Operations { load, store }
                         });
 
+                let format = depth_attachment.view.texture().format();
+                if !format.has_stencil_aspect() && depth_attachment.stencil_ops.is_some() {
+                    log::error!("Stencil operations require a stencil aspect, got {format:?}");
+                    return None;
+                }
                 let depth_state = DepthStencilState {
-                    format: depth_attachment.view.texture().format(),
+                    format,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: StencilState::default(),
@@ -725,6 +772,11 @@ impl RenderPipeline {
         let mut prepared_draws: Vec<PreparedDrawCall> =
             Vec::with_capacity(render_pass_node.draw_instances.len());
 
+        let color_format = color_attachments
+            .first()
+            .and_then(Option::as_ref)
+            .map(|attachment| attachment.view.texture().format());
+        let depth_format = depth_state.as_ref().map(|state| state.format);
         for draw in &render_pass_node.draw_instances {
             let Some(mesh) = meshes.get(&draw.renderer.mesh) else {
                 report_unready(
@@ -787,7 +839,12 @@ impl RenderPipeline {
             // The key includes the published texture binding types. A modified
             // shader is evicted wholesale by `invalidate_caches`, so a surviving
             // entry is always current.
-            let pipeline_key = PipelineKey::from_material(material, texture.binding());
+            let Some(color_format) = color_format else {
+                log::error!("The legacy material pipeline requires a color attachment");
+                return None;
+            };
+            let pipeline_key =
+                PipelineKey::from_material(material, texture.binding(), color_format, depth_format);
             let pipeline = match pipeline_cache.entry(pipeline_key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().pipeline.clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -803,12 +860,7 @@ impl RenderPipeline {
                         &depth_state,
                         &material.render_state,
                         instancing_vertex_buffer_layout.clone(),
-                        color_attachments[0]
-                            .as_ref()
-                            .unwrap()
-                            .view
-                            .texture()
-                            .format(),
+                        color_format,
                     );
                     entry.insert(PipelineCache {
                         pipeline: pipeline.clone(),
@@ -955,14 +1007,9 @@ impl RenderPipeline {
         self.device.limits().max_texture_dimension_2d as usize
     }
 
-    pub fn get_frame_buffer_format(&self) -> AttachmentFormat {
-        match self.surface_config.format {
-            wgpu::TextureFormat::Rgba8Unorm => AttachmentFormat::RGBA8UNorm,
-            wgpu::TextureFormat::Bgra8Unorm => AttachmentFormat::BGRA8Unorm,
-            wgpu::TextureFormat::Bgra8UnormSrgb => AttachmentFormat::BGRA8UnormSrgb,
-            wgpu::TextureFormat::Rg11b10Ufloat => AttachmentFormat::RG11B10UFloat,
-            _ => todo!("Not impl frame buffer format -> attachment format convert"),
-        }
+    /// A surface can expose native formats outside the engine catalog.
+    pub fn get_frame_buffer_format(&self) -> Option<crate::texture::TextureFormat> {
+        self.surface_config.format.try_into().ok()
     }
 
     /// #1: Clear error state for a material, re-enabling its real texture.

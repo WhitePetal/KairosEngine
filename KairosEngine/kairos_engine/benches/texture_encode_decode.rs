@@ -5,7 +5,7 @@
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use half::f16;
-use kairos_engine::graphics::texture::format::{PixelDatas, TextureFormat};
+use kairos_engine::graphics::texture::format::{ColorFormat, PixelDatas};
 use kairos_engine::graphics::texture::format::{decode, encode};
 use std::hint::black_box;
 
@@ -56,18 +56,18 @@ fn bench_rg8_unorm(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg8Unorm,
+                    ColorFormat::Rg8Unorm,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg8Unorm);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg8Unorm);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg8Unorm,
+                    ColorFormat::Rg8Unorm,
                 )
             });
         });
@@ -85,18 +85,18 @@ fn bench_rg8_snorm(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg8Snorm,
+                    ColorFormat::Rg8Snorm,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg8Snorm);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg8Snorm);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg8Snorm,
+                    ColorFormat::Rg8Snorm,
                 )
             });
         });
@@ -114,18 +114,18 @@ fn bench_rg8_uint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg8Uint,
+                    ColorFormat::Rg8Uint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg8Uint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg8Uint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg8Uint,
+                    ColorFormat::Rg8Uint,
                 )
             });
         });
@@ -143,18 +143,18 @@ fn bench_rg8_sint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg8Sint,
+                    ColorFormat::Rg8Sint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg8Sint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg8Sint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg8Sint,
+                    ColorFormat::Rg8Sint,
                 )
             });
         });
@@ -176,18 +176,18 @@ fn bench_rgba8_snorm(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba8Snorm,
+                    ColorFormat::Rgba8Snorm,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rgba8Snorm);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgba8Snorm);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba8Snorm,
+                    ColorFormat::Rgba8Snorm,
                 )
             });
         });
@@ -205,18 +205,18 @@ fn bench_rgba8_uint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba8Uint,
+                    ColorFormat::Rgba8Uint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rgba8Uint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgba8Uint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba8Uint,
+                    ColorFormat::Rgba8Uint,
                 )
             });
         });
@@ -234,18 +234,18 @@ fn bench_rgba8_sint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba8Sint,
+                    ColorFormat::Rgba8Sint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rgba8Sint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgba8Sint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba8Sint,
+                    ColorFormat::Rgba8Sint,
                 )
             });
         });
@@ -267,18 +267,18 @@ fn bench_bgra8_unorm(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Bgra8Unorm,
+                    ColorFormat::Bgra8Unorm,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Bgra8Unorm);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Bgra8Unorm);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Bgra8Unorm,
+                    ColorFormat::Bgra8Unorm,
                 )
             });
         });
@@ -296,7 +296,7 @@ fn bench_bgra8_unorm_srgb(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Bgra8UnormSrgb,
+                    ColorFormat::Bgra8UnormSrgb,
                 )
             });
         });
@@ -304,7 +304,7 @@ fn bench_bgra8_unorm_srgb(c: &mut Criterion) {
             &input,
             size as u32,
             size as u32,
-            TextureFormat::Bgra8UnormSrgb,
+            ColorFormat::Bgra8UnormSrgb,
         );
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
@@ -312,7 +312,7 @@ fn bench_bgra8_unorm_srgb(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Bgra8UnormSrgb,
+                    ColorFormat::Bgra8UnormSrgb,
                 )
             });
         });
@@ -334,18 +334,18 @@ fn bench_r16_uint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R16Uint,
+                    ColorFormat::R16Uint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::R16Uint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::R16Uint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R16Uint,
+                    ColorFormat::R16Uint,
                 )
             });
         });
@@ -363,18 +363,18 @@ fn bench_r16_sint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R16Sint,
+                    ColorFormat::R16Sint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::R16Sint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::R16Sint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R16Sint,
+                    ColorFormat::R16Sint,
                 )
             });
         });
@@ -392,18 +392,18 @@ fn bench_r16_float(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R16Float,
+                    ColorFormat::R16Float,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::R16Float);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::R16Float);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R16Float,
+                    ColorFormat::R16Float,
                 )
             });
         });
@@ -421,18 +421,18 @@ fn bench_rg16_uint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg16Uint,
+                    ColorFormat::Rg16Uint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg16Uint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg16Uint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg16Uint,
+                    ColorFormat::Rg16Uint,
                 )
             });
         });
@@ -450,18 +450,18 @@ fn bench_rg16_sint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg16Sint,
+                    ColorFormat::Rg16Sint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg16Sint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg16Sint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg16Sint,
+                    ColorFormat::Rg16Sint,
                 )
             });
         });
@@ -479,18 +479,18 @@ fn bench_rg16_float(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg16Float,
+                    ColorFormat::Rg16Float,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg16Float);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg16Float);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg16Float,
+                    ColorFormat::Rg16Float,
                 )
             });
         });
@@ -508,18 +508,18 @@ fn bench_rgba16_uint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba16Uint,
+                    ColorFormat::Rgba16Uint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rgba16Uint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgba16Uint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba16Uint,
+                    ColorFormat::Rgba16Uint,
                 )
             });
         });
@@ -537,18 +537,18 @@ fn bench_rgba16_sint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba16Sint,
+                    ColorFormat::Rgba16Sint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rgba16Sint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgba16Sint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba16Sint,
+                    ColorFormat::Rgba16Sint,
                 )
             });
         });
@@ -585,18 +585,18 @@ fn bench_r32_uint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R32Uint,
+                    ColorFormat::R32Uint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::R32Uint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::R32Uint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R32Uint,
+                    ColorFormat::R32Uint,
                 )
             });
         });
@@ -614,18 +614,18 @@ fn bench_r32_sint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R32Sint,
+                    ColorFormat::R32Sint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::R32Sint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::R32Sint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R32Sint,
+                    ColorFormat::R32Sint,
                 )
             });
         });
@@ -643,18 +643,18 @@ fn bench_r32_float(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R32Float,
+                    ColorFormat::R32Float,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::R32Float);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::R32Float);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::R32Float,
+                    ColorFormat::R32Float,
                 )
             });
         });
@@ -672,18 +672,18 @@ fn bench_rg32_uint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg32Uint,
+                    ColorFormat::Rg32Uint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg32Uint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg32Uint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg32Uint,
+                    ColorFormat::Rg32Uint,
                 )
             });
         });
@@ -701,18 +701,18 @@ fn bench_rg32_sint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg32Sint,
+                    ColorFormat::Rg32Sint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg32Sint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg32Sint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg32Sint,
+                    ColorFormat::Rg32Sint,
                 )
             });
         });
@@ -730,18 +730,18 @@ fn bench_rg32_float(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg32Float,
+                    ColorFormat::Rg32Float,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rg32Float);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg32Float);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg32Float,
+                    ColorFormat::Rg32Float,
                 )
             });
         });
@@ -759,18 +759,18 @@ fn bench_rgba32_uint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba32Uint,
+                    ColorFormat::Rgba32Uint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rgba32Uint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgba32Uint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba32Uint,
+                    ColorFormat::Rgba32Uint,
                 )
             });
         });
@@ -788,18 +788,18 @@ fn bench_rgba32_sint(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba32Sint,
+                    ColorFormat::Rgba32Sint,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rgba32Sint);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgba32Sint);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba32Sint,
+                    ColorFormat::Rgba32Sint,
                 )
             });
         });
@@ -817,18 +817,18 @@ fn bench_rgba32_float(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba32Float,
+                    ColorFormat::Rgba32Float,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rgba32Float);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgba32Float);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba32Float,
+                    ColorFormat::Rgba32Float,
                 )
             });
         });
@@ -846,23 +846,18 @@ fn bench_rgb10a2_unorm(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgb10a2Unorm,
+                    ColorFormat::Rgb10a2Unorm,
                 )
             });
         });
-        let encoded = encode(
-            &input,
-            size as u32,
-            size as u32,
-            TextureFormat::Rgb10a2Unorm,
-        );
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgb10a2Unorm);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgb10a2Unorm,
+                    ColorFormat::Rgb10a2Unorm,
                 )
             });
         });
@@ -880,23 +875,18 @@ fn bench_rg11b10_ufloat(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg11b10Ufloat,
+                    ColorFormat::Rg11b10Ufloat,
                 )
             });
         });
-        let encoded = encode(
-            &input,
-            size as u32,
-            size as u32,
-            TextureFormat::Rg11b10Ufloat,
-        );
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rg11b10Ufloat);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rg11b10Ufloat,
+                    ColorFormat::Rg11b10Ufloat,
                 )
             });
         });
@@ -914,18 +904,18 @@ fn bench_rgba16_float(c: &mut Criterion) {
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba16Float,
+                    ColorFormat::Rgba16Float,
                 )
             });
         });
-        let encoded = encode(&input, size as u32, size as u32, TextureFormat::Rgba16Float);
+        let encoded = encode(&input, size as u32, size as u32, ColorFormat::Rgba16Float);
         g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
             b.iter(|| {
                 decode(
                     black_box(px),
                     size as u32,
                     size as u32,
-                    TextureFormat::Rgba16Float,
+                    ColorFormat::Rgba16Float,
                 )
             });
         });
@@ -944,11 +934,11 @@ macro_rules! bench_etc_format {
                 let rgba = make_rgba(size, size);
                 let input = PixelDatas::U8(rgba);
                 g.bench_with_input(BenchmarkId::new("encode", size), &input, |b, px| {
-                    b.iter(|| encode(black_box(px), size as u32, size as u32, TextureFormat::$fmt));
+                    b.iter(|| encode(black_box(px), size as u32, size as u32, ColorFormat::$fmt));
                 });
-                let encoded = encode(&input, size as u32, size as u32, TextureFormat::$fmt);
+                let encoded = encode(&input, size as u32, size as u32, ColorFormat::$fmt);
                 g.bench_with_input(BenchmarkId::new("decode", size), &encoded, |b, px| {
-                    b.iter(|| decode(black_box(px), size as u32, size as u32, TextureFormat::$fmt));
+                    b.iter(|| decode(black_box(px), size as u32, size as u32, ColorFormat::$fmt));
                 });
             }
         }

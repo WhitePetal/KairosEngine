@@ -30,6 +30,18 @@ use crate::path::AssetPath;
 use crate::server::AssetServer;
 use crate::view::AssetView;
 
+/// Who owns the bookkeeping for the slot behind a logical handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SlotOwner {
+    /// The [`AssetServer`] created the handle and keeps an
+    /// [`AssetInfo`](crate::server::AssetInfos) entry for its slot. A drop must
+    /// clear that entry before the store releases the value.
+    Server,
+    /// The handle came from an asset store ([`Assets::add`] and friends), which
+    /// owns the slot alone. There is no server bookkeeping to release.
+    Store,
+}
+
 /// Announces that the last strong handle to an asset was dropped.
 ///
 /// The event carries the erased index of the freed slot; the asset store uses
@@ -38,14 +50,8 @@ use crate::view::AssetView;
 pub(crate) struct DropEvent {
     pub(crate) index: AssetIndex,
     pub(crate) type_id: TypeId,
-    /// Whether the asset is managed by the [`AssetServer`].
-    ///
-    /// A handle the server handed out reports `true`, so the drop also releases
-    /// the server's [`AssetInfo`]; a handle from [`Assets::add`] reports
-    /// `false`, so there is nothing server-side to release.
-    ///
-    /// [`AssetInfo`]: crate::server::AssetInfos
-    pub(crate) asset_server_managed: bool,
+    /// Which owner must be consulted before the store releases the value.
+    pub(crate) owner: SlotOwner,
 }
 
 impl DropEvent {
@@ -76,18 +82,18 @@ impl DropEvent {
 pub struct StrongHandle {
     pub(crate) index: AssetIndex,
     pub(crate) type_id: TypeId,
-    lifetime: Lifetime,
     /// The path the asset was loaded from, if it was loaded by path rather than
     /// added directly. Lets [`Handle::path`] recover it without the server.
     pub(crate) path: Option<AssetPath<'static>>,
     /// The settings override applied when the asset was loaded, replayed on
     /// reload.
     pub(crate) meta_transform: Option<MetaTransform>,
+    lifetime: Lifetime,
 }
 
 enum Lifetime {
     Asset {
-        asset_server_managed: bool,
+        owner: SlotOwner,
         drop_sender: Sender<DropEvent>,
     },
     // Views use the source's actual handle, including any server-managed
@@ -128,17 +134,13 @@ impl Debug for StrongHandle {
 
 impl Drop for StrongHandle {
     fn drop(&mut self) {
-        let Lifetime::Asset {
-            asset_server_managed,
-            drop_sender,
-        } = &self.lifetime
-        else {
+        let Lifetime::Asset { owner, drop_sender } = &self.lifetime else {
             return;
         };
         let _ = drop_sender.send(DropEvent {
             index: self.index,
             type_id: self.type_id,
-            asset_server_managed: *asset_server_managed,
+            owner: *owner,
         });
     }
 }
@@ -165,31 +167,31 @@ impl AssetHandleProvider {
         }
     }
 
-    /// Reserves a fresh strong [`UntypedHandle`], allocating a new index.
+    /// Reserves a fresh strong [`UntypedHandle`] owned by an asset store.
     pub fn reserve_handle(&self) -> UntypedHandle {
-        self.reserve_handle_internal(false, None, None)
+        self.reserve_handle_internal(SlotOwner::Store, None, None)
     }
 
-    /// [`AssetHandleProvider::reserve_handle`] with the server-managed flag, a
-    /// path, and a [`MetaTransform`] attached so a hot-reload replays the same
-    /// loader settings.
+    /// [`AssetHandleProvider::reserve_handle`] with the slot's owner, a path,
+    /// and a [`MetaTransform`] attached so a hot-reload replays the same loader
+    /// settings.
     pub(crate) fn reserve_handle_internal(
         &self,
-        asset_server_managed: bool,
+        owner: SlotOwner,
         path: Option<AssetPath<'static>>,
         meta_transform: Option<MetaTransform>,
     ) -> UntypedHandle {
         let index = self.allocator.reserve();
-        UntypedHandle::Strong(self.get_handle(index, asset_server_managed, path, meta_transform))
+        UntypedHandle::Strong(self.get_handle(index, owner, path, meta_transform))
     }
 
-    /// Wraps an already-reserved index in a strong handle, recording whether the
-    /// server manages it, the path it was loaded from, and the
-    /// [`MetaTransform`] a hot-reload replays.
+    /// Wraps an already-reserved index in a strong handle, recording the
+    /// slot's owner, the path it was loaded from, and the [`MetaTransform`] a
+    /// hot-reload replays.
     pub(crate) fn get_handle(
         &self,
         index: AssetIndex,
-        asset_server_managed: bool,
+        owner: SlotOwner,
         path: Option<AssetPath<'static>>,
         meta_transform: Option<MetaTransform>,
     ) -> Arc<StrongHandle> {
@@ -197,7 +199,7 @@ impl AssetHandleProvider {
             index,
             type_id: self.type_id,
             lifetime: Lifetime::Asset {
-                asset_server_managed,
+                owner,
                 drop_sender: self.drop_sender.clone(),
             },
             path,

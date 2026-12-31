@@ -25,7 +25,7 @@ use kairos_engine::{
         compare_function::CompareFunction,
         texture::{
             Texture, TextureMaxSize, TextureSettings, find_texture_max_size,
-            format::{TextureCompressionConfig, TextureFormat},
+            format::{ColorFormat, TextureCompressionConfig},
             sampler::{AddressMode, AnisotropyLevel, BorderColor, FilterMode, MipmapFilter},
         },
     },
@@ -380,7 +380,7 @@ impl Inspector for TextureInspector {
                                         .width(w_format)
                                         .selected_text(format!("{:?}", edit.settings.format))
                                         .show_ui(ui, |ui| {
-                                            for format in TextureFormat::iter() {
+                                            for format in ColorFormat::iter() {
                                                 ui.add_enabled_ui(
                                                     format.is_available(
                                                         &self.model.compression_config,
@@ -676,7 +676,7 @@ mod test {
 
     use kairos_engine::asset::{AssetOptions, AssetServer, Assets, install};
     use kairos_engine::graphics::texture::{
-        TextureFormat, TextureSettings,
+        ColorFormat, TextureSettings,
         sampler::{AddressMode, FilterMode, SamplerConfig},
     };
 
@@ -715,7 +715,7 @@ mod test {
         TextureSettings {
             width: 0,
             height: 0,
-            format: TextureFormat::Rgba8Unorm,
+            format: ColorFormat::Rgba8Unorm,
             pixel_residency: None,
             sampler: SamplerConfig {
                 filter_mode: FilterMode::Nearest,

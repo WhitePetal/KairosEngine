@@ -18,7 +18,7 @@ use kairos_ecs::world::World;
 use kairos_tasks::Task;
 
 use crate::asset::Asset;
-use crate::handle::{AssetHandleProvider, Handle, StrongHandle, UntypedHandle};
+use crate::handle::{AssetHandleProvider, Handle, SlotOwner, StrongHandle, UntypedHandle};
 use crate::id::UntypedAssetId;
 use crate::index::AssetIndexAllocator;
 use crate::loader::ErasedLoadedAsset;
@@ -36,13 +36,15 @@ pub(crate) struct AssetInfo {
     /// The path the asset was requested from, if it was loaded by path rather
     /// than added directly.
     pub(crate) path: Option<AssetPath<'static>>,
-    latest_request: Option<LoadRequestId>,
     /// How far the asset's own load has got.
     pub(crate) load_state: LoadState,
     /// How far its direct dependencies' loads have got.
     pub(crate) dep_load_state: DependencyLoadState,
     /// How far its recursive dependencies' loads have got.
     pub(crate) rec_dep_load_state: RecursiveDependencyLoadState,
+    /// The newest load request this asset has started, used to reject a
+    /// request, or the result of a request, that a later one has superseded.
+    latest_request: Option<LoadRequestId>,
     /// Direct dependencies whose own load is not finished yet.
     loading_dependencies: HashSet<UntypedAssetId>,
     /// Recursive dependencies whose load is not finished yet.
@@ -369,7 +371,8 @@ impl AssetInfos {
                         unreachable!("path-registered ids are always strong")
                     };
                     *self.superseded_drops.entry(id).or_default() += 1;
-                    let handle = provider.get_handle(index, true, Some(path), meta_transform);
+                    let handle =
+                        provider.get_handle(index, SlotOwner::Server, Some(path), meta_transform);
                     info.weak_handle = Arc::downgrade(&handle);
                     (UntypedHandle::Strong(handle), should_load)
                 }
@@ -445,7 +448,8 @@ impl AssetInfos {
             }
         }
 
-        let handle = provider.reserve_handle_internal(true, path.clone(), meta_transform);
+        let handle =
+            provider.reserve_handle_internal(SlotOwner::Server, path.clone(), meta_transform);
         let weak_handle = match &handle {
             UntypedHandle::Strong(strong) => Arc::downgrade(strong),
             UntypedHandle::Uuid(_) => unreachable!("reserve_handle returns a strong handle"),
@@ -685,8 +689,11 @@ impl AssetInfos {
             .collect();
         for receiver in receivers {
             while let Ok(drop_event) = receiver.try_recv() {
-                if drop_event.asset_server_managed {
-                    self.process_handle_drop(drop_event.id());
+                match drop_event.owner {
+                    SlotOwner::Server => {
+                        self.process_handle_drop(drop_event.id());
+                    }
+                    SlotOwner::Store => {}
                 }
             }
         }

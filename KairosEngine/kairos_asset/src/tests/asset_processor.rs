@@ -772,9 +772,9 @@ fn startup_recovery_reprocesses_unfinished_transactions() {
     first.processed.insert("keep.txt", b"CORRUPT".to_vec());
 
     let restarted = first.restart_with_log(vec![
-        LogEntry::BeginProcessing(AssetPath::from("recover.txt")),
-        LogEntry::BeginProcessing(AssetPath::from("keep.txt")),
-        LogEntry::EndProcessing(AssetPath::from("keep.txt")),
+        LogEntry::BeginProcessing(AssetPath::parse("recover.txt")),
+        LogEntry::BeginProcessing(AssetPath::parse("keep.txt")),
+        LogEntry::EndProcessing(AssetPath::parse("keep.txt")),
     ]);
     restarted.run_initial();
 
@@ -794,8 +794,8 @@ fn startup_recovery_reprocesses_unfinished_transactions() {
     assert_eq!(
         *restarted.log_factory.written.lock().unwrap(),
         vec![
-            LogEntry::BeginProcessing(AssetPath::from("recover.txt")),
-            LogEntry::EndProcessing(AssetPath::from("recover.txt")),
+            LogEntry::BeginProcessing(AssetPath::parse("recover.txt")),
+            LogEntry::EndProcessing(AssetPath::parse("recover.txt")),
         ],
     );
 }
@@ -916,7 +916,7 @@ fn main_server_reads_the_processor_output_end_to_end() {
     // processor's output, waiting on the gate rather than reading the source.
     let server = harness.main_server();
     let mut world = text_world(&server);
-    let handle = server.load::<TextAsset>("model.txt");
+    let handle = server.load::<TextAsset>(AssetPath::parse("model.txt"));
     wait_for_load(&mut world, &server, handle.id());
 
     assert_eq!(
@@ -997,7 +997,7 @@ fn file_source_writes_the_product_under_imported_assets_and_layout_2_loads_it() 
         UnapprovedPathMode::Forbid,
     );
     let mut world = text_world(&server);
-    let handle = server.load::<TextAsset>("model.txt");
+    let handle = server.load::<TextAsset>(AssetPath::parse("model.txt"));
     wait_for_load(&mut world, &server, handle.id());
 
     assert_eq!(
@@ -1074,7 +1074,7 @@ fn main_server_reports_a_missing_asset_as_a_failed_load() {
 
     let server = harness.main_server();
     let mut world = text_world(&server);
-    let handle = server.load::<TextAsset>("ghost.txt");
+    let handle = server.load::<TextAsset>(AssetPath::parse("ghost.txt"));
     wait_for_load(&mut world, &server, handle.id());
 
     assert!(
@@ -1094,7 +1094,7 @@ fn main_server_reports_a_failed_asset_as_a_failed_load() {
 
     let server = harness.main_server();
     let mut world = text_world(&server);
-    let handle = server.load::<TextAsset>("bad.txt");
+    let handle = server.load::<TextAsset>(AssetPath::parse("bad.txt"));
     wait_for_load(&mut world, &server, handle.id());
 
     assert!(

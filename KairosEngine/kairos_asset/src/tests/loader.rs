@@ -85,7 +85,7 @@ impl AssetLoader for DeclaringLoader {
         _settings: &(),
         load_context: &mut LoadContext,
     ) -> impl ConditionalSendFuture<Output = Result<ByteAsset, std::io::Error>> {
-        let _dependency: Handle<ByteAsset> = load_context.load("dep.bytes");
+        let _dependency: Handle<ByteAsset> = load_context.load(AssetPath::parse("dep.bytes"));
         async move {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await?;
@@ -104,7 +104,7 @@ fn server() -> AssetServer {
 }
 
 fn context<'a>(server: &'a AssetServer, path: &'static str) -> LoadContext<'a> {
-    LoadContext::new(server, AssetPath::from(path), true, false)
+    LoadContext::new(server, AssetPath::parse(path), true, false)
 }
 
 fn load_bytes(
@@ -149,7 +149,7 @@ fn declared_dependency_is_recorded() {
 
     // Asking for the same path/type again resolves to the same handle.
     let declared: Handle<ByteAsset> =
-        server.get_or_create_path_handle(AssetPath::from("dep.bytes"));
+        server.get_or_create_path_handle(AssetPath::parse("dep.bytes"));
     assert_eq!(loaded.dependencies.len(), 1);
     assert!(loaded.dependencies.contains(&declared.id().untyped()));
 }
@@ -158,7 +158,7 @@ fn declared_dependency_is_recorded() {
 fn finish_fills_in_embedded_but_undeclared_dependencies() {
     let server = server();
     let embedded: Handle<ByteAsset> =
-        server.get_or_create_path_handle(AssetPath::from("embedded.bytes"));
+        server.get_or_create_path_handle(AssetPath::parse("embedded.bytes"));
 
     // The loader never called `load`; the handle is only embedded in the value.
     let loaded = context(&server, "root.bytes").finish(EmbeddingAsset {
@@ -173,10 +173,10 @@ fn finish_fills_in_embedded_but_undeclared_dependencies() {
 fn finish_merges_declared_and_embedded_dependencies() {
     let server = server();
     let embedded: Handle<ByteAsset> =
-        server.get_or_create_path_handle(AssetPath::from("embedded.bytes"));
+        server.get_or_create_path_handle(AssetPath::parse("embedded.bytes"));
 
     let mut context = context(&server, "root.bytes");
-    let declared: Handle<ByteAsset> = context.load("declared.bytes");
+    let declared: Handle<ByteAsset> = context.load(AssetPath::parse("declared.bytes"));
     let loaded = context.finish(EmbeddingAsset {
         inner: embedded.clone(),
     });
@@ -249,7 +249,7 @@ fn each_label_is_independent() {
 #[test]
 fn load_state_tracks_the_three_states_and_failure() {
     let server = server();
-    let handle: Handle<ByteAsset> = server.get_or_create_path_handle(AssetPath::from("a.bytes"));
+    let handle: Handle<ByteAsset> = server.get_or_create_path_handle(AssetPath::parse("a.bytes"));
     let id = handle.id().untyped();
 
     assert!(matches!(
@@ -296,17 +296,17 @@ fn dependency_load_states_report_themselves() {
 fn same_path_reuses_a_handle_per_asset_type() {
     let server = server();
 
-    let a: Handle<ByteAsset> = server.get_or_create_path_handle(AssetPath::from("a.bytes"));
-    let b: Handle<ByteAsset> = server.get_or_create_path_handle(AssetPath::from("a.bytes"));
+    let a: Handle<ByteAsset> = server.get_or_create_path_handle(AssetPath::parse("a.bytes"));
+    let b: Handle<ByteAsset> = server.get_or_create_path_handle(AssetPath::parse("a.bytes"));
     assert_eq!(a.id(), b.id());
 
-    let other: Handle<OtherAsset> = server.get_or_create_path_handle(AssetPath::from("a.bytes"));
+    let other: Handle<OtherAsset> = server.get_or_create_path_handle(AssetPath::parse("a.bytes"));
     assert_ne!(a.id().untyped(), other.id().untyped());
 
     assert_eq!(
         server
             .read_infos()
-            .get_handles_untyped(&AssetPath::from("a.bytes"))
+            .get_handles_untyped(&AssetPath::parse("a.bytes"))
             .len(),
         2
     );
@@ -338,7 +338,7 @@ fn erased_loaded_asset_round_trips_its_type() {
 fn empty_path_returns_the_default_handle() {
     let server = server();
     let mut context = context(&server, "root.bytes");
-    let handle: Handle<ByteAsset> = context.load("");
+    let handle: Handle<ByteAsset> = context.load(AssetPath::parse(""));
     assert!(handle.is_uuid());
     assert_eq!(handle.id(), crate::AssetId::default());
 }
@@ -351,7 +351,7 @@ fn direct_load_records_a_loader_dependency_without_a_handle_dependency() {
     let mut context = context(&server, "root.bytes");
 
     let loaded = block_on(context.load_direct_internal(
-        AssetPath::from("inner.bytes"),
+        AssetPath::parse("inner.bytes"),
         &(),
         &loader,
         &mut reader,
@@ -372,7 +372,7 @@ fn direct_load_records_a_loader_dependency_without_a_handle_dependency() {
     assert_eq!(
         finished
             .loader_dependencies
-            .get(&AssetPath::from("inner.bytes")),
+            .get(&AssetPath::parse("inner.bytes")),
         Some(&[0u8; 32]),
         "without processed info the dependency records the zero hash"
     );
@@ -407,7 +407,8 @@ fn async_queries_resolve_registered_loaders() {
         .expect("asset type resolves");
     assert_eq!(by_type.extensions(), &["bytes"]);
 
-    let by_path = block_on(server.get_path_asset_loader("some.bytes")).expect("path resolves");
+    let by_path = block_on(server.get_path_asset_loader(AssetPath::parse("some.bytes")))
+        .expect("path resolves");
     assert_eq!(by_path.extensions(), &["bytes"]);
 }
 
@@ -433,7 +434,7 @@ fn unknown_loaders_report_the_matching_error() {
         Err(error) => assert_eq!(error.type_id, core::any::TypeId::of::<OtherAsset>()),
     }
 
-    match block_on(server.get_path_asset_loader("no_extension")) {
+    match block_on(server.get_path_asset_loader(AssetPath::parse("no_extension"))) {
         Ok(_) => panic!("a path with no extension should not resolve a loader"),
         Err(error) => assert_eq!(
             error.to_string(),
@@ -537,7 +538,7 @@ fn builder_load_value_from_reader_returns_the_value() {
     let loaded = block_on(
         context
             .load_builder()
-            .load_value_from_reader::<ByteAsset>("inner.bytes", &mut reader),
+            .load_value_from_reader::<ByteAsset>(AssetPath::parse("inner.bytes"), &mut reader),
     )
     .expect("the immediate load succeeds");
 
@@ -549,7 +550,7 @@ fn builder_load_value_from_reader_returns_the_value() {
     assert!(
         finished
             .loader_dependencies
-            .contains_key(&AssetPath::from("inner.bytes")),
+            .contains_key(&AssetPath::parse("inner.bytes")),
         "the direct load records a loader dependency"
     );
 }
@@ -564,7 +565,7 @@ fn builder_load_untyped_value_from_reader_resolves_the_loader_by_path() {
     let loaded = block_on(
         context
             .load_builder()
-            .load_untyped_value_from_reader("inner.bytes", &mut reader),
+            .load_untyped_value_from_reader(AssetPath::parse("inner.bytes"), &mut reader),
     )
     .expect("the immediate load succeeds");
 
@@ -580,24 +581,32 @@ fn builder_load_value_rejects_empty_and_labeled_paths() {
     server.register_loader(ByteLoader);
     let mut context = context(&server, "root.bytes");
 
-    let error = block_on(context.load_builder().load_value::<ByteAsset>(""))
-        .err()
-        .expect("an empty path is rejected");
+    let error = block_on(
+        context
+            .load_builder()
+            .load_value::<ByteAsset>(AssetPath::parse("")),
+    )
+    .err()
+    .expect("an empty path is rejected");
     assert!(matches!(error, LoadDirectError::EmptyPath(_)));
 
     let error = block_on(
         context
             .load_builder()
-            .load_value::<ByteAsset>("inner.bytes#sub"),
+            .load_value::<ByteAsset>(AssetPath::parse("inner.bytes#sub")),
     )
     .err()
     .expect("a labeled path is rejected");
     assert!(matches!(error, LoadDirectError::RequestedSubasset(_)));
 
     // The erased/untyped variants share the same guard.
-    let error = block_on(context.load_builder().load_untyped_value(""))
-        .err()
-        .expect("an empty path is rejected");
+    let error = block_on(
+        context
+            .load_builder()
+            .load_untyped_value(AssetPath::parse("")),
+    )
+    .err()
+    .expect("an empty path is rejected");
     assert!(matches!(error, LoadDirectError::EmptyPath(_)));
 }
 
@@ -606,7 +615,7 @@ fn builder_load_defers_and_records_a_handle_dependency() {
     let server = server();
     let mut context = context(&server, "root.bytes");
 
-    let handle: Handle<ByteAsset> = context.load_builder().load("dep.bytes");
+    let handle: Handle<ByteAsset> = context.load_builder().load(AssetPath::parse("dep.bytes"));
 
     let loaded = context.finish(ByteAsset(vec![]));
     assert_eq!(loaded.dependencies.len(), 1);
@@ -622,7 +631,9 @@ fn builder_load_untyped_defers_and_records_a_handle_dependency() {
         .register_handle_provider::<LoadedUntypedAsset>();
     let mut context = context(&server, "root.bytes");
 
-    let handle: Handle<LoadedUntypedAsset> = context.load_builder().load_untyped("thing.bytes");
+    let handle: Handle<LoadedUntypedAsset> = context
+        .load_builder()
+        .load_untyped(AssetPath::parse("thing.bytes"));
 
     let loaded = context.finish(ByteAsset(vec![]));
     assert!(loaded.dependencies.contains(&handle.id().untyped()));
@@ -642,7 +653,7 @@ fn builder_with_settings_overrides_the_loader_settings() {
         context
             .load_builder()
             .with_settings::<CountSettings>(|settings| settings.count = 7)
-            .load_value_from_reader::<CountAsset>("inner.count", &mut reader),
+            .load_value_from_reader::<CountAsset>(AssetPath::parse("inner.count"), &mut reader),
     )
     .expect("the immediate load succeeds");
 

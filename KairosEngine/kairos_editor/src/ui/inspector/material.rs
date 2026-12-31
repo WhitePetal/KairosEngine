@@ -27,7 +27,7 @@ use crate::{
 };
 use kairos_engine::{
     graphics::{
-        attachment::{Attachment, AttachmentFormat, AttachmentLoadAction, AttachmentStoreAction},
+        attachment::{Attachment, AttachmentLoadAction, AttachmentStoreAction},
         camera::Camera,
         compare_function::CompareFunction,
         egui_texture_handle::EguiTextureHandle,
@@ -42,7 +42,7 @@ use kairos_engine::{
             RenderState,
         },
         shader::ShaderAsset,
-        texture::{Texture, TexturePixels},
+        texture::{Texture, TextureFormat, TexturePixels},
     },
     math::{self, Vector, float3, float4x4},
     spatial::AABB,
@@ -1284,7 +1284,7 @@ impl Inspector for MaterialInspector {
             Some("MaterialPreview Color"),
             width,
             height,
-            AttachmentFormat::RGBA8UNorm,
+            TextureFormat::Rgba8Unorm,
         );
         let preview_attachment_id = command.create_color_attachment(preview_attachment);
         let preview_bind = ColorAttachmentBind::new(
@@ -1297,7 +1297,7 @@ impl Inspector for MaterialInspector {
             Some("MaterialPreview Depth"),
             width,
             height,
-            AttachmentFormat::D24S8,
+            TextureFormat::Depth24PlusStencil8,
         );
         let preview_depth_id = command.create_depth_attachment(preview_depth);
         let preview_depth_bind = DepthAttachmentBind::new(

@@ -1,7 +1,7 @@
 use super::*;
 use crate::texture::{GpuTexture, PixelDatas, TexturePixels, install_device};
 use kairos_asset::{
-    AssetEvent, AssetViews, AssetWorldExt, Handle, ResidencyPolicy,
+    AssetEvent, AssetPath, AssetViews, AssetWorldExt, Handle, ResidencyPolicy,
     io::{AssetSourceBuilder, AssetSourceId},
 };
 use kairos_ecs::message::Messages;
@@ -47,8 +47,8 @@ fn floor_material(policy: Option<ResidencyPolicy>) -> (World, Handle<Material>, 
     let texture = server
         .load_builder()
         .with_settings(move |s: &mut TextureSettings| s.pixel_residency = policy)
-        .load::<Texture>("demo_floor.png");
-    let material = server.load::<Material>("demo_floor.mat");
+        .load::<Texture>(AssetPath::parse("demo_floor.png"));
+    let material = server.load::<Material>(AssetPath::parse("demo_floor.mat"));
     let deadline = Instant::now() + Duration::from_secs(10);
     let server = server.clone();
     while !server.is_loaded_with_dependencies(&material) {

@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use half::f16;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use strum::EnumIter;
+
+mod catalog;
+pub use catalog::{ColorFormat, TextureFormat};
 
 mod astc;
 mod bc;
@@ -122,8 +124,8 @@ fn s16_to_f16(v: i16) -> f16 {
 
 /// How raw encoded bytes should be interpreted per-pixel (or per-block).
 ///
-/// Each `TextureFormat` variant maps to exactly one of these.
-/// The mapping is defined in [`TextureFormat::raw_pixel_type`].
+/// Each `ColorFormat` variant maps to exactly one of these.
+/// The mapping is defined in [`ColorFormat::raw_pixel_type`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawPixelType {
     /// Raw bytes are u8 — SDR uncompressed, BC/ETC/EAC/ASTC block-compressed.
@@ -1218,7 +1220,7 @@ pub fn feature_to_wgpu(feature: &TextureCompressFeature) -> Option<wgpu::Feature
 }
 
 // ============================================================
-// TextureFormat
+// ColorFormat
 // ============================================================
 
 /// Texture sample type for pipeline/bind-group compatibility.
@@ -1239,8 +1241,8 @@ impl From<SampleType> for wgpu::TextureSampleType {
     }
 }
 
-impl From<TextureFormat> for wgpu::TextureSampleType {
-    fn from(format: TextureFormat) -> Self {
+impl From<ColorFormat> for wgpu::TextureSampleType {
+    fn from(format: ColorFormat) -> Self {
         match format.sample_type() {
             SampleType::Float => wgpu::TextureSampleType::Float {
                 filterable: format.is_filterable(),
@@ -1251,8 +1253,8 @@ impl From<TextureFormat> for wgpu::TextureSampleType {
     }
 }
 
-impl From<TextureFormat> for wgpu::SamplerBindingType {
-    fn from(format: TextureFormat) -> Self {
+impl From<ColorFormat> for wgpu::SamplerBindingType {
+    fn from(format: ColorFormat) -> Self {
         match format.sample_type() {
             SampleType::Float if format.is_filterable() => wgpu::SamplerBindingType::Filtering,
             _ => wgpu::SamplerBindingType::NonFiltering,
@@ -1260,341 +1262,8 @@ impl From<TextureFormat> for wgpu::SamplerBindingType {
     }
 }
 
-/// Project texture format — maps to `wgpu::TextureFormat` at the GPU boundary.
-
-/// Project texture format — maps to `wgpu::TextureFormat` at the GPU boundary.
-///
-/// Only includes formats suitable for sampled 2D textures (no depth/stencil).
-/// ASTC formats are flattened into individual variants for TOML serialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, EnumIter)]
-pub enum TextureFormat {
-    // ---- Uncompressed ----
-    R8Unorm,
-    R8Snorm,
-    R8Uint,
-    R8Sint,
-    R16Uint,
-    R16Sint,
-    R16Float,
-    Rg8Unorm,
-    Rg8Snorm,
-    Rg8Uint,
-    Rg8Sint,
-    R32Uint,
-    R32Sint,
-    R32Float,
-    Rg16Uint,
-    Rg16Sint,
-    Rg16Float,
-    Rgba8Unorm,
-    Rgba8UnormSrgb,
-    Rgba8Snorm,
-    Rgba8Uint,
-    Rgba8Sint,
-    Bgra8Unorm,
-    Bgra8UnormSrgb,
-    Rgb10a2Unorm,
-    Rg11b10Ufloat,
-    Rg32Uint,
-    Rg32Sint,
-    Rg32Float,
-    Rgba16Uint,
-    Rgba16Sint,
-    Rgba16Float,
-    Rgba32Uint,
-    Rgba32Sint,
-    Rgba32Float,
-
-    // ---- BC ----
-    Bc1RgbaUnorm,
-    Bc1RgbaUnormSrgb,
-    Bc2RgbaUnorm,
-    Bc2RgbaUnormSrgb,
-    Bc3RgbaUnorm,
-    Bc3RgbaUnormSrgb,
-    Bc4RUnorm,
-    Bc4RSnorm,
-    Bc5RgUnorm,
-    Bc5RgSnorm,
-    Bc6hRgbUfloat,
-    Bc6hRgbFloat,
-    Bc7RgbaUnorm,
-    Bc7RgbaUnormSrgb,
-
-    // ---- ETC2 ----
-    Etc2Rgb8Unorm,
-    Etc2Rgb8UnormSrgb,
-    Etc2Rgb8A1Unorm,
-    Etc2Rgb8A1UnormSrgb,
-    Etc2Rgba8Unorm,
-    Etc2Rgba8UnormSrgb,
-    EacR11Unorm,
-    EacR11Snorm,
-    EacRg11Unorm,
-    EacRg11Snorm,
-
-    // ---- ASTC ----
-    Astc4x4Unorm,
-    Astc4x4UnormSrgb,
-    Astc4x4Hdr,
-    Astc5x4Unorm,
-    Astc5x4UnormSrgb,
-    Astc5x4Hdr,
-    Astc5x5Unorm,
-    Astc5x5UnormSrgb,
-    Astc5x5Hdr,
-    Astc6x5Unorm,
-    Astc6x5UnormSrgb,
-    Astc6x5Hdr,
-    Astc6x6Unorm,
-    Astc6x6UnormSrgb,
-    Astc6x6Hdr,
-    Astc8x5Unorm,
-    Astc8x5UnormSrgb,
-    Astc8x5Hdr,
-    Astc8x6Unorm,
-    Astc8x6UnormSrgb,
-    Astc8x6Hdr,
-    Astc8x8Unorm,
-    Astc8x8UnormSrgb,
-    Astc8x8Hdr,
-    Astc10x5Unorm,
-    Astc10x5UnormSrgb,
-    Astc10x5Hdr,
-    Astc10x6Unorm,
-    Astc10x6UnormSrgb,
-    Astc10x6Hdr,
-    Astc10x8Unorm,
-    Astc10x8UnormSrgb,
-    Astc10x8Hdr,
-    Astc10x10Unorm,
-    Astc10x10UnormSrgb,
-    Astc10x10Hdr,
-    Astc12x10Unorm,
-    Astc12x10UnormSrgb,
-    Astc12x10Hdr,
-    Astc12x12Unorm,
-    Astc12x12UnormSrgb,
-    Astc12x12Hdr,
-}
-
-impl TextureFormat {
-    pub fn supports_encoding(&self) -> bool {
-        match self {
-            TextureFormat::R8Unorm => true,
-            TextureFormat::R8Snorm => true,
-            TextureFormat::R8Uint => true,
-            TextureFormat::R8Sint => true,
-            TextureFormat::R16Uint => true,
-            TextureFormat::R16Sint => true,
-            TextureFormat::R16Float => true,
-            TextureFormat::Rg8Unorm => true,
-            TextureFormat::Rg8Snorm => true,
-            TextureFormat::Rg8Uint => true,
-            TextureFormat::Rg8Sint => true,
-            TextureFormat::R32Uint => true,
-            TextureFormat::R32Sint => true,
-            TextureFormat::R32Float => true,
-            TextureFormat::Rg16Uint => true,
-            TextureFormat::Rg16Sint => true,
-            TextureFormat::Rg16Float => true,
-            TextureFormat::Rgba8Unorm => true,
-            TextureFormat::Rgba8UnormSrgb => true,
-            TextureFormat::Rgba8Snorm => true,
-            TextureFormat::Rgba8Uint => true,
-            TextureFormat::Rgba8Sint => true,
-            TextureFormat::Bgra8Unorm => true,
-            TextureFormat::Bgra8UnormSrgb => true,
-            TextureFormat::Rgb10a2Unorm => true,
-            TextureFormat::Rg11b10Ufloat => true,
-            TextureFormat::Rg32Uint => true,
-            TextureFormat::Rg32Sint => true,
-            TextureFormat::Rg32Float => true,
-            TextureFormat::Rgba16Uint => true,
-            TextureFormat::Rgba16Sint => true,
-            TextureFormat::Rgba16Float => true,
-            TextureFormat::Rgba32Uint => true,
-            TextureFormat::Rgba32Sint => true,
-            TextureFormat::Rgba32Float => true,
-            TextureFormat::Bc1RgbaUnorm => true,
-            TextureFormat::Bc1RgbaUnormSrgb => true,
-            TextureFormat::Bc2RgbaUnorm => true,
-            TextureFormat::Bc2RgbaUnormSrgb => true,
-            TextureFormat::Bc3RgbaUnorm => true,
-            TextureFormat::Bc3RgbaUnormSrgb => true,
-            TextureFormat::Bc4RUnorm => true,
-            TextureFormat::Bc4RSnorm => true,
-            TextureFormat::Bc5RgUnorm => true,
-            TextureFormat::Bc5RgSnorm => true,
-            TextureFormat::Bc6hRgbUfloat => true,
-            TextureFormat::Bc6hRgbFloat => true,
-            TextureFormat::Bc7RgbaUnorm => true,
-            TextureFormat::Bc7RgbaUnormSrgb => true,
-            TextureFormat::Etc2Rgb8Unorm => true,
-            TextureFormat::Etc2Rgb8UnormSrgb => true,
-            TextureFormat::Etc2Rgb8A1Unorm => true,
-            TextureFormat::Etc2Rgb8A1UnormSrgb => true,
-            TextureFormat::Etc2Rgba8Unorm => true,
-            TextureFormat::Etc2Rgba8UnormSrgb => true,
-            TextureFormat::EacR11Unorm => true,
-            TextureFormat::EacR11Snorm => true,
-            TextureFormat::EacRg11Unorm => true,
-            TextureFormat::EacRg11Snorm => true,
-            TextureFormat::Astc4x4Unorm => true,
-            TextureFormat::Astc4x4UnormSrgb => true,
-            TextureFormat::Astc4x4Hdr => true,
-            TextureFormat::Astc5x4Unorm => true,
-            TextureFormat::Astc5x4UnormSrgb => true,
-            TextureFormat::Astc5x4Hdr => true,
-            TextureFormat::Astc5x5Unorm => true,
-            TextureFormat::Astc5x5UnormSrgb => true,
-            TextureFormat::Astc5x5Hdr => true,
-            TextureFormat::Astc6x5Unorm => true,
-            TextureFormat::Astc6x5UnormSrgb => true,
-            TextureFormat::Astc6x5Hdr => true,
-            TextureFormat::Astc6x6Unorm => true,
-            TextureFormat::Astc6x6UnormSrgb => true,
-            TextureFormat::Astc6x6Hdr => true,
-            TextureFormat::Astc8x5Unorm => true,
-            TextureFormat::Astc8x5UnormSrgb => true,
-            TextureFormat::Astc8x5Hdr => true,
-            TextureFormat::Astc8x6Unorm => true,
-            TextureFormat::Astc8x6UnormSrgb => true,
-            TextureFormat::Astc8x6Hdr => true,
-            TextureFormat::Astc8x8Unorm => true,
-            TextureFormat::Astc8x8UnormSrgb => true,
-            TextureFormat::Astc8x8Hdr => true,
-            TextureFormat::Astc10x5Unorm => true,
-            TextureFormat::Astc10x5UnormSrgb => true,
-            TextureFormat::Astc10x5Hdr => true,
-            TextureFormat::Astc10x6Unorm => true,
-            TextureFormat::Astc10x6UnormSrgb => true,
-            TextureFormat::Astc10x6Hdr => true,
-            TextureFormat::Astc10x8Unorm => true,
-            TextureFormat::Astc10x8UnormSrgb => true,
-            TextureFormat::Astc10x8Hdr => true,
-            TextureFormat::Astc10x10Unorm => true,
-            TextureFormat::Astc10x10UnormSrgb => true,
-            TextureFormat::Astc10x10Hdr => true,
-            TextureFormat::Astc12x10Unorm => true,
-            TextureFormat::Astc12x10UnormSrgb => true,
-            TextureFormat::Astc12x10Hdr => true,
-            TextureFormat::Astc12x12Unorm => true,
-            TextureFormat::Astc12x12UnormSrgb => true,
-            TextureFormat::Astc12x12Hdr => true,
-        }
-    }
-
-    pub fn compression_feature(&self) -> Option<TextureCompressFeature> {
-        match self {
-            Self::Rgba8Unorm
-            | Self::Rgba8UnormSrgb
-            | Self::R8Unorm
-            | Self::R8Snorm
-            | Self::R8Uint
-            | Self::R8Sint
-            | Self::R16Uint
-            | Self::R16Sint
-            | Self::R16Float
-            | Self::Rg8Unorm
-            | Self::Rg8Snorm
-            | Self::Rg8Uint
-            | Self::Rg8Sint
-            | Self::R32Sint
-            | Self::R32Float
-            | Self::Rg16Uint
-            | Self::Rg16Sint
-            | Self::Rg16Float
-            | Self::Rgba8Snorm
-            | Self::Rgba8Uint
-            | Self::Rgba8Sint
-            | Self::Bgra8Unorm
-            | Self::Bgra8UnormSrgb
-            | Self::Rgb10a2Unorm
-            | Self::Rg11b10Ufloat
-            | Self::Rg32Uint
-            | Self::Rg32Sint
-            | Self::Rg32Float
-            | Self::Rgba16Uint
-            | Self::Rgba16Sint
-            | Self::Rgba16Float
-            | Self::Rgba32Uint
-            | Self::Rgba32Sint
-            | Self::Rgba32Float
-            | Self::R32Uint => None,
-            Self::Bc1RgbaUnorm
-            | Self::Bc1RgbaUnormSrgb
-            | Self::Bc2RgbaUnorm
-            | Self::Bc2RgbaUnormSrgb
-            | Self::Bc3RgbaUnorm
-            | Self::Bc3RgbaUnormSrgb
-            | Self::Bc4RUnorm
-            | Self::Bc4RSnorm
-            | Self::Bc5RgUnorm
-            | Self::Bc5RgSnorm
-            | Self::Bc6hRgbUfloat
-            | Self::Bc6hRgbFloat
-            | Self::Bc7RgbaUnorm
-            | Self::Bc7RgbaUnormSrgb => Some(TextureCompressFeature::BC),
-            Self::Etc2Rgb8Unorm
-            | Self::Etc2Rgb8UnormSrgb
-            | Self::Etc2Rgb8A1Unorm
-            | Self::Etc2Rgb8A1UnormSrgb
-            | Self::Etc2Rgba8Unorm
-            | Self::Etc2Rgba8UnormSrgb
-            | Self::EacR11Unorm
-            | Self::EacR11Snorm
-            | Self::EacRg11Unorm
-            | Self::EacRg11Snorm => Some(TextureCompressFeature::ETC2),
-            Self::Astc4x4Unorm
-            | Self::Astc4x4UnormSrgb
-            | Self::Astc4x4Hdr
-            | Self::Astc5x4Unorm
-            | Self::Astc5x4UnormSrgb
-            | Self::Astc5x4Hdr
-            | Self::Astc5x5Unorm
-            | Self::Astc5x5UnormSrgb
-            | Self::Astc5x5Hdr
-            | Self::Astc6x5Unorm
-            | Self::Astc6x5UnormSrgb
-            | Self::Astc6x5Hdr
-            | Self::Astc6x6Unorm
-            | Self::Astc6x6UnormSrgb
-            | Self::Astc6x6Hdr
-            | Self::Astc8x5Unorm
-            | Self::Astc8x5UnormSrgb
-            | Self::Astc8x5Hdr
-            | Self::Astc8x6Unorm
-            | Self::Astc8x6UnormSrgb
-            | Self::Astc8x6Hdr
-            | Self::Astc8x8Unorm
-            | Self::Astc8x8UnormSrgb
-            | Self::Astc8x8Hdr
-            | Self::Astc10x5Unorm
-            | Self::Astc10x5UnormSrgb
-            | Self::Astc10x5Hdr
-            | Self::Astc10x6Unorm
-            | Self::Astc10x6UnormSrgb
-            | Self::Astc10x6Hdr
-            | Self::Astc10x8Unorm
-            | Self::Astc10x8UnormSrgb
-            | Self::Astc10x8Hdr
-            | Self::Astc10x10Unorm
-            | Self::Astc10x10UnormSrgb
-            | Self::Astc10x10Hdr
-            | Self::Astc12x10Unorm
-            | Self::Astc12x10UnormSrgb
-            | Self::Astc12x10Hdr
-            | Self::Astc12x12Unorm
-            | Self::Astc12x12UnormSrgb
-            | Self::Astc12x12Hdr => Some(TextureCompressFeature::ASTC),
-        }
-    }
-
+impl ColorFormat {
     pub fn is_available(&self, config: &TextureCompressionConfig) -> bool {
-        if !self.supports_encoding() {
-            return false;
-        }
         match self.compression_feature() {
             Some(feature) => config.is_enabled(feature),
             None => true,
@@ -1604,84 +1273,7 @@ impl TextureFormat {
     /// Block dimensions (width, height) for this format.
     /// Uncompressed → (1, 1), BC/ETC → (4, 4), ASTC → varies.
     pub fn block_dimensions(&self) -> (u32, u32) {
-        match self {
-            Self::Astc4x4Unorm | Self::Astc4x4UnormSrgb | Self::Astc4x4Hdr => (4, 4),
-            Self::Astc5x4Unorm | Self::Astc5x4UnormSrgb | Self::Astc5x4Hdr => (5, 4),
-            Self::Astc5x5Unorm | Self::Astc5x5UnormSrgb | Self::Astc5x5Hdr => (5, 5),
-            Self::Astc6x5Unorm | Self::Astc6x5UnormSrgb | Self::Astc6x5Hdr => (6, 5),
-            Self::Astc6x6Unorm | Self::Astc6x6UnormSrgb | Self::Astc6x6Hdr => (6, 6),
-            Self::Astc8x5Unorm | Self::Astc8x5UnormSrgb | Self::Astc8x5Hdr => (8, 5),
-            Self::Astc8x6Unorm | Self::Astc8x6UnormSrgb | Self::Astc8x6Hdr => (8, 6),
-            Self::Astc8x8Unorm | Self::Astc8x8UnormSrgb | Self::Astc8x8Hdr => (8, 8),
-            Self::Astc10x5Unorm | Self::Astc10x5UnormSrgb | Self::Astc10x5Hdr => (10, 5),
-            Self::Astc10x6Unorm | Self::Astc10x6UnormSrgb | Self::Astc10x6Hdr => (10, 6),
-            Self::Astc10x8Unorm | Self::Astc10x8UnormSrgb | Self::Astc10x8Hdr => (10, 8),
-            Self::Astc10x10Unorm | Self::Astc10x10UnormSrgb | Self::Astc10x10Hdr => (10, 10),
-            Self::Astc12x10Unorm | Self::Astc12x10UnormSrgb | Self::Astc12x10Hdr => (12, 10),
-            Self::Astc12x12Unorm | Self::Astc12x12UnormSrgb | Self::Astc12x12Hdr => (12, 12),
-
-            Self::R8Unorm
-            | Self::R8Snorm
-            | Self::R8Uint
-            | Self::R8Sint
-            | Self::R16Uint
-            | Self::R16Sint
-            | Self::R16Float
-            | Self::Rg8Unorm
-            | Self::Rg8Snorm
-            | Self::Rg8Uint
-            | Self::Rg8Sint
-            | Self::R32Uint
-            | Self::R32Sint
-            | Self::R32Float
-            | Self::Rg16Uint
-            | Self::Rg16Sint
-            | Self::Rg16Float
-            | Self::Rgba8Unorm
-            | Self::Rgba8UnormSrgb
-            | Self::Rgba8Snorm
-            | Self::Rgba8Uint
-            | Self::Rgba8Sint
-            | Self::Bgra8Unorm
-            | Self::Bgra8UnormSrgb
-            | Self::Rgb10a2Unorm
-            | Self::Rg11b10Ufloat
-            | Self::Rg32Uint
-            | Self::Rg32Sint
-            | Self::Rg32Float
-            | Self::Rgba16Uint
-            | Self::Rgba16Sint
-            | Self::Rgba16Float
-            | Self::Rgba32Uint
-            | Self::Rgba32Sint
-            | Self::Rgba32Float => (1, 1),
-
-            Self::Bc1RgbaUnorm
-            | Self::Bc1RgbaUnormSrgb
-            | Self::Bc2RgbaUnorm
-            | Self::Bc2RgbaUnormSrgb
-            | Self::Bc3RgbaUnorm
-            | Self::Bc3RgbaUnormSrgb
-            | Self::Bc4RUnorm
-            | Self::Bc4RSnorm
-            | Self::Bc5RgUnorm
-            | Self::Bc5RgSnorm
-            | Self::Bc6hRgbUfloat
-            | Self::Bc6hRgbFloat
-            | Self::Bc7RgbaUnorm
-            | Self::Bc7RgbaUnormSrgb => (4, 4),
-
-            Self::Etc2Rgb8Unorm
-            | Self::Etc2Rgb8UnormSrgb
-            | Self::Etc2Rgb8A1Unorm
-            | Self::Etc2Rgb8A1UnormSrgb
-            | Self::Etc2Rgba8Unorm
-            | Self::Etc2Rgba8UnormSrgb
-            | Self::EacR11Unorm
-            | Self::EacR11Snorm
-            | Self::EacRg11Unorm
-            | Self::EacRg11Snorm => (4, 4),
-        }
+        wgpu::TextureFormat::from(*self).block_dimensions()
     }
 
     /// The texture sample type for pipeline/bind-group compatibility.
@@ -1717,118 +1309,6 @@ impl TextureFormat {
         match self {
             Self::R32Float | Self::Rg32Float | Self::Rgba32Float => false,
             _ => self.sample_type() == SampleType::Float,
-        }
-    }
-
-    /// Byte count per block (or per pixel for uncompressed formats).
-    ///
-    /// For block-compressed formats:
-    ///   - BC1, BC4: 8 bytes per 4×4 block
-    ///   - BC2, BC3, BC5, BC6H, BC7: 16 bytes per 4×4 block
-    ///   - ETC2 RGB8, ETC2 RGB8A1, EAC R11: 8 bytes per 4×4 block
-    ///   - ETC2 RGBA8, EAC RG11: 16 bytes per 4×4 block
-    ///   - ASTC: 16 bytes per block (block dimensions vary)
-    /// For uncompressed formats: bytes per pixel.
-    pub fn block_byte_size(&self) -> u32 {
-        match self {
-            Self::Bc1RgbaUnorm | Self::Bc1RgbaUnormSrgb | Self::Bc4RUnorm | Self::Bc4RSnorm => 8,
-
-            Self::Etc2Rgb8Unorm
-            | Self::Etc2Rgb8UnormSrgb
-            | Self::Etc2Rgb8A1Unorm
-            | Self::Etc2Rgb8A1UnormSrgb
-            | Self::EacR11Unorm
-            | Self::EacR11Snorm => 8,
-
-            Self::Bc2RgbaUnorm
-            | Self::Bc2RgbaUnormSrgb
-            | Self::Bc3RgbaUnorm
-            | Self::Bc3RgbaUnormSrgb
-            | Self::Bc5RgUnorm
-            | Self::Bc5RgSnorm
-            | Self::Bc6hRgbUfloat
-            | Self::Bc6hRgbFloat
-            | Self::Bc7RgbaUnorm
-            | Self::Bc7RgbaUnormSrgb
-            | Self::Etc2Rgba8Unorm
-            | Self::Etc2Rgba8UnormSrgb
-            | Self::EacRg11Unorm
-            | Self::EacRg11Snorm => 16,
-
-            Self::Astc4x4Unorm
-            | Self::Astc4x4UnormSrgb
-            | Self::Astc4x4Hdr
-            | Self::Astc5x4Unorm
-            | Self::Astc5x4UnormSrgb
-            | Self::Astc5x4Hdr
-            | Self::Astc5x5Unorm
-            | Self::Astc5x5UnormSrgb
-            | Self::Astc5x5Hdr
-            | Self::Astc6x5Unorm
-            | Self::Astc6x5UnormSrgb
-            | Self::Astc6x5Hdr
-            | Self::Astc6x6Unorm
-            | Self::Astc6x6UnormSrgb
-            | Self::Astc6x6Hdr
-            | Self::Astc8x5Unorm
-            | Self::Astc8x5UnormSrgb
-            | Self::Astc8x5Hdr
-            | Self::Astc8x6Unorm
-            | Self::Astc8x6UnormSrgb
-            | Self::Astc8x6Hdr
-            | Self::Astc8x8Unorm
-            | Self::Astc8x8UnormSrgb
-            | Self::Astc8x8Hdr
-            | Self::Astc10x5Unorm
-            | Self::Astc10x5UnormSrgb
-            | Self::Astc10x5Hdr
-            | Self::Astc10x6Unorm
-            | Self::Astc10x6UnormSrgb
-            | Self::Astc10x6Hdr
-            | Self::Astc10x8Unorm
-            | Self::Astc10x8UnormSrgb
-            | Self::Astc10x8Hdr
-            | Self::Astc10x10Unorm
-            | Self::Astc10x10UnormSrgb
-            | Self::Astc10x10Hdr
-            | Self::Astc12x10Unorm
-            | Self::Astc12x10UnormSrgb
-            | Self::Astc12x10Hdr
-            | Self::Astc12x12Unorm
-            | Self::Astc12x12UnormSrgb
-            | Self::Astc12x12Hdr => 16,
-
-            // Uncompressed (block dims = 1×1 → bytes per pixel)
-            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint => 1,
-            Self::R16Uint
-            | Self::R16Sint
-            | Self::R16Float
-            | Self::Rg8Unorm
-            | Self::Rg8Snorm
-            | Self::Rg8Uint
-            | Self::Rg8Sint => 2,
-            Self::R32Uint
-            | Self::R32Sint
-            | Self::R32Float
-            | Self::Rg16Uint
-            | Self::Rg16Sint
-            | Self::Rg16Float
-            | Self::Rgba8Unorm
-            | Self::Rgba8UnormSrgb
-            | Self::Rgba8Snorm
-            | Self::Rgba8Uint
-            | Self::Rgba8Sint
-            | Self::Bgra8Unorm
-            | Self::Bgra8UnormSrgb
-            | Self::Rgb10a2Unorm
-            | Self::Rg11b10Ufloat => 4,
-            Self::Rg32Uint
-            | Self::Rg32Sint
-            | Self::Rg32Float
-            | Self::Rgba16Uint
-            | Self::Rgba16Sint
-            | Self::Rgba16Float => 8,
-            Self::Rgba32Uint | Self::Rgba32Sint | Self::Rgba32Float => 16,
         }
     }
 
@@ -1870,126 +1350,14 @@ impl TextureFormat {
     pub fn mip_level_byte_count(&self, width: u32, height: u32, level: u32) -> usize {
         let w = width.checked_shr(level).unwrap_or(0).max(1);
         let h = height.checked_shr(level).unwrap_or(0).max(1);
-        let (bw, bh) = self.block_dimensions();
-        (w.div_ceil(bw) as usize)
-            .saturating_mul(h.div_ceil(bh) as usize)
-            .saturating_mul(self.block_byte_size() as usize)
+        usize::try_from(self.payload_bytes([w, h])).unwrap_or(usize::MAX)
     }
 
-    /// Map each format variant to its raw pixel storage type.
-    ///
-    /// Every variant is listed explicitly — adding a new `TextureFormat`
-    /// forces a compile error here, guaranteeing the mapping stays in sync.
-    pub fn raw_pixel_type(&self) -> RawPixelType {
-        match self {
-            // === F16 ===
-            Self::R16Float
-            | Self::Rg16Float
-            | Self::Rgba16Float
-            | Self::Bc6hRgbUfloat
-            | Self::Bc6hRgbFloat => RawPixelType::F16,
-
-            // === U8 — packed ===
-            Self::Rgb10a2Unorm | Self::Rg11b10Ufloat => RawPixelType::U8,
-
-            // === F32 ===
-            Self::R32Float | Self::Rg32Float | Self::Rgba32Float => RawPixelType::F32,
-
-            // === U16 — wide integer uncompressed ===
-            Self::R16Uint | Self::Rg16Uint | Self::Rgba16Uint => RawPixelType::U16,
-            Self::R16Sint | Self::Rg16Sint | Self::Rgba16Sint => RawPixelType::S16,
-
-            // === U8 — uncompressed ===
-            Self::R8Unorm
-            | Self::R8Uint
-            | Self::Rg8Unorm
-            | Self::Rg8Uint
-            | Self::R32Uint
-            | Self::Rgba8Unorm
-            | Self::Rgba8UnormSrgb
-            | Self::Rgba8Uint
-            | Self::Bgra8Unorm
-            | Self::Bgra8UnormSrgb
-            | Self::Rg32Uint
-            | Self::Rgba32Uint => RawPixelType::U8,
-            Self::R8Snorm
-            | Self::R8Sint
-            | Self::Rg8Snorm
-            | Self::Rg8Sint
-            | Self::R32Sint
-            | Self::Rgba8Snorm
-            | Self::Rgba8Sint
-            | Self::Rg32Sint
-            | Self::Rgba32Sint => RawPixelType::S8,
-
-            // === U8 — BC (excluding BC6h which is F16) ===
-            Self::Bc1RgbaUnorm
-            | Self::Bc1RgbaUnormSrgb
-            | Self::Bc2RgbaUnorm
-            | Self::Bc2RgbaUnormSrgb
-            | Self::Bc3RgbaUnorm
-            | Self::Bc3RgbaUnormSrgb
-            | Self::Bc5RgUnorm
-            | Self::Bc7RgbaUnorm
-            | Self::Bc4RUnorm
-            | Self::Bc7RgbaUnormSrgb => RawPixelType::U8,
-            Self::Bc4RSnorm | Self::Bc5RgSnorm => RawPixelType::S8,
-
-            // === U8 — ETC2 / EAC ===
-            Self::Etc2Rgb8Unorm
-            | Self::Etc2Rgb8UnormSrgb
-            | Self::Etc2Rgb8A1Unorm
-            | Self::Etc2Rgb8A1UnormSrgb
-            | Self::Etc2Rgba8Unorm
-            | Self::Etc2Rgba8UnormSrgb
-            | Self::EacR11Unorm
-            | Self::EacRg11Unorm => RawPixelType::U8,
-            Self::EacR11Snorm | Self::EacRg11Snorm => RawPixelType::S8,
-
-            // === U8 — ASTC (LDR *and* HDR; block-compressed bytes) ===
-            Self::Astc4x4Unorm
-            | Self::Astc4x4UnormSrgb
-            | Self::Astc4x4Hdr
-            | Self::Astc5x4Unorm
-            | Self::Astc5x4UnormSrgb
-            | Self::Astc5x4Hdr
-            | Self::Astc5x5Unorm
-            | Self::Astc5x5UnormSrgb
-            | Self::Astc5x5Hdr
-            | Self::Astc6x5Unorm
-            | Self::Astc6x5UnormSrgb
-            | Self::Astc6x5Hdr
-            | Self::Astc6x6Unorm
-            | Self::Astc6x6UnormSrgb
-            | Self::Astc6x6Hdr
-            | Self::Astc8x5Unorm
-            | Self::Astc8x5UnormSrgb
-            | Self::Astc8x5Hdr
-            | Self::Astc8x6Unorm
-            | Self::Astc8x6UnormSrgb
-            | Self::Astc8x6Hdr
-            | Self::Astc8x8Unorm
-            | Self::Astc8x8UnormSrgb
-            | Self::Astc8x8Hdr
-            | Self::Astc10x5Unorm
-            | Self::Astc10x5UnormSrgb
-            | Self::Astc10x5Hdr
-            | Self::Astc10x6Unorm
-            | Self::Astc10x6UnormSrgb
-            | Self::Astc10x6Hdr
-            | Self::Astc10x8Unorm
-            | Self::Astc10x8UnormSrgb
-            | Self::Astc10x8Hdr
-            | Self::Astc10x10Unorm
-            | Self::Astc10x10UnormSrgb
-            | Self::Astc10x10Hdr
-            | Self::Astc12x10Unorm
-            | Self::Astc12x10UnormSrgb
-            | Self::Astc12x10Hdr
-            | Self::Astc12x12Unorm
-            | Self::Astc12x12UnormSrgb
-            | Self::Astc12x12Hdr => RawPixelType::U8,
-        }
+    /// Device-independent payload, before any backend alignment or padding.
+    /// Even one level at a u32 extent can exceed u64 for wide texels.
+    pub(crate) fn payload_bytes(self, [w, h]: [u32; 2]) -> u128 {
+        let (bw, bh) = self.block_dimensions();
+        u128::from(w.div_ceil(bw)) * u128::from(h.div_ceil(bh)) * u128::from(self.block_byte_size())
     }
 
     /// Construct a `PixelDatas` from raw encoded bytes.
@@ -1997,9 +1365,6 @@ impl TextureFormat {
     /// Delegates to [`raw_pixel_type`](Self::raw_pixel_type) to determine
     /// whether the bytes should be wrapped as-is (`U8`), reinterpreted as
     /// half-floats (`F16`), or reinterpreted as full-floats (`F32`).
-    ///
-    /// This method itself needs no update when new format variants are added
-    /// — only [`raw_pixel_type`](Self::raw_pixel_type) does.
     pub fn pixel_datas_from_raw(&self, raw: &[u8]) -> PixelDatas {
         match self.raw_pixel_type() {
             RawPixelType::U16 => PixelDatas::U16(bytemuck::cast_slice(raw).to_vec()),
@@ -2008,241 +1373,6 @@ impl TextureFormat {
             RawPixelType::U8 => PixelDatas::U8(raw.to_vec()),
             RawPixelType::S8 => PixelDatas::S8(bytemuck::cast_slice(raw).to_vec()),
             RawPixelType::S16 => PixelDatas::S16(bytemuck::cast_slice(raw).to_vec()),
-        }
-    }
-}
-
-impl From<TextureFormat> for wgpu::TextureFormat {
-    fn from(value: TextureFormat) -> Self {
-        use wgpu::TextureFormat as Wgpu;
-        match value {
-            TextureFormat::R8Unorm => Wgpu::R8Unorm,
-            TextureFormat::R8Snorm => Wgpu::R8Snorm,
-            TextureFormat::R8Uint => Wgpu::R8Uint,
-            TextureFormat::R8Sint => Wgpu::R8Sint,
-            TextureFormat::R16Uint => Wgpu::R16Uint,
-            TextureFormat::R16Sint => Wgpu::R16Sint,
-            TextureFormat::R16Float => Wgpu::R16Float,
-            TextureFormat::Rg8Unorm => Wgpu::Rg8Unorm,
-            TextureFormat::Rg8Snorm => Wgpu::Rg8Snorm,
-            TextureFormat::Rg8Uint => Wgpu::Rg8Uint,
-            TextureFormat::Rg8Sint => Wgpu::Rg8Sint,
-            TextureFormat::R32Uint => Wgpu::R32Uint,
-            TextureFormat::R32Sint => Wgpu::R32Sint,
-            TextureFormat::R32Float => Wgpu::R32Float,
-            TextureFormat::Rg16Uint => Wgpu::Rg16Uint,
-            TextureFormat::Rg16Sint => Wgpu::Rg16Sint,
-            TextureFormat::Rg16Float => Wgpu::Rg16Float,
-            TextureFormat::Rgba8Unorm => Wgpu::Rgba8Unorm,
-            TextureFormat::Rgba8UnormSrgb => Wgpu::Rgba8UnormSrgb,
-            TextureFormat::Rgba8Snorm => Wgpu::Rgba8Snorm,
-            TextureFormat::Rgba8Uint => Wgpu::Rgba8Uint,
-            TextureFormat::Rgba8Sint => Wgpu::Rgba8Sint,
-            TextureFormat::Bgra8Unorm => Wgpu::Bgra8Unorm,
-            TextureFormat::Bgra8UnormSrgb => Wgpu::Bgra8UnormSrgb,
-            TextureFormat::Rgb10a2Unorm => Wgpu::Rgb10a2Unorm,
-            TextureFormat::Rg11b10Ufloat => Wgpu::Rg11b10Ufloat,
-            TextureFormat::Rg32Uint => Wgpu::Rg32Uint,
-            TextureFormat::Rg32Sint => Wgpu::Rg32Sint,
-            TextureFormat::Rg32Float => Wgpu::Rg32Float,
-            TextureFormat::Rgba16Uint => Wgpu::Rgba16Uint,
-            TextureFormat::Rgba16Sint => Wgpu::Rgba16Sint,
-            TextureFormat::Rgba16Float => Wgpu::Rgba16Float,
-            TextureFormat::Rgba32Uint => Wgpu::Rgba32Uint,
-            TextureFormat::Rgba32Sint => Wgpu::Rgba32Sint,
-            TextureFormat::Rgba32Float => Wgpu::Rgba32Float,
-            TextureFormat::Bc1RgbaUnorm => Wgpu::Bc1RgbaUnorm,
-            TextureFormat::Bc1RgbaUnormSrgb => Wgpu::Bc1RgbaUnormSrgb,
-            TextureFormat::Bc2RgbaUnorm => Wgpu::Bc2RgbaUnorm,
-            TextureFormat::Bc2RgbaUnormSrgb => Wgpu::Bc2RgbaUnormSrgb,
-            TextureFormat::Bc3RgbaUnorm => Wgpu::Bc3RgbaUnorm,
-            TextureFormat::Bc3RgbaUnormSrgb => Wgpu::Bc3RgbaUnormSrgb,
-            TextureFormat::Bc4RUnorm => Wgpu::Bc4RUnorm,
-            TextureFormat::Bc4RSnorm => Wgpu::Bc4RSnorm,
-            TextureFormat::Bc5RgUnorm => Wgpu::Bc5RgUnorm,
-            TextureFormat::Bc5RgSnorm => Wgpu::Bc5RgSnorm,
-            TextureFormat::Bc6hRgbUfloat => Wgpu::Bc6hRgbUfloat,
-            TextureFormat::Bc6hRgbFloat => Wgpu::Bc6hRgbFloat,
-            TextureFormat::Bc7RgbaUnorm => Wgpu::Bc7RgbaUnorm,
-            TextureFormat::Bc7RgbaUnormSrgb => Wgpu::Bc7RgbaUnormSrgb,
-            TextureFormat::Etc2Rgb8Unorm => Wgpu::Etc2Rgb8Unorm,
-            TextureFormat::Etc2Rgb8UnormSrgb => Wgpu::Etc2Rgb8UnormSrgb,
-            TextureFormat::Etc2Rgb8A1Unorm => Wgpu::Etc2Rgb8A1Unorm,
-            TextureFormat::Etc2Rgb8A1UnormSrgb => Wgpu::Etc2Rgb8A1UnormSrgb,
-            TextureFormat::Etc2Rgba8Unorm => Wgpu::Etc2Rgba8Unorm,
-            TextureFormat::Etc2Rgba8UnormSrgb => Wgpu::Etc2Rgba8UnormSrgb,
-            TextureFormat::EacR11Unorm => Wgpu::EacR11Unorm,
-            TextureFormat::EacR11Snorm => Wgpu::EacR11Snorm,
-            TextureFormat::EacRg11Unorm => Wgpu::EacRg11Unorm,
-            TextureFormat::EacRg11Snorm => Wgpu::EacRg11Snorm,
-            TextureFormat::Astc4x4Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B4x4,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc4x4UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B4x4,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc4x4Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B4x4,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc5x4Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B5x4,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc5x4UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B5x4,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc5x4Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B5x4,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc5x5Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B5x5,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc5x5UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B5x5,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc5x5Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B5x5,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc6x5Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B6x5,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc6x5UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B6x5,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc6x5Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B6x5,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc6x6Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B6x6,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc6x6UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B6x6,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc6x6Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B6x6,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc8x5Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B8x5,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc8x5UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B8x5,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc8x5Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B8x5,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc8x6Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B8x6,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc8x6UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B8x6,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc8x6Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B8x6,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc8x8Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B8x8,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc8x8UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B8x8,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc8x8Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B8x8,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc10x5Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x5,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc10x5UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x5,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc10x5Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x5,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc10x6Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x6,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc10x6UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x6,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc10x6Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x6,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc10x8Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x8,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc10x8UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x8,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc10x8Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x8,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc10x10Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x10,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc10x10UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x10,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc10x10Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B10x10,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc12x10Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B12x10,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc12x10UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B12x10,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc12x10Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B12x10,
-                channel: wgpu::AstcChannel::Hdr,
-            },
-            TextureFormat::Astc12x12Unorm => Wgpu::Astc {
-                block: wgpu::AstcBlock::B12x12,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            TextureFormat::Astc12x12UnormSrgb => Wgpu::Astc {
-                block: wgpu::AstcBlock::B12x12,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            TextureFormat::Astc12x12Hdr => Wgpu::Astc {
-                block: wgpu::AstcBlock::B12x12,
-                channel: wgpu::AstcChannel::Hdr,
-            },
         }
     }
 }
@@ -2256,259 +1386,249 @@ impl From<TextureFormat> for wgpu::TextureFormat {
 /// # Panics
 /// Panics if the format is not yet supported for encoding, or if the
 /// `PixelDatas` variant does not match what the format expects.
-pub fn encode(pixels: &PixelDatas, width: u32, height: u32, format: TextureFormat) -> PixelDatas {
+pub fn encode(pixels: &PixelDatas, width: u32, height: u32, format: ColorFormat) -> PixelDatas {
     let w = width as usize;
     let h = height as usize;
     match format {
-        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => match pixels {
+        ColorFormat::Rgba8Unorm | ColorFormat::Rgba8UnormSrgb => match pixels {
             PixelDatas::U8(datas) => PixelDatas::U8(datas.clone()),
             other => PixelDatas::U8(other.convert_to_u8_bytes()),
         },
-        TextureFormat::Bc1RgbaUnorm | TextureFormat::Bc1RgbaUnormSrgb => {
-            bc::encode_bc1(pixels, w, h)
-        }
-        TextureFormat::Bc2RgbaUnorm | TextureFormat::Bc2RgbaUnormSrgb => {
-            bc::encode_bc2(pixels, w, h)
-        }
-        TextureFormat::Bc3RgbaUnorm | TextureFormat::Bc3RgbaUnormSrgb => {
-            bc::encode_bc3(pixels, w, h)
-        }
-        TextureFormat::Bc4RUnorm | TextureFormat::Bc4RSnorm => bc::encode_bc4(pixels, w, h),
-        TextureFormat::Bc5RgUnorm | TextureFormat::Bc5RgSnorm => bc::encode_bc5(pixels, w, h),
-        TextureFormat::R8Unorm => uncompressed::encode_r8(pixels, w, h),
-        TextureFormat::R8Snorm => uncompressed::encode_r8(pixels, w, h),
-        TextureFormat::R8Uint => uncompressed::encode_r8(pixels, w, h),
-        TextureFormat::R8Sint => uncompressed::encode_r8(pixels, w, h),
-        TextureFormat::Rg8Unorm
-        | TextureFormat::Rg8Snorm
-        | TextureFormat::Rg8Uint
-        | TextureFormat::Rg8Sint => uncompressed::encode_rg8(pixels, w, h),
-        TextureFormat::Rgba8Snorm | TextureFormat::Rgba8Uint | TextureFormat::Rgba8Sint => {
+        ColorFormat::Bc1RgbaUnorm | ColorFormat::Bc1RgbaUnormSrgb => bc::encode_bc1(pixels, w, h),
+        ColorFormat::Bc2RgbaUnorm | ColorFormat::Bc2RgbaUnormSrgb => bc::encode_bc2(pixels, w, h),
+        ColorFormat::Bc3RgbaUnorm | ColorFormat::Bc3RgbaUnormSrgb => bc::encode_bc3(pixels, w, h),
+        ColorFormat::Bc4RUnorm | ColorFormat::Bc4RSnorm => bc::encode_bc4(pixels, w, h),
+        ColorFormat::Bc5RgUnorm | ColorFormat::Bc5RgSnorm => bc::encode_bc5(pixels, w, h),
+        ColorFormat::R8Unorm => uncompressed::encode_r8(pixels, w, h),
+        ColorFormat::R8Snorm => uncompressed::encode_r8(pixels, w, h),
+        ColorFormat::R8Uint => uncompressed::encode_r8(pixels, w, h),
+        ColorFormat::R8Sint => uncompressed::encode_r8(pixels, w, h),
+        ColorFormat::Rg8Unorm
+        | ColorFormat::Rg8Snorm
+        | ColorFormat::Rg8Uint
+        | ColorFormat::Rg8Sint => uncompressed::encode_rg8(pixels, w, h),
+        ColorFormat::Rgba8Snorm | ColorFormat::Rgba8Uint | ColorFormat::Rgba8Sint => {
             // Pass-through — same as Rgba8Unorm; GPU reinterpretation differs
             match pixels {
                 PixelDatas::U8(datas) => PixelDatas::U8(datas.clone()),
                 other => PixelDatas::U8(other.convert_to_u8_bytes()),
             }
         }
-        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb => {
+        ColorFormat::Bgra8Unorm | ColorFormat::Bgra8UnormSrgb => {
             uncompressed::encode_bgra8(pixels, w, h)
         }
-        TextureFormat::R16Uint => uncompressed::encode_r16u(pixels, w, h),
-        TextureFormat::R16Sint => uncompressed::encode_r16s(pixels, w, h),
-        TextureFormat::R16Float => uncompressed::encode_r16f(pixels, w, h),
-        TextureFormat::Rg16Uint => uncompressed::encode_rg16u(pixels, w, h),
-        TextureFormat::Rg16Sint => uncompressed::encode_rg16s(pixels, w, h),
-        TextureFormat::Rg16Float => uncompressed::encode_rg16f(pixels, w, h),
-        TextureFormat::Rgba16Uint => uncompressed::encode_rgba16u(pixels, w, h),
-        TextureFormat::Rgba16Sint => uncompressed::encode_rgba16s(pixels, w, h),
-        TextureFormat::Rgba16Float => uncompressed::encode_rgba16f(pixels, w, h),
-        TextureFormat::R32Uint => uncompressed::encode_r32u(pixels, w, h),
-        TextureFormat::R32Sint => uncompressed::encode_r32s(pixels, w, h),
-        TextureFormat::R32Float => uncompressed::encode_r32f(pixels, w, h),
-        TextureFormat::Rg32Uint => uncompressed::encode_rg32u(pixels, w, h),
-        TextureFormat::Rg32Sint => uncompressed::encode_rg32s(pixels, w, h),
-        TextureFormat::Rg32Float => uncompressed::encode_rg32f(pixels, w, h),
-        TextureFormat::Rgba32Uint => uncompressed::encode_rgba32u(pixels, w, h),
-        TextureFormat::Rgba32Sint => uncompressed::encode_rgba32s(pixels, w, h),
-        TextureFormat::Rgba32Float => uncompressed::encode_rgba32f(pixels, w, h),
-        TextureFormat::Rgb10a2Unorm => uncompressed::encode_rgb10a2_unorm(pixels, w, h),
-        TextureFormat::Rg11b10Ufloat => uncompressed::encode_rg11b10_ufloat(pixels, w, h),
-        TextureFormat::Bc6hRgbUfloat => bc6h::encode_bc6h(pixels, w, h),
-        TextureFormat::Bc6hRgbFloat => bc6h::encode_bc6h_signed(pixels, w, h),
-        TextureFormat::Bc7RgbaUnorm | TextureFormat::Bc7RgbaUnormSrgb => {
-            bc7::encode_bc7(pixels, w, h)
-        }
-        TextureFormat::Etc2Rgb8Unorm | TextureFormat::Etc2Rgb8UnormSrgb => {
+        ColorFormat::R16Uint => uncompressed::encode_r16u(pixels, w, h),
+        ColorFormat::R16Sint => uncompressed::encode_r16s(pixels, w, h),
+        ColorFormat::R16Float => uncompressed::encode_r16f(pixels, w, h),
+        ColorFormat::Rg16Uint => uncompressed::encode_rg16u(pixels, w, h),
+        ColorFormat::Rg16Sint => uncompressed::encode_rg16s(pixels, w, h),
+        ColorFormat::Rg16Float => uncompressed::encode_rg16f(pixels, w, h),
+        ColorFormat::Rgba16Uint => uncompressed::encode_rgba16u(pixels, w, h),
+        ColorFormat::Rgba16Sint => uncompressed::encode_rgba16s(pixels, w, h),
+        ColorFormat::Rgba16Float => uncompressed::encode_rgba16f(pixels, w, h),
+        ColorFormat::R32Uint => uncompressed::encode_r32u(pixels, w, h),
+        ColorFormat::R32Sint => uncompressed::encode_r32s(pixels, w, h),
+        ColorFormat::R32Float => uncompressed::encode_r32f(pixels, w, h),
+        ColorFormat::Rg32Uint => uncompressed::encode_rg32u(pixels, w, h),
+        ColorFormat::Rg32Sint => uncompressed::encode_rg32s(pixels, w, h),
+        ColorFormat::Rg32Float => uncompressed::encode_rg32f(pixels, w, h),
+        ColorFormat::Rgba32Uint => uncompressed::encode_rgba32u(pixels, w, h),
+        ColorFormat::Rgba32Sint => uncompressed::encode_rgba32s(pixels, w, h),
+        ColorFormat::Rgba32Float => uncompressed::encode_rgba32f(pixels, w, h),
+        ColorFormat::Rgb10a2Unorm => uncompressed::encode_rgb10a2_unorm(pixels, w, h),
+        ColorFormat::Rg11b10Ufloat => uncompressed::encode_rg11b10_ufloat(pixels, w, h),
+        ColorFormat::Bc6hRgbUfloat => bc6h::encode_bc6h(pixels, w, h),
+        ColorFormat::Bc6hRgbFloat => bc6h::encode_bc6h_signed(pixels, w, h),
+        ColorFormat::Bc7RgbaUnorm | ColorFormat::Bc7RgbaUnormSrgb => bc7::encode_bc7(pixels, w, h),
+        ColorFormat::Etc2Rgb8Unorm | ColorFormat::Etc2Rgb8UnormSrgb => {
             etc::encode_etc2_rgb8(pixels, w, h)
         }
-        TextureFormat::Etc2Rgb8A1Unorm | TextureFormat::Etc2Rgb8A1UnormSrgb => {
+        ColorFormat::Etc2Rgb8A1Unorm | ColorFormat::Etc2Rgb8A1UnormSrgb => {
             etc::encode_etc2_rgb8_a1(pixels, w, h)
         }
-        TextureFormat::Etc2Rgba8Unorm | TextureFormat::Etc2Rgba8UnormSrgb => {
+        ColorFormat::Etc2Rgba8Unorm | ColorFormat::Etc2Rgba8UnormSrgb => {
             etc::encode_etc2_rgba8(pixels, w, h)
         }
-        TextureFormat::EacR11Unorm => etc::encode_eac_r11(pixels, w, h),
-        TextureFormat::EacR11Snorm => etc::encode_eac_r11_snorm(pixels, w, h),
-        TextureFormat::EacRg11Unorm => etc::encode_eac_rg11(pixels, w, h),
-        TextureFormat::EacRg11Snorm => etc::encode_eac_rg11_snorm(pixels, w, h),
-        TextureFormat::Astc4x4Unorm | TextureFormat::Astc4x4UnormSrgb => {
+        ColorFormat::EacR11Unorm => etc::encode_eac_r11(pixels, w, h),
+        ColorFormat::EacR11Snorm => etc::encode_eac_r11_snorm(pixels, w, h),
+        ColorFormat::EacRg11Unorm => etc::encode_eac_rg11(pixels, w, h),
+        ColorFormat::EacRg11Snorm => etc::encode_eac_rg11_snorm(pixels, w, h),
+        ColorFormat::Astc4x4Unorm | ColorFormat::Astc4x4UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 4, 4)
         }
-        TextureFormat::Astc4x4Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 4, 4),
-        TextureFormat::Astc5x4Unorm | TextureFormat::Astc5x4UnormSrgb => {
+        ColorFormat::Astc4x4Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 4, 4),
+        ColorFormat::Astc5x4Unorm | ColorFormat::Astc5x4UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 5, 4)
         }
-        TextureFormat::Astc5x4Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 5, 4),
-        TextureFormat::Astc5x5Unorm | TextureFormat::Astc5x5UnormSrgb => {
+        ColorFormat::Astc5x4Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 5, 4),
+        ColorFormat::Astc5x5Unorm | ColorFormat::Astc5x5UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 5, 5)
         }
-        TextureFormat::Astc5x5Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 5, 5),
-        TextureFormat::Astc6x5Unorm | TextureFormat::Astc6x5UnormSrgb => {
+        ColorFormat::Astc5x5Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 5, 5),
+        ColorFormat::Astc6x5Unorm | ColorFormat::Astc6x5UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 6, 5)
         }
-        TextureFormat::Astc6x5Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 6, 5),
-        TextureFormat::Astc6x6Unorm | TextureFormat::Astc6x6UnormSrgb => {
+        ColorFormat::Astc6x5Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 6, 5),
+        ColorFormat::Astc6x6Unorm | ColorFormat::Astc6x6UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 6, 6)
         }
-        TextureFormat::Astc6x6Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 6, 6),
-        TextureFormat::Astc8x5Unorm | TextureFormat::Astc8x5UnormSrgb => {
+        ColorFormat::Astc6x6Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 6, 6),
+        ColorFormat::Astc8x5Unorm | ColorFormat::Astc8x5UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 8, 5)
         }
-        TextureFormat::Astc8x5Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 8, 5),
-        TextureFormat::Astc8x6Unorm | TextureFormat::Astc8x6UnormSrgb => {
+        ColorFormat::Astc8x5Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 8, 5),
+        ColorFormat::Astc8x6Unorm | ColorFormat::Astc8x6UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 8, 6)
         }
-        TextureFormat::Astc8x6Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 8, 6),
-        TextureFormat::Astc8x8Unorm | TextureFormat::Astc8x8UnormSrgb => {
+        ColorFormat::Astc8x6Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 8, 6),
+        ColorFormat::Astc8x8Unorm | ColorFormat::Astc8x8UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 8, 8)
         }
-        TextureFormat::Astc8x8Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 8, 8),
-        TextureFormat::Astc10x5Unorm | TextureFormat::Astc10x5UnormSrgb => {
+        ColorFormat::Astc8x8Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 8, 8),
+        ColorFormat::Astc10x5Unorm | ColorFormat::Astc10x5UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 10, 5)
         }
-        TextureFormat::Astc10x5Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 10, 5),
-        TextureFormat::Astc10x6Unorm | TextureFormat::Astc10x6UnormSrgb => {
+        ColorFormat::Astc10x5Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 10, 5),
+        ColorFormat::Astc10x6Unorm | ColorFormat::Astc10x6UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 10, 6)
         }
-        TextureFormat::Astc10x6Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 10, 6),
-        TextureFormat::Astc10x8Unorm | TextureFormat::Astc10x8UnormSrgb => {
+        ColorFormat::Astc10x6Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 10, 6),
+        ColorFormat::Astc10x8Unorm | ColorFormat::Astc10x8UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 10, 8)
         }
-        TextureFormat::Astc10x8Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 10, 8),
-        TextureFormat::Astc10x10Unorm | TextureFormat::Astc10x10UnormSrgb => {
+        ColorFormat::Astc10x8Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 10, 8),
+        ColorFormat::Astc10x10Unorm | ColorFormat::Astc10x10UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 10, 10)
         }
-        TextureFormat::Astc10x10Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 10, 10),
-        TextureFormat::Astc12x10Unorm | TextureFormat::Astc12x10UnormSrgb => {
+        ColorFormat::Astc10x10Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 10, 10),
+        ColorFormat::Astc12x10Unorm | ColorFormat::Astc12x10UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 12, 10)
         }
-        TextureFormat::Astc12x10Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 12, 10),
-        TextureFormat::Astc12x12Unorm | TextureFormat::Astc12x12UnormSrgb => {
+        ColorFormat::Astc12x10Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 12, 10),
+        ColorFormat::Astc12x12Unorm | ColorFormat::Astc12x12UnormSrgb => {
             astc::encode_astc_ldr_batch(pixels, w, h, 12, 12)
         }
-        TextureFormat::Astc12x12Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 12, 12),
+        ColorFormat::Astc12x12Hdr => astc::encode_astc_hdr_batch(pixels, w, h, 12, 12),
     }
 }
 
 /// Decode encoded texture data back to `PixelDatas` (RGBA).
-pub fn decode(data: &PixelDatas, width: u32, height: u32, format: TextureFormat) -> PixelDatas {
+pub fn decode(data: &PixelDatas, width: u32, height: u32, format: ColorFormat) -> PixelDatas {
     let w = width as usize;
     let h = height as usize;
     match format {
-        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => data.convert_to_u8(),
-        TextureFormat::Bc1RgbaUnorm | TextureFormat::Bc1RgbaUnormSrgb => bc::decode_bc1(data, w, h),
-        TextureFormat::Bc2RgbaUnorm | TextureFormat::Bc2RgbaUnormSrgb => bc::decode_bc2(data, w, h),
-        TextureFormat::Bc3RgbaUnorm | TextureFormat::Bc3RgbaUnormSrgb => bc::decode_bc3(data, w, h),
-        TextureFormat::Bc4RUnorm | TextureFormat::Bc4RSnorm => bc::decode_bc4(data, w, h),
-        TextureFormat::Bc5RgUnorm | TextureFormat::Bc5RgSnorm => bc::decode_bc5(data, w, h),
-        TextureFormat::R8Unorm => uncompressed::decode_r8(data, w, h, true, true, true),
-        TextureFormat::R8Snorm => uncompressed::decode_r8(data, w, h, true, true, true),
-        TextureFormat::R8Uint => uncompressed::decode_r8(data, w, h, true, true, true),
-        TextureFormat::R8Sint => uncompressed::decode_r8(data, w, h, true, true, true),
-        TextureFormat::Rg8Unorm
-        | TextureFormat::Rg8Snorm
-        | TextureFormat::Rg8Uint
-        | TextureFormat::Rg8Sint => uncompressed::decode_rg8(data, w, h),
-        TextureFormat::Rgba8Snorm | TextureFormat::Rgba8Uint | TextureFormat::Rgba8Sint => {
+        ColorFormat::Rgba8Unorm | ColorFormat::Rgba8UnormSrgb => data.convert_to_u8(),
+        ColorFormat::Bc1RgbaUnorm | ColorFormat::Bc1RgbaUnormSrgb => bc::decode_bc1(data, w, h),
+        ColorFormat::Bc2RgbaUnorm | ColorFormat::Bc2RgbaUnormSrgb => bc::decode_bc2(data, w, h),
+        ColorFormat::Bc3RgbaUnorm | ColorFormat::Bc3RgbaUnormSrgb => bc::decode_bc3(data, w, h),
+        ColorFormat::Bc4RUnorm | ColorFormat::Bc4RSnorm => bc::decode_bc4(data, w, h),
+        ColorFormat::Bc5RgUnorm | ColorFormat::Bc5RgSnorm => bc::decode_bc5(data, w, h),
+        ColorFormat::R8Unorm => uncompressed::decode_r8(data, w, h, true, true, true),
+        ColorFormat::R8Snorm => uncompressed::decode_r8(data, w, h, true, true, true),
+        ColorFormat::R8Uint => uncompressed::decode_r8(data, w, h, true, true, true),
+        ColorFormat::R8Sint => uncompressed::decode_r8(data, w, h, true, true, true),
+        ColorFormat::Rg8Unorm
+        | ColorFormat::Rg8Snorm
+        | ColorFormat::Rg8Uint
+        | ColorFormat::Rg8Sint => uncompressed::decode_rg8(data, w, h),
+        ColorFormat::Rgba8Snorm | ColorFormat::Rgba8Uint | ColorFormat::Rgba8Sint => {
             // Pass-through — same as Rgba8Unorm
             data.convert_to_u8()
         }
-        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb => {
+        ColorFormat::Bgra8Unorm | ColorFormat::Bgra8UnormSrgb => {
             uncompressed::decode_bgra8(data, w, h)
         }
-        TextureFormat::R16Uint => uncompressed::decode_r16u(data, w, h),
-        TextureFormat::R16Sint => uncompressed::decode_r16s(data, w, h),
-        TextureFormat::R16Float => uncompressed::decode_r16f(data, w, h),
-        TextureFormat::Rg16Uint => uncompressed::decode_rg16u(data, w, h),
-        TextureFormat::Rg16Sint => uncompressed::decode_rg16s(data, w, h),
-        TextureFormat::Rg16Float => uncompressed::decode_rg16f(data, w, h),
-        TextureFormat::Rgba16Uint => uncompressed::decode_rgba16u(data, w, h),
-        TextureFormat::Rgba16Sint => uncompressed::decode_rgba16s(data, w, h),
-        TextureFormat::Rgba16Float => uncompressed::decode_rgba16f(data, w, h),
-        TextureFormat::R32Uint => uncompressed::decode_r32u(data, w, h),
-        TextureFormat::R32Sint => uncompressed::decode_r32s(data, w, h),
-        TextureFormat::R32Float => uncompressed::decode_r32f(data, w, h),
-        TextureFormat::Rg32Uint => uncompressed::decode_rg32u(data, w, h),
-        TextureFormat::Rg32Sint => uncompressed::decode_rg32s(data, w, h),
-        TextureFormat::Rg32Float => uncompressed::decode_rg32f(data, w, h),
-        TextureFormat::Rgba32Uint => uncompressed::decode_rgba32u(data, w, h),
-        TextureFormat::Rgba32Sint => uncompressed::decode_rgba32s(data, w, h),
-        TextureFormat::Rgba32Float => uncompressed::decode_rgba32f(data, w, h),
-        TextureFormat::Rgb10a2Unorm => uncompressed::decode_rgb10a2_unorm(data, w, h),
-        TextureFormat::Rg11b10Ufloat => uncompressed::decode_rg11b10_ufloat(data, w, h),
-        TextureFormat::Bc6hRgbUfloat => bc6h::decode_bc6h(data, w, h),
-        TextureFormat::Bc6hRgbFloat => bc6h::decode_bc6h_signed(data, w, h),
-        TextureFormat::Bc7RgbaUnorm | TextureFormat::Bc7RgbaUnormSrgb => {
-            bc7::decode_bc7(data, w, h)
-        }
-        TextureFormat::Etc2Rgb8Unorm | TextureFormat::Etc2Rgb8UnormSrgb => {
+        ColorFormat::R16Uint => uncompressed::decode_r16u(data, w, h),
+        ColorFormat::R16Sint => uncompressed::decode_r16s(data, w, h),
+        ColorFormat::R16Float => uncompressed::decode_r16f(data, w, h),
+        ColorFormat::Rg16Uint => uncompressed::decode_rg16u(data, w, h),
+        ColorFormat::Rg16Sint => uncompressed::decode_rg16s(data, w, h),
+        ColorFormat::Rg16Float => uncompressed::decode_rg16f(data, w, h),
+        ColorFormat::Rgba16Uint => uncompressed::decode_rgba16u(data, w, h),
+        ColorFormat::Rgba16Sint => uncompressed::decode_rgba16s(data, w, h),
+        ColorFormat::Rgba16Float => uncompressed::decode_rgba16f(data, w, h),
+        ColorFormat::R32Uint => uncompressed::decode_r32u(data, w, h),
+        ColorFormat::R32Sint => uncompressed::decode_r32s(data, w, h),
+        ColorFormat::R32Float => uncompressed::decode_r32f(data, w, h),
+        ColorFormat::Rg32Uint => uncompressed::decode_rg32u(data, w, h),
+        ColorFormat::Rg32Sint => uncompressed::decode_rg32s(data, w, h),
+        ColorFormat::Rg32Float => uncompressed::decode_rg32f(data, w, h),
+        ColorFormat::Rgba32Uint => uncompressed::decode_rgba32u(data, w, h),
+        ColorFormat::Rgba32Sint => uncompressed::decode_rgba32s(data, w, h),
+        ColorFormat::Rgba32Float => uncompressed::decode_rgba32f(data, w, h),
+        ColorFormat::Rgb10a2Unorm => uncompressed::decode_rgb10a2_unorm(data, w, h),
+        ColorFormat::Rg11b10Ufloat => uncompressed::decode_rg11b10_ufloat(data, w, h),
+        ColorFormat::Bc6hRgbUfloat => bc6h::decode_bc6h(data, w, h),
+        ColorFormat::Bc6hRgbFloat => bc6h::decode_bc6h_signed(data, w, h),
+        ColorFormat::Bc7RgbaUnorm | ColorFormat::Bc7RgbaUnormSrgb => bc7::decode_bc7(data, w, h),
+        ColorFormat::Etc2Rgb8Unorm | ColorFormat::Etc2Rgb8UnormSrgb => {
             etc::decode_etc2_rgb8(data, w, h)
         }
-        TextureFormat::Etc2Rgb8A1Unorm | TextureFormat::Etc2Rgb8A1UnormSrgb => {
+        ColorFormat::Etc2Rgb8A1Unorm | ColorFormat::Etc2Rgb8A1UnormSrgb => {
             etc::decode_etc2_rgb8_a1(data, w, h)
         }
-        TextureFormat::Etc2Rgba8Unorm | TextureFormat::Etc2Rgba8UnormSrgb => {
+        ColorFormat::Etc2Rgba8Unorm | ColorFormat::Etc2Rgba8UnormSrgb => {
             etc::decode_etc2_rgba8(data, w, h)
         }
-        TextureFormat::EacR11Unorm => etc::decode_eac_r11(data, w, h),
-        TextureFormat::EacR11Snorm => etc::decode_eac_r11_snorm(data, w, h),
-        TextureFormat::EacRg11Unorm => etc::decode_eac_rg11(data, w, h),
-        TextureFormat::EacRg11Snorm => etc::decode_eac_rg11_snorm(data, w, h),
-        TextureFormat::Astc4x4Unorm | TextureFormat::Astc4x4UnormSrgb => {
+        ColorFormat::EacR11Unorm => etc::decode_eac_r11(data, w, h),
+        ColorFormat::EacR11Snorm => etc::decode_eac_r11_snorm(data, w, h),
+        ColorFormat::EacRg11Unorm => etc::decode_eac_rg11(data, w, h),
+        ColorFormat::EacRg11Snorm => etc::decode_eac_rg11_snorm(data, w, h),
+        ColorFormat::Astc4x4Unorm | ColorFormat::Astc4x4UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 4, 4)
         }
-        TextureFormat::Astc4x4Hdr => astc::decode_astc_hdr_batch(data, w, h, 4, 4),
-        TextureFormat::Astc5x4Unorm | TextureFormat::Astc5x4UnormSrgb => {
+        ColorFormat::Astc4x4Hdr => astc::decode_astc_hdr_batch(data, w, h, 4, 4),
+        ColorFormat::Astc5x4Unorm | ColorFormat::Astc5x4UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 5, 4)
         }
-        TextureFormat::Astc5x4Hdr => astc::decode_astc_hdr_batch(data, w, h, 5, 4),
-        TextureFormat::Astc5x5Unorm | TextureFormat::Astc5x5UnormSrgb => {
+        ColorFormat::Astc5x4Hdr => astc::decode_astc_hdr_batch(data, w, h, 5, 4),
+        ColorFormat::Astc5x5Unorm | ColorFormat::Astc5x5UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 5, 5)
         }
-        TextureFormat::Astc5x5Hdr => astc::decode_astc_hdr_batch(data, w, h, 5, 5),
-        TextureFormat::Astc6x5Unorm | TextureFormat::Astc6x5UnormSrgb => {
+        ColorFormat::Astc5x5Hdr => astc::decode_astc_hdr_batch(data, w, h, 5, 5),
+        ColorFormat::Astc6x5Unorm | ColorFormat::Astc6x5UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 6, 5)
         }
-        TextureFormat::Astc6x5Hdr => astc::decode_astc_hdr_batch(data, w, h, 6, 5),
-        TextureFormat::Astc6x6Unorm | TextureFormat::Astc6x6UnormSrgb => {
+        ColorFormat::Astc6x5Hdr => astc::decode_astc_hdr_batch(data, w, h, 6, 5),
+        ColorFormat::Astc6x6Unorm | ColorFormat::Astc6x6UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 6, 6)
         }
-        TextureFormat::Astc6x6Hdr => astc::decode_astc_hdr_batch(data, w, h, 6, 6),
-        TextureFormat::Astc8x5Unorm | TextureFormat::Astc8x5UnormSrgb => {
+        ColorFormat::Astc6x6Hdr => astc::decode_astc_hdr_batch(data, w, h, 6, 6),
+        ColorFormat::Astc8x5Unorm | ColorFormat::Astc8x5UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 8, 5)
         }
-        TextureFormat::Astc8x5Hdr => astc::decode_astc_hdr_batch(data, w, h, 8, 5),
-        TextureFormat::Astc8x6Unorm | TextureFormat::Astc8x6UnormSrgb => {
+        ColorFormat::Astc8x5Hdr => astc::decode_astc_hdr_batch(data, w, h, 8, 5),
+        ColorFormat::Astc8x6Unorm | ColorFormat::Astc8x6UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 8, 6)
         }
-        TextureFormat::Astc8x6Hdr => astc::decode_astc_hdr_batch(data, w, h, 8, 6),
-        TextureFormat::Astc8x8Unorm | TextureFormat::Astc8x8UnormSrgb => {
+        ColorFormat::Astc8x6Hdr => astc::decode_astc_hdr_batch(data, w, h, 8, 6),
+        ColorFormat::Astc8x8Unorm | ColorFormat::Astc8x8UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 8, 8)
         }
-        TextureFormat::Astc8x8Hdr => astc::decode_astc_hdr_batch(data, w, h, 8, 8),
-        TextureFormat::Astc10x5Unorm | TextureFormat::Astc10x5UnormSrgb => {
+        ColorFormat::Astc8x8Hdr => astc::decode_astc_hdr_batch(data, w, h, 8, 8),
+        ColorFormat::Astc10x5Unorm | ColorFormat::Astc10x5UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 10, 5)
         }
-        TextureFormat::Astc10x5Hdr => astc::decode_astc_hdr_batch(data, w, h, 10, 5),
-        TextureFormat::Astc10x6Unorm | TextureFormat::Astc10x6UnormSrgb => {
+        ColorFormat::Astc10x5Hdr => astc::decode_astc_hdr_batch(data, w, h, 10, 5),
+        ColorFormat::Astc10x6Unorm | ColorFormat::Astc10x6UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 10, 6)
         }
-        TextureFormat::Astc10x6Hdr => astc::decode_astc_hdr_batch(data, w, h, 10, 6),
-        TextureFormat::Astc10x8Unorm | TextureFormat::Astc10x8UnormSrgb => {
+        ColorFormat::Astc10x6Hdr => astc::decode_astc_hdr_batch(data, w, h, 10, 6),
+        ColorFormat::Astc10x8Unorm | ColorFormat::Astc10x8UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 10, 8)
         }
-        TextureFormat::Astc10x8Hdr => astc::decode_astc_hdr_batch(data, w, h, 10, 8),
-        TextureFormat::Astc10x10Unorm | TextureFormat::Astc10x10UnormSrgb => {
+        ColorFormat::Astc10x8Hdr => astc::decode_astc_hdr_batch(data, w, h, 10, 8),
+        ColorFormat::Astc10x10Unorm | ColorFormat::Astc10x10UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 10, 10)
         }
-        TextureFormat::Astc10x10Hdr => astc::decode_astc_hdr_batch(data, w, h, 10, 10),
-        TextureFormat::Astc12x10Unorm | TextureFormat::Astc12x10UnormSrgb => {
+        ColorFormat::Astc10x10Hdr => astc::decode_astc_hdr_batch(data, w, h, 10, 10),
+        ColorFormat::Astc12x10Unorm | ColorFormat::Astc12x10UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 12, 10)
         }
-        TextureFormat::Astc12x10Hdr => astc::decode_astc_hdr_batch(data, w, h, 12, 10),
-        TextureFormat::Astc12x12Unorm | TextureFormat::Astc12x12UnormSrgb => {
+        ColorFormat::Astc12x10Hdr => astc::decode_astc_hdr_batch(data, w, h, 12, 10),
+        ColorFormat::Astc12x12Unorm | ColorFormat::Astc12x12UnormSrgb => {
             astc::decode_astc_ldr_batch(data, w, h, 12, 12)
         }
-        TextureFormat::Astc12x12Hdr => astc::decode_astc_hdr_batch(data, w, h, 12, 12),
+        ColorFormat::Astc12x12Hdr => astc::decode_astc_hdr_batch(data, w, h, 12, 12),
     }
 }

@@ -1,5 +1,5 @@
+use crate::texture::TextureFormat;
 use strum::{EnumCount, EnumIter};
-use wgpu::TextureFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, EnumCount)]
 #[repr(usize)]
@@ -24,16 +24,6 @@ pub enum AttachmentStoreAction {
     Discard,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum AttachmentFormat {
-    BGRA8Unorm,
-    BGRA8UnormSrgb,
-    #[default]
-    RGBA8UNorm,
-    RG11B10UFloat,
-    D24S8,
-}
-
 /// The colour a `LoadClear` pass clears to before it starts drawing.
 ///
 /// Linear RGBA, the same numbers `wgpu::Color` takes. The old render pipeline
@@ -46,7 +36,7 @@ pub struct Attachment {
     pub label: Option<&'static str>,
     pub width: u32,
     pub height: u32,
-    pub format: AttachmentFormat,
+    pub format: TextureFormat,
     pub bind_internal_id: Option<InternalAttachmentId>,
     /// Colour a `LoadClear` load action clears to. Ignored by the other load
     /// actions.
@@ -59,7 +49,7 @@ impl Default for Attachment {
             label: None,
             width: 0,
             height: 0,
-            format: AttachmentFormat::default(),
+            format: TextureFormat::Rgba8Unorm,
             bind_internal_id: None,
             clear_color: DEFAULT_CLEAR_COLOR,
         }
@@ -71,7 +61,7 @@ impl Attachment {
         label: Option<&'static str>,
         width: u32,
         height: u32,
-        format: AttachmentFormat,
+        format: TextureFormat,
     ) -> Self {
         Self {
             label,
@@ -94,21 +84,9 @@ impl Attachment {
             label: None,
             width: 1,
             height: 1,
-            format: AttachmentFormat::RGBA8UNorm,
+            format: TextureFormat::Rgba8Unorm,
             bind_internal_id: Some(bind_internal_id),
             clear_color: DEFAULT_CLEAR_COLOR,
-        }
-    }
-}
-
-impl Into<TextureFormat> for AttachmentFormat {
-    fn into(self) -> TextureFormat {
-        match self {
-            AttachmentFormat::BGRA8Unorm => TextureFormat::Bgra8Unorm,
-            AttachmentFormat::BGRA8UnormSrgb => TextureFormat::Bgra8UnormSrgb,
-            AttachmentFormat::RGBA8UNorm => TextureFormat::Rgba8Unorm,
-            AttachmentFormat::RG11B10UFloat => TextureFormat::Rg11b10Ufloat,
-            AttachmentFormat::D24S8 => TextureFormat::Depth24PlusStencil8,
         }
     }
 }
@@ -119,7 +97,7 @@ mod tests {
 
     #[test]
     fn clear_color_defaults_to_the_historical_backdrop_and_can_be_overridden() {
-        let attachment = Attachment::new(Some("test"), 64, 64, AttachmentFormat::RGBA8UNorm);
+        let attachment = Attachment::new(Some("test"), 64, 64, TextureFormat::Rgba8Unorm);
         assert_eq!(attachment.clear_color, DEFAULT_CLEAR_COLOR);
 
         let sky = attachment.with_clear_color([0.5, 0.76, 0.96, 1.0]);

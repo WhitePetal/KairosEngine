@@ -4,7 +4,9 @@
 use kairos_ecs::world::World;
 use kairos_ecs_macros::FromTemplate;
 
-use crate::{Asset, Assets, Handle, HandleTemplate, VisitAssetDependencies, asset_value};
+use crate::{
+    Asset, AssetPath, Assets, Handle, HandleTemplate, VisitAssetDependencies, asset_value,
+};
 
 /// An asset whose value is a number, so a template build can be observed.
 #[derive(Debug, PartialEq, Eq)]
@@ -97,6 +99,7 @@ fn handle_template_default_is_the_default_handle() {
 
 #[test]
 fn handle_template_from_str_is_the_path_variant() {
-    let template: HandleTemplate<TestAsset> = "some/path.asset".into();
+    let template: HandleTemplate<TestAsset> =
+        HandleTemplate::from(AssetPath::parse("some/path.asset"));
     assert!(matches!(template, HandleTemplate::Path(_)));
 }

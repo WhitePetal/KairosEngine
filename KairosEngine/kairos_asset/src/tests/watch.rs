@@ -110,7 +110,9 @@ impl AssetLoader for DependentLoader {
         _settings: &(),
         load_context: &mut LoadContext,
     ) -> impl ConditionalSendFuture<Output = Result<ByteAsset, std::io::Error>> {
-        let read = futures_lite::future::block_on(load_context.read_asset_bytes("shared.bytes"));
+        let read = futures_lite::future::block_on(
+            load_context.read_asset_bytes(AssetPath::parse("shared.bytes")),
+        );
         async move {
             let bytes = read
                 .map_err(|error: ReadAssetBytesError| std::io::Error::other(error.to_string()))?;
@@ -298,7 +300,7 @@ fn injected_modified_event_reloads_the_asset_and_emits_modified() {
     let (mut world, sender) = injected_world(&[("data.bytes", b"one")]);
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let id = handle.id().untyped();
     settle(&mut world, &server, id);
     assert_eq!(
@@ -338,7 +340,7 @@ fn rename_events_are_ignored_by_the_main_server() {
     let (mut world, sender) = injected_world(&[("data.bytes", b"one")]);
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let id = handle.id().untyped();
     settle(&mut world, &server, id);
     let _ = drain_events(&mut world);
@@ -371,7 +373,7 @@ fn real_file_change_emits_modified_and_reloads() {
     let mut world = watched_world(file_builder(&dir), true);
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = server.load::<ByteAsset>("data.bytes");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("data.bytes"));
     let id = handle.id().untyped();
     settle(&mut world, &server, id);
     assert_eq!(
@@ -413,7 +415,7 @@ fn real_folder_change_rewalks_the_loaded_folder() {
     let mut world = watched_world(file_builder(&dir), true);
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = server.load_folder("folder");
+    let handle = server.load_folder(AssetPath::parse("folder"));
     let id = handle.id().untyped();
     settle(&mut world, &server, id);
     assert_eq!(
@@ -450,7 +452,7 @@ fn real_dependency_change_reloads_the_dependent() {
     let mut world = watched_world(file_builder(&dir), true);
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = server.load::<ByteAsset>("main.dep");
+    let handle = server.load::<ByteAsset>(AssetPath::parse("main.dep"));
     let id = handle.id().untyped();
     settle(&mut world, &server, id);
     assert_eq!(
@@ -482,7 +484,7 @@ fn labeled_subasset_reloads_when_only_its_handle_lives() {
 
     // Load the labeled sub-asset directly. Its internal base handle is dropped
     // when the load finishes, so only the labeled handle remains alive.
-    let labeled = server.load::<ByteAsset>("base.labeled#sub");
+    let labeled = server.load::<ByteAsset>(AssetPath::parse("base.labeled#sub"));
     let labeled_id = labeled.id().untyped();
     settle(&mut world, &server, labeled_id);
     assert_eq!(
@@ -599,7 +601,7 @@ fn real_folder_change_under_a_symlinked_root_rewalks_the_folder() {
     let mut world = watched_world(file_builder(&link), true);
     let server = world.resource::<AssetServer>().clone();
 
-    let handle = server.load_folder("folder");
+    let handle = server.load_folder(AssetPath::parse("folder"));
     let id = handle.id().untyped();
     settle(&mut world, &server, id);
     assert_eq!(

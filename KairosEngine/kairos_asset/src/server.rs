@@ -85,6 +85,9 @@ pub struct AssetServer {
 pub(crate) struct AssetServerData {
     /// What the server knows about each asset, keyed by id.
     pub(crate) infos: RwLock<AssetInfos>,
+    /// Orders the loads this server starts, so a superseded request cannot
+    /// publish over a newer one.
+    load_request_allocator: LoadRequestIdAllocator,
     /// The registered loaders, behind their own lock so a load task can resolve
     /// one without holding the infos lock.
     loaders: Arc<RwLock<AssetLoaders>>,
@@ -205,6 +208,7 @@ impl AssetServer {
         Self {
             data: Arc::new(AssetServerData {
                 infos: RwLock::new(infos),
+                load_request_allocator: LoadRequestIdAllocator::default(),
                 loaders,
                 sources,
                 mode,
@@ -225,6 +229,11 @@ impl AssetServer {
     /// Locks the shared asset information for writing.
     pub(crate) fn write_infos(&self) -> RwLockWriteGuard<'_, AssetInfos> {
         self.data.infos.write().expect("asset infos lock poisoned")
+    }
+
+    /// Reserves the next load-request id for this server.
+    fn reserve_load_request(&self) -> LoadRequestId {
+        self.data.load_request_allocator.reserve()
     }
 
     fn read_loaders(&self) -> RwLockReadGuard<'_, AssetLoaders> {
@@ -545,7 +554,7 @@ impl AssetServer {
         }
 
         let mut infos = self.write_infos();
-        let request = LoadRequestId::next();
+        let request = self.reserve_load_request();
         let (handle, should_load) = infos.get_or_create_path_handle_erased(
             path.clone(),
             type_id,
@@ -896,7 +905,7 @@ impl AssetServer {
         // recycled slot (or a later load of the same path) as its target.
         let (request, handles, labeled_only) = {
             let mut infos = self.write_infos();
-            let request = LoadRequestId::next();
+            let request = self.reserve_load_request();
             let mut handles = infos.get_handles_untyped(&path);
             let labeled_only = handles.is_empty() && infos.should_reload(&path);
             handles.retain(|handle| infos.begin_reload(handle.id(), request));
@@ -965,7 +974,7 @@ impl AssetServer {
         });
 
         let mut infos = self.write_infos();
-        let request = LoadRequestId::next();
+        let request = self.reserve_load_request();
         let (handle, should_load) = infos.get_or_create_path_handle_erased(
             path.clone().with_source(untyped_source),
             TypeId::of::<LoadedUntypedAsset>(),
@@ -1034,7 +1043,7 @@ impl AssetServer {
     ) -> UntypedHandle {
         let loaded_asset = asset.into();
         let mut infos = self.write_infos();
-        let request = LoadRequestId::next();
+        let request = self.reserve_load_request();
         let handle = if let Some(path) = path {
             infos
                 .get_or_create_path_handle_erased(
@@ -1075,7 +1084,7 @@ impl AssetServer {
         future: impl Future<Output = Result<A, E>> + Send + 'static,
     ) -> Handle<A> {
         let mut infos = self.write_infos();
-        let request = LoadRequestId::next();
+        let request = self.reserve_load_request();
         let handle =
             infos.create_loading_handle_untyped(TypeId::of::<A>(), type_name::<A>(), request);
         let id = handle.id();
@@ -1124,7 +1133,7 @@ impl AssetServer {
     #[must_use = "not using the returned strong handle may result in the unexpected release of the assets"]
     pub fn load_folder<'a>(&self, path: impl Into<AssetPath<'a>>) -> Handle<LoadedFolder> {
         let path = path.into().into_owned();
-        let request = LoadRequestId::next();
+        let request = self.reserve_load_request();
         let (handle, should_load) = self.write_infos().get_or_create_path_handle_erased(
             path.clone(),
             TypeId::of::<LoadedFolder>(),
@@ -1784,7 +1793,12 @@ impl<'a> LoadBuilder<'a> {
         }
 
         match asset_server
-            .load_internal(None, path.into_owned(), false, LoadRequestId::next())
+            .load_internal(
+                None,
+                path.into_owned(),
+                false,
+                asset_server.reserve_load_request(),
+            )
             .await
         {
             Ok(Some(handle)) => Ok(handle),
@@ -1930,7 +1944,7 @@ pub fn handle_internal_asset_events(world: &mut World) {
 
             // Lock is released above so the spawned reload tasks do not block on it.
             for (handle, path) in folders_to_reload {
-                let request = LoadRequestId::next();
+                let request = server.reserve_load_request();
                 if server.write_infos().begin_reload(handle.id(), request) {
                     server.load_folder_internal(handle.id(), path, request);
                 }
@@ -2079,10 +2093,19 @@ impl LoadTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct LoadRequestId(u64);
 
-impl LoadRequestId {
-    fn next() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+/// Hands out the numbers that order one server's load requests.
+///
+/// Request ids are only compared within the server that issued them, so the
+/// counter is server state rather than a process-wide static.
+#[derive(Debug, Default)]
+pub(crate) struct LoadRequestIdAllocator {
+    next: AtomicU64,
+}
+
+impl LoadRequestIdAllocator {
+    /// Reserves the next request id.
+    pub(crate) fn reserve(&self) -> LoadRequestId {
+        LoadRequestId(self.next.fetch_add(1, Ordering::Relaxed))
     }
 }
 

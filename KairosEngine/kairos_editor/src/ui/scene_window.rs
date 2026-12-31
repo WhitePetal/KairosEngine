@@ -379,13 +379,13 @@ impl Drawer for SceneWindow {
             Some("SceneWindow Attachment"),
             size.width,
             size.height,
-            kairos_engine::graphics::attachment::AttachmentFormat::RGBA8UNorm,
+            kairos_engine::graphics::texture::TextureFormat::Rgba8Unorm,
         );
         let scene_depth_stencil = Attachment::new(
             Some("SceneWindow DepthStencil"),
             size.width,
             size.height,
-            kairos_engine::graphics::attachment::AttachmentFormat::D24S8,
+            kairos_engine::graphics::texture::TextureFormat::Depth24PlusStencil8,
         );
         let scene_view_id = graphics_command.create_color_attachment(scene_view);
         let scene_view_bind = ColorAttachmentBind::new(

@@ -7,7 +7,7 @@ use crate::path::{AssetPath, ParseAssetPathError};
 
 #[test]
 fn parse_reads_source_path_and_label() {
-    assert_eq!(AssetPath::parse("a/b.test"), AssetPath::from("a/b.test"));
+    assert_eq!(AssetPath::parse("a/b.test"), AssetPath::parse("a/b.test"));
 
     let path = AssetPath::parse("custom://a/b.test#Foo");
     assert_eq!(path.source(), &AssetSourceId::Name("custom".into()));
@@ -52,15 +52,15 @@ fn without_label_and_parent_drop_the_label() {
     assert_eq!(path.without_label().source(), path.source());
 
     assert_eq!(
-        AssetPath::from("a/b.test").parent(),
-        Some(AssetPath::from("a"))
+        AssetPath::parse("a/b.test").parent(),
+        Some(AssetPath::parse("a"))
     );
     assert_eq!(
-        AssetPath::from("a/b.test#Foo").parent(),
-        Some(AssetPath::from("a"))
+        AssetPath::parse("a/b.test#Foo").parent(),
+        Some(AssetPath::parse("a"))
     );
-    assert_eq!(AssetPath::from("a").parent(), Some(AssetPath::from("")));
-    assert_eq!(AssetPath::from("").parent(), None);
+    assert_eq!(AssetPath::parse("a").parent(), Some(AssetPath::parse("")));
+    assert_eq!(AssetPath::parse("").parent(), None);
 }
 
 #[test]

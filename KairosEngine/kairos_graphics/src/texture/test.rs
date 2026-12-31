@@ -6,13 +6,13 @@ use futures_lite::future::block_on;
 use kairos_asset::io::{AssetSourceBuilder, AssetSourceBuilders, AssetSourceId};
 use kairos_asset::meta::{AssetAction, AssetMeta};
 use kairos_asset::{
-    AssetEvent, AssetLoadFailedEvent, AssetLoader, AssetProcessor, Assets,
+    AssetEvent, AssetLoadFailedEvent, AssetLoader, AssetPath, AssetProcessor, Assets,
     FileTransactionLogFactory, UntypedAssetLoadFailedEvent, handle_internal_asset_events,
 };
 use kairos_ecs::message::Messages;
 use kairos_ecs::world::World;
 
-use super::{Texture, TextureAssetLoader, TextureFormat, TextureLoader, TextureProcessor};
+use super::{ColorFormat, Texture, TextureAssetLoader, TextureLoader, TextureProcessor};
 
 /// A source `Probe.png` runs through [`TextureProcessor`] and the resulting
 /// product loads back through the processor's own server (layout ②, gated
@@ -70,7 +70,7 @@ fn texture_processor_produces_the_product_and_it_loads() {
     world.insert_resource(Messages::<AssetLoadFailedEvent<Texture>>::default());
     world.insert_resource(Messages::<UntypedAssetLoadFailedEvent>::default());
 
-    let handle = server.load::<Texture>("Probe.png");
+    let handle = server.load::<Texture>(AssetPath::parse("Probe.png"));
 
     let mut loaded = None;
     for _ in 0..500 {
@@ -82,7 +82,7 @@ fn texture_processor_produces_the_product_and_it_loads() {
         thread::sleep(Duration::from_millis(1));
     }
 
-    assert_eq!(loaded, Some((2, 2, TextureFormat::Rgba8Unorm)));
+    assert_eq!(loaded, Some((2, 2, ColorFormat::Rgba8Unorm)));
 }
 
 /// The workspace root holds `res/`; the crate lives one level below it.
@@ -103,7 +103,7 @@ fn committed_white_texture_uses_the_direct_loader() {
         AssetAction::Load { loader, settings } => {
             assert_eq!(loader, TextureAssetLoader::loader_name());
             assert_eq!((settings.width, settings.height), (2, 2));
-            assert_eq!(settings.format, TextureFormat::Rgba8Unorm);
+            assert_eq!(settings.format, ColorFormat::Rgba8Unorm);
         }
         _ => panic!("white.png.meta must use the direct texture loader"),
     }
@@ -189,7 +189,7 @@ fn impossible_product_sizes_are_reported_without_overflow() {
                 size,
                 size,
                 32.0,
-                TextureFormat::Rgba8Unorm
+                ColorFormat::Rgba8Unorm
             )
             .is_err()
         );

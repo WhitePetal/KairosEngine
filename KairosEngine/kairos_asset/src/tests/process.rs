@@ -75,7 +75,7 @@ impl AssetLoader for DependencyLoader {
             let mut nested = VecReader::new(b"nested".to_vec());
             let _nested: crate::ErasedLoadedAsset = load_context
                 .load_direct_internal(
-                    AssetPath::from("nested.txt"),
+                    AssetPath::parse("nested.txt"),
                     &(),
                     &TextLoader,
                     &mut nested,
@@ -242,7 +242,7 @@ async fn run_processor<P: Process>(
     settings: &P::Settings,
     source: &[u8],
 ) -> (Vec<u8>, ProcessedInfo) {
-    let path = AssetPath::from("source.txt");
+    let path = AssetPath::parse("source.txt");
     let mut info = ProcessedInfo::default();
     let mut output = Cursor::new(Vec::new());
     {
@@ -289,7 +289,7 @@ fn load_source_asset_records_loader_dependencies_as_process_dependencies() {
     assert_eq!(bytes, b"processed");
     assert_eq!(info.process_dependencies.len(), 1);
     let dependency = &info.process_dependencies[0];
-    assert_eq!(dependency.path, AssetPath::from("nested.txt"));
+    assert_eq!(dependency.path, AssetPath::parse("nested.txt"));
     assert_eq!(
         dependency.full_hash, [0u8; 32],
         "without processed info the dependency records the zero hash"
@@ -422,7 +422,7 @@ fn a_processor_with_wrong_settings_is_rejected() {
         .expect("registered");
 
     // `TextProcessor` expects `TextSettings`, not `()`.
-    let path = AssetPath::from("source.txt");
+    let path = AssetPath::parse("source.txt");
     let mut info = ProcessedInfo::default();
     let server = server();
     let mut context = ProcessContext::new(
@@ -479,7 +479,7 @@ fn processed_output_meta_is_a_load_action_for_the_output_loader() {
         TextSaver,
     > = TextSaver.into();
 
-    let path = AssetPath::from("source.txt");
+    let path = AssetPath::parse("source.txt");
     let mut info = ProcessedInfo::default();
     let mut context = ProcessContext::new(
         &server,
