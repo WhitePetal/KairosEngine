@@ -88,10 +88,10 @@ pub struct StrongHandle {
     /// The settings override applied when the asset was loaded, replayed on
     /// reload.
     pub(crate) meta_transform: Option<MetaTransform>,
-    lifetime: Lifetime,
+    ownership: Ownership,
 }
 
-enum Lifetime {
+enum Ownership {
     Asset {
         owner: SlotOwner,
         drop_sender: Sender<DropEvent>,
@@ -106,16 +106,16 @@ impl StrongHandle {
         Arc::new(Self {
             index: source.index,
             type_id: TypeId::of::<V>(),
-            lifetime: Lifetime::View(source),
+            ownership: Ownership::View(source),
             path: None,
             meta_transform: None,
         })
     }
 
     fn source(&self) -> &Self {
-        match &self.lifetime {
-            Lifetime::Asset { .. } => self,
-            Lifetime::View(source) => source,
+        match &self.ownership {
+            Ownership::Asset { .. } => self,
+            Ownership::View(source) => source,
         }
     }
 }
@@ -134,14 +134,16 @@ impl Debug for StrongHandle {
 
 impl Drop for StrongHandle {
     fn drop(&mut self) {
-        let Lifetime::Asset { owner, drop_sender } = &self.lifetime else {
-            return;
-        };
-        let _ = drop_sender.send(DropEvent {
-            index: self.index,
-            type_id: self.type_id,
-            owner: *owner,
-        });
+        match &self.ownership {
+            Ownership::Asset { owner, drop_sender } => {
+                let _ = drop_sender.send(DropEvent {
+                    index: self.index,
+                    type_id: self.type_id,
+                    owner: *owner
+                });
+            },
+            Ownership::View(_) => return,
+        }
     }
 }
 
@@ -198,12 +200,12 @@ impl AssetHandleProvider {
         Arc::new(StrongHandle {
             index,
             type_id: self.type_id,
-            lifetime: Lifetime::Asset {
+            path,
+            meta_transform,
+            ownership: Ownership::Asset {
                 owner,
                 drop_sender: self.drop_sender.clone(),
             },
-            path,
-            meta_transform,
         })
     }
 
