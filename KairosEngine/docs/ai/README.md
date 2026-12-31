@@ -14,8 +14,9 @@
 |------|------|
 | [m3-inspector-conversation.md](./m3-inspector-conversation.md) | Inspector M3 需求对齐完整问答，含共享草稿、多值、离开确认、异步 Apply、对象锁和 Play 期间的编辑 |
 | [m3-render-pipeline-conversation.md](./m3-render-pipeline-conversation.md) | M3 渲染管线重构讨论，含运行时资产刷新、Pipeline 缓存、帧边界切换、候选分期与待定范围 |
-| [asset-system-extension-conversation.md](./asset-system-extension-conversation.md) | AssetSystem 扩展，可进入详细设计与分阶段实施。含 AssetView、统一 Handle、版本、独立驻留和首轮验收场景 |
-| [render-pipeline-refactor-conversation.md](./render-pipeline-refactor-conversation.md) | 渲染管线重构，继续讨论架构。含现状图、FrameGraph 定位、跨帧并行、管线可编程性与待决问题 |
+| [asset-system-extension-conversation.md](./asset-system-extension-conversation.md) | AssetSystem 扩展，[纹理运行时表示第一轮](../plan/asset-system-extension/README.md)已落地。含 AssetView、统一 Handle、版本、独立驻留和首轮验收场景 |
+| [render-pipeline-refactor-conversation.md](./render-pipeline-refactor-conversation.md) | 渲染重构讨论与决策，含第 19～27 轮的 B2 录制、图资源版本化、所有权与跨 Command 依赖。参见[开工规划](../plan/render-pipeline-refactor/README.md) |
+| [render-pipeline-refactor-next.md](./render-pipeline-refactor-next.md) | 下一会话入口。用 Game 与 Scene 复用场景绘制，比较 RenderPipeline Trait、System 和 Plugin，再讨论执行与迁移 |
 | [resource-manager-design.md](./resource-manager-design.md) | 资源管理器设计（TypeMap + Handle）及 `KairosEngine` → `ui::Context` 传递方案 |
 | [scene-window-wgpu-integration.md](./scene-window-wgpu-integration.md) | SceneWindow 中接入 wgpu 渲染，以及保留或移除 `eframe` 的架构取舍 |
 | [eframe-runtime-migration-notes.md](./eframe-runtime-migration-notes.md) | 剥离 `eframe`、迁移到 `winit + wgpu + egui-winit + egui-wgpu` 自有 runtime 的接力笔记 |

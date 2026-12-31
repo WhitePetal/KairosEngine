@@ -2,7 +2,7 @@
 
 2026-12-31 · 讨论基线 `ddf23cc2` · 已确定从 M3 拆出渲染管线重构，范围尚未选定。
 
-**后续讨论**　[AssetSystem 扩展](./asset-system-extension-conversation.md)记录运行时表示、Handle 和驻留策略，可进入详细设计与分阶段实施。[渲染管线重构](./render-pipeline-refactor-conversation.md)记录 FrameGraph 与跨帧并行的取舍，下一步继续讨论管线可编程性。以下保留第 8 轮结束时的问题和候选范围。
+**后续讨论**　[AssetSystem 扩展](./asset-system-extension-conversation.md)记录运行时表示、Handle 和驻留策略，[首轮纹理表示](../plan/asset-system-extension/README.md)已落地。[渲染管线重构](./render-pipeline-refactor-conversation.md)已确定建图与录制方向，见[开工规划](../plan/render-pipeline-refactor/README.md)与[下一会话议题](./render-pipeline-refactor-next.md)。以下保留第 8 轮结束时的问题和候选范围。
 
 **第 8 轮的交接问题**　现有 GraphicsGraph 哪些部分值得保留？以地板纹理热更新为例，先核对执行层和资源管理层能否独立满足要求，再决定是否需要调整图编译、Extract、Material 或 Shader 等边界。用户最后一次选择 A 指的是 Play 期间继续运行，尚未对重构范围投票。
 
